@@ -2350,6 +2350,14 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       setInterceptionResponseUncacheable(true);
       return true;
     };
+    // The 404 that refuses a source stands in for the page render a direct
+    // request would get, which development sends with `no-store`.
+    const refusedSourceResponse = (): Response => {
+      options.clearRequestContext();
+      const response = notFoundResponse();
+      if (options.isDev) markDevPageResponse(response);
+      return response;
+    };
     // A direct request to a redirected source never renders it.
     if (
       configMatchers?.matchRedirect(
@@ -2361,8 +2369,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       ) &&
       !dropsRefusedSource()
     ) {
-      options.clearRequestContext();
-      return notFoundResponse();
+      return refusedSourceResponse();
     }
     // Raw pathname the source's config rewrites match, like `paramsPathname`
     // for the target's beforeFiles rewrites.
@@ -2475,8 +2482,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       if (sourceMiddlewareResult.kind === "externalRewrite") {
         // Reported only for a source the request drops when middleware answers.
         if (!dropsRefusedSource()) {
-          options.clearRequestContext();
-          return notFoundResponse();
+          return refusedSourceResponse();
         }
       } else if (sourceMiddlewareResult.kind === "response") {
         if (!dropsRefusedSource()) {
@@ -2496,8 +2502,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           // A destination outside the basePath resolves no route at all.
           if (options.basePath && sourceMiddlewareResult.rewriteHadBasePath === false) {
             if (!dropsRefusedSource()) {
-              options.clearRequestContext();
-              return notFoundResponse();
+              return refusedSourceResponse();
             }
           } else {
             // A direct request takes the config rewrites from the middleware
@@ -2653,8 +2658,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       // renders the target directly, as for a page without the intercept.
       if (didRewriteSourceExternally) rewroteToNonInterceptingSource = true;
       if (!mayInterceptSource && !dropsRefusedSource()) {
-        options.clearRequestContext();
-        return notFoundResponse();
+        return refusedSourceResponse();
       }
     }
   }

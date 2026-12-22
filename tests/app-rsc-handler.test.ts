@@ -8482,6 +8482,79 @@ describe("createAppRscHandler", () => {
     },
   );
 
+  // Next.js sends every development page response with `no-store`, last.
+  // The 404 that refuses a concrete interception source stands in for that
+  // render, so a public config policy can't make it storable either.
+  it.each([
+    {
+      name: "a beforeFiles rewrite adds a query to",
+      configRewrites: {
+        beforeFiles: [{ source: "/members/7", destination: "/members/7?view=login" }],
+        afterFiles: [],
+        fallback: [],
+      },
+    },
+    {
+      name: "config redirects",
+      configRedirects: [{ source: "/members/7", destination: "/login", permanent: false }],
+    },
+    {
+      name: "middleware rewrites outside the basePath",
+      middlewareRewrite: "https://example.test/elsewhere",
+    },
+  ])(
+    "sends the 404 for an interception source that $name with no-store in development",
+    async ({ configRewrites, configRedirects, middlewareRewrite }) => {
+      const targetRoute = createPageRoute({ pattern: "/photos/1", routeSegments: ["photos", "1"] });
+      const sourceRoute = createPageRoute({
+        pattern: "/members/7",
+        routeSegments: ["members", "7"],
+      });
+      const dispatchMatchedPage = vi.fn(async () => new Response("member"));
+      const handler = createHandler({
+        isDev: true,
+        configHeaders: [
+          { source: "/:path*", headers: [{ key: "Cache-Control", value: "public, max-age=3600" }] },
+        ],
+        ...(configRewrites ? { configRewrites } : {}),
+        ...(configRedirects ? { configRedirects } : {}),
+        dispatchMatchedPage,
+        matchInterceptRoute: (_pathname, sourcePathname) =>
+          sourcePathname === "/members/7"
+            ? { interceptionSourceIsConcrete: true, route: sourceRoute, params: {} }
+            : null,
+        matchRoute: (pathname: string) => {
+          if (pathname === "/photos/1") return { params: {}, route: targetRoute };
+          if (pathname === "/members/7") return { params: {}, route: sourceRoute };
+          return null;
+        },
+        ...(middlewareRewrite
+          ? {
+              middlewareModule: {
+                default(request: NextRequest) {
+                  return request.nextUrl.pathname === "/members/7"
+                    ? new Response(null, { headers: { "x-middleware-rewrite": middlewareRewrite } })
+                    : new Response(null, { headers: { "x-middleware-next": "1" } });
+                },
+              },
+            }
+          : {}),
+      });
+
+      const headers = createRscRequestHeaders({ interceptionContext: "/members/7" });
+      const rscUrl = await createRscRequestUrl("/docs/photos/1", headers);
+      const response = await handler(
+        new Request(`https://example.test${rscUrl}`, { headers }),
+        null,
+      );
+
+      expect(response.status).toBe(404);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(dispatchMatchedPage).not.toHaveBeenCalled();
+      await response.text();
+    },
+  );
+
   // Next.js merges each destination's query into the request before the next
   // rule matches, so a later rule's query condition sees it, as it does for
   // the target's own rewrites.
