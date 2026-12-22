@@ -50,6 +50,8 @@ import {
   isImageSourceBodyStatus,
   isRouteImageSourceStatus,
   refusedImageSourceMessage,
+  refusedImageSourceMessageForBytes,
+  REFUSED_IMAGE_SOURCE_PROBE_LENGTH,
   isSafeImageContentType,
   sourceImageCacheControl,
   readImageOptimizationSignal,
@@ -866,6 +868,42 @@ function staticCacheLookupPath(pathname: string): string | null {
   // Block .vite/ access, also encoded (e.g. /%2Evite/manifest.json)
   if (lookupPath.startsWith("/.vite/") || lookupPath === "/.vite") return null;
   return lookupPath;
+}
+
+/**
+ * The 400 body `/_next/image` sends for a file it refuses by its extension.
+ * Next.js types a source by its bytes, so a file the cache holds is typed by
+ * its first bytes, which only this error path reads: an SVG named `.txt` is a
+ * type not allowed, and a text file named `.svg` is not a valid image. A file
+ * the cache doesn't hold, or can't be read, is typed by its extension.
+ */
+async function refusedStaticImageSourceMessage(
+  cache: StaticFileCache,
+  pathname: string | null,
+  extensionContentType: string,
+): Promise<string> {
+  const lookupPath = pathname === null ? null : staticCacheLookupPath(pathname);
+  const file = lookupPath === null ? undefined : cache.lookup(lookupPath)?.original;
+  if (!file) return refusedImageSourceMessage(extensionContentType);
+  const length = Math.min(file.size, REFUSED_IMAGE_SOURCE_PROBE_LENGTH);
+  let head: Uint8Array;
+  if (file.buffer) {
+    head = file.buffer.subarray(0, length);
+  } else {
+    try {
+      const handle = await fsp.open(file.path, "r");
+      try {
+        const buffer = Buffer.alloc(length);
+        const { bytesRead } = await handle.read(buffer, 0, length, 0);
+        head = buffer.subarray(0, bytesRead);
+      } finally {
+        await handle.close().catch(() => {});
+      }
+    } catch {
+      return refusedImageSourceMessage(extensionContentType);
+    }
+  }
+  return refusedImageSourceMessageForBytes(head, file.size);
 }
 
 /**
@@ -2366,11 +2404,16 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
     // of the file actually served, not the `url` text, whose query or hash
     // could carry an image extension. SVG is only allowed when
     // dangerouslyAllowSVG is enabled in next.config.js.
-    // A file that is no image, such as `/robots.txt`, is not a valid image.
-    const admitSourcePath = (sourcePath: string): boolean => {
+    // A refused file is answered as its bytes are typed: a file that is no
+    // image, such as `/robots.txt`, is not a valid image. `filePath` is the
+    // pathname the file is served at, or null when none is.
+    const admitSourcePath = async (
+      sourcePath: string,
+      filePath: string | null,
+    ): Promise<boolean> => {
       const contentType = contentTypeForPath(sourcePath);
       if (isSafeImageContentType(contentType, imageConfig?.dangerouslyAllowSVG)) return true;
-      sendBadRequest(refusedImageSourceMessage(contentType));
+      sendBadRequest(await refusedStaticImageSourceMessage(staticCache, filePath, contentType));
       return false;
     };
     // Serve the original image with CSP and security headers
@@ -2419,7 +2462,7 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
     // typed by what the application serves for it, below.
     if (
       (sourcePathname === null || assetLookupPath !== null) &&
-      !admitSourcePath(sourcePathname ?? params.imageUrl)
+      !(await admitSourcePath(sourcePathname ?? params.imageUrl, assetLookupPath))
     ) {
       return;
     }
@@ -2461,7 +2504,14 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
       if (request.signal.aborted) return;
       if (sourceSignal !== null && isImageSourceBodyStatus(sourceResponse.status)) {
         // Middleware can rewrite the source to a file of another type.
-        if (!admitSourcePath(staticCacheLookupPath(sourceSignal) ?? sourceSignal)) return;
+        if (
+          !(await admitSourcePath(
+            staticCacheLookupPath(sourceSignal) ?? sourceSignal,
+            sourceSignal,
+          ))
+        ) {
+          return;
+        }
         // The signal is the file's URL pathname, which tryServeStatic decodes.
         if (
           await serveSource(
@@ -3422,15 +3472,25 @@ async function createPagesRouterRequestHandler(
               return true;
             }
             // Check the extension of the file actually served, not the `url`
-            // text, whose query or hash could carry an image extension. A file
-            // that is no image, such as `/robots.txt`, is not a valid image.
-            const admitSourcePath = (sourcePath: string): boolean => {
+            // text, whose query or hash could carry an image extension. A
+            // refused file is answered as its bytes are typed: a file that is
+            // no image, such as `/robots.txt`, is not a valid image. `filePath`
+            // is the pathname the file is served at, or null when none is.
+            const admitSourcePath = async (
+              sourcePath: string,
+              filePath: string | null,
+            ): Promise<boolean> => {
               const contentType = contentTypeForPath(sourcePath);
               if (isSafeImageContentType(contentType, pagesImageConfig?.dangerouslyAllowSVG)) {
                 return true;
               }
+              const message = await refusedStaticImageSourceMessage(
+                staticCache,
+                filePath,
+                contentType,
+              );
               res.writeHead(400);
-              res.end(refusedImageSourceMessage(contentType));
+              res.end(message);
               return false;
             };
             const imageSecurityHeaders: Record<string, string> = {
@@ -3485,7 +3545,7 @@ async function createPagesRouterRequestHandler(
             // is typed by what the pipeline serves for it, below.
             if (
               (sourcePathname === null || assetLookupPath !== null) &&
-              !admitSourcePath(sourcePathname ?? params.imageUrl)
+              !(await admitSourcePath(sourcePathname ?? params.imageUrl, assetLookupPath))
             ) {
               return true;
             }
@@ -3523,7 +3583,14 @@ async function createPagesRouterRequestHandler(
             }
             if (source !== null) {
               // Middleware can rewrite the source to a file of another type.
-              if (!admitSourcePath(staticCacheLookupPath(source.path) ?? source.path)) return true;
+              if (
+                !(await admitSourcePath(
+                  staticCacheLookupPath(source.path) ?? source.path,
+                  source.path,
+                ))
+              ) {
+                return true;
+              }
               if (await serveSource(source.path, source.cacheControl, source.etag)) return true;
             }
             res.writeHead(400);

@@ -3,6 +3,7 @@ import { isAnimatedImage } from "../packages/vinext/src/server/image-animation.j
 import { ImageSourceReader } from "../packages/vinext/src/server/image-source-reader.js";
 import {
   handleImageOptimization,
+  IMAGE_TYPE_NOT_ALLOWED_MESSAGE,
   markImageBuildAsset,
   sniffImageContentType,
 } from "../packages/vinext/src/server/image-optimization.js";
@@ -922,5 +923,86 @@ describe("handleImageOptimization source without an image Content-Type", () => {
         '"url" parameter is valid but image type is not allowed',
       );
     }
+  });
+
+  // Next.js' detectContentType types the bytes, never the declared type, so
+  // HTML served as SVG is not a valid image, and an SVG is still refused as one.
+  it("answers a refused image Content-Type as its bytes are typed", async () => {
+    for (const [body, message] of [
+      ["<!DOCTYPE html><p>page</p>", "The requested resource isn't a valid image."],
+      ['<svg xmlns="http://www.w3.org/2000/svg"></svg>', IMAGE_TYPE_NOT_ALLOWED_MESSAGE],
+    ]) {
+      const response = await handleImageOptimization(imageRequest("/img.svg"), {
+        fetchAsset: async () =>
+          new Response(body, { status: 200, headers: { "Content-Type": "image/svg+xml" } }),
+      });
+      expect(response.status, body).toBe(400);
+      expect(await response.text(), body).toBe(message);
+    }
+  });
+
+  it("types a refused source by its first bytes alone, whatever its chunks' size", async () => {
+    // One chunk far past the bytes typed, with an SVG root only past them.
+    const body = new TextEncoder().encode(`${" ".repeat(4 * 1024 * 1024)}<svg x="1"></svg>`);
+    let cancelled = false;
+    const response = await handleImageOptimization(imageRequest("/page"), {
+      fetchAsset: async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            pull(controller) {
+              controller.enqueue(body);
+            },
+            cancel() {
+              cancelled = true;
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "text/html" } },
+        ),
+    });
+    expect(response.status).toBe(400);
+    expect(await response.text()).toBe("The requested resource isn't a valid image.");
+    expect(cancelled).toBe(true);
+  });
+
+  it("cancels a refused source that stalls when the image request is aborted", async () => {
+    const controller = new AbortController();
+    let cancelReason: unknown;
+    let sourceRead!: () => void;
+    const sourceReadPromise = new Promise<void>((resolve) => {
+      sourceRead = resolve;
+    });
+    let pulls = 0;
+    const responsePromise = handleImageOptimization(
+      new Request("http://localhost/_next/image?url=%2Fpage&w=640&q=75", {
+        signal: controller.signal,
+      }),
+      {
+        fetchAsset: async () =>
+          new Response(
+            new ReadableStream<Uint8Array>({
+              pull(streamController) {
+                pulls += 1;
+                // Past the signature's bytes, the source never sends more.
+                if (pulls === 1) {
+                  streamController.enqueue(new TextEncoder().encode("<!DOCTYPE html><p>"));
+                  return;
+                }
+                sourceRead();
+                return new Promise(() => {});
+              },
+              cancel(reason) {
+                cancelReason = reason;
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "text/html" } },
+          ),
+      },
+    );
+    await sourceReadPromise;
+    const reason = new Error("client disconnected");
+    controller.abort(reason);
+    const response = await responsePromise;
+    expect(response.status).toBe(500);
+    expect(cancelReason).toBe(reason);
   });
 });

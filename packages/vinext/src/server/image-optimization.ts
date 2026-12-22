@@ -684,40 +684,71 @@ export function refusedImageSourceMessage(contentType: string | null): string {
     : INVALID_IMAGE_SOURCE_MESSAGE;
 }
 
+/** How many of a refused source's first bytes its type is detected from. */
+export const REFUSED_IMAGE_SOURCE_PROBE_LENGTH = SVG_DETECTION_LENGTH;
+
 /**
- * The 400 for a source `isSafeImageContentType` refused. A source still
- * without an image type after sniffing may be an SVG whose root element
- * follows a BOM, whitespace or a comment, which Next.js' detectContentType
- * also types as SVG, so its first bytes are read for one. Only this error
- * path reads them.
+ * Next.js's 400 body for a refused source, from the type its first bytes have,
+ * as Next.js' detectContentType types every source by its bytes, whatever type
+ * it was declared or named with: its signatures, then the SVG validator, which
+ * types an SVG whose root element follows a BOM, whitespace or a comment.
+ * `sourceLength` is the whole source's length, or Infinity when unknown.
  */
-async function refusedImageSourceResponse(source: Response): Promise<Response> {
-  const contentType = source.headers.get("Content-Type");
-  if (imageMediaType(contentType).startsWith("image/") || !source.body) {
-    source.body?.cancel().catch(() => {});
-    return new Response(refusedImageSourceMessage(contentType), { status: 400 });
-  }
-  const reader = source.body.getReader();
-  const chunks: Uint8Array[] = [];
+export function refusedImageSourceMessageForBytes(head: Uint8Array, sourceLength: number): string {
+  return refusedImageSourceMessage(
+    sniffImageContentType(head, sourceLength) ?? detectSvgContentType(head),
+  );
+}
+
+/**
+ * The 400 for a source `isSafeImageContentType` refused, typed by its first
+ * bytes, which only this error path reads: at most
+ * REFUSED_IMAGE_SOURCE_PROBE_LENGTH of them are kept. An abort of `signal`
+ * cancels the source, so a stalled one stops, and nobody receives the answer.
+ */
+async function refusedImageSourceResponse(
+  source: Response,
+  signal: AbortSignal,
+): Promise<Response> {
+  const head = new Uint8Array(REFUSED_IMAGE_SOURCE_PROBE_LENGTH);
   let length = 0;
-  try {
-    while (length < SVG_DETECTION_LENGTH) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      chunks.push(value);
-      length += value.byteLength;
+  let done = !source.body;
+  if (source.body) {
+    const reader = source.body.getReader();
+    const cancel = (reason?: unknown) => {
+      reader.cancel(reason).catch(() => {
+        /* the source is discarded either way */
+      });
+    };
+    const onAbort = () => cancel(signal.reason);
+    try {
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+      while (length < head.byteLength) {
+        const read = await reader.read();
+        if (read.done) {
+          done = true;
+          break;
+        }
+        const prefix = read.value.subarray(0, head.byteLength - length);
+        head.set(prefix, length);
+        length += prefix.byteLength;
+      }
+    } catch {
+      // A source that fails to stream is typed by the bytes it sent.
+    } finally {
+      signal.removeEventListener("abort", onAbort);
     }
-  } catch {
-    // A source that fails to stream is typed by the bytes it sent.
+    if (!done) cancel();
   }
-  reader.cancel().catch(() => {});
-  const head = new Uint8Array(length);
-  let offset = 0;
-  for (const chunk of chunks) {
-    head.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return new Response(refusedImageSourceMessage(detectSvgContentType(head)), { status: 400 });
+  if (signal.aborted) return upstreamImageSourceFailedResponse();
+  return new Response(
+    refusedImageSourceMessageForBytes(
+      head.subarray(0, length),
+      done ? length : Number.POSITIVE_INFINITY,
+    ),
+    { status: 400 },
+  );
 }
 
 /**
@@ -1158,7 +1189,7 @@ async function optimizeImageRequest(
   // when dangerouslyAllowSVG is explicitly enabled in next.config.js.
   const sourceContentType = source.headers.get("Content-Type");
   if (!isSafeImageContentType(sourceContentType, imageConfig?.dangerouslyAllowSVG)) {
-    return refusedImageSourceResponse(source);
+    return refusedImageSourceResponse(source, request.signal);
   }
 
   // Like Next.js, serve a format it does not optimize as-is, SVG included
@@ -1231,7 +1262,7 @@ async function optimizeImageRequest(
               imageConfig?.dangerouslyAllowSVG,
             )
           ) {
-            return await refusedImageSourceResponse(refetched);
+            return await refusedImageSourceResponse(refetched, request.signal);
           }
           readSource = refetched;
           reader = new ImageSourceReader(refetched.body, limit);
@@ -1308,7 +1339,7 @@ async function optimizeImageRequest(
 
     const refetchedContentType = refetchedSource.headers.get("Content-Type");
     if (!isSafeImageContentType(refetchedContentType, imageConfig?.dangerouslyAllowSVG)) {
-      return refusedImageSourceResponse(refetchedSource);
+      return refusedImageSourceResponse(refetchedSource, request.signal);
     }
 
     // A source that was bound for the optimizer stays within the limit.
