@@ -34,6 +34,15 @@ function afterPhaseError(route: string, api: string): unknown {
   );
 }
 
+function expectedCallbackErrors(route: string): Record<string, unknown> {
+  const expected: Record<string, unknown> = {};
+  for (const api of CALLBACK_APIS) {
+    expected[api] = afterPhaseError(route, api);
+    expected[`nested ${api}`] = afterPhaseError(route, api);
+  }
+  return expected;
+}
+
 // Lets a promise passed to after() go on, once the response that scheduled it
 // has been read, so it runs after the response closed.
 async function releaseAfterPromise(baseUrl: string, context: string): Promise<void> {
@@ -136,6 +145,20 @@ function pageRenderCases(getBaseUrl: () => string): void {
       expected[`nested ${api}`] = afterPhaseError(route, api);
     }
     expect(entry).toEqual(expected);
+  });
+
+  // Next.js's "cannot be called in a prerendered page": the after-phase check
+  // runs before the static generation error and the force-static override.
+  it.each([
+    { title: 'with `dynamic = "error"`', route: "/page-dynamic-error" },
+    { title: 'with `dynamic = "force-static"`', route: "/page-force-static" },
+  ])("cannot be called in a prerendered page $title", async ({ route }) => {
+    const res = await fetch(`${getBaseUrl()}${route}`);
+    expect(res.status).toBe(200);
+    await res.text();
+
+    const entry = await waitForResults(getBaseUrl(), route, CALLBACK_APIS.length * 2);
+    expect(entry).toEqual(expectedCallbackErrors(route));
   });
 
   it.each(PROMISE_APIS)("throws in a promise passed to after() in a render - %s", async (api) => {
@@ -268,4 +291,25 @@ describe("request APIs inside after() (production)", () => {
   });
 
   pageRenderCases(() => baseUrl);
+
+  it("cannot be called in a background regeneration's after() work", async () => {
+    const first = await fetch(`${baseUrl}/isr`);
+    expect(first.status).toBe(200);
+    await first.text();
+    expect(await waitForResults(baseUrl, "/isr", CALLBACK_APIS.length * 2)).toEqual(
+      expectedCallbackErrors("/isr"),
+    );
+    Reflect.deleteProperty(globalThis, "__vinextAfterRequestApiResults");
+
+    // Once the entry is stale, a request serves it and regenerates the page in
+    // the background, whose after() work runs once the regeneration is done.
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    const stale = await fetch(`${baseUrl}/isr`);
+    expect(stale.status).toBe(200);
+    expect(stale.headers.get("x-vinext-cache")).toBe("STALE");
+    await stale.text();
+    expect(await waitForResults(baseUrl, "/isr", CALLBACK_APIS.length * 2)).toEqual(
+      expectedCallbackErrors("/isr"),
+    );
+  });
 });
