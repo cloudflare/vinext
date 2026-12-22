@@ -454,8 +454,10 @@ export async function buildPageElements<
 
   // Like Next.js's createComponentTree, dev and the build's prerender check
   // that each segment file the render uses default-exports a React component.
-  // Production requests skip the check, as Next.js does. So do the empty and
-  // loading-shell prefetches, which stop short of the page: Next.js checks
+  // Production requests skip the check. Next.js also runs it when it renders a
+  // static route at runtime (a cache miss or a regeneration, through
+  // prerenderAppPage), which vinext doesn't yet. The empty and loading-shell
+  // prefetches skip it too, as they stop short of the page: Next.js checks
   // only the segments a render reaches.
   if (
     (process.env.NODE_ENV === "development" || process.env.VINEXT_PRERENDER === "1") &&
