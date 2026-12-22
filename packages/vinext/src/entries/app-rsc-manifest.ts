@@ -376,6 +376,7 @@ function nestedSlotEntries(
           __loadLayouts: ${lazyLoaderArray(nestedSlot.layoutPaths, imports)},
           layoutTreePositions: ${JSON.stringify(nestedSlot.layoutTreePositions)},
           routeSegments: ${JSON.stringify(nestedSlot.routeSegments)},
+          pageTreePosition: ${JSON.stringify(nestedSlot.pageTreePosition)},
           patternParts: ${JSON.stringify(nestedSlot.patternParts)},
           ownerUrlParts: ${JSON.stringify(nestedSlot.ownerUrlParts)},
           nestedSlots: ${nestedSlotEntries(nestedSlot.nestedSlots, imports)},

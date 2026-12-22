@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "pathslash";
-import type { NestedParallelSlot } from "../routing/app-route-graph.js";
+import { findSlotPageTreePosition, type NestedParallelSlot } from "../routing/app-route-graph.js";
 import type { AppRoute } from "../routing/app-router.js";
 import {
   collectAppPageStaticGenerationRuntimes,
@@ -92,6 +92,7 @@ export function classifyAppPageRouteStaticEligibility(
       nestedSlots: readNestedSlots(nestedSlot.nestedSlots),
       ownerTreePosition: nestedSlot.ownerTreePosition,
       page: readSegmentConfig(nestedSlot.pagePath),
+      pageTreePosition: nestedSlot.pageTreePosition,
       routeSegments: nestedSlot.routeSegments,
     }));
   const parallelBranches = route.parallelSlots.map((slot) => ({
@@ -103,6 +104,7 @@ export function classifyAppPageRouteStaticEligibility(
     nestedSlots: readNestedSlots(slot.nestedSlots),
     ownerTreePosition: slot.ownerTreePosition ?? null,
     page: readSegmentConfig(slot.pagePath ?? slot.defaultPath),
+    pageTreePosition: findSlotPageTreePosition(slot),
     routeSegments: slot.routeSegments,
   }));
   if (isUnreadable()) return "unreadable";

@@ -13,6 +13,7 @@ import {
 } from "../routing/app-router.js";
 import {
   collectNestedParallelSlotFiles,
+  findSlotPageTreePosition,
   type NestedParallelSlot,
 } from "../routing/app-route-graph.js";
 import { apiRouter, matchRoute, pagesRouter, type Route } from "../routing/pages-router.js";
@@ -1104,6 +1105,7 @@ async function collectAppPaths(options: {
             nestedSlots: readNestedSlots(nestedSlot.nestedSlots),
             ownerTreePosition: nestedSlot.ownerTreePosition,
             page: nestedSlot.pagePath ? readDynamicConfig(nestedSlot.pagePath) : null,
+            pageTreePosition: nestedSlot.pageTreePosition,
             routeSegments: nestedSlot.routeSegments,
           }));
         const dynamicConfig = resolveAppPageDynamicConfig({
@@ -1111,9 +1113,12 @@ async function collectAppPaths(options: {
           page: readDynamicConfig(renderEntryPath),
           parallelBranches: route.parallelSlots.map((slot) => ({
             configLayouts: (slot.configLayoutPaths ?? []).map(readDynamicConfig),
+            configLayoutTreePositions: slot.configLayoutTreePositions ?? [],
             layout: readDynamicConfig(slot.layoutPath),
             nestedSlots: readNestedSlots(slot.nestedSlots ?? []),
             page: readDynamicConfig(slot.pagePath ?? slot.defaultPath),
+            pageTreePosition: findSlotPageTreePosition(slot),
+            routeSegments: slot.routeSegments,
           })),
         });
         const hasStaticFallback =

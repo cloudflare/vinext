@@ -39,6 +39,11 @@ type ParallelAppPageSegmentConfigBranch = {
   /** The main-tree position of the folder that owns the slot. */
   ownerTreePosition?: number | null;
   page?: AppRouteSegmentConfigModule | null;
+  /**
+   * Folders from the slot's root to its page's, route groups included, in
+   * the coordinates of configLayoutTreePositions.
+   */
+  pageTreePosition?: number | null;
   routeSegments?: readonly string[] | null;
 };
 
@@ -135,6 +140,11 @@ export type NestedSlotSegmentModules = {
   /** Tree position of the owning layout's folder, in the enclosing branch. */
   ownerTreePosition?: number;
   page?: AppRouteSegmentConfigModule | null;
+  /**
+   * Folders from the nested slot's root to its page's, route groups
+   * included, in the coordinates of layoutTreePositions.
+   */
+  pageTreePosition?: number | null;
   routeSegments?: readonly string[] | null;
 };
 
@@ -220,6 +230,7 @@ function reduceBranchWithNestedSlotsOverrideConfig(
       layoutTreePositions: [0, ...(branch.configLayoutTreePositions ?? [])],
       nestedSlots: branch.nestedSlots,
       page: branch.page,
+      pageTreePosition: branch.pageTreePosition,
       routeSegments: branch.routeSegments,
     },
     0,
@@ -234,9 +245,10 @@ function reduceBranchWithNestedSlotsOverrideConfig(
 
 /**
  * A nested slot's modules with their loader-tree depths, from `depth`, the
- * slot's root: each layout at its folder, the page below its deepest folder
- * (a default below the root layout around it, or at the root), and each of
- * its own nested slots one level below the folder that owns it, as its
+ * slot's root: each layout at its folder, the page below its own folder
+ * (`pageTreePosition`, which counts route groups, as the loader tree does; a
+ * default below the root layout around it, or at the root), and each of its
+ * own nested slots one level below the folder that owns it, as its
  * `children` is (see collectNestedSlotSegments).
  */
 function collectNestedSlotModulesByDepth(
@@ -246,7 +258,10 @@ function collectNestedSlotModulesByDepth(
   const layouts = nestedSlot.layouts ?? [];
   const layoutTreePositions = nestedSlot.layoutTreePositions ?? [];
   const leafDepth = nestedSlot.page
-    ? depth + Math.max((nestedSlot.routeSegments ?? []).length, ...layoutTreePositions) + 1
+    ? depth +
+      (nestedSlot.pageTreePosition ??
+        Math.max((nestedSlot.routeSegments ?? []).length, ...layoutTreePositions)) +
+      1
     : layouts.length > 0
       ? depth + 1
       : depth;

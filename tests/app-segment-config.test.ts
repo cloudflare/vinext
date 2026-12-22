@@ -657,6 +657,50 @@ describe("resolveAppPageSegmentConfig", () => {
       runtime: "edge",
     });
   });
+
+  it("counts a slot page's route-group folders when ordering its subtree", () => {
+    // `@outer/(a)/(b)/page` sets auto on Node.js, and `@outer/@inner/page`
+    // force-static on the edge. The groups are loader-tree segments, so the
+    // outer page sits below the inner one and its values win, though its
+    // `routeSegments` are empty.
+    const options = {
+      page: {},
+      parallelBranches: [
+        {
+          layout: {},
+          name: "outer",
+          nestedSlots: [
+            {
+              name: "inner",
+              ownerTreePosition: 0,
+              page: { dynamic: "force-static", runtime: "edge" },
+              pageTreePosition: 0,
+              routeSegments: [],
+            },
+          ],
+          page: { dynamic: "auto", runtime: "nodejs" },
+          pageTreePosition: 2,
+          routeSegments: [],
+        },
+      ],
+    };
+    expect(resolveAppPageSegmentConfig(options)).toMatchObject({
+      dynamicConfig: "auto",
+      runtime: "nodejs",
+    });
+    // A nested page in route groups is deeper than the outer page beside them.
+    expect(
+      resolveAppPageSegmentConfig({
+        ...options,
+        parallelBranches: [
+          {
+            ...options.parallelBranches[0],
+            nestedSlots: [{ ...options.parallelBranches[0].nestedSlots[0], pageTreePosition: 3 }],
+          },
+        ],
+      }),
+    ).toMatchObject({ dynamicConfig: "force-static", runtime: "edge" });
+  });
 });
 
 describe("resolveAppRouteHandlerFetchCacheMode", () => {

@@ -32,6 +32,7 @@ type AppPageInterceptSegmentConfigSlot = {
   nestedSlots?: readonly NestedSlotSegmentModules[] | null;
   ownerTreePosition?: number | null;
   page?: SegmentModule | null;
+  pageTreePosition?: number | null;
   routeSegments?: readonly string[] | null;
 };
 
@@ -179,6 +180,7 @@ export function resolveAppPageInterceptSegmentConfig(
         nestedSlots: rendersWholeInterceptingRoute ? null : slot.nestedSlots,
         ownerTreePosition: slot.ownerTreePosition,
         page: slotPage ?? slot.default,
+        pageTreePosition: slotPage ? slot.pageTreePosition : null,
         routeSegments: slot.routeSegments,
       },
     ];
@@ -196,6 +198,7 @@ export function resolveAppPageInterceptSegmentConfig(
       nestedSlots: null,
       ownerTreePosition: ownerPosition,
       page: (interceptOpts.interceptOwnerDefault as SegmentModule | null | undefined) ?? null,
+      pageTreePosition: null,
       routeSegments: [],
     });
   }
