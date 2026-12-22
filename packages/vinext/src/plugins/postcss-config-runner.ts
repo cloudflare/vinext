@@ -343,7 +343,8 @@ function cjsGlobalsInjectorPlugin(configPath: string) {
     transform(code: string, id: string) {
       const idPath = id.startsWith("file://") ? fileURLToPath(id) : id.split("?")[0];
       if (safeRealpath(path.resolve(idPath)) !== normalizedTarget) return null;
-      if (!referencesCjsGlobals(code) && !/\bthis\b/.test(code)) return null;
+      // `export =` reads `module` (see readCjsGlobals).
+      if (!referencesCjsGlobals(code) && !/\bthis\b|\bexport\s*=/.test(code)) return null;
       let program: ESTree.Program;
       try {
         program = parseProgram(code, {

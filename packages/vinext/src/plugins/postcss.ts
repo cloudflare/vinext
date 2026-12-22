@@ -717,6 +717,9 @@ export function resolvePerFilePostcssConfig(
   const stopDir = toSlash(searchForWorkspaceRoot(projectRoot));
   // Search as widely as Vite does, so a config Vite would load is never dropped.
   const projectConfig = findPostcssConfig(projectRoot, stopDir, { packageJsonInParents: true });
+  // Turbopack's project config, which reads the `postcss` key of the project
+  // root's package.json only.
+  const turbopackProjectConfig = findPostcssConfig(projectRoot, stopDir);
   if (
     projectConfig &&
     isFoundByVite(projectConfig) &&
@@ -762,26 +765,30 @@ export function resolvePerFilePostcssConfig(
     // A stylesheet that isn't a file (a virtual module) gets the project's
     // config, as in Turbopack, where it has no directory of its own.
     if (!file || isForeignNodeModule(file, transpiledPackages)) {
-      yield projectConfig;
+      yield turbopackProjectConfig;
       return;
     }
     if (localFirst) yield findPostcssConfig(path.dirname(file), stopDir);
-    yield projectConfig;
+    yield turbopackProjectConfig;
     if (!localFirst) yield findPostcssConfig(path.dirname(file), stopDir);
   }
 
   async function select(file: string | null): Promise<PostcssConfigSelection | null> {
     for (const candidate of candidates(file)) {
-      if (!candidate) continue;
-      // Turbopack returns a found config through its real path
-      // (`realpath_with_links`), so a symlinked config loads, and resolves
-      // its plugins, from its target's directory.
-      const configPath = realpath(candidate);
-      const plugins = await load(configPath);
+      const selection = candidate ? await selectConfig(candidate) : null;
       // A config vinext can't read leaves the stylesheet to the next one.
-      if (plugins) return { configPath, plugins };
+      if (selection) return selection;
     }
     return null;
+  }
+
+  async function selectConfig(candidate: string): Promise<PostcssConfigSelection | null> {
+    // Turbopack returns a found config through its real path
+    // (`realpath_with_links`), so a symlinked config loads, and resolves
+    // its plugins, from its target's directory.
+    const configPath = realpath(candidate);
+    const plugins = await load(configPath);
+    return plugins ? { configPath, plugins } : null;
   }
 
   // The config Vite applied to every stylesheet before per-file selection:
@@ -810,7 +817,7 @@ export function resolvePerFilePostcssConfig(
       if (file) importedFiles.delete(file);
       for (const importedFile of importedFiles) {
         if ((await select(importedFile))?.configPath === selection?.configPath) continue;
-        selection = viteConfig ? await select(null) : null;
+        selection = viteConfig ? await selectConfig(viteConfig) : null;
         if (file && !warnedMixedImports.has(file)) {
           warnedMixedImports.add(file);
           console.warn(

@@ -1,0 +1,10 @@
+{
+  "private": true,
+  "postcss": {
+    "plugins": {
+      "../plugin.cjs": {
+        "color": "olive"
+      }
+    }
+  }
+}

@@ -357,6 +357,17 @@ describe("experimental.turbopackLocalPostcssConfig: true", () => {
     expect(code).toMatch(/color\s*:\s*peru/);
   });
 
+  it("applies a .cts export assignment that reads no other CommonJS global", async () => {
+    // styles/export-assign-only's config is `export = { plugins: [...] }`, with
+    // no `require`, `module` or `exports` in its source.
+    const { code } = await preprocessCSS(
+      ".x { color: red; }",
+      path.join(dir, "styles/export-assign-only/x.css"),
+      server.config,
+    );
+    expect(code).toMatch(/color\s*:\s*sienna/);
+  });
+
   it("uses the default export of a .cts config marked __esModule", async () => {
     // styles/esmodule-cts sets `exports.__esModule` and `exports.default`, as
     // TypeScript compiles `export default`. Turbopack imports its default.
@@ -748,8 +759,8 @@ describe("experimental.turbopackLocalPostcssConfig: true, production build", () 
   }, 180_000);
 
   it("loads an edited config again when a failed environment build is retried", async () => {
-    // builder.build(environment) runs no buildApp hook, and a build that
-    // fails before it has a bundle no closeBundle.
+    // builder.build(environment) runs no buildApp hook; Rolldown runs the
+    // failed build's closeBundle.
     const configPath = path.join(dir, "styles/dir1/postcss.config.js");
     const source = await fs.readFile(configPath, "utf8");
     const pluginCall = /require\("\.\.\/postcss-plugin\.js"\)\(\{ color: "\w+" \}\)/;
@@ -1025,6 +1036,41 @@ describe("default mode: root PostCSS config Vite doesn't search for", () => {
       config,
     );
     expect(code).toMatch(expected);
+  });
+});
+
+describe("experimental.turbopackLocalPostcssConfig: true, parent package.json postcss key", () => {
+  // tests/fixtures/postcss-root-config-names/ancestor-package-key has a
+  // package.json with a `postcss` key; its `project` directory, the project
+  // root, has no config. Turbopack reads the `postcss` key only in the project
+  // root's package.json (`find_context_file_or_package_key`), and parents'
+  // config files by name only (`find_context_file`), so no config applies.
+  const root = path.resolve(
+    import.meta.dirname,
+    "fixtures/postcss-root-config-names/ancestor-package-key/project",
+  );
+
+  it("doesn't apply a parent package.json's postcss key", async () => {
+    const perFile = resolvePerFilePostcssConfig(root, true, []);
+    try {
+      const config = await resolveConfig(
+        {
+          root,
+          configFile: false,
+          logLevel: "silent",
+          css: { postcss: perFile?.config as PostcssOption },
+        },
+        "serve",
+      );
+      const { code } = await preprocessCSS(
+        ".x { color: red; }",
+        path.join(root, "styles/x.css"),
+        config,
+      );
+      expect(code).toMatch(/color\s*:\s*red/);
+    } finally {
+      await perFile?.close();
+    }
   });
 });
 
