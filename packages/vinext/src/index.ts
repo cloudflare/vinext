@@ -6040,11 +6040,14 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           // A post-enforced plugin after vinext may set css.postcss in a
           // post-ordered config hook of its own, after the per-stylesheet
           // plugin went in: Vite merges the two, or the plugin's replaces it.
-          // An explicit PostCSS config turns per-stylesheet selection off.
+          // An explicit PostCSS config, plugins or any other option, turns
+          // per-stylesheet selection off, as it does set before vinext's hook.
           const postcss: unknown = config.css.postcss;
           const resolvedPlugins = isRecord(postcss) ? postcss.plugins : undefined;
           const ownPlugins = perFilePostcss.config.plugins;
           if (
+            !isRecord(postcss) ||
+            Object.keys(postcss).some((key) => key !== "plugins") ||
             !Array.isArray(resolvedPlugins) ||
             resolvedPlugins.length !== ownPlugins.length ||
             resolvedPlugins.some((plugin, index) => plugin !== ownPlugins[index])

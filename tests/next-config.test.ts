@@ -899,6 +899,13 @@ describe("loadNextConfig CJS vs ESM unwrap", () => {
     expect(config?.env?.SHAPE).toBe("assigned");
   });
 
+  it("unwraps a CommonJS default export, as Next.js's interopDefault does", async () => {
+    const config = await loadNextConfig(
+      path.resolve(import.meta.dirname, "fixtures/next-config-cjs-shapes/exports-default"),
+    );
+    expect(config?.env?.SHAPE).toBe("exports-default");
+  });
+
   it("reads module.exports beside a binding named __vinextModule", async () => {
     const config = await loadNextConfig(
       path.resolve(import.meta.dirname, "fixtures/next-config-cjs-shapes/helper-name"),

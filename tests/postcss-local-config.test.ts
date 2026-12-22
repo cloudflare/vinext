@@ -205,11 +205,27 @@ describe("experimental.turbopackLocalPostcssConfig: true", () => {
     expect(code).toMatch(/color\s*:\s*indigo/);
   });
 
-  it("rejects a null export of a natively imported .js config", async () => {
-    // styles/null-js's `.js` config sets `module.exports = null`.
-    await expect(
-      preprocessCSS(".x { color: red; }", path.join(dir, "styles/null-js/x.css"), server.config),
-    ).rejects.toThrow(/PostCSS config is null/);
+  it("treats a null export of a natively imported .js config as empty, as Turbopack does", async () => {
+    // styles/null-js's `.js` config sets `module.exports = null`. Turbopack's
+    // loader for a `.js` config exports `mod.default ?? mod`, the namespace
+    // here, which has no plugins: neither it nor the root config runs.
+    const { code } = await preprocessCSS(
+      ".x { color: red; }",
+      path.join(dir, "styles/null-js/x.css"),
+      server.config,
+    );
+    expect(code).toMatch(/color\s*:\s*red/);
+  });
+
+  it("uses the default export of a .cts config marked __esModule", async () => {
+    // styles/esmodule-cts sets `exports.__esModule` and `exports.default`, as
+    // TypeScript compiles `export default`. Turbopack imports its default.
+    const { code } = await preprocessCSS(
+      ".x { color: red; }",
+      path.join(dir, "styles/esmodule-cts/x.css"),
+      server.config,
+    );
+    expect(code).toMatch(/color\s*:\s*orchid/);
   });
 
   it("rejects a null default export, as Turbopack's loader does", async () => {
@@ -250,55 +266,61 @@ describe("experimental.turbopackLocalPostcssConfig: true", () => {
   });
 });
 
-describe("experimental.turbopackLocalPostcssConfig: true, css.postcss set by a later plugin", () => {
-  let dir: string;
-  let server: ViteDevServer;
+// A post-enforced plugin after vinext() sets an explicit css.postcss in its
+// own post-ordered config hook, which runs after vinext's.
+const explicitColorPlugin = {
+  postcssPlugin: "explicit-color",
+  Declaration: {
+    color(decl: { value: string }) {
+      if (decl.value === "red") decl.value = "chocolate";
+    },
+  },
+};
 
-  beforeAll(async () => {
-    dir = await createIsolatedFixture(
-      path.resolve(import.meta.dirname, "./fixtures/app-postcss-local-configs"),
-      "vinext-app-postcss-local-configs-later-",
-    );
-    // A post-enforced plugin after vinext() sets explicit PostCSS plugins in
-    // its own post-ordered config hook, which runs after vinext's.
-    const explicitPlugin = {
-      postcssPlugin: "explicit-color",
-      Declaration: {
-        color(decl: { value: string }) {
-          if (decl.value === "red") decl.value = "chocolate";
-        },
-      },
-    };
-    ({ server } = await startFixtureServer(dir, {
-      appRouter: true,
-      listen: false,
-      appendPlugins: [
-        {
-          name: "explicit-postcss",
-          enforce: "post",
-          config: {
-            order: "post",
-            handler: () => ({ css: { postcss: { plugins: [explicitPlugin] } } }),
+describe.each([
+  { label: "explicit plugins", postcss: { plugins: [explicitColorPlugin] }, color: "chocolate" },
+  // Any inline css.postcss object makes Vite load no config file, so no
+  // config runs, as when the user's own config sets it.
+  { label: "only a non-plugin option", postcss: { map: false }, color: "red" },
+])(
+  "experimental.turbopackLocalPostcssConfig: true, css.postcss with $label set by a later plugin",
+  ({ postcss, color }) => {
+    let dir: string;
+    let server: ViteDevServer;
+
+    beforeAll(async () => {
+      dir = await createIsolatedFixture(
+        path.resolve(import.meta.dirname, "./fixtures/app-postcss-local-configs"),
+        "vinext-app-postcss-local-configs-later-",
+      );
+      ({ server } = await startFixtureServer(dir, {
+        appRouter: true,
+        listen: false,
+        appendPlugins: [
+          {
+            name: "explicit-postcss",
+            enforce: "post",
+            config: { order: "post", handler: () => ({ css: { postcss } }) },
           },
-        },
-      ],
-    }));
-  }, 60_000);
+        ],
+      }));
+    }, 60_000);
 
-  afterAll(async () => {
-    await server?.close();
-    if (dir) removeIsolatedFixtureSync(dir);
-  });
+    afterAll(async () => {
+      await server?.close();
+      if (dir) removeIsolatedFixtureSync(dir);
+    });
 
-  it("runs only the explicit PostCSS plugins, not the directory's config as well", async () => {
-    const { code } = await preprocessCSS(
-      ".x { color: red; }",
-      path.join(dir, "styles/dir1/x.css"),
-      server.config,
-    );
-    expect(code).toMatch(/color\s*:\s*chocolate/);
-  });
-});
+    it("runs no per-directory config", async () => {
+      const { code } = await preprocessCSS(
+        ".x { color: red; }",
+        path.join(dir, "styles/dir1/x.css"),
+        server.config,
+      );
+      expect(code).toMatch(new RegExp(`color\\s*:\\s*${color}`));
+    });
+  },
+);
 
 describe("experimental.turbopackLocalPostcssConfig: true, dev server shutdown", () => {
   let dir: string;

@@ -1524,12 +1524,18 @@ export async function importConfigValueThroughRunner(
             (options.keepNullishValue
               ? // The config's CommonJS export when it replaced module.exports
                 // or added a property to it, else its default export: either
-                // one even when it is nullish.
+                // one even when it is nullish. Like Turbopack's default import
+                // of a CommonJS module, an export marked `__esModule` gives its
+                // `default`.
                 `const cjsTouched = cjsModule != null && (cjsModule.exports !== cjsInitial || Reflect.ownKeys(cjsInitial).length > 0);\n` +
-                `const value = cjsTouched ? cjsModule.exports : "default" in configModule ? configModule.default : configModule;\n`
-              : `const cjsExports = cjsModule && cjsModule.exports;\n` +
+                `const cjsExports = cjsTouched ? cjsModule.exports : undefined;\n` +
+                `const cjsDefault = (typeof cjsExports === "object" || typeof cjsExports === "function") && cjsExports !== null && cjsExports.__esModule && "default" in cjsExports;\n` +
+                `const value = cjsTouched ? (cjsDefault ? cjsExports.default : cjsExports) : "default" in configModule ? configModule.default : configModule;\n`
+              : // Next.js loads the config through interopDefault
+                // (`mod.default || mod`).
+                `const cjsExports = cjsModule && cjsModule.exports;\n` +
                 `const cjsValue = cjsExports != null && (cjsExports !== cjsInitial || Reflect.ownKeys(cjsExports).length > 0) ? cjsExports : undefined;\n` +
-                `const value = cjsValue ?? configModule.default ?? configModule;\n`) +
+                `const value = cjsValue != null ? cjsValue.default || cjsValue : configModule.default ?? configModule;\n`) +
             `export default typeof value === "function" ? await value(${options.callArgs}) : value;\n`
           );
         },
