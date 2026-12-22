@@ -1353,6 +1353,24 @@ describe("app route handler runtime helpers", () => {
     expect(() => new Proxy(error.request, {}).url).toThrow("dynamic access: request.url");
   });
 
+  it("reads intercepted native getters through an object inheriting from the request", () => {
+    const tracked = createTrackedAppRouteRequest(
+      new Request("https://example.com/demo", { headers: { "x-demo": "1" } }),
+    );
+    const child = Object.create(tracked.request) as NextRequest;
+    expect(tracked.didAccessDynamicRequest()).toBe(false);
+    expect(child.headers.get("x-demo")).toBe("1");
+    expect(tracked.didAccessDynamicRequest()).toBe(true);
+
+    const error = createTrackedAppRouteRequest(new Request("https://example.com/demo"), {
+      requestMode: "error",
+      staticGenerationErrorMessage: (expression) => `dynamic access: ${expression}`,
+    });
+    expect(() => (Object.create(error.request) as NextRequest).headers).toThrow(
+      "dynamic access: request.headers",
+    );
+  });
+
   it("falls back to the tracked Proxy for a request with a non-configurable cf", async () => {
     const { types } = await import("node:util");
     const request = new Request("https://example.com/demo");

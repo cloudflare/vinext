@@ -196,19 +196,18 @@ const requestReadInterceptors = new WeakMap<object, RequestReadInterceptor>();
 const internalAccessorRequests = new WeakMap<object, object>();
 
 /**
- * The interceptor of the request a read reaches the intercepting prototype
- * through: the request itself, a Proxy around it, or an object inheriting
- * from it. They read the request through its policy, as through the Proxy
- * the handler used to get.
+ * The tracked request a read reaches the intercepting prototype through: the
+ * request itself, a Proxy around it, or an object inheriting from it. They
+ * read the request through its policy, with the request as the receiver of
+ * its getters, as through the Proxy the handler used to get.
  */
-function getRequestReadInterceptor(receiver: object): RequestReadInterceptor | undefined {
+function getTrackedRequest(receiver: object): object | undefined {
   let current: object | null = receiver;
   while (current !== null) {
-    const intercept = requestReadInterceptors.get(current);
-    if (intercept !== undefined) return intercept;
+    if (requestReadInterceptors.has(current)) return current;
     const internalGetter = Reflect.getOwnPropertyDescriptor(current, "_url")?.get;
     const request = internalGetter && internalAccessorRequests.get(internalGetter);
-    if (request !== undefined) return requestReadInterceptors.get(request);
+    if (request !== undefined) return request;
     current = Reflect.getPrototypeOf(current);
   }
   return undefined;
@@ -337,11 +336,15 @@ function createInterceptingRequestPrototype(base: object, cf: CfAssignment): Int
       configurable: true,
       enumerable: descriptor?.enumerable ?? false,
       get(this: object): unknown {
+        // Native getters need the branded request, not a Proxy around it or
+        // an object inheriting from it. Methods are bound to it already.
+        const request = getTrackedRequest(this);
+        const self = request ?? this;
         const readOriginal = (): unknown => {
           const current = getResolvedPropertyDescriptor(base, key);
-          return current?.get ? current.get.call(this) : current?.value;
+          return current?.get ? current.get.call(self) : current?.value;
         };
-        const intercept = getRequestReadInterceptor(this);
+        const intercept = request && requestReadInterceptors.get(request);
         return intercept ? intercept(key, readOriginal) : readOriginal();
       },
       // Every accessor has a setter, even where `base` has none today: the
