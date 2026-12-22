@@ -12,6 +12,8 @@ import {
 import { markKnownDynamicAppRoute } from "./app-route-handler-runtime.js";
 import { resolveAppRouteHandlerSpecialError } from "./app-route-handler-policy.js";
 import { makeThenableParams } from "vinext/shims/thenable-params";
+import { _consumeRequestScopedCacheLife } from "vinext/shims/cache-request-state";
+import { readAppRouteHandlerBodyWithinTask } from "./app-route-handler-task-completion.js";
 import {
   completeAppRouteHandlerResponse,
   runAppRouteHandler,
@@ -51,6 +53,8 @@ type ReadAppRouteHandlerCacheOptions = {
   /** `null` for non-dynamic routes. See `AppRouteHandlerFunction` for details. */
   params: AppRouteParams | null;
   requestUrl: string;
+  /** Cache Components: store only a run that finishes within the task. */
+  requiresTaskCompletion?: boolean;
   revalidateSearchParams: URLSearchParams;
   expireSeconds?: number;
   revalidateSeconds: number;
@@ -137,6 +141,7 @@ export async function readAppRouteHandlerCacheResponse(
                     markDynamicUsage: options.markDynamicUsage,
                     params: options.params === null ? null : makeThenableParams(options.params),
                     request: new Request(options.requestUrl, { method: "GET" }),
+                    requiresTaskCompletion: options.requiresTaskCompletion,
                     routePattern: options.routePattern,
                     setHeadersAccessPhase: options.setHeadersAccessPhase,
                   }),
@@ -153,11 +158,24 @@ export async function readAppRouteHandlerCacheResponse(
           }
           if ("specialError" in tracedResult) return;
 
-          const { dynamicUsedInHandler, response, didAccessDynamicRequest } =
-            tracedResult.handlerResult;
+          const {
+            dynamicUsedInHandler,
+            handlerCompletedWithinTask,
+            response,
+            didAccessDynamicRequest,
+          } = tracedResult.handlerResult;
           assertSupportedAppRouteHandlerResponse(response);
 
-          const completed = await completeAppRouteHandlerResponse(response);
+          // Cache Components keeps only a handler and body that finish within
+          // the task, as the live run's write does.
+          if (options.requiresTaskCompletion && !handlerCompletedWithinTask) {
+            void response.body?.cancel().catch(() => {});
+            options.isrDebug?.("route regen skipped (incomplete task)", options.cleanPathname);
+            return;
+          }
+          const completed = options.requiresTaskCompletion
+            ? await readAppRouteHandlerBodyWithinTask(response)
+            : await completeAppRouteHandlerResponse(response);
           const lateDynamicUsage = options.consumeDynamicUsage();
           const becameDynamic =
             dynamicUsedInHandler || lateDynamicUsage || didAccessDynamicRequest();
@@ -166,6 +184,19 @@ export async function readAppRouteHandlerCacheResponse(
             if (becameDynamic) markKnownDynamicAppRoute(options.routePattern);
             options.isrDebug?.("route regen skipped (dynamic usage)", options.cleanPathname);
             return;
+          }
+          let revalidateSeconds = options.revalidateSeconds;
+          let expireSeconds = options.expireSeconds;
+          if (options.requiresTaskCompletion) {
+            const cacheLife = _consumeRequestScopedCacheLife();
+            if (typeof cacheLife?.revalidate === "number") {
+              revalidateSeconds = Math.min(revalidateSeconds, cacheLife.revalidate);
+            }
+            if (typeof cacheLife?.expire === "number") expireSeconds = cacheLife.expire;
+            if (revalidateSeconds <= 0) {
+              options.isrDebug?.("route regen skipped (dynamic usage)", options.cleanPathname);
+              return;
+            }
           }
 
           const routeTags = options.buildPageCacheTags(
@@ -179,12 +210,9 @@ export async function readAppRouteHandlerCacheResponse(
           );
           await options.isrSet(routeKey, routeCacheValue, {
             cacheControl: isrCacheControl(
-              options.revalidateSeconds === Infinity ? false : options.revalidateSeconds,
+              revalidateSeconds === Infinity ? false : revalidateSeconds,
               {
-                expireSeconds: resolveRouteExpireSeconds(
-                  options.revalidateSeconds,
-                  options.expireSeconds,
-                ),
+                expireSeconds: resolveRouteExpireSeconds(revalidateSeconds, expireSeconds),
               },
             ),
             tags: routeTags,

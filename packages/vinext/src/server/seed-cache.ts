@@ -55,6 +55,7 @@ import {
   readPrerenderManifest,
   getRenderedAppRoutes,
   getRenderedMetadataRoutes,
+  getRenderedRouteHandlerRoutes,
   isFallbackShellArtifactPath,
 } from "./prerender-manifest.js";
 
@@ -197,7 +198,12 @@ export async function seedMemoryCacheFromPrerender(
     }
   }
 
-  for (const route of getRenderedMetadataRoutes(routes)) {
+  // Metadata routes and Cache Components Route Handlers both store their
+  // prerendered response as an APP_ROUTE entry.
+  for (const route of [
+    ...getRenderedMetadataRoutes(routes),
+    ...getRenderedRouteHandlerRoutes(routes),
+  ]) {
     const artifactPathname = route.path ?? route.route;
     const cachePathname = normalizePregeneratedPathname(artifactPathname);
     const artifactPath = path.join(prerenderDir, getAppRouteOutputPath(artifactPathname));

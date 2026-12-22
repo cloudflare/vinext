@@ -292,12 +292,29 @@ async function dispatchAppRouteHandlerImpl(
   // Next.js bails out of static generation when any mutating method is
   // exported. Keep segment revalidation available to inner fetches, but do
   // not read/write ISR or generate a public route-response policy.
-  const revalidateSeconds = hasNonStaticAppRouteHandlerMethods(handler)
-    ? null
-    : configuredRevalidateSeconds;
+  const hasNonStaticMethods = hasNonStaticAppRouteHandlerMethods(handler);
   const isDevelopment = options.isDevelopment ?? process.env.NODE_ENV === "development";
   const isProduction = options.isProduction ?? process.env.NODE_ENV === "production";
   const appendResponseLink = handler.runtime === "edge" || handler.runtime === "experimental-edge";
+  // With Cache Components, Next.js prerenders every GET handler, not only the
+  // ones that opt into static generation, and keeps the response when the
+  // handler finishes within the task (export/routes/app-route.ts,
+  // AppRouteRouteModule.prerenderToResponse). The server stores the same
+  // response when it runs the handler, so a deploy without a build prerender
+  // ends up with what the build would have stored. Edge routes never prerender.
+  const requiresTaskCompletion =
+    isProduction &&
+    String(process.env.__NEXT_CACHE_COMPONENTS) === "true" &&
+    !hasNonStaticMethods &&
+    !appendResponseLink;
+  const revalidateSeconds = hasNonStaticMethods
+    ? null
+    : (configuredRevalidateSeconds ??
+      (requiresTaskCompletion &&
+      handler.revalidate === undefined &&
+      handler.dynamic !== "force-dynamic"
+        ? Infinity
+        : null));
   // Middleware may enable or disable draft mode before dispatch. Prefer the
   // live headers context over the original request cookie, and retain the
   // pending transition now so a force-static context replacement or cache HIT
@@ -498,6 +515,7 @@ async function dispatchAppRouteHandlerImpl(
       middlewareContext: options.middlewareContext,
       params: options.params,
       requestUrl: options.request.url,
+      requiresTaskCompletion,
       revalidateSearchParams: options.searchParams,
       expireSeconds: options.expireSeconds,
       revalidateSeconds,
@@ -576,6 +594,7 @@ async function dispatchAppRouteHandlerImpl(
       },
       request: options.request,
       requestSignal: getRequestContext().requestSignal ?? undefined,
+      requiresTaskCompletion: requiresTaskCompletion && revalidateSeconds !== null,
       expireSeconds: options.expireSeconds,
       revalidateSeconds,
       revalidateReason,

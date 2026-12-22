@@ -158,7 +158,7 @@ export function finalizeStaticAssetsPrerenderOutput(
                 ),
         );
       }
-    } else if (route.router === "metadata") {
+    } else if (route.router === "metadata" || route.router === "route") {
       count += Number(
         writeCacheAsset(
           outputDir,

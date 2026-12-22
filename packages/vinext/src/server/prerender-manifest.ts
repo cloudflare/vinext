@@ -60,6 +60,13 @@ export function getRenderedMetadataRoutes(
   return routes.filter((route) => route.status === "rendered" && route.router === "metadata");
 }
 
+/** Prerendered Route Handler responses (Cache Components), stored as APP_ROUTE entries. */
+export function getRenderedRouteHandlerRoutes(
+  routes: PrerenderManifestRoute[],
+): PrerenderManifestRoute[] {
+  return routes.filter((route) => route.status === "rendered" && route.router === "route");
+}
+
 function groupRoutesByPattern(routes: PrerenderManifestRoute[]): Map<string, string[]> {
   const byPattern = new Map<string, string[]>();
   for (const r of routes) {

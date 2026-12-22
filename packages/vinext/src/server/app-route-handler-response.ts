@@ -14,6 +14,7 @@ import {
   VINEXT_METADATA_ROUTE_CACHE_HEADER,
   VINEXT_CACHE_HEADER,
   VINEXT_PRERENDER_CACHE_LIFE_HEADER,
+  VINEXT_PRERENDER_ROUTE_HANDLER_HEADER,
   VINEXT_ROUTE_MISS_HEADER,
 } from "./headers.js";
 import { setCacheStateHeaders } from "./cache-headers.js";
@@ -320,9 +321,22 @@ export async function buildAppRouteCacheValue(
   browserCacheControl?: string,
 ): Promise<CachedRouteValue> {
   const body = await response.arrayBuffer();
+  return {
+    kind: "APP_ROUTE",
+    body,
+    status: response.status,
+    headers: buildAppRouteCacheHeaders(response.headers, browserCacheControl),
+  };
+}
+
+/** The headers an APP_ROUTE cache value stores for a response. */
+export function buildAppRouteCacheHeaders(
+  responseHeaders: Headers,
+  browserCacheControl?: string,
+): CachedRouteValue["headers"] {
   const headers: CachedRouteValue["headers"] = {};
 
-  response.headers.forEach((value, key) => {
+  responseHeaders.forEach((value, key) => {
     if (
       key === "set-cookie" ||
       key === "connection" ||
@@ -333,6 +347,7 @@ export async function buildAppRouteCacheValue(
       key === NEXT_CACHE_TAGS_HEADER ||
       key === VINEXT_METADATA_ROUTE_CACHE_HEADER ||
       key === VINEXT_PRERENDER_CACHE_LIFE_HEADER ||
+      key === VINEXT_PRERENDER_ROUTE_HANDLER_HEADER ||
       key === VINEXT_CACHE_HEADER.toLowerCase() ||
       key === NEXTJS_CACHE_HEADER.toLowerCase() ||
       key === "cache-control" ||
@@ -343,17 +358,11 @@ export async function buildAppRouteCacheValue(
     headers[key] = value;
   });
   if (browserCacheControl !== undefined) headers["cache-control"] = browserCacheControl;
-  const setCookies = response.headers.getSetCookie?.() ?? [];
+  const setCookies = responseHeaders.getSetCookie?.() ?? [];
   if (setCookies.length > 0) {
     headers["set-cookie"] = setCookies;
   }
-
-  return {
-    kind: "APP_ROUTE",
-    body,
-    status: response.status,
-    headers,
-  };
+  return headers;
 }
 
 export function finalizeRouteHandlerResponse(

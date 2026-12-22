@@ -9,7 +9,11 @@ import {
 import type { ExecutionContextLike } from "vinext/shims/request-context";
 import type { CachedRouteValue } from "vinext/shims/cache-handler";
 import type { NextRequest } from "vinext/shims/server";
-import { _drainPendingRevalidations } from "vinext/shims/cache-request-state";
+import {
+  _consumeRequestScopedCacheLife,
+  _drainPendingRevalidations,
+} from "vinext/shims/cache-request-state";
+import { markPrerenderedAppRouteHandlerResponse } from "./prerender-cache-life-header.js";
 import { runWithRootParamsUsage } from "vinext/shims/root-params";
 import {
   applyCdnResponseHeaders,
@@ -37,6 +41,7 @@ import {
   applyRouteHandlerMiddlewareContext,
   applyRouteHandlerRevalidateHeader,
   assertSupportedAppRouteHandlerResponse,
+  buildAppRouteCacheHeaders,
   buildAppRouteCacheValue,
   finalizeRouteHandlerResponse,
   markRouteHandlerCacheMiss,
@@ -59,6 +64,10 @@ import {
   CACHEABILITY_ADMISSION_RESPONSE_BODY_LIMIT,
   CACHEABILITY_PROBE_TIMEOUT_MS,
 } from "./cacheability-limits.js";
+import {
+  readAppRouteHandlerBodyWithinTask,
+  startAppRouteHandlerTaskDeadline,
+} from "./app-route-handler-task-completion.js";
 import { frameworkTracer } from "./tracer.js";
 import type { FrameworkSpan } from "./framework-tracer.js";
 import { logRequestError } from "./request-error-log.js";
@@ -121,11 +130,19 @@ type RunAppRouteHandlerOptions = {
   requestSignal?: AbortSignal;
   routePattern?: string;
   setHeadersAccessPhase?: (phase: HeadersAccessPhase) => HeadersAccessPhase;
+  /**
+   * Cache Components: the handler is stored only when it settles before the
+   * next task, and its body completes before a following immediate
+   * (app-route-handler-task-completion.ts).
+   */
+  requiresTaskCompletion?: boolean;
 };
 
 type RunAppRouteHandlerResult = {
   didAccessDynamicRequest: () => boolean;
   dynamicUsedInHandler: boolean;
+  /** False when `requiresTaskCompletion` and the handler settled after the next task. */
+  handlerCompletedWithinTask: boolean;
   response: Response;
 };
 
@@ -311,21 +328,30 @@ export async function runAppRouteHandler(
     },
   });
   const routePattern = options.routePattern ?? new URL(options.request.url).pathname;
-  const response = await runWithRootParamsUsage(
-    {
-      kind: "route-handler",
-      routePattern,
-    },
-    () =>
-      options.handlerFn(trackedRequest.request, {
-        params: options.params,
-      }),
-  );
+  const taskDeadline = options.requiresTaskCompletion ? startAppRouteHandlerTaskDeadline() : null;
+  let response: Response;
+  let handlerCompletedWithinTask = true;
+  try {
+    response = await runWithRootParamsUsage(
+      {
+        kind: "route-handler",
+        routePattern,
+      },
+      () =>
+        options.handlerFn(trackedRequest.request, {
+          params: options.params,
+        }),
+    );
+  } finally {
+    // A handler that throws settles the deadline too.
+    if (taskDeadline) handlerCompletedWithinTask = taskDeadline.settle();
+  }
 
   const dynamicUsedInContext = options.consumeDynamicUsage();
   return {
     didAccessDynamicRequest: () => trackedRequest.didAccessDynamicRequest(),
     dynamicUsedInHandler: trackedRequest.didAccessDynamicRequest() || dynamicUsedInContext,
+    handlerCompletedWithinTask,
     response,
   };
 }
@@ -429,7 +455,12 @@ async function executeAppRouteHandlerImpl(
       options.getActiveDraftModeState?.() ?? options.isDraftMode === true;
     const handlerDraftCookieBeforeCompletion =
       options.getDraftModeCookieHeader() ?? options.initialDraftModeCookie;
+    const requiresTaskCompletion = options.requiresTaskCompletion === true;
+    // Cache Components stores the response only when the handler and its body
+    // finish within the task, and streams one that doesn't untouched.
+    let completedWithinTask = !requiresTaskCompletion || handlerResult.handlerCompletedWithinTask;
     if (
+      completedWithinTask &&
       shouldCompleteAppRouteHandlerResponse({
         dynamicConfig: options.handler.dynamic,
         dynamicUsedInHandler,
@@ -443,16 +474,19 @@ async function executeAppRouteHandlerImpl(
         requiresCompletedResponseAdmission: isRouteCacheabilityEvaluation(),
       })
     ) {
-      const completed = await completeAppRouteHandlerResponse(response).catch(
-        async (error: unknown) => {
-          // Drain what the body queued before it failed. The body error stays
-          // the response error, as the eager drain above does for handlers.
-          await _drainPendingRevalidations().catch(() => {});
-          throw error;
-        },
-      );
+      const completed = await (
+        requiresTaskCompletion
+          ? readAppRouteHandlerBodyWithinTask(response)
+          : completeAppRouteHandlerResponse(response)
+      ).catch(async (error: unknown) => {
+        // Drain what the body queued before it failed. The body error stays
+        // the response error, as the eager drain above does for handlers.
+        await _drainPendingRevalidations().catch(() => {});
+        throw error;
+      });
       response = completed.response;
       cleanupDeferredToBody = !completed.completed;
+      if (!completed.completed) completedWithinTask = false;
       if (completed.completed) {
         markRouteCacheabilityResponseBodyComplete();
         // The body's producer ran after the eager drain above, so it owns any
@@ -475,13 +509,27 @@ async function executeAppRouteHandlerImpl(
     const handlerSetCachePolicy = hasCdnResponsePolicy(response.headers);
     if (handlerSetCachePolicy) markRouteCacheabilityExplicitResponsePolicy();
 
+    // Under Cache Components the cacheLife the handler's caches collected
+    // bounds the stored entry, as Next.js's collectedRevalidate and
+    // collectedExpire do (build/templates/app-route.ts).
+    let revalidateSeconds = options.revalidateSeconds;
+    let expireSeconds = options.expireSeconds;
+    if (requiresTaskCompletion && revalidateSeconds !== null) {
+      const cacheLife = _consumeRequestScopedCacheLife();
+      if (typeof cacheLife?.revalidate === "number") {
+        revalidateSeconds = Math.min(revalidateSeconds, cacheLife.revalidate);
+      }
+      if (typeof cacheLife?.expire === "number") expireSeconds = cacheLife.expire;
+    }
+
     const requestCacheabilityVeto = getRouteCacheabilityDynamicReason();
     const responseMustStayPrivate = Boolean(
       options.bypassSharedCache === true ||
       options.handler.dynamic === "force-dynamic" ||
       dynamicUsedInHandler ||
       requestCacheabilityVeto ||
-      cleanupDeferredToBody,
+      cleanupDeferredToBody ||
+      !completedWithinTask,
     );
     if (dynamicUsedInHandler) {
       markKnownDynamicAppRoute(options.routePattern);
@@ -512,8 +560,8 @@ async function executeAppRouteHandlerImpl(
     // A browser policy cannot opt a dynamic route into ISR or change its lifetime.
     const frameworkCacheable =
       (options.isRevalidation === true || response.status < 400 || response.status === 404) &&
-      options.revalidateSeconds !== null &&
-      options.revalidateSeconds > 0 &&
+      revalidateSeconds !== null &&
+      revalidateSeconds > 0 &&
       !responseMustStayPrivate &&
       !shouldApplyDraftPolicy &&
       pendingCookies.length === 0 &&
@@ -523,16 +571,13 @@ async function executeAppRouteHandlerImpl(
       frameworkCacheable
         ? {
             cacheable: true,
-            cacheControl: buildAppRouteMissIsrCacheControl(
-              options.revalidateSeconds!,
-              options.expireSeconds,
-            ),
+            cacheControl: buildAppRouteMissIsrCacheControl(revalidateSeconds!, expireSeconds),
             tags: routeTags,
           }
         : {
             cacheable: false,
             dynamicUsage:
-              responseMustStayPrivate || shouldApplyDraftPolicy || options.revalidateSeconds === 0,
+              responseMustStayPrivate || shouldApplyDraftPolicy || revalidateSeconds === 0,
           },
     );
 
@@ -543,19 +588,13 @@ async function executeAppRouteHandlerImpl(
         isAutoHead: options.isAutoHead,
         isDraftMode: shouldApplyDraftPolicy,
         method: options.method,
-        revalidateSeconds: options.revalidateSeconds,
+        revalidateSeconds,
       })
     ) {
-      const revalidateSeconds = options.revalidateSeconds;
       if (revalidateSeconds == null) {
         throw new Error("Expected route handler revalidate seconds");
       }
-      applyRouteHandlerRevalidateHeader(
-        response,
-        revalidateSeconds,
-        options.expireSeconds,
-        routeTags,
-      );
+      applyRouteHandlerRevalidateHeader(response, revalidateSeconds, expireSeconds, routeTags);
     }
 
     if (
@@ -571,28 +610,35 @@ async function executeAppRouteHandlerImpl(
         isDraftMode: shouldApplyDraftPolicy,
         isProduction: options.isProduction,
         method: options.method,
-        revalidateSeconds: options.revalidateSeconds,
+        revalidateSeconds,
       })
     ) {
       markRouteHandlerCacheMiss(response);
       const routeClone = response.clone();
       const routeKey = options.isrRouteKey(options.cleanPathname);
-      const revalidateSeconds = options.revalidateSeconds;
-      if (revalidateSeconds == null) {
+      const storedRevalidateSeconds = revalidateSeconds;
+      if (storedRevalidateSeconds == null) {
         throw new Error("Expected route handler cache revalidate seconds");
+      }
+      const storedExpireSeconds = resolveRouteExpireSeconds(storedRevalidateSeconds, expireSeconds);
+      if (requiresTaskCompletion && process.env.VINEXT_PRERENDER === "1") {
+        // The build stores what this write would, from these build-internal
+        // headers (build/prerender.ts).
+        markPrerenderedAppRouteHandlerResponse(response, {
+          headers: buildAppRouteCacheHeaders(routeClone.headers, browserCacheControl),
+          status: routeClone.status,
+          collectedTags: options.getCollectedFetchTags(),
+          expireSeconds: storedExpireSeconds,
+          revalidateSeconds: storedRevalidateSeconds,
+        });
       }
       const routeWritePromise = (async () => {
         try {
           const routeCacheValue = await buildAppRouteCacheValue(routeClone, browserCacheControl);
           await options.isrSet(routeKey, routeCacheValue, {
             cacheControl: isrCacheControl(
-              revalidateSeconds === Infinity ? false : revalidateSeconds,
-              {
-                expireSeconds: resolveRouteExpireSeconds(
-                  options.revalidateSeconds,
-                  options.expireSeconds,
-                ),
-              },
+              storedRevalidateSeconds === Infinity ? false : storedRevalidateSeconds,
+              { expireSeconds: storedExpireSeconds },
             ),
             tags: routeTags,
           });

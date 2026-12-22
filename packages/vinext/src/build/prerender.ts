@@ -95,6 +95,7 @@ import {
 import { enterPrerenderPhase } from "./prerender-phase.js";
 import { PRERENDER_NOT_FOUND_PATH } from "../server/prerender-not-found.js";
 import { buildAppRouteCacheValue } from "../server/app-route-handler-response.js";
+import { readPrerenderedAppRouteHandlerEntry } from "../server/prerender-cache-life-header.js";
 export { readPrerenderSecret } from "./server-manifest.js";
 
 const EXPERIMENTAL_PPR_FALLBACK_SHELLS_ENV = "__VINEXT_EXPERIMENTAL_PPR_FALLBACK_SHELLS";
@@ -192,7 +193,7 @@ export type PrerenderRouteResult =
        */
       path?: string;
       /** Which router produced this route. Used by cache seeding. */
-      router: "app" | "pages" | "metadata";
+      router: "app" | "pages" | "metadata" | "route";
       /** Response headers that must be replayed with the prerendered artifact. */
       headers?: Record<string, string | string[]>;
       /** Original HTTP status for prerendered route responses. */
@@ -1680,7 +1681,8 @@ export async function prerenderApp({
 
     // ── Collect URLs to render ────────────────────────────────────────────────
     type UrlToRender = {
-      kind?: "page" | "metadata";
+      kind?: "page" | "metadata" | "route";
+      /** Raw app-tree segments of a metadata route or Route Handler, for its implicit tags. */
       metadataRouteSegments?: string[];
       urlPath: string;
       /** The file-system route pattern this URL was expanded from (e.g. `/blog/:slug`). */
@@ -1694,23 +1696,32 @@ export async function prerenderApp({
 
     for (const route of routes) {
       const renderEntryPath = getAppRouteRenderEntryPath(route);
+      // With Cache Components, Next.js's build runs every GET Route Handler,
+      // for each generateStaticParams path of a dynamic one, and keeps the
+      // response when the handler finishes within the task
+      // (export/routes/app-route.ts). The server decides that as it does at
+      // runtime, so a Route Handler is attempted like an unconfigured page.
+      const isRouteHandler = !renderEntryPath && route.routePath !== null;
+      const prerendersRouteHandler =
+        isRouteHandler && config.cacheComponents === true && mode !== "export";
 
-      if (!renderEntryPath && route.routePath) {
+      if (isRouteHandler && !prerendersRouteHandler) {
         results.push({ route: route.pattern, status: "skipped", reason: "api" });
         continue;
       }
 
-      if (!renderEntryPath) continue;
+      if (!renderEntryPath && !prerendersRouteHandler) continue;
 
       // Use static analysis classification, but note its limitations for dynamic URLs:
       // classifyAppRoute() returns 'ssr' for dynamic URLs with no explicit config,
       // meaning "unknown — could have generateStaticParams". We must check
       // generateStaticParams first before applying the ssr skip/error logic.
-      const { type, revalidate: classifiedRevalidate } = classifyAppRoute(
-        renderEntryPath,
-        route.routePath,
-        route.isDynamic,
-      );
+      const { type, revalidate: classifiedRevalidate } = prerendersRouteHandler
+        ? { type: "unknown" as const, revalidate: undefined }
+        : classifyAppRoute(renderEntryPath!, route.routePath, route.isDynamic);
+      const routeHandlerFields = prerendersRouteHandler
+        ? { kind: "route" as const, metadataRouteSegments: route.routeSegments }
+        : {};
       if (type === "api") {
         results.push({ route: route.pattern, status: "skipped", reason: "api" });
         continue;
@@ -1843,11 +1854,12 @@ export async function prerenderApp({
 
           if (paramSets.length === 0) {
             // No concrete artifact is emitted, but the route remains SSG and
-            // may be generated on demand at runtime.
+            // may be generated on demand at runtime. The pregenerated-path
+            // table this reason feeds holds App pages only.
             results.push({
               route: route.pattern,
               status: "skipped",
-              reason: "empty-static-params",
+              reason: prerendersRouteHandler ? "no-static-params" : "empty-static-params",
             });
             continue;
           }
@@ -1874,6 +1886,7 @@ export async function prerenderApp({
             if (queuedRouteUrls.has(urlPath)) continue;
             queuedRouteUrls.add(urlPath);
             urlsToRender.push({
+              ...routeHandlerFields,
               urlPath,
               routePattern: route.pattern,
               prerenderRouteParams: encodePrerenderRouteParams(route.pattern, params),
@@ -1886,6 +1899,7 @@ export async function prerenderApp({
             // implements that resume lifecycle; serving one as complete HTML
             // causes hydration to fall into the global error boundary.
             if (
+              !prerendersRouteHandler &&
               config.cacheComponents === true &&
               isExperimentalPprFallbackShellGenerationEnabled()
             ) {
@@ -1928,6 +1942,7 @@ export async function prerenderApp({
       } else if (type === "unknown") {
         // No explicit config, non-dynamic URL — attempt speculative static render
         urlsToRender.push({
+          ...routeHandlerFields,
           urlPath: route.pattern,
           routePattern: route.pattern,
           prerenderRouteParams: null,
@@ -2107,6 +2122,53 @@ export async function prerenderApp({
             router: "metadata",
             headers: cacheValue.headers,
             responseStatus: cacheValue.status,
+            routeSegments: metadataRouteSegments ?? [],
+            tags: collectedTags,
+          };
+        }
+
+        if (kind === "route") {
+          // The server runs the Route Handler as it does at runtime and marks
+          // a response it would store (app-route-handler-execution.ts); any
+          // other outcome leaves the route dynamic, as Next.js's
+          // exportAppRoute does for a dynamic or failed handler.
+          const routeRequestPath =
+            config.trailingSlash && !urlPath.endsWith("/") ? `${urlPath}/` : urlPath;
+          const request = new Request(
+            `http://localhost${
+              config.basePath && routeRequestPath === "/" && !config.trailingSlash
+                ? config.basePath
+                : `${config.basePath ?? ""}${routeRequestPath}`
+            }`,
+          );
+          const response = await runWithHeadersContext(headersContextFromRequest(request), () =>
+            rscHandler(request),
+          );
+          const entry = readPrerenderedAppRouteHandlerEntry(response.headers);
+          if (entry === null) {
+            await response.body?.cancel();
+            return { route: routePattern, status: "skipped", reason: "dynamic" };
+          }
+          const requestCacheLife = readPrerenderCacheLifeHeader(response.headers);
+          const collectedTags = readPrerenderCacheTagsHeader(response.headers);
+          const body = new Uint8Array(await response.arrayBuffer());
+          const outputPath = getAppRouteOutputPath(urlPath);
+          const fullPath = path.join(outDir, outputPath);
+          fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+          fs.writeFileSync(fullPath, body);
+          const renderedRevalidate = requestCacheLife?.revalidate ?? false;
+          return {
+            route: routePattern,
+            ...(urlPath === routePattern ? {} : { path: urlPath }),
+            status: "rendered",
+            outputFiles: [outputPath],
+            revalidate: renderedRevalidate,
+            ...(typeof renderedRevalidate === "number" && requestCacheLife?.expire !== undefined
+              ? { expire: requestCacheLife.expire }
+              : {}),
+            router: "route",
+            headers: entry.headers,
+            responseStatus: entry.status,
             routeSegments: metadataRouteSegments ?? [],
             tags: collectedTags,
           };
