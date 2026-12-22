@@ -246,10 +246,13 @@ function createNestedSlotLayoutProps<TModule extends AppPageModule>(input: {
   ownerTreePosition: number;
   /** Segments from the enclosing slot's root down to the owning layout's folder. */
   ownerSegments: readonly string[];
-  /** Segments from the enclosing slot's root down to the enclosing branch's page. */
-  branchSegments: readonly string[];
-  /** The enclosing branch's params, including those below the owner. */
-  params: AppPageParams;
+  /**
+   * The enclosing branch's params, including those below the owner. Its
+   * folders and the URL below each owner read their values from it.
+   */
+  branchParams: AppPageParams;
+  /** The params bound above the enclosing slot's root. */
+  rootParams: AppPageParams;
   providerId: string;
   makeThenableParams: MakeThenableParams;
   renderPage: (component: AppPageComponent, props: Readonly<Record<string, unknown>>) => ReactNode;
@@ -261,12 +264,16 @@ function createNestedSlotLayoutProps<TModule extends AppPageModule>(input: {
 }): NestedSlotLayoutProps | null {
   const result: NestedSlotLayoutProps = { props: {}, segmentMap: {} };
   // Only the params above the owner reach its slots: those the enclosing
-  // branch binds below it belong to the owner's `children`.
-  const ownerParams = resolveAppPageBranchParams(
-    input.branchSegments,
-    input.ownerSegments.length,
-    input.params,
-  );
+  // branch binds below it belong to the owner's `children`, and those of a
+  // sibling branch never reach it.
+  const ownerParams = {
+    ...input.rootParams,
+    ...resolveAppPageSegmentParams(
+      input.ownerSegments,
+      input.ownerSegments.length,
+      input.branchParams,
+    ),
+  };
   for (const nestedSlot of input.nestedSlots ?? []) {
     if (nestedSlot.ownerTreePosition !== input.ownerTreePosition) continue;
     const pageComponent = getDefaultExport(nestedSlot.page);
@@ -274,7 +281,7 @@ function createNestedSlotLayoutProps<TModule extends AppPageModule>(input: {
     if (!component) continue;
     const nestedSegments = pageComponent ? (nestedSlot.routeSegments ?? []) : [];
     const params = pageComponent
-      ? resolveNestedSlotParams(nestedSlot, nestedSegments, ownerParams, input.params)
+      ? resolveNestedSlotParams(nestedSlot, nestedSegments, ownerParams, input.branchParams)
       : ownerParams;
     const pageProps: Record<string, unknown> = {
       params: input.makeThenableParams(params),
@@ -302,13 +309,14 @@ function createNestedSlotLayoutProps<TModule extends AppPageModule>(input: {
     for (let index = layouts.length - 1; index >= 0; index--) {
       const { component: LayoutComponent, treePosition } = layouts[index];
       const layoutProviderId = `${providerId}:${treePosition}`;
+      // A default's root layout owns slots matched against the enclosing
+      // branch's URL, so they read the enclosing branch's params.
       const nestedLayoutProps = createNestedSlotLayoutProps({
         ...input,
         nestedSlots: nestedSlot.nestedSlots,
         ownerTreePosition: treePosition,
         ownerSegments: [...input.ownerSegments, ...nestedSegments.slice(0, treePosition)],
-        branchSegments,
-        params,
+        branchParams: pageComponent ? params : input.branchParams,
         providerId: layoutProviderId,
       });
       element = input.renderLayout(LayoutComponent, {
@@ -2293,8 +2301,8 @@ export function buildAppPageElements<
               nestedSlots: slot.nestedSlots,
               ownerTreePosition: treePosition,
               ownerSegments: (slotRouteSegments ?? []).slice(0, treePosition),
-              branchSegments: slotRouteSegments ?? [],
-              params: slotParams,
+              branchParams: slotParams,
+              rootParams: slotOwnerParams,
               providerId: slotSegmentElementKey(slotId, treePosition),
               makeThenableParams: options.makeThenableParams,
               renderPage: (component, props) =>

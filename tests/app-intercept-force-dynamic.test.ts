@@ -71,6 +71,30 @@ describe("intercepting route force-dynamic", () => {
     expect(matcher.findIntercept("/shelf/book/1", "/shelf/sub")?.forceDynamic).toBe(true);
   });
 
+  it("leaves the other slots' nested slots out of an intercepting route rendered whole", async () => {
+    invalidateAppRouteCache();
+    const routes = await appRouter(appDir);
+    const code = generateAppRequestRscEntry(appDir, routes);
+    const requestRoutes = JSON.parse(code.match(/^const __routes = (.+);$/m)![1]!);
+    const matcher = createAppRscRouteMatcher(requestRoutes);
+
+    // From /rack, @aside shows its page and its own force-dynamic @extra page.
+    const fromRack = matcher.findIntercept("/rack/item/1", "/rack");
+    expect(fromRack?.rendersWholeInterceptingRoute).toBe(false);
+    expect(fromRack?.forceDynamic).toBe(true);
+    // Rendered whole, the intercepting route shows @aside's default, without
+    // its nested slots, so the force-dynamic @extra page isn't in its tree.
+    const rack = (requestRoutes as RequestStageRoute[]).find((route) => route.pattern === "/rack");
+    const modal = Object.values(rack!.slots).find((slot) => slot.name === "modal");
+    expect(modal?.intercepts).toEqual([
+      expect.objectContaining({
+        forceDynamic: true,
+        targetPattern: "/rack/item/:id",
+        wholeRouteForceDynamic: false,
+      }),
+    ]);
+  });
+
   it("takes a stand-in owner's sibling intercept flag from the source that renders it", async () => {
     invalidateAppRouteCache();
     const routes = await appRouter(appDir);

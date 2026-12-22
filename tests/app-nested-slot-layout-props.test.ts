@@ -18,6 +18,7 @@ import path from "node:path";
 import type { ViteDevServer } from "vite-plus";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { classifyAppPageRouteStaticEligibility } from "../packages/vinext/src/build/app-page-static-eligibility.js";
+import { fontRouteFiles } from "../packages/vinext/src/build/font-owner-manifest.js";
 import { appRouter, invalidateAppRouteCache } from "../packages/vinext/src/routing/app-router.js";
 import {
   buildAppFixture,
@@ -128,6 +129,22 @@ function defineNestedSlotTests(getBaseUrl: () => string): void {
     expect(html).toMatch(/nested params inner: (?:<!-- -->)?\{&quot;slug&quot;:&quot;x&quot;\}/);
   });
 
+  it("matches a slot inside a nested slot's default layout against the URL (/nested-deep/x)", async () => {
+    const { res, html } = await fetchHtml(getBaseUrl(), "/nested-deep/x");
+    expect(res.status).toBe(200);
+    // @outer/@inner shows its default inside its layout, as @inner/@leaf/[key] matches.
+    expect(html).toContain("nested deep inner default");
+    expect(html).toMatch(/nested deep leaf: (?:<!-- -->)?\{&quot;key&quot;:&quot;x&quot;\}/);
+  });
+
+  it("keeps the route's own params out of a nested slot under a default (/nested-leak/x)", async () => {
+    const { res, html } = await fetchHtml(getBaseUrl(), "/nested-leak/x");
+    expect(res.status).toBe(200);
+    expect(html).toContain("nested leak outer default");
+    // `id` belongs to the route's children, a sibling of @outer.
+    expect(html).toMatch(/nested leak inner: (?:<!-- -->)?\{&quot;rest&quot;:\[&quot;x&quot;\]\}/);
+  });
+
   it("keys a nested slot page by its dynamic segments, so a new param remounts it", async () => {
     const [first, second] = await Promise.all(
       ["/nested-params/x", "/nested-params/y"].map(async (pathname) => {
@@ -205,6 +222,17 @@ describe("nested parallel slots below a slot: route graph", () => {
       path.join(FIXTURE_DIR, "app/nested-params/@outer/@inner/[slug]/page.tsx"),
     );
     expect(classifyAppPageRouteStaticEligibility(route!, null)).toBe("every-param");
+  });
+
+  it("counts a slot's root layout for its fonts when it wraps the slot's default", async () => {
+    invalidateAppRouteCache();
+    const routes = await appRouter(path.join(FIXTURE_DIR, "app"));
+    const route = routes.find((candidate) => candidate.pattern === "/nested-parallel/other");
+    // @outer has no other/page, but @outer/@inner/other matches, so @outer/layout renders.
+    const files = fontRouteFiles(route!).map((file) => path.relative(FIXTURE_DIR, file));
+    expect(files).toContain("app/nested-parallel/@outer/layout.tsx");
+    expect(files).toContain("app/nested-parallel/@outer/default.tsx");
+    expect(files).toContain("app/nested-parallel/@outer/@inner/other/page.tsx");
   });
 });
 
