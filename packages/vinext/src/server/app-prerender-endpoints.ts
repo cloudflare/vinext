@@ -5,6 +5,8 @@ import {
   VINEXT_PRERENDER_STATIC_PARAMS_PATH,
 } from "./headers.js";
 import { notFoundResponse } from "./http-error-responses.js";
+import { shouldCallPagesStaticPathsForBuild } from "./pages-static-paths-usage.js";
+import { patternToNextFormat } from "../routing/route-validation.js";
 import { PrerenderPageDataError, prerenderEndpointErrorBody } from "./prerender-error-log.js";
 import {
   paramsFromJson,
@@ -28,8 +30,12 @@ export type AppPrerenderRootParamNamesMap = Record<string, readonly string[] | u
 
 type AppPrerenderPageRoute = {
   pattern: string;
+  isDynamic?: boolean;
   module?: {
+    default?: { getInitialProps?: unknown };
+    getServerSideProps?: unknown;
     getStaticPaths?: (opts: { locales: string[]; defaultLocale: string }) => unknown;
+    getStaticProps?: unknown;
   };
 };
 
@@ -43,6 +49,8 @@ type HandleAppPrerenderEndpointOptions = {
   isPrerenderEnabled?: () => boolean;
   getMetadataRoutePaths?: (request: AppPrerenderMetadataRoutePathsRequest) => Promise<unknown>;
   loadPagesRoutes?: () => Promise<unknown>;
+  /** The Pages Router's custom `_app` component, or null without one. */
+  loadPagesAppComponent?: () => Promise<unknown>;
   pathname: string;
   rootParamNamesByPattern?: AppPrerenderRootParamNamesMap;
   staticParamsMap: AppPrerenderStaticParamsMap;
@@ -159,6 +167,20 @@ async function handlePagesStaticPathsEndpoint(
   try {
     const pageRoutes = await options.loadPagesRoutes?.();
     const route = findPageRoute(pageRoutes, pattern);
+    // Next.js never calls getStaticPaths for a page it refuses to render. When
+    // `next build` fails for the page, fail the route's prerender with its
+    // error; otherwise the page has no static paths.
+    if (
+      route?.module &&
+      !shouldCallPagesStaticPathsForBuild(
+        route.module,
+        await options.loadPagesAppComponent?.(),
+        patternToNextFormat(route.pattern),
+        route.isDynamic !== false,
+      )
+    ) {
+      return jsonNullResponse();
+    }
     const getStaticPaths = route?.module?.getStaticPaths;
     if (typeof getStaticPaths !== "function") {
       return jsonNullResponse();

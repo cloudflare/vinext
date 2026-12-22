@@ -754,23 +754,26 @@ describe("App Router Production server worker entry compatibility", () => {
       expect(admitted.headers.get("x-middleware-image")).toBe("admitted");
       expect(fetchAsset).toHaveBeenCalledOnce();
 
-      // A source is served only as a public file. A route it reaches runs, like
-      // Next.js' fetchInternalImage, and a 2xx it answers with isn't an image.
+      // A source a route serves renders in the response stage, like a direct
+      // request (Next.js: test/e2e/og-api/index.test.ts). This one's body is
+      // not an image, which Next.js' imageOptimizerTransform refuses as no
+      // valid image.
       const page = await requestImage("/page.png");
       expect(page.status).toBe(400);
       expect(await page.text()).toBe("The requested resource isn't a valid image.");
+      expect(dispatchResponseStage).toHaveBeenCalledOnce();
+      const [pageRequest] = dispatchResponseStage.mock.calls[0] as unknown as [Request];
+      expect(new URL(pageRequest.url).pathname).toBe("/page.png");
+      expect(pageRequest.headers.has("cookie")).toBe(false);
       // A miss keeps the 404 its not-found page answers with.
       const missing = await requestImage("/missing.png");
       expect(missing.status).toBe(404);
       expect(await missing.text()).toBe(
         '"url" parameter is valid but internal response is invalid',
       );
-      // The source's route runs outside the image request's shared cache.
-      expect(
-        dispatchResponseStage.mock.calls.map(([, props, options]) => [props.kind, options]),
-      ).toEqual([
-        ["page", { cache: "bypass" }],
-        ["app-not-found", { cache: "bypass" }],
+      expect(dispatchResponseStage.mock.calls.map(([, props]) => props.kind)).toEqual([
+        "page",
+        "app-not-found",
       ]);
       expect(fetchAsset).toHaveBeenCalledOnce();
 

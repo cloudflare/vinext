@@ -96,6 +96,13 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
       target.searchParams.set("url", "/heart.png");
       return NextResponse.rewrite(target);
     }
+    // The image handler reads the request headers after middleware's
+    // overrides. Coverage: tests/app-router-production-server.test.ts
+    if (source === "/pixel/mw-drops-if-none-match") {
+      const headers = new Headers(request.headers);
+      headers.delete("if-none-match");
+      return NextResponse.next({ request: { headers } });
+    }
     const response = NextResponse.next();
     response.headers.set("x-mw-image-endpoint", "true");
     return response;

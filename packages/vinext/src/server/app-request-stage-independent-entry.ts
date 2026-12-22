@@ -61,26 +61,6 @@ type AppRequestStageContext = ExecutionContextLike & VinextRequestStageContext;
 const clientBuildFiles: ReadonlySet<string> = new Set(__clientBuildFiles);
 const assetPathPrefix = assetPrefixPathname(__assetPrefix);
 
-// An image source is served only as a public file. A route it reaches runs,
-// like Next.js' fetchInternalImage, so the image endpoint reports the status
-// it answers with outside 200-299, and rejects any 2xx as an invalid image.
-// The route runs outside this request's shared cache and cacheability probe:
-// only its status is read.
-async function fetchImageSource(
-  sourceRequest: Request,
-  ctx: ExecutionContextLike,
-  dispatchResponseStage: DispatchAppWorkerResponseStage,
-  assets: VinextAssetFetcher,
-): Promise<Response | null> {
-  const dispatchSourceStage: DispatchAppWorkerResponseStage = (stageRequest, props) =>
-    dispatchResponseStage(stageRequest, props, { cache: "bypass" });
-  const response = await runWithExecutionContext(ctx, () =>
-    requestRscHandler(sourceRequest, ctx, dispatchSourceStage, null, false, null),
-  );
-  const { fetchSignalledPublicFile } = await import("./worker-image-optimization.js");
-  return fetchSignalledPublicFile(response, sourceRequest, assets);
-}
-
 export function handleRequestStage(
   request: Request,
   env: AppRequestStageEnv | undefined,
@@ -259,7 +239,8 @@ async function handleRequest(
   // Pages Router Worker and the Node server do.
   const imageSignal = assets ? readImageOptimizationSignal(response) : null;
   if (imageSignal && assets) {
-    const { serveWorkerImageOptimization } = await import("./worker-image-optimization.js");
+    const { resolvePipelineImageSource, serveWorkerImageOptimization } =
+      await import("./worker-image-optimization.js");
     response = await serveWorkerImageOptimization(
       request,
       imageSignal,
@@ -270,9 +251,23 @@ async function handleRequest(
         basePath: __basePath,
         assetPathPrefix,
         clientBuildFiles,
-        // The source runs outside this request's cacheability probe.
-        fetchPublicFile: (sourceRequest) =>
-          fetchImageSource(sourceRequest, requestCtx, dispatchResponseStage, assets),
+        // The source runs outside this request's cacheability probe, and a
+        // Route Handler or page that serves it renders in the response stage.
+        fetchPipelineSource: async (sourceRequest) =>
+          resolvePipelineImageSource(
+            await runWithExecutionContext(requestCtx, () =>
+              requestRscHandler(
+                sourceRequest,
+                requestCtx,
+                dispatchResponseStage,
+                null,
+                false,
+                null,
+              ),
+            ),
+            sourceRequest,
+            assets,
+          ),
       },
     );
   } else if (assets) {

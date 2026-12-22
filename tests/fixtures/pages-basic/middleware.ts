@@ -44,6 +44,13 @@ export function middleware(request: NextRequest) {
     res.cookies.set("mw-edge", "1", { httpOnly: true, path: "/" });
     return res;
   }
+  // Matched only with this header. The image handler reads the request
+  // headers after middleware's overrides. Coverage: tests/pages-router.test.ts
+  if (url.pathname === "/_next/image" && request.headers.has("x-mw-drop-if-none-match")) {
+    const headers = new Headers(request.headers);
+    headers.delete("if-none-match");
+    return NextResponse.next({ request: { headers } });
+  }
   if (url.pathname === "/api/edge-request-signal") {
     if (!url.searchParams.has("override")) return NextResponse.next();
     const headers = new Headers(request.headers);
@@ -489,6 +496,10 @@ export const config = {
     "/api/append-header",
     "/edge-api-rewrite/:path*",
     "/((?!api|_next|favicon\\.ico|mw-object-gated).*)",
+    {
+      source: "/_next/image",
+      has: [{ type: "header", key: "x-mw-drop-if-none-match" }],
+    },
     {
       source: "/api/edge-next-response-cookie",
       has: [{ type: "query", key: "mw" }],
