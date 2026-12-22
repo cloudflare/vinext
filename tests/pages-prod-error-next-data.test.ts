@@ -159,6 +159,19 @@ describe("Pages production error page __NEXT_DATA__.err through a notFound /500"
     expect(html).not.toContain("error page failed");
   });
 
+  // The 404 page is still the edge page's error render, which Next.js does
+  // without `renderOpts.err` (build/templates/edge-ssr.ts).
+  it("leaves err out of the 404 page rendered for an edge page's error", async () => {
+    const res = await fetch(`${baseUrl}/edge-throws`);
+    const html = await res.text();
+    expect(res.status).toBe(404);
+    expect(html).toContain("error page");
+    const data = nextData(html);
+    expect(data.page).toBe("/_error");
+    expect(data).not.toHaveProperty("err");
+    expect(html).not.toContain("secret detail");
+  });
+
   it("leaves err out of a plain 404", async () => {
     const res = await fetch(`${baseUrl}/missing`);
     expect(res.status).toBe(404);

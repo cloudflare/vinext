@@ -1505,8 +1505,11 @@ export function createPagesPageHandler(
                 err,
                 // Reached from the forced /500 render, the 404 page is still
                 // part of that error render: if it throws too, answer the
-                // plain 500 instead of rendering /500 again.
+                // plain 500 instead of rendering /500 again. It keeps the
+                // failing page's runtime too: an edge page's error render
+                // has no `err` (build/templates/edge-ssr.ts).
                 __isInternalErrorRender: isInternalErrorRender,
+                __isEdgeRuntime: isInternalErrorRender ? isEdgeRuntime : undefined,
               },
               initialResponseHeaders,
             );
