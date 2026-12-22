@@ -8,7 +8,10 @@ import {
   type AppPageHeadParallelRoute,
 } from "../packages/vinext/src/server/app-page-head.js";
 import type { AppPageParams } from "../packages/vinext/src/server/app-page-boundary.js";
-import { resolveHttpAccessFallbackMetadata } from "../packages/vinext/src/server/app-page-http-access-fallback-metadata.js";
+import {
+  resolveHttpAccessFallbackMetadata,
+  selectHttpAccessFallbackHeadBranch,
+} from "../packages/vinext/src/server/app-page-http-access-fallback-metadata.js";
 import { applyFileBasedMetadata } from "../packages/vinext/src/server/file-based-metadata.js";
 
 describe("app page head resolution", () => {
@@ -3783,5 +3786,69 @@ describe("experimental.parallelRouteMetadata image files", () => {
     });
 
     await expect(prepared.routeErrors).rejects.toThrow("file failed");
+  });
+});
+
+// Next.js's metadata-parallel.tsx resolves a render an HTTP access convention
+// renders through resolveMetadataResolution with that convention, and
+// walkMetadataTree appends the nearest one on each branch's path at its leaf
+// before selectDefaultMetadataBranch (lib/metadata/resolve-metadata-parallel.ts).
+describe("experimental.parallelRouteMetadata convention head", () => {
+  it("heads with a selected slot's branch: the layouts down to its fork and the convention above it", async () => {
+    type Module = Record<string, unknown>;
+    const rootNotFound: Module = { metadata: { title: "root not found" } };
+    const fooNotFound: Module = { metadata: { title: "foo not found" } };
+    const slot = {
+      head: {
+        layoutModules: [{ metadata: { description: "slot layout" } }],
+        layoutTreePositions: [0],
+        pageModule: {},
+        params: {},
+        routeSegments: [],
+        slotPageSegments: [],
+        slotSegments: ["@slot"],
+        slotTreePositions: [0, 0],
+      },
+      ownerTreePosition: 0,
+    };
+    const resolveConventionAtOrAbove = vi.fn((depth: number) =>
+      depth >= 0 ? { module: rootNotFound, treePosition: 0 } : null,
+    );
+    const selected = selectHttpAccessFallbackHeadBranch<Module>(
+      {
+        // app/foo/not-found.tsx renders for a signal below app/foo/layout.tsx.
+        boundaryModule: fooNotFound,
+        boundaryParams: {},
+        boundaryRouteSegments: ["foo"],
+        errorConvention: "not-found",
+        layoutModules: [{}, { metadata: { title: "foo layout" } }],
+        layoutTreePositions: [0, 1],
+        parallelBranches: [slot],
+        params: {},
+        routeSegments: ["foo"],
+      },
+      {
+        // `children` renders the built-in default, so the root's real slot wins.
+        childrenBuiltinFallback: true,
+        metadataRoutes: [],
+        resolveConventionAtOrAbove,
+      },
+    );
+
+    expect(resolveConventionAtOrAbove).toHaveBeenCalledWith(0);
+    expect(selected).toMatchObject({
+      boundaryModule: rootNotFound,
+      boundaryRouteSegments: [],
+      childrenLeaf: false,
+      parallelBranches: [slot],
+    });
+    expect(selected.layoutModules[1]).toBeNull();
+    await expect(
+      resolveHttpAccessFallbackMetadata({
+        ...selected,
+        metadataRoutes: [],
+        routePath: "/foo",
+      }),
+    ).resolves.toMatchObject({ description: "slot layout", title: "root not found" });
   });
 });

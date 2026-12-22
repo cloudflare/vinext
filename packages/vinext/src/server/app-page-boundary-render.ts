@@ -49,6 +49,7 @@ import {
   createRouteNotFoundHeadPlanOptions,
   recoverAppPageRouteHead,
   resolveHttpAccessFallbackMetadata,
+  selectHttpAccessFallbackHeadBranch,
   resolveHttpAccessFallbackViewport,
 } from "./app-page-http-access-fallback-metadata.js";
 import {
@@ -353,6 +354,45 @@ function resolveHttpAccessBoundaryTreePosition<TModule extends AppPageModule>(
     return segmentTreePositions?.[segmentIndex] ?? null;
   }
   return null;
+}
+
+/**
+ * The deepest convention for `statusCode` on the route's own folders at or
+ * above `depth`, whether or not its folder has a layout, as Next.js's
+ * metadata walk carries the nearest error layer down to a fork. Without
+ * segment data, the conventions beside the route's layouts, then the root's.
+ */
+function resolveHttpAccessConventionAtOrAbove<TModule extends AppPageModule>(
+  route: AppPageBoundaryRoute<TModule> | null | undefined,
+  statusCode: number,
+  depth: number,
+  rootModule: TModule | null | undefined,
+): { module: TModule; treePosition: number } | null {
+  const [modules, treePositions] =
+    statusCode === 403
+      ? [route?.segmentForbiddens, route?.segmentForbiddenTreePositions]
+      : statusCode === 401
+        ? [route?.segmentUnauthorizeds, route?.segmentUnauthorizedTreePositions]
+        : [route?.segmentNotFounds, route?.segmentNotFoundTreePositions];
+  const [conventionModules, conventionTreePositions] = treePositions
+    ? [modules, treePositions]
+    : [
+        statusCode === 403
+          ? route?.forbiddens
+          : statusCode === 401
+            ? route?.unauthorizeds
+            : route?.notFounds,
+        route?.layoutTreePositions,
+      ];
+  let deepest: { module: TModule; treePosition: number } | null = null;
+  for (const [index, module] of (conventionModules ?? []).entries()) {
+    const treePosition = conventionTreePositions?.[index];
+    if (!module || treePosition === undefined || treePosition > depth) continue;
+    if (!deepest || treePosition >= deepest.treePosition) deepest = { module, treePosition };
+  }
+  if (deepest) return deepest;
+  // Segment data already holds the root folder's own conventions.
+  return !treePositions && rootModule ? { module: rootModule, treePosition: 0 } : null;
 }
 
 function wrapRenderedBoundaryElement<TModule extends AppPageModule>(
@@ -859,7 +899,17 @@ export async function renderAppPageHttpAccessFallback<TModule extends AppPageMod
             }
           : null;
       const primaryParallelBranch = resolvePrimaryParallelBranch(fallbackRouteSegments);
-      const fallbackHeadOptions = {
+      // experimental.parallelRouteMetadata, as the route's own render applies
+      // it (app-page-element-builder): an intercepted render keeps the merged
+      // head.
+      const parallelRouteMetadata =
+        Boolean(process.env.__NEXT_PARALLEL_ROUTE_METADATA) &&
+        intercept?.interceptPage == null &&
+        intercept?.rendersInterceptionSource !== true;
+      const childrenBuiltinFallback =
+        options.route?.childrenSlot?.synthetic === true &&
+        options.route.childrenSlot.state === "unmatched";
+      const mergedFallbackHeadOptions = {
         boundaryModule: headBoundaryModule,
         boundaryParams,
         boundaryRouteSegments,
@@ -880,6 +930,25 @@ export async function renderAppPageHttpAccessFallback<TModule extends AppPageMod
         primaryParallelBranch,
         routeSegments,
       };
+      // With the flag, the convention's head is the branch Next.js selects
+      // for the errored render.
+      const fallbackHeadOptions = parallelRouteMetadata
+        ? selectHttpAccessFallbackHeadBranch(mergedFallbackHeadOptions, {
+            childrenBuiltinFallback,
+            metadataRoutes: headFileMetadata.metadataRoutes,
+            resolveConventionAtOrAbove: (depth) =>
+              resolveHttpAccessConventionAtOrAbove(
+                options.route,
+                options.statusCode,
+                depth,
+                options.statusCode === 403
+                  ? options.rootForbiddenModule
+                  : options.statusCode === 401
+                    ? options.rootUnauthorizedModule
+                    : options.rootNotFoundModule,
+              ),
+          })
+        : mergedFallbackHeadOptions;
       // Next.js's document error shell renders the convention's head with no
       // outlet, so its metadata and viewport trees drop any error, a redirect()
       // included: Next.js 16.2.7 still answers 404 there. A `dynamic = "error"`
@@ -1006,6 +1075,9 @@ export async function renderAppPageHttpAccessFallback<TModule extends AppPageMod
               ? wholeRouteHead.layoutTreePositions
               : route.layoutTreePositions,
             ...headFileMetadata,
+            ...(parallelRouteMetadata
+              ? { childrenBuiltinFallback, parallelRouteMetadata: true }
+              : {}),
             pageModule: isSiblingIntercept ? null : (route.page ?? null),
             parallelRoutes: [
               ...(routePrimaryParallelBranch ? [routePrimaryParallelBranch.head] : []),
@@ -1025,7 +1097,15 @@ export async function renderAppPageHttpAccessFallback<TModule extends AppPageMod
               routeHead.observeSearchParams,
             ),
           };
-          const recoveredHead = recoverAppPageRouteHead(prepareAppPageHead(headOptions), {
+          const preparedRouteHead = prepareAppPageHead(headOptions);
+          // With the flag, the not-found head recovers from the branch heading
+          // the route, as the route's own render does.
+          const selectedParallelRouteIndex = preparedRouteHead.selectedParallelRouteIndex;
+          const selectedParallelBranch =
+            selectedParallelRouteIndex === undefined
+              ? undefined
+              : (routeParallelBranches[selectedParallelRouteIndex] ?? null);
+          const recoveredHead = recoverAppPageRouteHead(preparedRouteHead, {
             applyFileBasedMetadata: options.applyFileBasedMetadata,
             basePath: options.basePath ?? "",
             ...headFileMetadata,
@@ -1036,6 +1116,7 @@ export async function renderAppPageHttpAccessFallback<TModule extends AppPageMod
                 primaryParallelBranch: routePrimaryParallelBranch,
                 rootNotFoundModule: options.rootNotFoundModule,
                 route: wholeRouteHead?.notFoundRoute ?? { ...route, layouts: routeLayoutModules },
+                ...(selectedParallelBranch === undefined ? {} : { selectedParallelBranch }),
               }),
             ...metadataUrlOptions,
             routePath: route.pattern ?? pathname,

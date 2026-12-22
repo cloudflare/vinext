@@ -334,7 +334,7 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
   "experimental.parallelRouteMetadata": {
     status: "partial",
     detail:
-      "intercepted renders, and the not-found, forbidden or unauthorized page a component's signal renders, keep one merged head for every slot",
+      "intercepted renders keep one merged head for every slot",
   },
   "experimental.rootParams": {
     status: "supported",
