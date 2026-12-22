@@ -98,7 +98,10 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
     }
     // The image handler reads the request headers after middleware's
     // overrides. Coverage: tests/app-router-production-server.test.ts
-    if (source === "/pixel/mw-drops-if-none-match") {
+    if (
+      source === "/pixel/mw-drops-if-none-match" ||
+      request.headers.has("x-mw-drop-if-none-match")
+    ) {
       const headers = new Headers(request.headers);
       headers.delete("if-none-match");
       return NextResponse.next({ request: { headers } });

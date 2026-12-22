@@ -31856,7 +31856,10 @@ describe("handleImageOptimization", () => {
     expect(response.status).toBe(200);
     expect(fetchCount).toBe(2);
     expect(response.headers.get("Content-Type")).toBe("image/avif");
-    expect(response.headers.get("ETag")).toBe('"refetched-etag"');
+    // Like Next.js' extractEtag, the source's ETag is sent base64url-encoded.
+    expect(response.headers.get("ETag")).toBe(
+      Buffer.from('"refetched-etag"').toString("base64url"),
+    );
     expect(response.headers.get("Cache-Control")).toBe("public, max-age=14400, must-revalidate");
     expect(response.headers.get("Vary")).toBe("Accept");
   });
