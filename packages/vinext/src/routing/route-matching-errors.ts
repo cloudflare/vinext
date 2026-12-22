@@ -14,7 +14,7 @@ import type { AppRouteMatchingIssues } from "./app-route-graph.js";
 export const STRICT_ROUTE_MATCHING_DEFAULT_WARNING =
   "Strict route matching is enabled by default. This validation indicates a bug in your app's route structure, but you can temporarily restore loose route matching by setting `deprecated.looseRouteMatching` to `true` in your Next.js config.";
 
-export class UnmatchedAppPagesError extends Error {
+class UnmatchedAppPagesError extends Error {
   constructor(pagePaths: readonly string[]) {
     const formattedPagePaths = pagePaths.map((pagePath) => `- ${pagePath}`).join("\n");
     super(
@@ -25,13 +25,13 @@ export class UnmatchedAppPagesError extends Error {
   }
 }
 
-export type IncompatibleParallelRouteSlots = {
+type IncompatibleParallelRouteSlots = {
   layoutFile: string;
   route: string;
   missingSlots: readonly string[];
 };
 
-export class IncompatibleParallelRouteSlotsError extends Error {
+class IncompatibleParallelRouteSlotsError extends Error {
   constructor(routes: readonly IncompatibleParallelRouteSlots[]) {
     const routesByLayout = new Map<string, IncompatibleParallelRouteSlots[]>();
     for (const route of routes) {
