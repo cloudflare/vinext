@@ -218,7 +218,11 @@ function getInterceptingRequestPrototype(base: object): object {
       (descriptor.get === undefined && descriptor.set === undefined)
     ) {
       set = function (value) {
-        Reflect.set(base, key, value, this);
+        // Assignment in a module is strict, so a rejected one (on a
+        // non-extensible request) throws, as it does on a plain request.
+        if (!Reflect.set(base, key, value, this)) {
+          throw new TypeError(`Cannot assign to property ${String(key)} of the request`);
+        }
       };
     } else if (descriptor.set !== undefined) {
       set = function (value) {

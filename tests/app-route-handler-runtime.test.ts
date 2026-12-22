@@ -1145,6 +1145,20 @@ describe("app route handler runtime helpers", () => {
     });
   });
 
+  it("throws for an assignment a non-extensible request rejects, as a plain request does", () => {
+    const plain = Object.preventExtensions(new NextRequest("https://example.com/demo"));
+    const tracked = createTrackedAppRouteRequest(new Request("https://example.com/demo"));
+    Object.preventExtensions(tracked.request);
+    const clone = () => tracked.request;
+    expect(() => {
+      plain.clone = clone;
+    }).toThrow(TypeError);
+    expect(() => {
+      tracked.request.clone = clone;
+    }).toThrow(TypeError);
+    expect(Object.hasOwn(tracked.request, "clone")).toBe(false);
+  });
+
   it("reads the request through a transparent Proxy, with the same tracking", () => {
     const plain = new NextRequest("https://example.com/demo?x=1", {
       headers: { cookie: "sid=1" },
