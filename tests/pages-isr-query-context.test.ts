@@ -45,10 +45,14 @@ async function fetchCacheHit(url: string): Promise<{ response: Response; html: s
   throw new Error(`Timed out waiting for an ISR cache hit from ${url}`);
 }
 
-function nextDataRouteUrl(html: string): unknown {
+function nextData(html: string): any {
   const match = html.match(/<script id="__NEXT_DATA__"[^>]*>([^<]*)<\/script>/);
   if (!match) throw new Error("Missing __NEXT_DATA__");
-  return JSON.parse(match[1]).__vinext?.routeUrl;
+  return JSON.parse(match[1]);
+}
+
+function nextDataRouteUrl(html: string): unknown {
+  return nextData(html).__vinext?.routeUrl;
 }
 
 function expectSharedStatusDocument(html: string, statusPathname: string, token: string): void {
@@ -249,5 +253,34 @@ describe("Pages ISR request query context in production", () => {
     const attacker = await fetchCacheHit(`${baseUrl}${BASE_PATH}/throws/attacker`);
     expect(attacker.response.status).toBe(500);
     expectSharedStatusDocument(attacker.html, "/500", token);
+    // Next.js serves the prerendered /500 document, which has no `err`.
+    expect(nextData(attacker.html)).not.toHaveProperty("err");
+  });
+
+  // Draft mode bypasses the stored /500 document: Next.js's pages-handler.ts
+  // builds no cache key under `isDraftMode`, and its fresh render passes the
+  // error to render.tsx, which serializes the generic production `err`.
+  it("serializes the production error into a draft-mode /500 render", async () => {
+    const preview = await fetch(`${baseUrl}${BASE_PATH}/api/preview`);
+    expect(preview.status).toBe(200);
+    const cookie = preview.headers
+      .getSetCookie()
+      .map((value) => value.split(";")[0])
+      .join("; ");
+    expect(cookie).toContain("__prerender_bypass=");
+
+    const res = await fetch(`${baseUrl}${BASE_PATH}/throws/draft`, { headers: { cookie } });
+    const html = await res.text();
+    expect(res.status).toBe(500);
+    expect(html).toContain("Shared ISR 500");
+    expect(html).not.toContain("Pages ISR query context fixture error");
+    const data = nextData(html);
+    expect(data.page).toBe("/500");
+    expect(data.isPreview).toBe(true);
+    expect(data.err).toEqual({
+      name: "Internal Server Error.",
+      message: "500 - Internal Server Error.",
+      statusCode: 500,
+    });
   });
 });
