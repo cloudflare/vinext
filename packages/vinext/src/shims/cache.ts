@@ -318,21 +318,8 @@ export function io(): Promise<void> {
 
   if (workUnitStore) {
     switch (workUnitStore.type) {
-      case "request": {
-        // Next.js resolves a dev render's `io()` in its Dynamic stage, where a
-        // `"use cache"` fill arms no timeout. The stage moves when the promise
-        // resolves, not when `io()` is called: code that runs before it settles
-        // (after an unawaited `io()`) is still in the earlier stage. So a dev
-        // page render gets a pending promise of its own, which `use()` can't
-        // unwrap before it settles, and whose continuations see the stage.
-        const stage = workUnitStore.devRenderStage;
-        if (stage) {
-          return Promise.resolve().then(() => {
-            stage.dynamic = true;
-          });
-        }
+      case "request":
         return _resolvedIOPromise;
-      }
       case "prerender":
       case "prerender-client":
       case "prerender-runtime":

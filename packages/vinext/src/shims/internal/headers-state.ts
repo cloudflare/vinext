@@ -190,18 +190,6 @@ export function recordInvalidDynamicUsageError(
   propagateInvalidDynamicUsageError(state, error);
 }
 
-/**
- * Record an invalid dynamic API use on `state`, replacing an earlier one, like
- * Next.js's `workStore.invalidDynamicUsageError = error`.
- */
-export function assignInvalidDynamicUsageError(
-  state: VinextHeadersShimState,
-  error: unknown,
-): void {
-  state.invalidDynamicUsageError = error;
-  propagateInvalidDynamicUsageError(state, error);
-}
-
 export function markRenderRequestApiUsage(kind: RenderRequestApiKind): void {
   getHeadersShimState().renderRequestApiUsage.add(kind);
 }

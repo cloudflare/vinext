@@ -18,7 +18,6 @@ import { encodeMiddlewareRequestHeaders } from "../utils/middleware-request-head
 import { validateCookieAttributeValue, validateCookieName } from "./internal/cookie-serialize.js";
 import { parseEdgeRequestCookieHeader } from "../utils/parse-cookie.js";
 import { getRequestExecutionContext } from "./request-context.js";
-import { enterDevDynamicRenderStage } from "./internal/work-unit-async-storage.js";
 import { userAgent, userAgentFromString } from "./user-agent.js";
 import {
   bindRequestContextSnapshot,
@@ -1491,11 +1490,6 @@ export async function connection(): Promise<void> {
   if (pendingProbe) {
     await pendingProbe;
   }
-  // Next.js's dev `connection()` resolves in the Dynamic stage, where a
-  // `"use cache"` fill arms no timeout. The stage moves as the promise
-  // resolves, after the `await` above (the dynamic import yields first), so a
-  // fill started right after an unawaited call is still timed.
-  enterDevDynamicRenderStage();
 }
 
 /**

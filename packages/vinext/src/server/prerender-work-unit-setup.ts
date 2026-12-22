@@ -13,7 +13,6 @@
 import { workUnitAsyncStorage } from "vinext/shims/internal/work-unit-async-storage";
 import { runInWorkStoreScope } from "vinext/shims/internal/work-store-scope";
 import { isRouteCacheabilityProbe } from "vinext/shims/cacheability-classification";
-import { getRequestHeadersAndCookies, isDraftModeEnabled } from "vinext/shims/headers";
 import { NO_STORE_CACHE_CONTROL } from "./cache-control.js";
 import { VINEXT_PRERENDER_RENDER_ERROR_HEADER } from "./headers.js";
 
@@ -24,33 +23,6 @@ export function runWithPrerenderWorkUnit(
   // Like Next.js's work store, the scope covers App Router work and middleware.
   // The Pages fallback leaves it.
   return runInWorkStoreScope(() => runWithWorkUnit(fn, options));
-}
-
-/**
- * Runs a dev page render with its request store marked as one whose
- * `"use cache"` fills can time out.
- *
- * Next.js arms the dev fill timeout only for requests with a `cacheSignal`,
- * which only its staged dev page render sets up (`setUpStagedDevRender` in
- * app-render.tsx). It skips that render after a Server Action, and when caches
- * are bypassed (`isBypassingCachesInDev`: `cache-control: no-cache` or draft
- * mode). Route handlers and the action itself never get one.
- *
- * Like the stage of Next.js's staged render, the render's stage is its own and
- * starts in the static stage: middleware's `connection()`, `io()` or uncached
- * fetch earlier in the request doesn't move it to the Dynamic stage.
- */
-export function runAsDevPageRender<T>(fn: () => T): T {
-  if (process.env.NODE_ENV !== "development") return fn();
-  const store = workUnitAsyncStorage.getStore();
-  if (store?.type !== "request" || store.devRenderStage) return fn();
-  if (
-    getRequestHeadersAndCookies()?.headers.get("cache-control") === "no-cache" ||
-    isDraftModeEnabled()
-  ) {
-    return fn();
-  }
-  return workUnitAsyncStorage.run({ ...store, devRenderStage: { dynamic: false } }, fn);
 }
 
 /**
@@ -78,7 +50,7 @@ function runWithWorkUnit(
     return runWithPrerenderWorkUnitOwner(fn, options);
   }
   if (options?.cacheComponents === true) {
-    return workUnitAsyncStorage.run({ type: "request", route: options.route }, fn);
+    return workUnitAsyncStorage.run({ type: "request" }, fn);
   }
   return fn();
 }

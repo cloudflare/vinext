@@ -54,7 +54,6 @@ import { getOrCreateAls } from "./internal/als-registry.js";
 import { isWellKnownProperty } from "./internal/thenable-well-known-properties.js";
 import {
   createUseCacheAccessError,
-  assignInvalidDynamicUsageError,
   isRenderDynamicLatched,
   recordInvalidDynamicUsageError,
 } from "./internal/headers-state.js";
@@ -310,19 +309,19 @@ function getUseCacheTimeoutSeconds(): number {
 }
 
 /**
- * The time a `"use cache"` fill may run. A dev request uses
- * `experimental.useCacheTimeout` as is; a prerender clamps it to 90% of
+ * The time a prerender's `"use cache"` fill may run:
+ * `experimental.useCacheTimeout`, clamped to 90% of
  * `staticPageGenerationTimeout`, so the fill fails before the page would.
  *
  * Ported from Next.js: `getUseCacheFillTimeoutMs` in
- * packages/next/src/server/use-cache/use-cache-wrapper.ts
+ * packages/next/src/server/use-cache/use-cache-wrapper.ts (its prerender
+ * branch; vinext arms no dev request timeout yet).
  */
-function getUseCacheFillTimeoutMs(kind: "prerender" | "request"): number {
-  const useCacheTimeout = getUseCacheTimeoutSeconds();
-  const effectiveTimeout =
-    kind === "request"
-      ? useCacheTimeout
-      : Math.min(useCacheTimeout, getStaticPageGenerationTimeoutSeconds() * 0.9);
+function getUseCacheFillTimeoutMs(): number {
+  const effectiveTimeout = Math.min(
+    getUseCacheTimeoutSeconds(),
+    getStaticPageGenerationTimeoutSeconds() * 0.9,
+  );
   return effectiveTimeout * 1000;
 }
 
@@ -332,7 +331,6 @@ function getUseCacheFillTimeoutMs(kind: "prerender" | "request"): number {
  */
 type UseCacheFillTimeoutCall = {
   error: UseCacheTimeoutError;
-  kind: "prerender" | "request";
   record: (error: Error) => void;
   /** Keeps the owning prerender open until the armed fill settles. */
   track?: (settled: Promise<void>) => void;
@@ -356,23 +354,19 @@ const useCacheFillTimeoutStorage = getOrCreateAls<UseCacheFillTimeoutCall>(
 
 /**
  * Decides, when a `"use cache"` function is called, whether its fill can time
- * out, where Next.js does (`canCacheFillTimeOut` in use-cache-wrapper.ts): a
- * call made directly by a prerender, or by a dev page render (the request store
- * Next.js gives a `cacheSignal`). Production requests, route handlers, Server
- * Actions and nested calls have none.
+ * out: a call made directly by a prerender, as in Next.js
+ * (`canCacheFillTimeOut` in use-cache-wrapper.ts). Requests, nested calls and
+ * legacy prerenders have none. Next.js also times dev page renders, whose
+ * staged render vinext doesn't have yet.
  *
  * Like Next.js's `createErrorAtCacheCallSite`, the error is created here, while
  * the call is still on the synchronous stack, so its stack starts at the
  * caller of the cached function, not at the lookup that later finds a miss.
- * Like Next.js's `stageAtReadStart`, a dev call's stage is taken here too,
- * before the key and lookup work the fill waits on: an `io()` that resolves
- * while that work runs doesn't exempt the fill.
  */
 function prepareUseCacheFillTimeout(
   caller: (...args: never[]) => unknown,
 ): UseCacheFillTimeoutCall | undefined {
   const workUnit = workUnitAsyncStorage.getStore();
-  let kind: "prerender" | "request";
   let route: string | undefined;
   let record: (error: Error) => void;
   let track: ((settled: Promise<void>) => void) | undefined;
@@ -384,32 +378,12 @@ function prepareUseCacheFillTimeout(
       // page as dynamic: a fill started once the render turned dynamic is
       // one Next.js doesn't run, and gets no timeout.
       if (isRenderDynamicLatched()) return undefined;
-      kind = "prerender";
       route = workUnit.route;
       record = (error) => workUnit.signalPrerenderError?.(error);
       track = workUnit.trackPrerenderCacheRead;
       break;
     }
-    case "request": {
-      // A fill that starts in what Next.js calls the Dynamic stage arms no
-      // timeout (prerendering never runs such a fill). vinext's dev render has
-      // no stages: the page render marks its own once it does what moves
-      // Next.js there, `connection()`, a resolved `io()`, or a fetch with no
-      // cache config.
-      if (!isDevelopment() || !workUnit.devRenderStage || workUnit.devRenderStage.dynamic) {
-        return undefined;
-      }
-      kind = "request";
-      route = typeof workUnit.route === "function" ? workUnit.route() : workUnit.route;
-      const requestContext = isInsideUnifiedScope() ? getRequestContext() : null;
-      // Like Next.js's timeout branch (`workStore.invalidDynamicUsageError =
-      // error`), the timeout replaces an error recorded earlier: it is what
-      // failed the fill.
-      record = (error) => {
-        if (requestContext) assignInvalidDynamicUsageError(requestContext, error);
-      };
-      break;
-    }
+    case "request":
     case "prerender-client":
     case "prerender-legacy":
     case "cache":
@@ -439,7 +413,7 @@ function prepareUseCacheFillTimeout(
   } else {
     error = new UseCacheTimeoutError(route ?? "unknown route");
   }
-  return { error, kind, record, track, armed: false };
+  return { error, record, track, armed: false };
 }
 
 /**
@@ -488,14 +462,14 @@ type UseCacheFillTimeout = {
 /**
  * Arms the timer of the fill timeout its call decided on, when the call's fill
  * starts. When it fires, the call's error is recorded where user code that
- * catches it can't hide it (the prerender, which then fails, or the dev
- * request), and the fill rejects with it.
+ * catches it can't hide it (the prerender, which then fails), and the fill
+ * rejects with it.
  */
 function startUseCacheFillTimeout(): UseCacheFillTimeout | undefined {
   const timeout = useCacheFillTimeoutStorage.getStore();
   if (!timeout || timeout.armed) return undefined;
   timeout.armed = true;
-  const { error, kind, record, track } = timeout;
+  const { error, record, track } = timeout;
   let timer: ReturnType<typeof setTimeout> | undefined;
   // Like Next.js, which passes a timeout abort signal to the Flight render of
   // the fill (`timeoutAbortController` in use-cache-wrapper.ts), a timed-out
@@ -506,7 +480,7 @@ function startUseCacheFillTimeout(): UseCacheFillTimeout | undefined {
       record(error);
       reject(error);
       controller.abort(error);
-    }, getUseCacheFillTimeoutMs(kind));
+    }, getUseCacheFillTimeoutMs());
   });
   // The call clears the timer once its fill settles or times out.
   let settle: (() => void) | undefined;

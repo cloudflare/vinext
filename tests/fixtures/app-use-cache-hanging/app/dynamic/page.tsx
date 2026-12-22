@@ -2,10 +2,10 @@
 import { connection } from "next/server";
 import { type ReactNode, Suspense } from "react";
 
-// A cache fill after `connection()` is not subject to the dev fill timeout,
-// like prerendering, which never runs it. The sleep is longer than the
-// configured `experimental.useCacheTimeout` (2s), so the page fails if the
-// timer is armed.
+// Prerendering never runs a cache fill after `connection()`: the page is
+// dynamic. The sleep is longer than the configured
+// `experimental.useCacheTimeout` (2s), so the build fails if the timer is
+// armed.
 async function Cached(): Promise<ReactNode> {
   "use cache";
 

@@ -51,7 +51,6 @@ import {
   _setRequestScopedCacheLife,
 } from "./cache-request-state.js";
 import { getRequestExecutionContext } from "./request-context.js";
-import { getDevRenderStage } from "./internal/work-unit-async-storage.js";
 import {
   getRequestContext,
   isInsideUnifiedScope,
@@ -828,7 +827,6 @@ function markNoCacheConfigFetch(
   hasNoExplicitCacheConfig: boolean,
 ): void {
   if (!hasNoExplicitCacheConfig || isInsideAnyCacheScope()) return;
-  markDevDynamicStageFetch();
   const url = getFetchObservationUrl(input);
   if (pendingUncachedFetch) {
     pendingUncachedFetch.url = url;
@@ -930,52 +928,6 @@ function recordPendingFetch(pending: PendingUncachedFetch | undefined): void {
   _getState().uncachedFetchUrls.add(pending.url);
 }
 
-/**
- * The fetch call whose synchronous part is running in a dev page render that
- * hasn't reached the Dynamic stage yet. Set once the call turns out to be one
- * that Next.js only makes in the Dynamic stage.
- */
-let devDynamicStageFetch: { dynamic: boolean } | undefined;
-
-function markDevDynamicStageFetch(): void {
-  if (devDynamicStageFetch) devDynamicStageFetch.dynamic = true;
-}
-
-/**
- * In a dev render, Next.js waits for the Dynamic stage before it makes a fetch
- * with no cache config, or one that ends up uncached (`no-store`,
- * `revalidate: 0`), so the fetch resolves there (`waitForStage` in
- * server/lib/patch-fetch.ts), and a `"use cache"` fill started after it arms
- * no timeout. vinext's dev render has no stages: it moves the render's stage
- * when such a fetch settles, before any of the caller's handlers run. Code
- * that runs before then, such as a fill started right after an unawaited
- * fetch or a detached `then`, is still in the earlier stage.
- */
-function enterDevDynamicStageWhenSettled(run: () => Promise<Response>): Promise<Response> {
-  const stage = getDevRenderStage();
-  if (!stage || stage.dynamic) return run();
-  const previous = devDynamicStageFetch;
-  const call = { dynamic: false };
-  devDynamicStageFetch = call;
-  let result: Promise<Response>;
-  try {
-    result = run();
-  } finally {
-    devDynamicStageFetch = previous;
-  }
-  if (!call.dynamic) return result;
-  return result.then(
-    (response) => {
-      stage.dynamic = true;
-      return response;
-    },
-    (error: unknown) => {
-      stage.dynamic = true;
-      throw error;
-    },
-  );
-}
-
 function recordUncachedFetchWhenConsumed(run: () => Promise<Response>): Promise<Response> {
   const previous = pendingUncachedFetch;
   const pending: PendingUncachedFetch = {};
@@ -1001,7 +953,6 @@ function recordAutoNoCacheFetchObservation(
 
 function markUncachedFetchForPageOutput(input: string | URL | Request): void {
   if (isInsideAnyCacheScope()) return;
-  markDevDynamicStageFetch();
   addDynamicFetchObservation(input);
   // Next.js lowers the active prerender store to zero when an uncached fetch
   // makes the render dynamic. `force-static` is the exception: dynamic usage
@@ -1897,10 +1848,7 @@ function createPatchedFetch(): typeof globalThis.fetch {
     if ((init?.next as InternalNextFetchOptions | undefined)?.internal === true) {
       return originalFetch(input, init);
     }
-    const run = () =>
-      enterDevDynamicStageWhenSettled(() =>
-        traceAppFetch(input, init, (span) => patchedFetch(input, init, span)),
-      );
+    const run = () => traceAppFetch(input, init, (span) => patchedFetch(input, init, span));
     return tracksUncachedFetches ? recordUncachedFetchWhenConsumed(run) : run();
   }) as typeof globalThis.fetch;
 }
