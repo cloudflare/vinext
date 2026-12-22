@@ -2419,6 +2419,8 @@ importers:
 
   tests/fixtures/pages-global-css-new-url: {}
 
+  tests/fixtures/pages-global-css-outside-root: {}
+
   tests/fixtures/pages-invalid-global-css: {}
 
   tests/fixtures/pages-invalid-global-css-direct: {}

@@ -38,7 +38,18 @@ type PagesGlobalCssImportsOptions = {
   getAppFile: () => string | null;
   /** Maps a path to its canonical (real, slash-separated) form. */
   canonicalize: (filePath: string) => string;
+  /**
+   * Whether webpack accepts global CSS outside the project root from any
+   * importer (`transpilePackages` or `experimental.craCompat` set), not only
+   * from first-party modules inside the root.
+   */
+  includeExternalCssImports: () => boolean;
 };
+
+function isOutsideRoot(canonicalRoot: string, canonicalPath: string): boolean {
+  const relativeToRoot = path.relative(canonicalRoot, canonicalPath);
+  return relativeToRoot.startsWith("../") || path.isAbsolute(relativeToRoot);
+}
 
 function stripQuery(id: string): string {
   const index = id.search(/[?#]/);
@@ -88,10 +99,22 @@ function checkGlobalCssImport(
   const stylesheet = options.canonicalize(resolvedPath);
   if (NODE_MODULES_RE.test(resolvedPath) || NODE_MODULES_RE.test(stylesheet)) return null;
   const canonicalRoot = options.canonicalize(root);
-  const relativeToRoot = path.relative(canonicalRoot, stylesheet);
-  if (relativeToRoot.startsWith("../") || path.isAbsolute(relativeToRoot)) return null;
-
   const importerPath = options.canonicalize(stripQuery(importer));
+  // Webpack accepts global CSS outside the root (`allowedPagesGlobalCSSPath`)
+  // only from an issuer inside the root and outside node_modules
+  // (`allowedPagesGlobalCSSIssuer`), unless `transpilePackages` or
+  // `experimental.craCompat` lifts that issuer condition. An outside-root
+  // module importing outside-root CSS is rejected by both bundlers.
+  if (
+    isOutsideRoot(canonicalRoot, stylesheet) &&
+    (options.includeExternalCssImports() ||
+      (!isOutsideRoot(canonicalRoot, importerPath) &&
+        !NODE_MODULES_RE.test(stripQuery(importer)) &&
+        !NODE_MODULES_RE.test(importerPath)))
+  ) {
+    return null;
+  }
+
   const appFile = options.getAppFile();
   if (appFile !== null && importerPath === options.canonicalize(appFile)) return null;
 
@@ -110,7 +133,9 @@ function checkGlobalCssImport(
  * non-CSS module importing global CSS, unless it is the `_app` file, the
  * stylesheet is inside `node_modules`, or it is a `data:` URL), limited to
  * what webpack rejects too: webpack also accepts global CSS that lives outside
- * the project root, so that is allowed here.
+ * the project root when a first-party module inside the root imports it (from
+ * any module, with `transpilePackages` or `experimental.craCompat`), so that
+ * is allowed here.
  *
  * Like Turbopack, it checks resolved modules, so an import is checked whatever
  * its specifier looks like (an alias, a `package.json#imports` subpath), and

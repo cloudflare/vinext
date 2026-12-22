@@ -21,7 +21,7 @@ import path from "node:path";
 import mdx from "@mdx-js/rollup";
 import { createBuilder, type BuildOptions, type PluginOption } from "vite";
 import { describe, expect, it } from "vite-plus/test";
-import vinext from "../packages/vinext/src/index.js";
+import vinext, { type VinextOptions } from "../packages/vinext/src/index.js";
 import { createIsolatedFixture, removeIsolatedFixture } from "./helpers.js";
 
 const FIXTURES = [
@@ -39,6 +39,7 @@ async function buildRoot(
   outDir: string,
   plugins: PluginOption[] = [],
   build: BuildOptions = {},
+  vinextOptions: Omit<VinextOptions, "appDir"> = {},
 ): Promise<{ error: unknown; output: string }> {
   let error: unknown;
   const logged: string[] = [];
@@ -48,7 +49,7 @@ async function buildRoot(
       configFile: false,
       cacheDir: path.join(outDir, ".vite"),
       build: { ...build, outDir },
-      plugins: [...plugins, vinext({ appDir: root })],
+      plugins: [...plugins, vinext({ ...vinextOptions, appDir: root })],
       logLevel: "error",
       customLogger: {
         info: (msg) => logged.push(msg),
@@ -162,6 +163,64 @@ describe("Invalid Global CSS imported from a module a page imports", () => {
     expect(output).toContain("Import path: ../styles/global.css");
     expect(output).toMatch(/Location:.*components[\\/]theme\.js/);
   }, 120_000);
+});
+
+// Global CSS outside the project root. Webpack accepts it only from an issuer
+// inside the root and outside node_modules (`allowedPagesGlobalCSSPath` with
+// `allowedPagesGlobalCSSIssuer` in build/webpack/config/blocks/css/index.ts),
+// unless `transpilePackages` or `experimental.craCompat` lifts the issuer
+// condition; Turbopack rejects it from any importer. The fixture holds two
+// project roots beside a `shared/` directory outside both.
+async function buildOutsideRootFixture(
+  projectDir: string,
+  vinextOptions: Omit<VinextOptions, "appDir"> = {},
+): Promise<{ error: unknown; output: string; css: string }> {
+  const fixtureRoot = await createIsolatedFixture(
+    fixturePath("pages-global-css-outside-root"),
+    "vinext-pages-global-css-outside-root-",
+  );
+  try {
+    const root = path.join(fixtureRoot, projectDir);
+    const outDir = path.join(root, "dist");
+    const result = await buildRoot(root, outDir, [], {}, vinextOptions);
+    const css = result.error === undefined ? await readEmittedCss(path.join(outDir, "client")) : "";
+    return { ...result, css };
+  } finally {
+    await removeIsolatedFixture(fixtureRoot);
+  }
+}
+
+describe("Global CSS outside the project root", () => {
+  it("builds when a page inside the root imports it", async () => {
+    const { error, output, css } = await buildOutsideRootFixture("page-imports-stylesheet");
+
+    expect(error, output).toBeUndefined();
+    expect(css).toContain(".outside-root-text{margin-left:13px}");
+  }, 120_000);
+
+  it("fails to build when a module outside the root imports it", async () => {
+    const { error, output } = await buildOutsideRootFixture("page-imports-module");
+
+    expect(error, "vinext build should reject, like next build").toBeInstanceOf(Error);
+    expect(output).toContain("Location: ../shared/theme.js");
+    expect(output).toContain("Import path: global.css");
+  }, 120_000);
+
+  it.each([
+    ["transpilePackages", { transpilePackages: [] }],
+    ["experimental.craCompat", { experimental: { craCompat: true } }],
+  ])(
+    "builds when a module outside the root imports it, with %s",
+    async (_name, nextConfig) => {
+      const { error, output, css } = await buildOutsideRootFixture("page-imports-module", {
+        nextConfig,
+      });
+
+      expect(error, output).toBeUndefined();
+      expect(css).toContain(".outside-root-text{margin-left:13px}");
+    },
+    120_000,
+  );
 });
 
 // A plugin that adds its own entry (here `entry.js`, which imports global
