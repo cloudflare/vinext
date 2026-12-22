@@ -1748,8 +1748,15 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
         interceptHeaders.set(VINEXT_RSC_COMPLETION_METADATA_HEADER, "1");
         return new Response(
           appendRscCompletionMetadata(interceptStream, () => {
-            if (!readDynamicUsage() && !isKnownDynamic) return undefined;
+            const usedDynamicApi = readDynamicUsage();
             const serverStaleTimeSeconds = resolveClientStaleTimeSeconds(requestCacheLife.peek());
+            // This response is never stored whole, so a cacheLife claim its
+            // render resolved, such as a "use cache" hit inside an
+            // interception that renders dynamically without reading the
+            // request, still bounds the head the client keeps.
+            if (!usedDynamicApi && !isKnownDynamic && serverStaleTimeSeconds === undefined) {
+              return undefined;
+            }
             return {
               dynamicStaleTimeSeconds,
               serverStaleTimeSeconds:

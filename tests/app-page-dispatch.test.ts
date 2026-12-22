@@ -4584,6 +4584,13 @@ describe("app page dispatch", () => {
       dynamicStaleTimeSeconds: 0,
       serverStaleTimeSeconds: 5,
     });
+    // A dynamic-param interception without generateStaticParams renders
+    // dynamically without reading the request; a "use cache" hit in its
+    // metadata still resolves a cacheLife claim.
+    await expect(dispatchInterceptedShell({ marksDynamicUsage: false })).resolves.toEqual({
+      dynamicStaleTimeSeconds: 0,
+      serverStaleTimeSeconds: 5,
+    });
     // A force-dynamic interception is dynamic before it renders, whether or
     // not it reads the request, and its own dynamic stale bound wins over the
     // matched route's.

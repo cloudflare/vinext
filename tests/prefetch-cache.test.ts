@@ -399,6 +399,35 @@ describe("prefetch cache eviction", () => {
     );
   });
 
+  it("findPrefetchedHead finds no head in a Cache Components shell", async () => {
+    // A Cache Components shell renders the route's layouts, and a dynamic
+    // shell renders with empty search params, so its head may not be the
+    // href's (generateMetadata() can read searchParams).
+    vi.stubEnv("__NEXT_CACHE_COMPONENTS", "true");
+    const navigation = await import("../packages/vinext/src/shims/app-router-navigation.js");
+    prefetchRscResponse(
+      await createRscRequestUrl(
+        "/dashboard?q=1",
+        new Headers({ "X-Vinext-Rsc-Render-Mode": "prefetch-dynamic-shell" }),
+      ),
+      Promise.resolve(new Response("shell", { headers: { "content-type": "text/x-component" } })),
+      null,
+      null,
+      undefined,
+      { cacheForNavigation: false, optimisticRouteShell: true, prefetchKind: "navigation" },
+    );
+    const [shell] = [...getPrefetchCache().values()];
+    await shell!.pending;
+
+    expect(
+      navigation.findPrefetchedHead(
+        await createRscRequestUrl("/dashboard?q=1", new Headers()),
+        null,
+        null,
+      ),
+    ).toBeNull();
+  });
+
   it("findPrefetchedHead passes over a stale shell and drops it", async () => {
     const navigation = await import("../packages/vinext/src/shims/app-router-navigation.js");
     prefetchRscResponse(

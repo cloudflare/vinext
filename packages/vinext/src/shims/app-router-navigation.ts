@@ -1486,6 +1486,12 @@ export function findPrefetchedHead(
   // earlier target wins over one for a later target, whatever their cache
   // order. Their heads can differ (middleware may set a pathname-dependent
   // request header that generateMetadata() reads).
+  //
+  // Only a route-tree-only shell, rendered without Partial Prefetching, gains
+  // the head this way. A Cache Components shell renders the route's layouts,
+  // and a dynamic shell renders with empty search params, so its head may not
+  // be the href's; navigation uses those as optimistic shells instead.
+  if (String(process.env.__NEXT_CACHE_COMPONENTS) === "true") return null;
   const targetPriority = new Map<string, number>();
   for (const lookupRscUrl of [rscUrl, ...additionalRscUrls]) {
     const normalized = normalizeRscCacheLookupUrl(lookupRscUrl);
@@ -1497,10 +1503,8 @@ export function findPrefetchedHead(
   const cache = getPrefetchCache();
   let best: { cacheKey: string; entry: PrefetchCacheEntry; priority: number } | null = null;
   for (const [cacheKey, entry] of cache) {
-    // A loading shell, as Link and router.prefetch() mark it. A search-agnostic
-    // shell renders with empty search params, so its head may not be the
-    // href's.
-    if (entry.optimisticRouteShell !== true || entry.searchAgnosticShell === true) continue;
+    // A loading shell, as Link and router.prefetch() mark it.
+    if (entry.optimisticRouteShell !== true) continue;
     const source = AppElementsWire.decodeCacheKey(cacheKey);
     if (source.interceptionContext !== interceptionContext) continue;
     const normalizedSource = normalizeRscCacheLookupUrl(source.rscUrl);
