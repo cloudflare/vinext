@@ -382,6 +382,46 @@ describe("app route handler runtime helpers", () => {
     expect(() => Reflect.get(dynamicError.request, "cf")).toThrow("dynamic access: request.cf");
   });
 
+  it("applies the request policy to an own request.cf without metadata", () => {
+    for (const createInput of [
+      () => new Request("https://example.com/demo"),
+      () => new NextRequest("https://example.com/demo"),
+    ]) {
+      const createRequest = () => {
+        const request = createInput();
+        Object.defineProperty(request, "cf", {
+          value: undefined,
+          enumerable: true,
+          configurable: true,
+        });
+        return request;
+      };
+
+      const tracked = createTrackedAppRouteRequest(createRequest());
+      expect(Reflect.get(tracked.request, "cf")).toBeUndefined();
+      expect(tracked.didAccessDynamicRequest()).toBe(true);
+      expect(Object.keys(tracked.request)).toContain("cf");
+
+      const cloneSource = createTrackedAppRouteRequest(createRequest());
+      const cloned = cloneSource.request.clone();
+      expect(cloneSource.didAccessDynamicRequest()).toBe(false);
+      expect(Reflect.get(cloned, "cf")).toBeUndefined();
+      expect(cloneSource.didAccessDynamicRequest()).toBe(true);
+
+      const forceStatic = createTrackedAppRouteRequest(createRequest(), {
+        requestMode: "force-static",
+      });
+      expect(Reflect.get(forceStatic.request, "cf")).toBeUndefined();
+      expect(forceStatic.didAccessDynamicRequest()).toBe(false);
+
+      const dynamicError = createTrackedAppRouteRequest(createRequest(), {
+        requestMode: "error",
+        staticGenerationErrorMessage: (expression) => `dynamic access: ${expression}`,
+      });
+      expect(() => Reflect.get(dynamicError.request, "cf")).toThrow("dynamic access: request.cf");
+    }
+  });
+
   it("does not read a lazy request.cf accessor until userland accesses it", () => {
     const request = new Request("https://example.com/demo");
     let reads = 0;

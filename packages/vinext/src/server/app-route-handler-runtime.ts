@@ -697,6 +697,9 @@ export function createTrackedAppRouteRequest(
     const hasCfMetadata = sourceCfAccessor !== undefined || rawCfMetadata !== undefined;
     const originalCfDescriptor =
       sourceCfDescriptor ?? Reflect.getOwnPropertyDescriptor(nextRequest, "cf");
+    // An own cf without metadata (`cf: undefined`) would still shadow the
+    // intercepting prototype's cf getter, so it gets the policy getter too.
+    const controlsOwnCf = hasCfMetadata || originalCfDescriptor !== undefined;
     const accessCf = <T>(read: () => T, forceStaticValue: T): T => {
       if (requestMode === "force-static") return forceStaticValue;
       if (requestMode === "error") return throwStaticGenerationError("request.cf");
@@ -713,7 +716,7 @@ export function createTrackedAppRouteRequest(
     // Keep request-specific Workers metadata behind one target-owned policy
     // boundary. Request methods stay bound to this branded target, so indirect
     // reads from branded Web APIs still reach the controlled accessor.
-    if (hasCfMetadata) {
+    if (controlsOwnCf) {
       if (requestMode === "force-static") {
         // Keep target-bound branded wrappers from reaching the underlying
         // Workers value.
@@ -745,7 +748,7 @@ export function createTrackedAppRouteRequest(
     };
     const cloneTrackedRequest = (): NextRequest => {
       const cloned = runOwn(() => nextRequest.clone());
-      if (hasCfMetadata) {
+      if (controlsOwnCf) {
         Object.defineProperty(
           cloned,
           "cf",
