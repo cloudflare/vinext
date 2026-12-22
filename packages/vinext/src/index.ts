@@ -2263,6 +2263,11 @@ type InternalVinextOptions = VinextOptions & {
   __pagesClientAssetsModule?: string | null;
   /** Build output root of the parent build, for the auxiliary Pages build. */
   __buildOutDir?: string;
+  /**
+   * Where the parent build's client output serves self-hosted Google font
+   * files (`_vinext_fonts/`), for the auxiliary Pages build to copy its own to.
+   */
+  __googleFontServedDir?: string | null;
 };
 
 type InternalUserConfig = UserConfig & {
@@ -2416,6 +2421,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // default RSC, SSR and client output directories and the server metadata
   // (BUILD_ID, vinext-server.json, prerender output) live below it.
   let buildOutDir = internalOptions.__buildOutDir ?? "dist";
+  // Where the client build serves self-hosted Google font files — see
+  // createGoogleFontsPlugin in src/plugins/fonts.ts.
+  const googleFontServedDir = { dir: internalOptions.__googleFontServedDir ?? null };
   let hasUserBuildOutDir = internalOptions.__buildOutDir !== undefined;
   let buildLifecycleEnabled = false;
   let hasPlainPagesBuildEnvironments = false;
@@ -3135,6 +3143,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           __skipBuildLifecycle: true,
           __pagesClientAssetsModule: pagesClientAssetsModule,
           __buildOutDir: buildOutDir,
+          __googleFontServedDir: googleFontServedDir.dir,
         } as InternalVinextOptions),
       emptyOutDir: buildEmptyOutDir,
       hasAppDir,
@@ -9684,7 +9693,7 @@ export const loadServerActionClient = ${
       ownerKeys: fontOwnerKeys,
     }),
     // Google Fonts import rewrite + self-hosting — see src/plugins/fonts.ts
-    createGoogleFontsPlugin(_fontGoogleShimPath, _shimsDir, fontCss),
+    createGoogleFontsPlugin(_fontGoogleShimPath, _shimsDir, fontCss, googleFontServedDir),
     // Local font path resolution — see src/plugins/fonts.ts
     createLocalFontsPlugin(_shimsDir, fontCss),
     createFontCssPlugin(fontCss.store),

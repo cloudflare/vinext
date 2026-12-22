@@ -609,6 +609,10 @@ export function createGoogleFontsPlugin(
   fontGoogleShimPath: string,
   shimsDir: string,
   fontCss?: FontCssOptions,
+  // Where the client build serves the cached files under `_vinext_fonts/`:
+  // set by the client build, or given to an auxiliary build (the hybrid
+  // Pages server build) that has no client build of its own.
+  servedFonts: { dir: string | null } = { dir: null },
 ): Plugin {
   // Vite does not bind `this` to the plugin object when calling hooks, so
   // plugin state must be held in closure variables rather than as properties.
@@ -618,8 +622,7 @@ export function createGoogleFontsPlugin(
   // left with the runtime name under `_vinext_fonts/`. `writeBundle` copies
   // only these: a CSS module call's files are Vite assets of their own.
   const servedFontFiles = new Set<string>();
-  // Where the client build serves them from, and those copied there so far.
-  let servedFontDir: string | null = null;
+  // Those copied to `servedFonts.dir` so far.
   const copiedFontFiles = new Set<string>();
 
   return {
@@ -1056,8 +1059,9 @@ export function createGoogleFontsPlugin(
       handler(outputOptions: { dir?: string }) {
         // Copy into the client build's output — the server/SSR
         // environments don't serve static assets. An environment built after
-        // the client (the SSR build) copies the files its own transforms
-        // named there too.
+        // the client (the SSR build, or the hybrid Pages server build, which
+        // is given the client's directory) copies the files its own
+        // transforms named there too.
         //
         // Optional chaining on `this.environment` matches the convention
         // used by the other build-time plugins in `src/index.ts` (the
@@ -1077,10 +1081,10 @@ export function createGoogleFontsPlugin(
           // URL prefix and the physical copy location cannot diverge even
           // if a user customizes `build.assetsDir`.
           const assetsDir = this.environment.config?.build?.assetsDir ?? DEFAULT_ASSETS_DIR;
-          servedFontDir = path.join(outDir, assetsDir, VINEXT_FONT_URL_NAMESPACE);
+          servedFonts.dir = path.join(outDir, assetsDir, VINEXT_FONT_URL_NAMESPACE);
           copiedFontFiles.clear();
         }
-        const targetRoot = servedFontDir;
+        const targetRoot = servedFonts.dir;
         if (!targetRoot || !cacheDir) return;
 
         // Copy the cached font files the runtime's inline rules name. The

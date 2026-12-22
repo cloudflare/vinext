@@ -1783,6 +1783,79 @@ describe("Google font CSS modules", () => {
   });
 });
 
+describe("Google font files copied to _vinext_fonts", () => {
+  const root = path.join(import.meta.dirname, ".test-font-root-served-files");
+
+  afterEach(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const transformIn = async (
+    plugin: ReturnType<typeof createGoogleFontsPlugin>,
+    environment: string,
+    owner: string | null,
+  ) => {
+    mockGoogleFontsCSS(
+      "/* latin */\n@font-face { font-family: 'Inter'; src: url(https://fonts.gstatic.com/s/inter/v1/a.woff2) format('woff2'); }",
+    );
+    mockGoogleFontFiles();
+    const ownerOption = owner ? `, _vinextOwner: ${JSON.stringify(owner)}` : "";
+    const code = [
+      `import { Inter } from 'next/font/google';`,
+      `const inter = Inter({ weight: '400', subsets: ['latin']${ownerOption} });`,
+    ].join("\n");
+    return unwrapHook(plugin.transform).call(
+      { environment: { name: environment, config: { root, build: {} } } },
+      code,
+      path.join(root, owner ?? "pages/index.tsx"),
+    );
+  };
+  const writeBundleIn = (
+    plugin: ReturnType<typeof createGoogleFontsPlugin>,
+    environment: string,
+    dir?: string,
+  ) =>
+    unwrapHook(plugin.writeBundle).call(
+      { environment: { name: environment, config: { build: {} } } },
+      { dir },
+    );
+  const servedFiles = (dir: string) =>
+    fs.existsSync(dir)
+      ? fs.readdirSync(dir, { recursive: true }).filter((file) => String(file).endsWith(".woff2"))
+      : [];
+
+  it("copies the files of runtime calls only, not those of CSS module calls", async () => {
+    // A CSS module call's files ship as Vite assets: copying them too would
+    // ship each twice.
+    const plugin = createGoogleFontsPlugin("/shims/font-google.js", "/shims", {
+      store: createFontCssStore(),
+    });
+    initPlugin(plugin, { command: "build", root });
+    expect((await transformIn(plugin, "rsc", "app/layout.tsx"))?.code).toContain("cssModule");
+    const clientOut = path.join(root, "dist", "client");
+    await writeBundleIn(plugin, "client", clientOut);
+    expect(servedFiles(path.join(clientOut, "_next", "static", "_vinext_fonts"))).toEqual([]);
+
+    // A call left with the runtime, transformed after the client build (the
+    // SSR build), is copied into the client output.
+    expect((await transformIn(plugin, "ssr", null))?.code).not.toContain("cssModule");
+    await writeBundleIn(plugin, "ssr", path.join(root, "dist", "server"));
+    expect(servedFiles(path.join(clientOut, "_next", "static", "_vinext_fonts"))).toHaveLength(1);
+  });
+
+  it("copies an auxiliary build's files to the directory it is given", async () => {
+    // The hybrid Pages server build has no client build of its own.
+    const servedDir = path.join(root, "dist", "client", "_next", "static", "_vinext_fonts");
+    const plugin = createGoogleFontsPlugin("/shims/font-google.js", "/shims", undefined, {
+      dir: servedDir,
+    });
+    initPlugin(plugin, { command: "build", root });
+    await transformIn(plugin, "ssr", null);
+    await writeBundleIn(plugin, "ssr", path.join(root, "dist", "server"));
+    expect(servedFiles(servedDir)).toHaveLength(1);
+  });
+});
+
 // ── fetchAndCacheFont integration ─────────────────────────────
 
 describe("fetchAndCacheFont", () => {
