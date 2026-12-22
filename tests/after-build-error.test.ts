@@ -148,6 +148,7 @@ describe("after() errors at build time fail the build", () => {
     "/page-throws-in-after/malformed-redirect-type",
     "/page-throws-in-after/malformed-fallback-digest",
     "/page-throws-in-after/legacy-not-found-digest",
+    "/page-throws-in-after/unterminated-redirect-digest",
     "/page-throws-in-after/not-found",
     "/callback/:myParam",
     "/rewrite-overlap/:rest+",
@@ -213,6 +214,7 @@ describe("after() errors at build time fail the build", () => {
   // after() doesn't fail the build.
   for (const route of [
     "/page-redirects-in-after",
+    "/page-canonical-redirect-in-after",
     "/page-not-found-in-after",
     "/redirect-in-after-metadata/icon",
   ]) {
@@ -505,6 +507,24 @@ describe("staticPageGenerationTimeout and after() work at build time", () => {
     ]);
     expect(result.routes.find((r) => r.route === "/page-slow-then-unavailable")).toEqual({
       route: "/page-slow-then-unavailable",
+      status: "error",
+      error: "RSC handler returned 500",
+      fatal: true,
+    });
+  });
+
+  it("fails a timed-out speculative page as fatal when its last attempt fails", () => {
+    expect(
+      infoMessages.filter((message) => message.includes("/speculative-page-slow-then-unavailable")),
+    ).toEqual([
+      "Failed to build /speculative-page-slow-then-unavailable (attempt 1 of 3) because it took more than 1 seconds. Retrying again shortly.",
+      "Failed to build /speculative-page-slow-then-unavailable (attempt 2 of 3). Retrying again shortly.",
+      "Failed to build /speculative-page-slow-then-unavailable after 3 attempts.",
+    ]);
+    expect(
+      result.routes.find((r) => r.route === "/speculative-page-slow-then-unavailable"),
+    ).toEqual({
+      route: "/speculative-page-slow-then-unavailable",
       status: "error",
       error: "RSC handler returned 500",
       fatal: true,

@@ -2417,13 +2417,14 @@ export async function prerenderApp({
           return { route: routePattern, status: "skipped", reason: "dynamic" };
         }
         if (!htmlRender.ok) {
+          const error = `RSC handler returned ${htmlRender.status}`;
           if (isSpeculative && !htmlRender.fatal) {
-            return { route: routePattern, status: "skipped", reason: "dynamic" };
+            return speculativeFailureResult(routePattern, error);
           }
           return {
             route: routePattern,
             status: "error",
-            error: `RSC handler returned ${htmlRender.status}`,
+            error,
             ...(htmlRender.fatal ? { fatal: true as const } : {}),
           };
         }
@@ -2575,12 +2576,10 @@ export async function prerenderApp({
         };
       } catch (e) {
         recordRenderError(e);
-        if (isSpeculative) {
-          return { route: routePattern, status: "skipped", reason: "dynamic" };
-        }
         const err = e as Error & { digest?: string };
         const base = config.enablePrerenderSourceMaps ? getErrorMessageWithStack(err) : err.message;
         const msg = err.digest ? `${base} (digest: ${err.digest})` : base;
+        if (isSpeculative) return speculativeFailureResult(routePattern, msg);
         return { route: routePattern, status: "error", error: msg };
       }
     }
@@ -2610,20 +2609,23 @@ export async function prerenderApp({
       const lastAttempt = await retryAfterTimeouts(pageKey, async () => {
         const attempt = await renderUrl(urlToRender);
         const timeoutSeconds = afterTimeoutSeconds.get(attempt) ?? null;
+        // A speculative page whose render failed is skipped, but once the
+        // page timed out, the failure is a failed attempt like any other.
+        const failed = attempt.status === "error" || (timedOut && speculativeFailures.has(attempt));
         if (timeoutSeconds !== null) timedOut = true;
-        return {
-          value: attempt,
-          failed: attempt.status === "error",
-          timeoutSeconds,
-        };
+        return { value: attempt, failed, timeoutSeconds };
       });
       // Once the page timed out, a failed last attempt fails it, as Next.js
-      // fails a page whose last attempt fails: a non-fatal error there must
-      // not replace the fatal timeout and let the build pass.
+      // fails a page whose last attempt fails: a non-fatal error, or a
+      // speculative render's failure, must not replace the fatal timeout and
+      // let the build pass.
+      const speculativeError = timedOut ? speculativeFailures.get(lastAttempt) : undefined;
       const result: PrerenderRouteResult =
-        timedOut && lastAttempt.status === "error" && lastAttempt.fatal !== true
-          ? { ...lastAttempt, fatal: true }
-          : lastAttempt;
+        speculativeError !== undefined
+          ? { route: lastAttempt.route, status: "error", error: speculativeError, fatal: true }
+          : timedOut && lastAttempt.status === "error" && lastAttempt.fatal !== true
+            ? { ...lastAttempt, fatal: true }
+            : lastAttempt;
       onProgress?.({
         completed: ++completedApp,
         total: urlsToRender.length,
@@ -2654,14 +2656,23 @@ export async function prerenderApp({
           ? `${PRERENDER_NOT_FOUND_PATH}/`
           : PRERENDER_NOT_FOUND_PATH;
       let notFoundTimedOut = false;
-      const notFoundRes = await retryAfterTimeouts("/404", async () => {
+      const notFoundAttempt = await retryAfterTimeouts<
+        { res: Response; error?: undefined } | { res?: undefined; error: unknown }
+      >("/404", async () => {
         const notFoundRequest = new Request(
           `http://localhost${config.basePath ?? ""}${notFoundPath}`,
           { headers: { [VINEXT_PRERENDER_NOT_FOUND_HEADER]: "1" } },
         );
-        const res = await runWithHeadersContext(headersContextFromRequest(notFoundRequest), () =>
-          rscHandler(notFoundRequest),
-        );
+        let res: Response;
+        try {
+          res = await runWithHeadersContext(headersContextFromRequest(notFoundRequest), () =>
+            rscHandler(notFoundRequest),
+          );
+        } catch (error) {
+          // A request that failed is a failed attempt, as Next.js' export
+          // retries an exception once the page timed out.
+          return { value: { error }, failed: true, timeoutSeconds: null };
+        }
         const timeoutSeconds = readPrerenderAfterTimeoutHeader(res.headers);
         if (timeoutSeconds !== null) notFoundTimedOut = true;
         // A failed after() task, or a render that threw: the server marks
@@ -2669,14 +2680,29 @@ export async function prerenderApp({
         const failed =
           readPrerenderAfterErrorHeader(res.headers) !== null || isPrerenderRenderError(res);
         if (failed) await res.body?.cancel();
-        return { value: res, failed, timeoutSeconds };
+        return { value: { res }, failed, timeoutSeconds };
       });
+      const notFoundRes = notFoundAttempt.res;
       // Next.js exports the 404 page as a page (export/routes/app-page.ts),
       // so a failed after() task in its render fails the build. It awaits
       // executeAfter() before it reads the status, so this holds for any
       // status the render answers with (a redirect too).
-      const notFoundAfterError = readPrerenderAfterErrorHeader(notFoundRes.headers);
-      if (isPrerenderAfterDynamic(notFoundRes.headers)) {
+      const notFoundAfterError =
+        notFoundRes === undefined ? null : readPrerenderAfterErrorHeader(notFoundRes.headers);
+      if (notFoundRes === undefined) {
+        // Before a timeout, a failed request means no custom 404 (the catch
+        // below). Once the page timed out, its last attempt failing fails it,
+        // as Next.js fails a page whose last attempt fails.
+        const { error } = notFoundAttempt;
+        if (!notFoundTimedOut) throw error;
+        recordRenderError(error);
+        results.push({
+          route: "/404",
+          status: "error",
+          error: error instanceof Error ? error.message : String(error),
+          fatal: true,
+        });
+      } else if (isPrerenderAfterDynamic(notFoundRes.headers)) {
         // An after() task left the 404 page dynamic: nothing is stored for it.
       } else if (notFoundAfterError !== null) {
         await notFoundRes.body?.cancel();
@@ -2811,6 +2837,20 @@ const pinnedRenderPort = new AsyncLocalStorage<{ port?: number }>();
 
 /** Route results of an attempt whose after() work timed out, with the timeout in seconds. */
 const afterTimeoutSeconds = new WeakMap<PrerenderRouteResult, number>();
+
+/**
+ * Skipped results of a speculative page whose render failed, with the error
+ * the failure reports. vinext skips such a page, but once its after() work
+ * timed out, the build retries and fails it like any other page.
+ */
+const speculativeFailures = new WeakMap<PrerenderRouteResult, string>();
+
+/** A speculative page whose render failed: skipped, and marked for the retries. */
+function speculativeFailureResult(route: string, error: string): PrerenderRouteResult {
+  const result: PrerenderRouteResult = { route, status: "skipped", reason: "dynamic" };
+  speculativeFailures.set(result, error);
+  return result;
+}
 
 /** Reads the timeout the server marks a timed-out after() wait with, or null. */
 function readPrerenderAfterTimeoutHeader(headers: Headers): number | null {

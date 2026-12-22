@@ -14,7 +14,11 @@ import {
   VINEXT_PRERENDER_AFTER_ERROR_HEADER,
   VINEXT_PRERENDER_AFTER_TIMEOUT_HEADER,
 } from "./headers.js";
-import { isBailoutToCSRError, isDynamicServerError } from "vinext/shims/navigation-errors";
+import {
+  isBailoutToCSRError,
+  isDynamicServerError,
+  isThrownNavigationError,
+} from "vinext/shims/navigation-errors";
 import { isValidNavigationSignalError } from "../utils/navigation-signal.js";
 
 // Installed on a build prerender's request context before the route renders.
@@ -127,50 +131,51 @@ const BUILD_AFTER_HEADERS = [
  * the route dynamic. exportAppPage rethrows a client-side rendering bailout,
  * failing the page; exportAppRoute doesn't. Its `isNextRouterError` validates
  * the digest (a redirect's type and status, an access fallback's 401, 403 or
- * 404), so an error with a malformed one fails the route: the strict
- * isValidNavigationSignalError, not the prefix check of vinext's
- * isNextRouterError.
+ * 404), so an error with a malformed one fails the route. vinext's own
+ * redirect() and permanentRedirect() throw a digest of their own form
+ * (URI-encoded, with no trailing delimiter, and an empty type for redirect()),
+ * which Next.js' check rejects: that form counts only on an error a vinext
+ * navigation function threw (isThrownNavigationError), never on an error that
+ * merely carries such a digest.
  */
 function isAfterDynamicUsageError(error: unknown, isRouteHandler: boolean): boolean {
   return (
-    (isValidNavigationSignalError(error) &&
-      !isLegacyNotFound(error) &&
-      !isUntypedCanonicalRedirect(error)) ||
+    isNextRouterError(error) ||
+    (isThrownNavigationError(error) && isValidNavigationSignalError(error)) ||
     isDynamicServerError(error) ||
     (isRouteHandler && isBailoutToCSRError(error))
   );
 }
 
 /**
- * The legacy `NEXT_NOT_FOUND` digest. isValidNavigationSignalError still
- * accepts it, but Next.js' isHTTPAccessFallbackError
- * (client/components/http-access-fallback/http-access-fallback.ts) accepts
- * only `NEXT_HTTP_ERROR_FALLBACK;<401|403|404>`, the digest vinext's own
- * notFound() throws, so this one isn't an access fallback.
+ * Next.js' isNextRouterError (client/components/is-next-router-error.ts): its
+ * isRedirectError (client/components/redirect-error.ts) or
+ * isHTTPAccessFallbackError
+ * (client/components/http-access-fallback/http-access-fallback.ts).
  */
-function isLegacyNotFound(error: unknown): boolean {
-  return (error as { digest: string }).digest === "NEXT_NOT_FOUND";
-}
-
-/**
- * A canonical, semicolon-terminated redirect digest with an empty type, such
- * as `NEXT_REDIRECT;;/target;307;`. isValidNavigationSignalError accepts an
- * empty type for vinext's own redirect() digest, whose type the catch site
- * picks, but that form is URI-encoded and never ends with a semicolon (an
- * empty target, `NEXT_REDIRECT;;`, included). Next.js' isRedirectError
- * (client/components/redirect-error.ts) requires a canonical digest's type to
- * be push or replace, so this one isn't a redirect.
- */
-function isUntypedCanonicalRedirect(error: unknown): boolean {
-  const digest = (error as { digest: string }).digest;
+function isNextRouterError(error: unknown): boolean {
+  if (
+    typeof error !== "object" ||
+    error === null ||
+    !("digest" in error) ||
+    typeof error.digest !== "string"
+  ) {
+    return false;
+  }
+  const digest = error.digest.split(";");
+  const [errorCode, type] = digest;
+  if (errorCode === "NEXT_HTTP_ERROR_FALLBACK") {
+    return HTTP_ACCESS_FALLBACK_STATUSES.has(Number(type));
+  }
   return (
-    digest.startsWith(UNTYPED_REDIRECT_PREFIX) &&
-    digest.length > UNTYPED_REDIRECT_PREFIX.length &&
-    digest.endsWith(";")
+    errorCode === "NEXT_REDIRECT" &&
+    (type === "replace" || type === "push") &&
+    REDIRECT_STATUSES.has(Number(digest.at(-2)))
   );
 }
 
-const UNTYPED_REDIRECT_PREFIX = "NEXT_REDIRECT;;";
+const HTTP_ACCESS_FALLBACK_STATUSES = new Set([401, 403, 404]);
+const REDIRECT_STATUSES = new Set([303, 307, 308]);
 
 /**
  * The response the build gets for a route an after() task left dynamic: the
