@@ -609,6 +609,23 @@ describe("app route handler runtime helpers", () => {
     const assigned = track(writable);
     assigned.cf = { country: "NZ" };
     expect(Reflect.get(assigned.clone(), "cf")).toEqual({ country: "NZ" });
+    // A clone keeps the enumerability the handler gave the request's cf, so
+    // spreading it reads cf no more than spreading the request does.
+    const accessor = { ...receiverSensitive };
+    for (const descriptor of [writable, accessor]) {
+      const hidden = createTrackedAppRouteRequest(
+        Object.defineProperty(new Request(url), "cf", descriptor),
+        {
+          requestMode: "error",
+          staticGenerationErrorMessage: (expression) => `dynamic access: ${expression}`,
+        },
+      ).request;
+      Object.defineProperty(hidden, "cf", { enumerable: false });
+      const clone = hidden.clone();
+      expect(Object.getOwnPropertyDescriptor(clone, "cf")?.enumerable).toBe(false);
+      expect(() => ({ ...hidden })).not.toThrow();
+      expect(() => ({ ...clone })).not.toThrow();
+    }
 
     // A cf the handler defines on a request that had none is its own data, so
     // neither the request nor its clone applies the policy to it.
@@ -1403,6 +1420,78 @@ describe("app route handler runtime helpers", () => {
         enumerable: true,
         configurable: true,
       });
+    }
+  });
+
+  it("follows a Request property whose setter is added or removed later", () => {
+    const nativeHeaders = Object.getOwnPropertyDescriptor(Request.prototype, "headers")!;
+    expect(nativeHeaders.set).toBeUndefined();
+    const assigned = new WeakMap<object, unknown>();
+    const replacement = new Headers();
+    try {
+      // A tracked request made while headers is getter-only caches the
+      // intercepting prototype without a setter.
+      expect(
+        Reflect.set(
+          createTrackedAppRouteRequest(new Request("https://example.com")).request,
+          "headers",
+          replacement,
+        ),
+      ).toBe(false);
+      Object.defineProperty(Request.prototype, "headers", {
+        ...nativeHeaders,
+        set(this: object, value: unknown) {
+          assigned.set(this, value);
+        },
+      });
+      const plain = new NextRequest("https://example.com");
+      const tracked = createTrackedAppRouteRequest(new Request("https://example.com")).request;
+      for (const request of [plain, tracked]) {
+        expect(Reflect.set(request, "headers", replacement)).toBe(true);
+        expect(assigned.get(request)).toBe(replacement);
+      }
+
+      // Removing the setter again makes the assignment fail again.
+      Object.defineProperty(Request.prototype, "headers", nativeHeaders);
+      const readOnly = createTrackedAppRouteRequest(new Request("https://example.com")).request;
+      expect(Reflect.set(readOnly, "headers", replacement)).toBe(false);
+      expect(assigned.has(readOnly)).toBe(false);
+    } finally {
+      Object.defineProperty(Request.prototype, "headers", nativeHeaders);
+    }
+  });
+
+  it("keeps the integrity level of a NextRequest input it rebuilds", () => {
+    const url = "https://example.com/demo";
+    const levels: [string, (request: NextRequest) => NextRequest][] = [
+      ["non-extensible", (request) => Object.preventExtensions(request)],
+      ["sealed", (request) => Object.seal(request)],
+      ["frozen", (request) => Object.freeze(request)],
+    ];
+    for (const [name, apply] of levels) {
+      for (const withCf of [false, true]) {
+        const input = new NextRequest(url);
+        if (withCf) {
+          Object.defineProperty(input, "cf", {
+            value: { country: "AU" },
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        }
+        apply(input);
+        const tracked = createTrackedAppRouteRequest(input).request;
+        const label = `${name}${withCf ? " with cf" : ""}`;
+        expect(tracked, label).not.toBe(input);
+        expect(Reflect.isExtensible(tracked), label).toBe(false);
+        expect(Object.isSealed(tracked), label).toBe(Object.isSealed(input));
+        expect(Object.isFrozen(tracked), label).toBe(Object.isFrozen(input));
+        expect(Reflect.set(tracked, "extra", 1), label).toBe(false);
+        expect(Object.hasOwn(tracked, "extra"), label).toBe(false);
+        expect(tracked.nextUrl.pathname, label).toBe("/demo");
+        expect(new Request(tracked).url, label).toBe(url);
+        if (withCf) expect(Reflect.get(tracked, "cf"), label).toEqual({ country: "AU" });
+      }
     }
   });
 

@@ -202,10 +202,20 @@ function getTrackedRequest(receiver: object): object | undefined {
     : undefined;
 }
 
+// What an assignment to an intercepted key does on a plain request: there is
+// no such key, it is a getter without a setter (the assignment fails), or it
+// can be assigned (a setter runs, or an own data property is added).
+type InterceptedKeyShape = "absent" | "read-only" | "assignable";
+
+function getInterceptedKeyShape(descriptor: PropertyDescriptor | undefined): InterceptedKeyShape {
+  if (descriptor === undefined) return "absent";
+  return descriptor.get && descriptor.set === undefined ? "read-only" : "assignable";
+}
+
 type InterceptingPrototype = {
   prototype: object;
-  // Whether `base` had each intercepted key when the prototype was made.
-  presentKeys: ReadonlyMap<PropertyKey, boolean>;
+  // The shape of each intercepted key on `base` when the prototype was made.
+  keyShapes: ReadonlyMap<PropertyKey, InterceptedKeyShape>;
 };
 
 const interceptingPrototypes = new WeakMap<object, InterceptingPrototype>();
@@ -223,11 +233,12 @@ function getInterceptingRequestPrototype(requestPrototype: object): object {
   const cached = interceptingPrototypes.get(base);
   // A reader the runtime lacked (Node 22.0's Request has no bytes()) and a
   // polyfill has added since gets a getter from a new prototype, and a reader
-  // removed since gets none.
+  // removed since gets none. So does a property whose setter was added or
+  // removed since, so that an assignment does what it does on a plain request.
   if (
     cached !== undefined &&
-    [...cached.presentKeys].every(
-      ([key, present]) => (getResolvedPropertyDescriptor(base, key) !== undefined) === present,
+    [...cached.keyShapes].every(
+      ([key, shape]) => getInterceptedKeyShape(getResolvedPropertyDescriptor(base, key)) === shape,
     )
   ) {
     return cached.prototype;
@@ -239,13 +250,14 @@ function getInterceptingRequestPrototype(requestPrototype: object): object {
 
 function createInterceptingRequestPrototype(base: object): InterceptingPrototype {
   const prototype = Object.create(base) as object;
-  const presentKeys = new Map<PropertyKey, boolean>();
+  const keyShapes = new Map<PropertyKey, InterceptedKeyShape>();
   for (const key of INTERCEPTED_REQUEST_KEYS) {
     const descriptor = getResolvedPropertyDescriptor(base, key);
+    const shape = getInterceptedKeyShape(descriptor);
+    keyShapes.set(key, shape);
     // A reader the runtime lacks stays absent, as on a plain request, so
     // `"bytes" in request` still detects it.
-    if (key !== "cf") presentKeys.set(key, descriptor !== undefined);
-    if (descriptor === undefined && key !== "cf") continue;
+    if (shape === "absent" && key !== "cf") continue;
     Object.defineProperty(prototype, key, {
       configurable: true,
       enumerable: descriptor?.enumerable ?? false,
@@ -266,7 +278,7 @@ function createInterceptingRequestPrototype(base: object): InterceptingPrototype
       // and adds an own property for a method (or a cf the base doesn't
       // have). Ported from vercel/next.js#101334.
       set:
-        descriptor?.get && descriptor.set === undefined
+        shape === "read-only"
           ? undefined
           : function (this: object, value: unknown): void {
               if (!Reflect.set(base, key, value, this)) {
@@ -276,7 +288,7 @@ function createInterceptingRequestPrototype(base: object): InterceptingPrototype
     });
   }
   interceptingPrototypeBases.set(prototype, base);
-  return { prototype, presentKeys };
+  return { prototype, keyShapes };
 }
 
 function bindMethodIfNeeded<T>(value: T, target: object): T {
@@ -758,16 +770,18 @@ export function createTrackedAppRouteRequest(
       // deleted it, the handler's own once it redefined it, and otherwise the
       // source's, with the current value of a data cf.
       const currentCfDescriptor = Reflect.getOwnPropertyDescriptor(nextRequest, "cf");
+      // Its enumerability is the request's current one, which the handler may
+      // have changed.
       if (currentCfDescriptor?.get === controlledCfGetter) {
         Object.defineProperty(
           cloned,
           "cf",
           sourceCfDescriptor && !("value" in sourceCfDescriptor)
-            ? sourceCfDescriptor
+            ? { ...sourceCfDescriptor, enumerable: currentCfDescriptor.enumerable }
             : {
                 ...sourceCfDescriptor,
                 value: rawCfMetadata,
-                enumerable: originalCfDescriptor?.enumerable ?? false,
+                enumerable: currentCfDescriptor.enumerable,
                 configurable: sourceCfDescriptor?.configurable ?? true,
               },
         );
@@ -861,6 +875,20 @@ export function createTrackedAppRouteRequest(
       (readOriginal) => accessCf(readOriginal, undefined),
       readIntercepted,
     );
+    // A NextRequest input rebuilt because it couldn't take the intercepting
+    // prototype keeps its integrity level, as the handler would have got the
+    // input itself.
+    if (
+      requestMode !== "force-static" &&
+      !signal &&
+      nextRequest !== requestWithOverrides &&
+      requestWithOverrides instanceof NextRequest &&
+      !Reflect.isExtensible(requestWithOverrides)
+    ) {
+      if (Object.isFrozen(requestWithOverrides)) Object.freeze(nextRequest);
+      else if (Object.isSealed(requestWithOverrides)) Object.seal(nextRequest);
+      else Object.preventExtensions(nextRequest);
+    }
     return nextRequest;
   };
 
