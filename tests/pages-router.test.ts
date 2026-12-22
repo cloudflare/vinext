@@ -9241,7 +9241,7 @@ describe("Production server middleware (Pages Router)", () => {
 
     const direct = await fetch(imagePath(asset!));
     expect(direct.status).toBe(200);
-    expect(direct.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+    expect(direct.headers.get("cache-control")).toBe("public, max-age=315360000, immutable");
     await direct.arrayBuffer();
 
     // Next.js serves a static file to GET and HEAD only (router-server.ts
@@ -9265,7 +9265,7 @@ describe("Production server middleware (Pages Router)", () => {
     const alias = await fetch(imagePath("/_next/static/media/image-source-alias.png"));
     expect(alias.status).toBe(200);
     expect(alias.headers.get("content-type")).toContain("image/png");
-    expect(alias.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+    expect(alias.headers.get("cache-control")).toBe("public, max-age=315360000, immutable");
     await alias.arrayBuffer();
 
     // Next.js' `isStatic` covers the build's media output only, so another

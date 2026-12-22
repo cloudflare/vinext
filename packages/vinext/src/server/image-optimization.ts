@@ -554,19 +554,6 @@ export function internalResponseStatusOnly(
   });
 }
 
-/**
- * Next.js' `isStatic` (ImageOptimizerCache.validateParams in
- * packages/next/src/server/image-optimizer.ts): a requested source under the
- * build's media output, whose image is immutable wherever the source is
- * rewritten or redirected to.
- */
-export function isStaticImageSourceHref(href: string, basePath: string): boolean {
-  return (
-    href.startsWith(`${basePath}/_next/static/media`) ||
-    href.startsWith(`${basePath}/_next/static/immutable/media`)
-  );
-}
-
 /** Default of `images.maximumRedirects`, as in Next.js' image config. */
 export const DEFAULT_MAXIMUM_REDIRECTS = 3;
 
@@ -783,10 +770,12 @@ export function negotiateImageFormat(acceptHeader: string | null): string {
 }
 
 /**
- * Standard Cache-Control header for optimized images.
- * Optimized images are immutable because the URL encodes the transform params.
+ * Cache-Control for an image made from a static source
+ * ({@link isStaticImageSource}), served as-is or transformed. Like Next.js's `isStatic` image response
+ * (setResponseHeaders in packages/next/src/server/image-optimizer.ts), it is
+ * immutable for ten years: the source's URL carries its content hash.
  */
-export const IMAGE_CACHE_CONTROL = "public, max-age=31536000, immutable";
+export const IMAGE_CACHE_CONTROL = "public, max-age=315360000, immutable";
 
 /** Next.js's default `images.minimumCacheTTL`, in seconds. */
 const DEFAULT_MINIMUM_CACHE_TTL = 14400;
@@ -1030,9 +1019,11 @@ export function sniffImageContentType(
 /**
  * Label a source that arrives without an image Content-Type by its first
  * bytes, as Next.js types every source. Workers static assets have no type for
- * some formats Next.js serves, such as ICNS.
+ * some formats Next.js serves, such as ICNS. Returns null when the source
+ * fails while its first bytes are read: like any source that fails while it
+ * is read, it is an invalid upstream response.
  */
-async function withSniffedImageContentType(source: Response): Promise<Response> {
+async function withSniffedImageContentType(source: Response): Promise<Response | null> {
   if (
     !source.ok ||
     !source.body ||
@@ -1045,12 +1036,17 @@ async function withSniffedImageContentType(source: Response): Promise<Response> 
   const head: Uint8Array[] = [];
   const signature = new Uint8Array(IMAGE_SIGNATURE_LENGTH);
   let length = 0;
-  while (length < IMAGE_SIGNATURE_LENGTH) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    head.push(value);
-    signature.set(value.subarray(0, IMAGE_SIGNATURE_LENGTH - length), length);
-    length += Math.min(value.byteLength, IMAGE_SIGNATURE_LENGTH - length);
+  try {
+    while (length < IMAGE_SIGNATURE_LENGTH) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      head.push(value);
+      signature.set(value.subarray(0, IMAGE_SIGNATURE_LENGTH - length), length);
+      length += Math.min(value.byteLength, IMAGE_SIGNATURE_LENGTH - length);
+    }
+  } catch (error) {
+    console.error("[vinext] Image source response failed:", error);
+    return null;
   }
   const body = new ReadableStream<Uint8Array>({
     start(controller) {
@@ -1155,12 +1151,44 @@ function cacheControlMaxAge(cacheControl: string | null): number {
   return Number.isNaN(seconds) ? 0 : Math.min(seconds, MAX_DELTA_SECONDS);
 }
 
+const IMAGE_STATIC_SOURCE = Symbol.for("vinext.imageStaticSource");
+
+/**
+ * Whether Next.js classifies an image source as static (`isStatic` in
+ * packages/next/src/server/image-optimizer.ts): its href, the `url` parameter,
+ * starts with `${basePath}/_next/static/media` or
+ * `${basePath}/_next/static/immutable/media`. Other build output, and a
+ * source under a path `assetPrefix`, is not static.
+ */
+export function isStaticImageSource(href: string, basePath: string): boolean {
+  return (
+    href.startsWith(`${basePath}/_next/static/media`) ||
+    href.startsWith(`${basePath}/_next/static/immutable/media`)
+  );
+}
+
+/**
+ * Mark a source the host fetched from its build output for an href
+ * {@link isStaticImageSource} accepts, which is served immutably like
+ * Next.js' `isStatic` sources. A public file is never marked, whatever its
+ * path.
+ */
+export function markImageStaticSource(response: Response): Response {
+  Reflect.set(response, IMAGE_STATIC_SOURCE, true);
+  return response;
+}
+
+function isImageStaticSource(response: Response): boolean {
+  return Reflect.get(response, IMAGE_STATIC_SOURCE) === true;
+}
+
 const IMAGE_BUILD_ASSET = Symbol.for("vinext.imageBuildAsset");
 
 /**
- * Mark a source the host fetched from its `_next/static` build output, which
- * is served immutably like Next.js' `isStatic` sources. A public file is never
- * marked, whatever its path.
+ * Mark a source the host fetched from its `_next/static` build output. A build
+ * asset a redirect reaches is revalidated after the max-age of the immutable
+ * Cache-Control Next.js' static server sends it with, whatever the host's asset
+ * layer sends. A public file is never marked, whatever its path.
  */
 export function markImageBuildAsset(response: Response): Response {
   Reflect.set(response, IMAGE_BUILD_ASSET, true);
@@ -1171,19 +1199,22 @@ function isImageBuildAsset(response: Response): boolean {
   return Reflect.get(response, IMAGE_BUILD_ASSET) === true;
 }
 
+/** The Cache-Control Next.js' static server sends a `_next/static` file with. */
+const STATIC_FILE_CACHE_CONTROL = "public, max-age=31536000, immutable";
+
 /**
- * Next.js's Cache-Control for a source it serves as-is: a build asset stays
+ * Next.js's Cache-Control for a source it serves as-is: a static source stays
  * immutable, and any other source is revalidated after the larger of
  * `images.minimumCacheTTL` and the source's own max-age. Next.js ignores the
  * source's max-age when it falls back after a failed transform, so that
  * fallback passes null.
  */
 export function sourceImageCacheControl(
-  isBuildAsset: boolean,
+  isStatic: boolean,
   upstreamCacheControl: string | null,
   config?: ImageConfig,
 ): string {
-  if (isBuildAsset) return IMAGE_CACHE_CONTROL;
+  if (isStatic) return IMAGE_CACHE_CONTROL;
   const maxAge = Math.max(
     config?.minimumCacheTTL ?? DEFAULT_MINIMUM_CACHE_TTL,
     cacheControlMaxAge(upstreamCacheControl),
@@ -1303,8 +1334,8 @@ export type ImageHandlers = {
  * `images.maximumRedirects` (fetchInternalImage in
  * packages/next/src/server/image-optimizer.ts). Returns the source with the
  * path it was fetched from, whether a redirect was followed to it, and
- * whether the source requested was a build asset, or the error response a
- * redirect ends in.
+ * whether the source requested is static ({@link markImageStaticSource}), or
+ * the error response a redirect ends in.
  */
 async function fetchImageSource(
   handlers: ImageHandlers,
@@ -1312,21 +1343,21 @@ async function fetchImageSource(
   request: Request,
   imageConfig: ImageConfig | undefined,
 ): Promise<
-  { url: string; response: Response; redirected: boolean; requestedBuildAsset: boolean } | Response
+  { url: string; response: Response; redirected: boolean; requestedStatic: boolean } | Response
 > {
   let url = imageUrl;
   let remainingRedirects = imageConfig?.maximumRedirects ?? DEFAULT_MAXIMUM_REDIRECTS;
   let redirected = false;
-  let requestedBuildAsset: boolean | undefined;
+  let requestedStatic: boolean | undefined;
   for (;;) {
     const response = await handlers.fetchAsset(url, request);
-    requestedBuildAsset ??= isImageBuildAsset(response);
+    requestedStatic ??= isImageStaticSource(response);
     const redirect = resolveImageSourceRedirect(
       response.status,
       response.headers.get("Location"),
       remainingRedirects,
     );
-    if (redirect === null) return { url, response, redirected, requestedBuildAsset };
+    if (redirect === null) return { url, response, redirected, requestedStatic };
     response.body?.cancel().catch(() => {});
     if (!("url" in redirect)) return new Response(redirect.message, { status: redirect.status });
     url = redirect.url;
@@ -1412,7 +1443,7 @@ async function optimizeImageRequest(
   const sourceUrl = fetched.url;
   let fetchedSource = fetched.response;
   // A route source is buffered into a response of its own below.
-  const reachedBuildAsset = isImageBuildAsset(fetchedSource);
+  const reachedBuildAsset = fetched.redirected && isImageBuildAsset(fetchedSource);
   if (isRouteImageSource(fetchedSource)) {
     state.routeSource = true;
     fetchedSource = await bufferRouteImageSource(fetchedSource, limit, request.signal);
@@ -1424,10 +1455,11 @@ async function optimizeImageRequest(
     replayImageSource(bufferedSource) ?? handlers.fetchAsset(sourceUrl, request);
   // Like Next.js' `isStatic`, which validateParams reads from the requested
   // URL before fetchInternalImage follows redirects, the image is immutable
-  // when the source requested is a build asset, wherever it redirects: a URL
-  // that redirects to one can change where it points.
-  const isBuildAsset = fetched.requestedBuildAsset;
+  // when the source requested is static, wherever it redirects: a URL that
+  // redirects to one can change where it points.
+  const isStatic = fetched.requestedStatic;
   const source = await withSniffedImageContentType(fetchedSource);
+  if (source === null) return upstreamImageSourceFailedResponse();
   if (!source.ok || !source.body) return rejectedImageSourceResponse(source);
 
   // Negotiate output format from Accept header
@@ -1447,11 +1479,11 @@ async function optimizeImageRequest(
   // The Cache-Control of the image made from a response of the source.
   const servedSourceCacheControl = (served: Response) =>
     sourceImageCacheControl(
-      isBuildAsset,
+      isStatic,
       // A build asset a redirect reaches is revalidated after the max-age of
       // the immutable Cache-Control Next.js' static server sends it with,
       // whatever the host's asset layer sends (Workers Static Assets: max-age=0).
-      reachedBuildAsset ? IMAGE_CACHE_CONTROL : served.headers.get("Cache-Control"),
+      reachedBuildAsset ? STATIC_FILE_CACHE_CONTROL : served.headers.get("Cache-Control"),
       imageConfig,
     );
   const sourceCacheControl = servedSourceCacheControl(source);
@@ -1506,6 +1538,7 @@ async function optimizeImageRequest(
         if (!sourceBody) {
           reader.cancel();
           const refetched = await withSniffedImageContentType(await refetchSource());
+          if (refetched === null) return upstreamImageSourceFailedResponse();
           if (!refetched.ok || !refetched.body) return rejectedImageSourceResponse(refetched);
           // The refetched response is served with its own headers, so it is
           // checked like the first, as the fallback's refetch is.
@@ -1537,7 +1570,7 @@ async function optimizeImageRequest(
         quality,
       });
       const headers = new Headers(transformed.headers);
-      // Like Next.js, a build asset stays immutable, and any other transformed
+      // Like Next.js, a static source stays immutable, and any other transformed
       // source, a public file or a route's, is revalidated after the larger of
       // images.minimumCacheTTL and the max-age of the response it was made from.
       setImageResponseHeaders(headers, readSourceCacheControl(), imageConfig);
@@ -1572,7 +1605,7 @@ async function optimizeImageRequest(
   // the source is served as-is; after a failed transform Next.js keeps it
   // for the minimum TTL only.
   const fallbackCacheControl = handlers.transformImage
-    ? sourceImageCacheControl(isBuildAsset, null, imageConfig)
+    ? sourceImageCacheControl(isStatic, null, imageConfig)
     : sourceCacheControl;
   // A source read whole replays; any other has been read, so a locked body
   // throws and the source is fetched again.
@@ -1586,6 +1619,7 @@ async function optimizeImageRequest(
     console.error("[vinext] Image fallback error, refetching source image:", e);
     reader?.cancel();
     const refetchedSource = await withSniffedImageContentType(await refetchSource());
+    if (refetchedSource === null) return upstreamImageSourceFailedResponse();
     if (!refetchedSource.ok || !refetchedSource.body) {
       return rejectedImageSourceResponse(refetchedSource);
     }

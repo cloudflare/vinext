@@ -17,6 +17,7 @@ import {
   handleImageOptimization,
   invalidImageSourceResponse,
   markImageBuildAsset,
+  markImageStaticSource,
 } from "../packages/vinext/src/server/image-optimization.js";
 
 const INTERNAL_RESPONSE_INVALID = '"url" parameter is valid but internal response is invalid';
@@ -160,13 +161,15 @@ describe("image handler internal redirects", () => {
     const buildAsset = () => {
       const response = png();
       response.headers.set("Cache-Control", "public, max-age=31536000, immutable");
-      return markImageBuildAsset(response);
+      // The host marks a build asset fetched for a static media href static
+      // too; only the source requested decides whether the image is.
+      return markImageStaticSource(markImageBuildAsset(response));
     };
     const fetchAsset = async (path: string) => (path === asset ? buildAsset() : redirect(asset));
 
     const direct = await handleImageOptimization(request(asset), { fetchAsset });
     expect(direct.status).toBe(200);
-    expect(direct.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+    expect(direct.headers.get("cache-control")).toBe("public, max-age=315360000, immutable");
     await direct.arrayBuffer();
 
     const redirected = await handleImageOptimization(request("/avatar"), { fetchAsset });
@@ -182,7 +185,7 @@ describe("image handler internal redirects", () => {
   it("keeps the immutable policy of a build asset URL that redirects", async () => {
     const alias = "/_next/static/media/alias.png";
     const fetchAsset = async (path: string) => {
-      if (path === alias) return markImageBuildAsset(redirect("/b.png"));
+      if (path === alias) return markImageStaticSource(markImageBuildAsset(redirect("/b.png")));
       const response = png();
       response.headers.set("Cache-Control", "public, max-age=0, must-revalidate");
       return response;
@@ -193,7 +196,7 @@ describe("image handler internal redirects", () => {
     ]) {
       const res = await handleImageOptimization(request(alias), { fetchAsset, transformImage });
       expect(res.status).toBe(200);
-      expect(res.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+      expect(res.headers.get("cache-control")).toBe("public, max-age=315360000, immutable");
       await res.arrayBuffer();
     }
   });

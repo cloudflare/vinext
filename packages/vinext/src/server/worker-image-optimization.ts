@@ -14,7 +14,9 @@ import {
   isImageSourceBodyStatus,
   isRouteImageSource,
   isRouteImageSourceStatus,
+  isStaticImageSource,
   markImageBuildAsset,
+  markImageStaticSource,
   routeResponseImageSource,
   type ImageConfig,
   type ImageOptimizationSignal,
@@ -110,9 +112,13 @@ export async function fetchWorkerImageSource(
     const asset = markImageBuildAsset(
       await options.assets.fetch(new Request(new URL(nextStaticFile, request.url))),
     );
-    if (method === "GET" || !asset.ok) return asset;
-    cancelResponseBody(asset);
-    return internalResponseStatusOnly(405);
+    if (method !== "GET" && asset.ok) {
+      cancelResponseBody(asset);
+      return internalResponseStatusOnly(405);
+    }
+    // Like Next.js, only a static media href is immutable; other build output
+    // keeps the larger of minimumCacheTTL and the asset's max-age.
+    return isStaticImageSource(imageUrl, options.basePath) ? markImageStaticSource(asset) : asset;
   }
   const clientBuildFile = resolveClientBuildFile(
     sourceUrl.pathname,
