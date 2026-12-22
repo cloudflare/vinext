@@ -5,10 +5,10 @@
  * Like Next.js, the render runs in a `prerender-client` work unit, whose
  * controller a Client Component's read of synchronous platform I/O (the
  * current time, randomness) aborts (see `sync-platform-io.ts`). What is still
- * pending in the task after the Flight payload has fully arrived, such as a
- * Client Component waiting on `io()`, is aborted then. React then leaves the
- * boundaries that haven't completed on their fallbacks. When the
- * Flight render was static, nothing resumes the document later, so those
+ * pending in the task after the Flight payload has fully arrived and its
+ * `next/dynamic()` modules have loaded, such as a Client Component waiting on
+ * `io()`, is aborted then. React then leaves the boundaries that haven't
+ * completed on their fallbacks. When the Flight render was static, nothing resumes the document later, so those
  * boundaries are handed to the browser: the postponed render is resumed with
  * an already aborted signal, which marks them client-rendered, and the
  * browser renders them when it hydrates.
@@ -18,8 +18,9 @@
  * Ported from Next.js: prerenderToStream's final client prerender, which it
  * aborts in the task after the one it starts in (`runInSequentialTasks`), and
  * the `resumeAndAbort` of a static Flight render whose client prerender
- * postponed. Next.js starts that render with the whole Flight payload; vinext
- * streams the payload into it, so the next task counts from the payload's end.
+ * postponed. Next.js starts that render with the whole Flight payload and its
+ * modules loaded; vinext streams the payload into it and loads `next/dynamic()`
+ * modules during it, so the next task counts from when both are there.
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/app-render.tsx
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/render-in-browser.ts
  */
@@ -33,19 +34,33 @@ type StaticPrerender = typeof reactPrerender;
 
 const DOCUMENT_CLOSE_SUFFIX_BYTES = new TextEncoder().encode("</body></html>");
 
+// Written by shims/dynamic.ts; keep the key in sync.
+const PENDING_SERVER_LOADS_KEY = Symbol.for("vinext.pendingServerDynamicLoads");
+
 function nextTask(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
 /**
- * Settles in the task after the first one the render has the whole Flight
- * payload in: where Next.js, which starts its final client prerender with the
- * whole payload, aborts it.
+ * Settles where Next.js aborts its final client prerender: in the task after
+ * the first one the render has the whole Flight payload and its modules in.
+ * Next.js starts that render once both are there; vinext streams the payload
+ * in and loads `next/dynamic()` modules as the render reaches them, so it
+ * waits for the payload's end and for those loads (Next.js's
+ * `trackPendingModules`) first.
  */
 async function afterFirstTaskWithPayload(flightComplete: Promise<void>): Promise<void> {
   await flightComplete;
-  // The task React renders the payload's last chunks in.
-  await nextTask();
+  for (;;) {
+    // A task for React to render what the payload's last chunks and the loads
+    // that settled gave it, which may start more loads.
+    await nextTask();
+    const pending = (globalThis as { [PENDING_SERVER_LOADS_KEY]?: Set<Promise<unknown>> })[
+      PENDING_SERVER_LOADS_KEY
+    ];
+    if (!pending || pending.size === 0) break;
+    await Promise.allSettled(pending);
+  }
   await nextTask();
 }
 

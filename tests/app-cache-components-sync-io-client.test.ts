@@ -80,6 +80,10 @@ it("leaves a Client Component that reads the time or waits on io() out of the pr
     const dynamicHtml = readPrerenderedHtml(root, files, "dynamic-import");
     expect(dynamicHtml).toContain('<div id="lazy">lazy content: <!-- -->lazy label</div>');
     expect(dynamicHtml).not.toContain('"BAILOUT_TO_CLIENT_SIDE_RENDERING"');
+    // So does one whose module takes longer than that to evaluate.
+    const slowDynamicHtml = readPrerenderedHtml(root, files, "slow-dynamic-import");
+    expect(slowDynamicHtml).toContain('<div id="slow-lazy">slow lazy content</div>');
+    expect(slowDynamicHtml).not.toContain('"BAILOUT_TO_CLIENT_SIDE_RENDERING"');
   } finally {
     removeIsolatedFixtureSync(root);
   }
