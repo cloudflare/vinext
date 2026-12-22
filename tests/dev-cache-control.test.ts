@@ -212,60 +212,6 @@ describe("dev Cache-Control (Pages Router, failing error page)", () => {
     },
     TIMEOUT,
   );
-
-  // Next.js's renderError() sets its never-cache policy before the error
-  // page's hooks run, over the next.config `Cache-Control` the fixture sets,
-  // and `pipe()` only sends `no-store` over it for a response it sends itself.
-  it(
-    "keeps the never-cache policy when the error page's getInitialProps ends the response",
-    async () => {
-      const res = await fetch(`${baseUrl}/?end-in-hook`);
-      expect(await res.text()).toBe("ended in getInitialProps");
-      expect(res.status).toBe(500);
-      expect(res.headers.get("cache-control")).toBe(
-        "private, no-cache, no-store, max-age=0, must-revalidate",
-      );
-    },
-    TIMEOUT,
-  );
-
-  // A notFound render goes through Next.js's pages-handler.ts
-  // `render404(..., false)`, which leaves the response's policy as it is.
-  // pages-handler.ts only fills a missing policy before it.
-  for (const [method, path] of [
-    ["getServerSideProps", "/not-found-page"],
-    ["getStaticProps", "/static-not-found-page"],
-  ]) {
-    it(
-      `keeps the page's policy when an error hook ends a ${method} notFound`,
-      async () => {
-        const res = await fetch(`${baseUrl}${path}?end-in-hook`);
-        expect(await res.text()).toBe("ended in getInitialProps");
-        expect(res.status).toBe(404);
-        expect(res.headers.get("cache-control")).toBe("public, max-age=3600");
-      },
-      TIMEOUT,
-    );
-
-    // The preview-cookie cleanup stays private even when a hook ends the
-    // response, as production's finalizePagesPreviewResponse keeps it.
-    it(
-      `keeps a preview-cookie cleanup private when an error hook ends a ${method} notFound`,
-      async () => {
-        const res = await fetch(`${baseUrl}${path}?end-in-hook`, {
-          headers: { cookie: "__prerender_bypass=tampered" },
-        });
-        expect(await res.text()).toBe("ended in getInitialProps");
-        expect(res.status).toBe(404);
-        expect(res.headers.get("cache-control")).toBe(PRIVATE_NEVER_CACHE);
-        expect(res.headers.getSetCookie()).toEqual([
-          expect.stringMatching(/^__prerender_bypass=; Expires=/),
-          expect.stringMatching(/^__next_preview_data=; Expires=/),
-        ]);
-      },
-      TIMEOUT,
-    );
-  }
 });
 
 // pages/404.tsx has getStaticProps.
@@ -346,34 +292,7 @@ describe("dev Cache-Control (Pages Router, custom 404 with getStaticProps)", () 
     );
   }
 
-  // base-server.ts renderError() sets its never-cache policy before the /404
-  // page's hooks run for a path no page matches, so a response
-  // `_app.getInitialProps` ends keeps it.
-  it(
-    "keeps the never-cache policy when _app.getInitialProps ends an unmatched route's 404",
-    async () => {
-      const res = await fetch(`${baseUrl}/does-not-exist?end-in-hook`);
-      expect(await res.text()).toBe("ended in getInitialProps");
-      expect(res.status).toBe(404);
-      expect(res.headers.get("cache-control")).toBe(PRIVATE_NEVER_CACHE);
-    },
-    TIMEOUT,
-  );
-
   for (const page of ["gsp-not-found", "gssp-not-found"]) {
-    // Next.js's pages-handler.ts only fills a missing /404 policy, so a
-    // response `_app.getInitialProps` ends keeps the page's.
-    it(
-      `keeps the page's policy when _app.getInitialProps ends the /${page} 404`,
-      async () => {
-        const res = await fetch(`${baseUrl}/${page}?end-in-hook`);
-        expect(await res.text()).toBe("ended in getInitialProps");
-        expect(res.status).toBe(404);
-        expect(res.headers.get("cache-control")).toBe("public, max-age=3600");
-      },
-      TIMEOUT,
-    );
-
     it(
       `sends no-store for the completed /${page} 404`,
       async () => {
@@ -487,21 +406,6 @@ describe("dev Cache-Control (Pages Router, Cloudflare dev)", () => {
     expect(id).toBeTruthy();
     return id!;
   }
-
-  // base-server.ts renderError() sets its never-cache policy before the /404
-  // page's hooks run, so a response `_app.getInitialProps` ends keeps it.
-  // First in this block: once /404 renders, its getStaticProps entry answers
-  // later 404s without running `_app`.
-  it(
-    "keeps the never-cache policy when _app.getInitialProps ends an unmatched route's 404",
-    async () => {
-      const { body, cacheControl, status } = await get("/does-not-exist?end-in-hook");
-      expect(body).toBe("ended in getInitialProps");
-      expect(status).toBe(404);
-      expect(cacheControl).toBe(PRIVATE_NEVER_CACHE);
-    },
-    TIMEOUT,
-  );
 
   // Next.js's pages-handler.ts sends every rendered page with `no-store` in
   // development, over a next.config Cache-Control too.
@@ -700,51 +604,6 @@ describe("dev Cache-Control (Pages Router, Cloudflare dev)", () => {
     TIMEOUT,
   );
 });
-
-// The policy a forced /404 render starts from when `_app.getInitialProps` ends
-// the response under the Cloudflare plugin. Next.js's pages-handler.ts renders
-// the 404 on the source page's res, so the policy it holds stays, whether
-// next.config set it or the source's `_app.getInitialProps` replaced it; a
-// missing one is filled (the getServerSideProps `revalidate: 0` default, or
-// the getStaticProps lifetime) before `render404(..., false)`. A
-// `fallback: false` miss reaches router-server.ts's 404 case instead, which
-// sets the never-cache policy over any other. Each case has a server of its
-// own: the first /404 render stores its getStaticProps entry, which answers
-// later 404s without running `_app`.
-for (const [route, expected] of [
-  ["/not-found", PRIVATE_NEVER_CACHE],
-  ["/gsp-not-found", "s-maxage=30, stale-while-revalidate=31535970"],
-  // next.config sets `public, max-age=3600` on these three.
-  ["/not-found-config", "public, max-age=3600"],
-  // The source page's `_app.getInitialProps` replaces it with `public, max-age=60`.
-  ["/gsp-not-found-app-policy", "public, max-age=60"],
-  ["/fallback-false/unlisted", PRIVATE_NEVER_CACHE],
-] as const) {
-  describe(`dev Cache-Control (Pages Router, Cloudflare dev, ${route} 404 ended early)`, () => {
-    let close: (() => Promise<void>) | undefined;
-    let baseUrl: string;
-
-    beforeAll(async () => {
-      ({ baseUrl, close } = await startCloudflarePagesDevServer());
-    }, 180_000);
-
-    afterAll(async () => {
-      await close?.();
-    });
-
-    it(
-      `sends ${expected} when _app.getInitialProps ends the 404`,
-      async () => {
-        const res = await fetch(`${baseUrl}${route}?end-in-hook`, { redirect: "manual" });
-        expect(await res.text()).toBe("ended in getInitialProps");
-        expect(res.status).toBe(404);
-        expect(res.headers.get("cache-control")).toBe(expected);
-        expect(res.headers.has("x-vinext-pages-own-cache-control")).toBe(false);
-      },
-      TIMEOUT,
-    );
-  });
-}
 
 describe("dev Cache-Control (App Router)", () => {
   let server: ViteDevServer;

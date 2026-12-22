@@ -226,11 +226,6 @@ function devPagesNotFoundCacheControl(preview: PagesPreviewState): string {
 }
 
 /**
- * A notFound document keeps its existing policy while the error page's hooks
- * run, but a preview-cookie cleanup stays private even when a hook ends the
- * response, as in production's finalizePagesPreviewResponse.
- */
-/**
  * Next.js derives draft mode for every Pages route, error pages included
  * (route-module.ts), and pages-handler.ts sends the private draft-mode policy
  * over the development `no-store` when the request carries valid preview data.
@@ -240,10 +235,6 @@ export function devPagesErrorCacheControl(req: IncomingMessage): string {
     isOnDemandRevalidate: isOnDemandRevalidateRequest(req.headers[PRERENDER_REVALIDATE_HEADER]),
   });
   return preview.data === false ? DEV_PAGES_CACHE_CONTROL : PAGES_PREVIEW_CACHE_CONTROL;
-}
-
-function keepDevPagesPreviewCleanupPrivate(res: ServerResponse, preview: PagesPreviewState): void {
-  if (preview.shouldClear) res.setHeader("Cache-Control", PAGES_PREVIEW_CACHE_CONTROL);
 }
 const PAGES_CACHE_ONE_YEAR_SECONDS = 31_536_000;
 
@@ -1588,7 +1579,6 @@ export function createSSRHandler(
             if (!res.getHeader("Cache-Control")) {
               res.setHeader("Cache-Control", ISR_NEVER_CACHE_CONTROL);
             }
-            keepDevPagesPreviewCleanupPrivate(res, requestPreview);
             await renderErrorPage(
               server,
               runner,
@@ -1739,22 +1729,13 @@ export function createSSRHandler(
           }
 
           if (result && "notFound" in result && result.notFound) {
-            const notFoundCacheState = isOnDemandRevalidate ? "REVALIDATED" : "HIT";
-            const terminalCacheControl = buildDevPagesTerminalCacheControl(
-              staticPropsRevalidateSeconds,
-              expireTime,
+            applyDevPagesCacheHeaders(
+              res,
+              isOnDemandRevalidate ? "REVALIDATED" : "HIT",
+              isDataReq
+                ? buildDevPagesTerminalCacheControl(staticPropsRevalidateSeconds, expireTime)
+                : DEV_PAGES_CACHE_CONTROL,
             );
-            if (isDataReq) {
-              applyDevPagesCacheHeaders(res, notFoundCacheState, terminalCacheControl);
-            } else {
-              // Next.js pages-handler.ts only fills a missing policy before
-              // `render404(..., false)`, so a response the error page's hooks
-              // end keeps it. A completed render sends the development policy.
-              res.setHeader(NEXTJS_CACHE_HEADER, notFoundCacheState);
-              if (!res.getHeader("Cache-Control")) {
-                res.setHeader("Cache-Control", terminalCacheControl);
-              }
-            }
             applyDevPagesPreviewResponse(res, requestPreview);
             if (isDataReq) {
               const deploymentId =
@@ -1769,7 +1750,6 @@ export function createSSRHandler(
               res.end('{"notFound":true}');
               return;
             }
-            keepDevPagesPreviewCleanupPrivate(res, requestPreview);
             await renderErrorPage(
               server,
               runner,
@@ -2276,13 +2256,6 @@ async function renderErrorPage(
   // development branch sends `no-store` over renderError()'s own policy, or
   // the private draft-mode policy under a valid preview.
   const cacheControl = context.cacheControl ?? devPagesErrorCacheControl(req);
-  // renderError() sets its never-cache policy before the error page's hooks
-  // run, over any policy already set, so a response they end keeps it. A
-  // completed render replaces it. A notFound render goes through
-  // pages-handler.ts `render404(..., false)`, which keeps the policy as it is.
-  if (!res.headersSent && context.notFoundSrcPage === undefined) {
-    res.setHeader("Cache-Control", ISR_NEVER_CACHE_CONTROL);
-  }
   const matcher = fileMatcher ?? createValidFileMatcher();
   // Try specific status page first, then _error, then fallback
   const candidates = statusCode === 404 ? ["404", "_error"] : ["_error"];
@@ -2395,13 +2368,7 @@ async function renderErrorPage(
           errorProps = mergePagesDataProps(errorProps, staticProps);
         }
         if (staticResult) resolvePagesRevalidateSeconds(staticResult, errorPage);
-        // Next.js pages-handler.ts only fills a missing /404 policy (revalidate
-        // 0), so a response `_app.getInitialProps` ends keeps the one already
-        // set. A completed render sends `cacheControl` below.
-        res.setHeader(NEXTJS_CACHE_HEADER, isOnDemandRevalidate ? "REVALIDATED" : "HIT");
-        if (!res.getHeader("Cache-Control")) {
-          res.setHeader("Cache-Control", ISR_NEVER_CACHE_CONTROL);
-        }
+        applyDevPagesCacheHeaders(res, isOnDemandRevalidate ? "REVALIDATED" : "HIT");
       }
       let renderProps: Record<string, unknown>;
       // The render's styled-jsx registry; the `AppTree` registers in it too.
