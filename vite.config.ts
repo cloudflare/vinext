@@ -233,6 +233,7 @@ export default defineConfig({
             // When adding a test that calls startFixtureServer() or createServer(),
             // move it here.
             "tests/after-build-error.test.ts",
+            "tests/app-after-request-apis.test.ts",
             "tests/app-cache-components-segment-config.test.ts",
             "tests/app-cancelled-document-cookies.test.ts",
             "tests/app-cjs-next-default-import.test.ts",
@@ -323,6 +324,7 @@ export default defineConfig({
             "tests/pages-basepath-repeated-segment.test.ts",
             "tests/pages-cjs-dependency.test.ts",
             "tests/pages-document-style-sheet.test.ts",
+            "tests/pages-get-static-paths-not-function.test.ts",
             "tests/pages-i18n-prod.test.ts",
             "tests/pages-isr-query-context.test.ts",
             "tests/pages-missing-get-static-props.test.ts",
@@ -382,6 +384,7 @@ export default defineConfig({
           // `setupServer` rather than reverting this exclusion.
           include: [
             "tests/after-build-error.test.ts",
+            "tests/app-after-request-apis.test.ts",
             "tests/app-cache-components-segment-config.test.ts",
             "tests/app-cancelled-document-cookies.test.ts",
             "tests/app-cjs-next-default-import.test.ts",
@@ -473,6 +476,7 @@ export default defineConfig({
             "tests/pages-basepath-repeated-segment.test.ts",
             "tests/pages-cjs-dependency.test.ts",
             "tests/pages-document-style-sheet.test.ts",
+            "tests/pages-get-static-paths-not-function.test.ts",
             "tests/pages-i18n-prod.test.ts",
             "tests/pages-isr-query-context.test.ts",
             "tests/pages-missing-get-static-props.test.ts",
