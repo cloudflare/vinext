@@ -2173,7 +2173,9 @@ export async function handleServerActionRscRequest<
       errorPattern = actionRerenderTarget.route.pattern;
     } else {
       const actionRouteId = options.createPayloadRouteId(options.cleanPathname, null);
-      // Without a route, the re-render is Next.js's /_not-found page.
+      // Without a route, the re-render is Next.js's /_not-found page, and
+      // its cache-scope errors name that route.
+      setRequestRoutePattern(NOT_FOUND_PAGE_ROUTE);
       rerenderScope = createPageRenderScope(NOT_FOUND_PAGE_ROUTE);
       element = runInRerenderScope(() => options.createNotFoundElement(actionRouteId));
     }

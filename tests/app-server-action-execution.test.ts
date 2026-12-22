@@ -4324,6 +4324,38 @@ describe("app server action execution helpers", () => {
     });
   });
 
+  it("names /_not-found in cache-scope errors of a route-less action's re-render", async () => {
+    // Without a matched route the re-render is Next.js's /_not-found page,
+    // whose work store names that route.
+    const { getCacheScopeRoute } =
+      await import("../packages/vinext/src/shims/internal/headers-state.js");
+    const routes: Record<string, string | undefined> = {};
+
+    const response = await runWithRequestContext(createRequestContext(), () =>
+      handleServerActionRscRequest(
+        createRscOptions({
+          cleanPathname: "/missing",
+          createNotFoundElement(routeId) {
+            routes.rerender = getCacheScopeRoute();
+            return `not-found:${routeId}`;
+          },
+          currentRouteMatch: null,
+          currentRoutePathname: "/missing",
+          loadServerAction() {
+            return Promise.resolve(async () => {
+              routes.action = getCacheScopeRoute();
+              await Promise.resolve(revalidatePath("/missing"));
+              return "done";
+            });
+          },
+        }),
+      ),
+    );
+
+    expect(response?.status).toBe(200);
+    expect(routes).toEqual({ action: undefined, rerender: "/_not-found" });
+  });
+
   it.each([
     // An external target, so no target render loads a page of its own.
     ["redirects", () => redirect("https://other.example/target")],
