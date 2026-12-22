@@ -302,10 +302,18 @@ function evaluateNextRuntimeComparison(
 }
 
 /**
- * The key of an `import.meta.env.KEY` or `import.meta.env["KEY"]` read, or
- * null. Keys in `propertyOnly` are only matched in the `.KEY` form.
+ * `importMetaEnvPropertyOnly` keys, with the module source to check their
+ * spelling against.
  */
-function importMetaEnvKey(node: ESTree.Node, propertyOnly?: ReadonlySet<string>): string | null {
+type PropertyOnlyKeys = { keys: ReadonlySet<string>; source: string };
+
+/**
+ * The key of an `import.meta.env.KEY` or `import.meta.env["KEY"]` read, or
+ * null. A key in `propertyOnly` is only matched when spelled directly
+ * (`import.meta.env.KEY`, with optional `?.`), the spellings Vite's define
+ * plugin matches textually before it replaces them.
+ */
+function importMetaEnvKey(node: ESTree.Node, propertyOnly?: PropertyOnlyKeys): string | null {
   const candidate = node.type === "ChainExpression" ? node.expression : node;
   if (candidate.type !== "MemberExpression") return null;
   const env =
@@ -323,15 +331,24 @@ function importMetaEnvKey(node: ESTree.Node, propertyOnly?: ReadonlySet<string>)
   }
   if (candidate.computed) {
     const key = stringLiteralValue(candidate.property);
-    return key !== null && propertyOnly?.has(key) ? null : key;
+    return key !== null && propertyOnly?.keys.has(key) ? null : key;
   }
-  return candidate.property.type === "Identifier" ? candidate.property.name : null;
+  if (candidate.property.type !== "Identifier") return null;
+  const key = candidate.property.name;
+  if (!propertyOnly?.keys.has(key)) return key;
+  const spelling = propertyOnly.source.slice(candidate.start, candidate.end);
+  return DIRECT_IMPORT_META_ENV_READ_RE.exec(spelling)?.[1] === key ? key : null;
 }
+
+// Vite's define plugin prefilters modules with each key's dots made optional
+// chains (`import\??\.meta\??\.env\??\.KEY`), so only these spellings are
+// certain to be replaced.
+const DIRECT_IMPORT_META_ENV_READ_RE = /^import\??\.meta\??\.env\??\.([A-Za-z_$][\w$]*)$/;
 
 function evaluateImportMetaEnvCondition(
   node: ESTree.Node,
   replacement: Readonly<Record<string, string | boolean>>,
-  propertyOnly: ReadonlySet<string> | undefined,
+  propertyOnly: PropertyOnlyKeys | undefined,
   isTest: boolean,
 ): boolean | null {
   const key = importMetaEnvKey(node, propertyOnly);
@@ -383,6 +400,9 @@ function combineConditions(
   };
 }
 
+/** The replacements, with the source of the module being folded. */
+type EvaluationReplacements = ConsumerEnvironmentReplacements & { source: string };
+
 /**
  * Evaluates `node` when the consumer environment decides it. `isTest` is true
  * where only the result's truthiness is observed (an `if` or ternary test,
@@ -390,7 +410,7 @@ function combineConditions(
  */
 function evaluateConsumerCondition(
   node: ESTree.Node,
-  replacements: ConsumerEnvironmentReplacements,
+  replacements: EvaluationReplacements,
   scope: AstScope,
   isTest: boolean,
 ): EvaluatedCondition | null {
@@ -450,7 +470,9 @@ function evaluateConsumerCondition(
     const result = evaluateImportMetaEnvCondition(
       node,
       replacements.importMetaEnv,
-      replacements.importMetaEnvPropertyOnly,
+      replacements.importMetaEnvPropertyOnly
+        ? { keys: replacements.importMetaEnvPropertyOnly, source: replacements.source }
+        : undefined,
       isTest,
     );
     if (result !== null) return { value: result, effects: [], environment: true };
@@ -471,7 +493,7 @@ function hoistedVarDeclaration(discarded: ESTree.Node | null | undefined): strin
 /** Like {@link evaluateConsumerCondition}, but only results the environment decided. */
 function evaluateEnvironmentCondition(
   node: ESTree.Node,
-  replacements: ConsumerEnvironmentReplacements,
+  replacements: EvaluationReplacements,
   scope: AstScope,
   isTest: boolean,
 ): EvaluatedCondition | null {
@@ -555,6 +577,7 @@ export function replaceConsumerEnvironmentConditions(
     return null;
   }
   const ast = parsed.program;
+  const evaluation: EvaluationReplacements = { ...replacements, source: code };
 
   const output = new MagicString(code);
   let changed = false;
@@ -603,7 +626,7 @@ export function replaceConsumerEnvironmentConditions(
     const scope = createChildScope(node, parentScope) ?? parentScope;
 
     if (node.type === "IfStatement") {
-      const result = evaluateEnvironmentCondition(node.test, replacements, scope, true);
+      const result = evaluateEnvironmentCondition(node.test, evaluation, scope, true);
       if (result !== null) {
         const selected = result.value ? node.consequent : node.alternate;
         // A discarded branch's `var` bindings are hoisted out of it, so they
@@ -644,7 +667,7 @@ export function replaceConsumerEnvironmentConditions(
     }
 
     if (node.type === "ConditionalExpression") {
-      const result = evaluateEnvironmentCondition(node.test, replacements, scope, true);
+      const result = evaluateEnvironmentCondition(node.test, evaluation, scope, true);
       const selected = result?.value ? node.consequent : node.alternate;
       if (result !== null) {
         if (result.effects.length > 0) {
@@ -672,7 +695,7 @@ export function replaceConsumerEnvironmentConditions(
     }
 
     if (node.type === "LogicalExpression") {
-      const result = evaluateEnvironmentCondition(node, replacements, scope, false);
+      const result = evaluateEnvironmentCondition(node, evaluation, scope, false);
       if (result !== null) {
         const effects = result.effects;
         if (effects.length > 0) {

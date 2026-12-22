@@ -793,6 +793,15 @@ if (!import.meta.env["SSR"]) require("computed-client-dep")`;
     expect(result?.code).not.toContain("optional-client-dep");
     expect(result?.code).toContain('require("computed-client-dep")');
 
+    // Vite only replaces the spellings its textual prefilter matches. Others
+    // read the env object, where the user's value wins.
+    const indirect = `if (!(import.meta.env).SSR) require("parenthesized-dep")
+if (!import.meta.env /* note */ .SSR) require("commented-dep")
+if (!import.meta.env.S\\u0053R) require("escaped-dep")`;
+    expect(replaceConsumerEnvironmentConditions(indirect, replacement)?.code ?? indirect).toBe(
+      indirect,
+    );
+
     // An unbundled client skips the define plugin, so the injected env object,
     // where the user's value wins, answers every form.
     expect(
