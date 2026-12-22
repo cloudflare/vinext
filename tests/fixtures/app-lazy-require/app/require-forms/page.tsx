@@ -2,6 +2,10 @@ import { conditionWithEscape, loadWithEscape } from "../../escaped-identifier/re
 import { conditionWithClassField, loadWithClassField } from "../../require-forms/class-field.js";
 import { conditionWithComment, loadWithComment } from "../../require-forms/commented.js";
 import {
+  conditionWithDynamicNeighbour,
+  loadDynamic,
+} from "../../require-forms/dynamic-neighbour.js";
+import {
   conditionWithOptionalCall,
   loadWithOptionalCall,
   sideEffectWithOptionalCall,
@@ -27,6 +31,9 @@ export default function Page() {
     <>
       <p id="forms">{conditions.join(",")}</p>
       <p id="optional-relative">{sideEffectWithOptionalCall()}</p>
+      <p id="dynamic-neighbour">
+        {`${loadDynamic("__vn000.js").value},${conditionWithDynamicNeighbour()}`}
+      </p>
     </>
   );
 }

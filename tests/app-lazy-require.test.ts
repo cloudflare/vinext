@@ -119,4 +119,12 @@ describe("require() inside a function, in a production build", () => {
     // so only a bundled call can load it.
     expect(prerenderedHtml("require-forms")).toMatch(/<p id="optional-relative">bundled<\/p>/);
   });
+
+  it("keeps the file names vite-plugin-commonjs generates for a dynamic require()", () => {
+    // A file the dynamic require() may load is named like the placeholder
+    // that hides the module's other call; its import must keep that name.
+    expect(prerenderedHtml("require-forms")).toMatch(
+      /<p id="dynamic-neighbour">dynamic,require<\/p>/,
+    );
+  });
 });

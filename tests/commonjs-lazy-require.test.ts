@@ -190,6 +190,22 @@ describe("hideFunctionScopedRequires", () => {
     expect(hidden!.restore(hidden!.code)).toBe(code);
   });
 
+  it("refuses to restore a placeholder the transform generated, and avoids it next time", () => {
+    const code = `function load(name) { return require("./dir/" + name) ?? require("lazy"); }`;
+    const hidden = hideFunctionScopedRequires(code, "/app/page.js");
+    expect(hidden).not.toBeNull();
+    // vite-plugin-commonjs generates an import of a file it found, named like
+    // the placeholder.
+    const generated = `import * as d from './dir/__vn000.js';\n${hidden!.code}`;
+    expect(hidden!.restore(generated)).toBeNull();
+
+    const retried = hideFunctionScopedRequires(code, "/app/page.js", generated);
+    expect(retried).not.toBeNull();
+    expect(retried!.code).not.toContain("__vn000");
+    const output = `import * as d from './dir/__vn000.js';\n${retried!.code}`;
+    expect(retried!.restore(output)).toBe(`import * as d from './dir/__vn000.js';\n${code}`);
+  });
+
   it("picks a placeholder the module doesn't contain, and leaves its own text alone", () => {
     const code = `const __vn000 = "__vn001";\nfunction load() { return require("lazy"); }`;
     expect(requirePlaceholder(code)).toBe("__vn002");

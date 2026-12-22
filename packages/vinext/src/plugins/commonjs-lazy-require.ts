@@ -170,8 +170,11 @@ export function functionScopedRequireCallees(code: string, id: string): Callee[]
 export function hideFunctionScopedRequires(
   code: string,
   id: string,
-): { code: string; restore: (transformed: string) => string } | null {
-  const placeholder = requirePlaceholder(code);
+  // Text the placeholder must not occur in either: an earlier output of
+  // vite-plugin-commonjs, which can generate it (see `restore`).
+  avoid = "",
+): { code: string; restore: (transformed: string) => string | null } | null {
+  const placeholder = requirePlaceholder(avoid ? `${code}\n${avoid}` : code);
   if (!placeholder) return null;
   const callees = functionScopedRequireCallees(code, id);
   if (callees.length === 0) return null;
@@ -197,9 +200,14 @@ export function hideFunctionScopedRequires(
   const hiddenCallee = new RegExp(`${placeholder}(_*)`, "g");
   return {
     code: hidden,
+    // `null` when the output holds the placeholder more often than it was
+    // hidden: vite-plugin-commonjs generated it, in a file name it found for a
+    // dynamic require(). Hide again, avoiding that output, and transform again.
     restore: (transformed) =>
-      transformed.replace(hiddenCallee, (_match, padding: string) =>
-        "require".padEnd(7 + padding.length, " "),
-      ),
+      (transformed.match(hiddenCallee)?.length ?? 0) > callees.length
+        ? null
+        : transformed.replace(hiddenCallee, (_match, padding: string) =>
+            "require".padEnd(7 + padding.length, " "),
+          ),
   };
 }

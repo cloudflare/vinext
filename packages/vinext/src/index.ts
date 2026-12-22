@@ -3291,34 +3291,45 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       );
       if (userCondition === false) return null;
       if (userCondition !== true && id.includes("node_modules")) return null;
+      const transformWith = (input: string): ReturnType<typeof commonJsTransform> => {
+        const previousProjectLocal = transformProjectLocalCommonJs;
+        const previous = transformBundledCommonJsDependencies;
+        transformProjectLocalCommonJs = projectLocal && isDev;
+        transformBundledCommonJsDependencies = bundledDependency;
+        try {
+          // Do not await here: the filter is consulted synchronously while this
+          // environment-scoped flag is set. The remaining async transform work
+          // does not read it, so concurrent module transforms cannot cross-talk.
+          return commonJsTransform.call(this, input, id, ...args);
+        } finally {
+          transformProjectLocalCommonJs = previousProjectLocal;
+          transformBundledCommonJsDependencies = previous;
+        }
+      };
       // A require() inside a function runs only when the function is called.
       // In a build, keep it out of the hoist so Rolldown bundles it lazily.
-      const hidden = isDev ? null : hideFunctionScopedRequires(code, id);
-      const previousProjectLocal = transformProjectLocalCommonJs;
-      const previous = transformBundledCommonJsDependencies;
-      transformProjectLocalCommonJs = projectLocal && isDev;
-      transformBundledCommonJsDependencies = bundledDependency;
-      let result: ReturnType<typeof commonJsTransform>;
-      try {
-        // Do not await here: the filter is consulted synchronously while this
-        // environment-scoped flag is set. The remaining async transform work
-        // does not read it, so concurrent module transforms cannot cross-talk.
-        result = commonJsTransform.call(this, hidden?.code ?? code, id, ...args);
-      } finally {
-        transformProjectLocalCommonJs = previousProjectLocal;
-        transformBundledCommonJsDependencies = previous;
-      }
-      return Promise.resolve(result).then((transformed) => {
+      let hidden = isDev ? null : hideFunctionScopedRequires(code, id);
+      return Promise.resolve(transformWith(hidden?.code ?? code)).then(async (transformed) => {
         if (typeof transformed !== "object" || typeof transformed?.code !== "string") {
           // With its calls hidden, a module may have no CommonJS syntax left,
           // and vite-plugin-commonjs leaves it. Keep the hidden calls'
           // normalization (an optional call made plain), which Rolldown needs
           // to bundle them. Offsets are unchanged, so the map stays valid.
           if (!hidden) return transformed;
-          const restored = hidden.restore(hidden.code);
+          const restored = hidden.restore(hidden.code)!;
           return restored === code ? transformed : { code: restored, map: null };
         }
-        const restored = hidden ? hidden.restore(transformed.code) : transformed.code;
+        let restored = hidden ? hidden.restore(transformed.code) : transformed.code;
+        if (restored === null) {
+          // The plugin generated the placeholder (a file name it found for a
+          // dynamic require()). The names it generates don't depend on the
+          // placeholder, so one picked outside its output is safe.
+          hidden = hideFunctionScopedRequires(code, id, transformed.code)!;
+          const retried = await transformWith(hidden.code);
+          if (typeof retried !== "object" || typeof retried?.code !== "string") return retried;
+          transformed = retried;
+          restored = hidden.restore(retried.code)!;
+        }
         const stripped = stripEsmCommonJsExportFacade(restored);
         if (stripped !== undefined) return { ...transformed, code: stripped };
         return hidden ? { ...transformed, code: restored } : transformed;
