@@ -1148,6 +1148,11 @@ async function optimizeImageRequest(
   let reader: ImageSourceReader | null = null;
   // The response whose body the reader reads: the source, or its refetch.
   let readSource = source;
+  // The Cache-Control of the image made from the response the reader reads.
+  const readSourceCacheControl = () =>
+    readSource === source
+      ? sourceCacheControl
+      : sourceImageCacheControl(isBuildAsset, readSource.headers.get("Cache-Control"), imageConfig);
   if (handlers.transformImage) {
     try {
       let body: ReadableStream<Uint8Array> = source.body;
@@ -1186,11 +1191,7 @@ async function optimizeImageRequest(
           return await passthrough(
             readSource,
             sourceBody,
-            sourceImageCacheControl(
-              isBuildAsset,
-              readSource.headers.get("Cache-Control"),
-              imageConfig,
-            ),
+            readSourceCacheControl(),
             reader.completeLength,
           );
         }
@@ -1204,8 +1205,8 @@ async function optimizeImageRequest(
       const headers = new Headers(transformed.headers);
       // Like Next.js, a build asset stays immutable, and any other transformed
       // source, a public file or a route's, is revalidated after the larger of
-      // images.minimumCacheTTL and the source's max-age.
-      setImageResponseHeaders(headers, sourceCacheControl, imageConfig);
+      // images.minimumCacheTTL and the max-age of the response it was made from.
+      setImageResponseHeaders(headers, readSourceCacheControl(), imageConfig);
 
       // Verify the transformed response also has a safe Content-Type.
       // A malicious or buggy transform handler could return HTML.

@@ -697,6 +697,30 @@ describe("handleImageOptimization animation detection memory", () => {
     expect(sameBytes(new Uint8Array(await response.arrayBuffer()), animatedGif)).toBe(true);
   });
 
+  it("gives an image transformed from the source fetched again that source's max-age", async () => {
+    const stillWebp = new Uint8Array(3_000_000);
+    stillWebp.set(STATIC_WEBP);
+    let fetches = 0;
+    const response = await handleImageOptimization(imageRequest, {
+      fetchAsset: async () => {
+        fetches += 1;
+        return new Response(chunkedSource(stillWebp, 65_536).body, {
+          headers: {
+            "Content-Type": "image/webp",
+            "Cache-Control": fetches === 1 ? "public, max-age=86400" : "public, max-age=60",
+          },
+        });
+      },
+      transformImage: async (input) => {
+        await new Response(input).arrayBuffer();
+        return new Response("transformed", { headers: { "Content-Type": "image/webp" } });
+      },
+    });
+    expect(response.status).toBe(200);
+    expect(fetches).toBe(2);
+    expect(response.headers.get("cache-control")).toBe("public, max-age=14400, must-revalidate");
+  });
+
   it("refuses a source fetched again whose type is no longer allowed", async () => {
     const animatedGif = new Uint8Array([...GIF_HEADER, ...LARGE_GIF_FRAME, ...GIF_FRAME, 0x3b]);
     let fetches = 0;
