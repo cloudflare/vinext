@@ -1140,10 +1140,47 @@ function markDevPageResponse(response: Response): void {
   devPageResponses.add(response);
 }
 
-/** Send a development page response with the development `no-store` policy. */
-function withDevPageCacheControl(response: Response): Response {
+// A hybrid Pages `_next/data` miss answered in development, with the policy
+// Next.js's router-server.ts 404 case gives it, reasserted after next.config
+// headers like a development page response's.
+const devPagesDataMissPolicies = new WeakMap<Response, string>();
+
+/**
+ * The development Cache-Control of a hybrid Pages `_next/data` miss, as the
+ * Node dev server and the Worker request stage send it: router-server.ts
+ * renders /404 for it, which the development server sends with `no-store` (or
+ * the draft-mode policy). A subresource gets that 404 case's never-cache
+ * policy, and so does a data request in an app with middleware, which
+ * router-server.ts answers with its soft miss before /404 renders.
+ */
+async function devPagesDataMissCacheControl(
+  response: Response,
+  request: Request,
+  hasMiddleware: boolean,
+): Promise<string | null> {
+  if (
+    hasMiddleware ||
+    isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))
+  ) {
+    return NEVER_CACHE_CONTROL;
+  }
+  // The Pages preview helper loads only here, so App requests never pull the
+  // Pages runtime (and its node:crypto use) into their path.
+  const { pagesDevCacheControl } = await import("./pages-dev-cache-control.js");
+  return pagesDevCacheControl(response, request);
+}
+
+/**
+ * Send a development page response with the development `no-store` policy,
+ * or the given one, through the CDN adapter so it also clears the
+ * provider-specific cache headers middleware or next.config staged.
+ */
+function withDevPageCacheControl(
+  response: Response,
+  cacheControl: string = DEV_DOCUMENT_CACHE_CONTROL,
+): Response {
   const applyPolicy = (headers: Headers): void => {
-    applyCdnResponseHeaders(headers, { cacheControl: DEV_DOCUMENT_CACHE_CONTROL });
+    applyCdnResponseHeaders(headers, { cacheControl });
   };
   try {
     applyPolicy(response.headers);
@@ -3377,8 +3414,22 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       // Answered in the uncached request stage, as when every Pages route
       // that matched rejected the path, so a staged response stage and its
       // shared cache never see this request.
-      const labelRequestStageAnswer = (response: Response): Response =>
-        dispatchResponseStage ? withRequestStageBypassCacheState(response) : response;
+      const labelRequestStageAnswer = async (response: Response): Promise<Response> => {
+        const answer = dispatchResponseStage
+          ? withRequestStageBypassCacheState(response)
+          : response;
+        if (options.isDev) {
+          // As the Node dev server and the Worker request stage send a data
+          // miss, after next.config headers.
+          const cacheControl = await devPagesDataMissCacheControl(
+            answer,
+            request,
+            typeof options.runMiddleware === "function",
+          );
+          if (cacheControl) devPagesDataMissPolicies.set(answer, cacheControl);
+        }
+        return answer;
+      };
       // Past a `fallback: false` page that rejected the path, the Pages client
       // still holds that page for it. A data 404 makes it hard-navigate, so
       // the document request reaches the route that answers it.
@@ -4111,22 +4162,14 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
     if (pagesDataNormalization?.notFoundResponse) {
       const notFoundResponse = pagesDataNormalization.notFoundResponse;
       if (options.isDev) {
-        // Next.js's router-server.ts renders /404 for a stale build ID's data
-        // URL, which the development server sends as a page response. A
-        // subresource gets that 404 case's never-cache policy, and so does a
-        // data request in an app with middleware, which router-server.ts
-        // answers with its soft miss before /404 renders.
-        // The Pages preview helper loads only here, so App requests never
-        // pull the Pages runtime (and its node:crypto use) into their path.
-        const cacheControl =
-          typeof options.runMiddleware === "function" ||
-          isNonHtmlSubresourceRequest(rawRequest.method, rawRequest.headers.get("sec-fetch-dest"))
-            ? NEVER_CACHE_CONTROL
-            : (await import("./pages-dev-cache-control.js")).pagesDevCacheControl(
-                notFoundResponse,
-                rawRequest,
-              );
-        if (cacheControl) notFoundResponse.headers.set("Cache-Control", cacheControl);
+        // Next.js's router-server.ts handles a stale build ID's data URL in
+        // the same 404 case as any other data miss.
+        const cacheControl = await devPagesDataMissCacheControl(
+          notFoundResponse,
+          rawRequest,
+          typeof options.runMiddleware === "function",
+        );
+        if (cacheControl) applyCdnResponseHeaders(notFoundResponse.headers, { cacheControl });
       }
       return notFoundResponse;
     }
@@ -4288,6 +4331,10 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
           // Next.js sets the development `no-store` last, so it also wins over
           // an uncacheable interception's never-cache policy.
           if (devPageResponses.has(response)) return withDevPageCacheControl(response);
+          const devPagesDataMissPolicy = devPagesDataMissPolicies.get(response);
+          if (devPagesDataMissPolicy !== undefined) {
+            return withDevPageCacheControl(response, devPagesDataMissPolicy);
+          }
           if (interceptionResponseUncacheable) return withNeverCacheControl(response);
           return response;
         },

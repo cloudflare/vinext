@@ -16014,6 +16014,57 @@ describe("createAppRscHandler", () => {
     expect(production.headers.get("cache-control")).toBeNull();
   });
 
+  // router-server.ts renders /404 for a current build's data URL no page
+  // matches, which the development server sends with `no-store` over a
+  // next.config policy, including the Cloudflare edge header that outranks
+  // Cache-Control. With middleware it answers the soft miss first, with its
+  // never-cache policy.
+  it("sends the development Cache-Control on current-build hybrid Pages data misses", async () => {
+    setCdnCacheAdapter(new CloudflareCdnCacheAdapter());
+    const configHeaders = [
+      {
+        source: "/:path*",
+        headers: [
+          { key: "Cache-Control", value: "public, max-age=3600" },
+          { key: "Cloudflare-CDN-Cache-Control", value: "public, max-age=3600" },
+        ],
+      },
+    ];
+    const createDataMissHandler = (isDev: boolean, withMiddleware: boolean) =>
+      createHandler({
+        configHeaders,
+        isDev,
+        matchRoute: () => null,
+        ...(withMiddleware
+          ? {
+              middlewareModule: {
+                default: () => new Response(null, { headers: { "x-middleware-next": "1" } }),
+              },
+            }
+          : {}),
+        renderPagesFallback: async () => null,
+      });
+    const dataUrl = "https://example.test/docs/_next/data/build-id/missing.json";
+
+    const miss = await createDataMissHandler(true, false)(new Request(dataUrl), null);
+    expect(miss.status).toBe(404);
+    expect(await miss.text()).toBe("{}");
+    expect(miss.headers.get("cache-control")).toBe("no-store");
+    expect(miss.headers.get("cloudflare-cdn-cache-control")).toBeNull();
+
+    const softMiss = await createDataMissHandler(true, true)(new Request(dataUrl), null);
+    expect(softMiss.status).toBe(200);
+    expect(await softMiss.text()).toBe("{}");
+    expect(softMiss.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+    expect(softMiss.headers.get("cloudflare-cdn-cache-control")).toBeNull();
+
+    const production = await createDataMissHandler(false, false)(new Request(dataUrl), null);
+    expect(production.status).toBe(404);
+    expect(production.headers.get("cache-control")).toBe("public, max-age=3600");
+  });
+
   it("returns middleware-enabled Pages data misses with the requested matched path", async () => {
     const handler = createHandler({
       configHeaders: [],

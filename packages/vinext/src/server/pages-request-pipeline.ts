@@ -40,7 +40,7 @@ import {
   normalizeTrailingSlash,
 } from "./request-pipeline.js";
 import { applyConfigHeadersToHeaderRecord } from "./config-headers.js";
-import { NEVER_CACHE_CONTROL } from "./cache-control.js";
+import { applyCdnResponseHeaders, NEVER_CACHE_CONTROL } from "./cache-control.js";
 import type { HeaderRecord } from "./request-pipeline.js";
 import {
   finalizeMissingStaticAssetResponse,
@@ -834,13 +834,14 @@ export async function runPagesRequest(
     // with its rendered /404 there, set after middleware's. With middleware,
     // router-server.ts answers the data request before /404 renders, with the
     // never-cache policy its 404 case set.
-    const dataNotFound = buildNextDataNotFoundResponse();
-    const deferredCacheControl = deps.dataNotFoundResponse.headers.get("cache-control");
-    if (deferredCacheControl) dataNotFound.headers.set("Cache-Control", deferredCacheControl);
-    const response = mergeHeaders(dataNotFound, middlewareHeaders);
-    if (deps.isDev && deps.hasMiddleware) {
-      response.headers.set("Cache-Control", NEVER_CACHE_CONTROL);
-    }
+    // Applied through the CDN adapter, so a provider-specific cache header
+    // middleware or next.config staged can't outrank it.
+    const response = mergeHeaders(buildNextDataNotFoundResponse(), middlewareHeaders);
+    const cacheControl =
+      deps.isDev && deps.hasMiddleware
+        ? NEVER_CACHE_CONTROL
+        : deps.dataNotFoundResponse.headers.get("cache-control");
+    if (cacheControl) applyCdnResponseHeaders(response.headers, { cacheControl });
     return { type: "response", response };
   }
   if (isPrerenderNotFoundRequest(request) !== isPrerenderNotFoundPath) {
@@ -1019,7 +1020,7 @@ export async function runPagesRequest(
       // (and the preview cookie's node:crypto use) into their path.
       const { pagesDevCacheControl } = await import("./pages-dev-cache-control.js");
       const cacheControl = pagesDevCacheControl(response, request);
-      if (cacheControl !== null) response.headers.set("Cache-Control", cacheControl);
+      if (cacheControl !== null) applyCdnResponseHeaders(response.headers, { cacheControl });
     }
     return { type: "response", response };
   };
@@ -1434,7 +1435,9 @@ export async function runPagesRequest(
       // Next.js's router-server.ts sets its never-cache 404 policy and answers
       // this soft miss before any page renders, so in development it doesn't
       // get the `no-store` the page handler gave the speculative 404.
-      if (deps.isDev) softMiss.headers.set("Cache-Control", NEVER_CACHE_CONTROL);
+      if (deps.isDev) {
+        applyCdnResponseHeaders(softMiss.headers, { cacheControl: NEVER_CACHE_CONTROL });
+      }
       return {
         type: "response",
         response: softMiss,

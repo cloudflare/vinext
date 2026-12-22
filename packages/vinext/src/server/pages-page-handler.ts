@@ -1545,7 +1545,7 @@ export function createPagesPageHandler(
             // Next.js routes a `fallback: false` miss to router-server.ts's 404
             // case, which sets its never-cache policy and, with middleware,
             // answers the data request with the soft miss before any render.
-            response.headers.set("Cache-Control", NEVER_CACHE_CONTROL);
+            applyCdnResponseHeaders(response.headers, { cacheControl: NEVER_CACHE_CONTROL });
             markPagesOwnCacheControl(response.headers);
           }
           return response;

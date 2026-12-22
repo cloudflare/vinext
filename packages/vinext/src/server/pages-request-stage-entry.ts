@@ -62,6 +62,7 @@ import {
 import { requestContextFromRequest } from "../config/request-context.js";
 import { resolveResponseStageCachePolicy } from "./config-headers.js";
 import {
+  applyCdnResponseHeaders,
   applyCdnResponseIdentityHeaders,
   captureCdnResponsePolicyOverrides,
   NEVER_CACHE_CONTROL,
@@ -562,7 +563,8 @@ async function handleRequestImpl(
               dataNorm.notFoundResponse,
               request,
             );
-      if (cacheControl) dataNorm.notFoundResponse.headers.set("Cache-Control", cacheControl);
+      if (cacheControl)
+        applyCdnResponseHeaders(dataNorm.notFoundResponse.headers, { cacheControl });
     }
     if (dataNorm.notFoundResponse && !vinextConfig?.skipProxyUrlNormalize) {
       return dataNorm.notFoundResponse;
