@@ -6290,8 +6290,8 @@ describe("createAppRscHandler", () => {
         ],
       };
       // A dispatch's miss: a bare 404 when routing resumes, else the marked one.
-      const rejectedMiss = (resume: (() => boolean) | undefined) =>
-        resume?.()
+      const rejectedMiss = async (resume: (() => boolean | Promise<boolean>) | undefined) =>
+        (await resume?.())
           ? new Response(null, { status: 404 })
           : markRouteMissResponse(new Response(null, { status: 404 }));
 
@@ -6428,8 +6428,8 @@ describe("createAppRscHandler", () => {
         const resumed: unknown[] = [];
         const dispatchMatchedPage = vi.fn<DispatchMatchedPage>(async (options) => {
           const resume = options.resumeRoutingAfterMiss;
-          return rejectedMiss(() => {
-            const isResumed = resume?.() ?? false;
+          return rejectedMiss(async () => {
+            const isResumed = (await resume?.()) ?? false;
             resumed.push(isResumed);
             return isResumed;
           });
@@ -6470,8 +6470,8 @@ describe("createAppRscHandler", () => {
             ],
           },
           dispatchMatchedPage: async (options) =>
-            rejectedMiss(() => {
-              const isResumed = options.resumeRoutingAfterMiss?.() ?? false;
+            rejectedMiss(async () => {
+              const isResumed = (await options.resumeRoutingAfterMiss?.()) ?? false;
               resumed.push(isResumed);
               return isResumed;
             }),

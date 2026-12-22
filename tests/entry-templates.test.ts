@@ -2288,7 +2288,7 @@ describe("App Router entry templates", () => {
       'import * as __pagesRequestEntry from "virtual:vinext-pages-request-entry"',
     );
     expect(code).toContain(
-      "matchPagesRoute(pathname, request) {\n    return __matchPagesFallbackRoute(__pagesRequestEntry, pathname, request);",
+      "matchPagesRoute(pathname, request, noFallbackRoutes) {\n    return __matchPagesFallbackRoute(__pagesRequestEntry, pathname, request, noFallbackRoutes);",
     );
     expect(code).not.toContain("virtual:vinext-rsc-entry");
     expect(code).toContain(
@@ -2843,7 +2843,7 @@ describe("App Router entry templates", () => {
 
     expect(() => parseAst(code)).not.toThrow();
     expect(code).toContain(
-      "async matchPagesRoute(pathname, request) {\n    return __matchPagesFallbackRoute(await __ensureHybridPagesApplication(), pathname, request);",
+      "async matchPagesRoute(pathname, request, noFallbackRoutes) {\n    return __matchPagesFallbackRoute(await __ensureHybridPagesApplication(), pathname, request, noFallbackRoutes);",
     );
   });
 
@@ -4091,6 +4091,7 @@ describe("Pages Router entry template", () => {
       expect(overlayImportIndex).toBeGreaterThanOrEqual(0);
       expect(pageLoadIndex).toBeGreaterThanOrEqual(0);
       expect(hydrateRootIndex).toBeGreaterThanOrEqual(0);
+      expect(code).toContain("overlay.interceptPagesDevConsoleErrors()");
       expect(code).toContain("overlay.installDevErrorOverlay()");
       expect(code).toContain("overlay.installViteHmrErrorHandler(import.meta.hot)");
       expect(code).toContain("overlay.reportInitialDevServerErrors()");
