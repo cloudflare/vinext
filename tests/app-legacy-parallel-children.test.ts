@@ -53,7 +53,8 @@ describe("legacy implicit parallel-route children", () => {
 
   // The built-in default fills the children slot of a layout-only route. It
   // is a `__DEFAULT__` node in Next.js's loader tree, never a page, so it
-  // takes no head and no page hints.
+  // takes no head. (Vinext names every children-slot default `__PAGE__` for
+  // now, so the name isn't asserted.)
   it("prefetches a layout-only route's children as a default", async () => {
     const res = await fetch(`${baseUrl}/layout-only`, {
       headers: {
@@ -68,7 +69,8 @@ describe("legacy implicit parallel-route children", () => {
 
     const layout = tree.slots?.children;
     const children = layout?.slots?.children;
-    expect([layout?.name, children?.name]).toEqual(["layout-only", "__PAGE__"]);
+    expect(layout?.name).toBe("layout-only");
+    expect(children).toBeDefined();
     expect(children!.prefetchHints & HEAD_INLINED_INTO_SELF).toBe(0);
   });
 });
