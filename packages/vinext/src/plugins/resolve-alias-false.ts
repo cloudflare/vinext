@@ -28,7 +28,10 @@ export const EMPTY_ALIAS_TARGET = toSlash(
 const EMPTY_ALIAS_MODULE_ID = "\0vinext:empty-alias-module";
 
 const EMPTY_ALIAS_MODULE_ID_RE = new RegExp(`^${escapeRegExp(EMPTY_ALIAS_MODULE_ID)}$`);
-const EMPTY_ALIAS_TARGET_RE = new RegExp(`^${escapeRegExp(EMPTY_ALIAS_TARGET)}$`);
+// The alias keeps a request's query or hash (`some-lib?raw` becomes
+// `<target>?raw`). Turbopack matches the path alone, so any query still gets
+// the empty module.
+const EMPTY_ALIAS_TARGET_RE = new RegExp(`^${escapeRegExp(EMPTY_ALIAS_TARGET)}(?:[?#].*)?$`);
 
 const isEmptyAliasId = (id: string): boolean =>
   EMPTY_ALIAS_MODULE_ID_RE.test(id) || EMPTY_ALIAS_TARGET_RE.test(id);
@@ -101,12 +104,12 @@ function falseAliasSpecifiers(aliases: Record<string, string>): string[] {
 
 function createEmptyAliasModulePlugin(specifiers: string[]): Plugin {
   const specifierPattern = `(?:${specifiers.map(escapeRegExp).join("|")})`;
-  const specifierRe = new RegExp(`^${specifierPattern}$`);
+  const specifierRe = new RegExp(`^${specifierPattern}(?:[?#].*)?$`);
   // A quoted aliased specifier. A static import or
   // re-export source with an escape (`from "some\u002dlib"`) may spell one
   // differently, so modules with one are parsed too.
   const specifierHint = new RegExp(
-    `["'\`]${specifierPattern}["'\`]|\\bfrom${TRIVIA_PATTERN}*["'][^"'\\r\\n]*\\\\`,
+    `["'\`]${specifierPattern}["'\`?#]|\\bfrom${TRIVIA_PATTERN}*["'][^"'\\r\\n]*\\\\`,
   );
 
   return {
@@ -219,9 +222,11 @@ async function rewriteEmptyAliasImports(
   const record = parseModuleRecord(code, lang);
   if (!record) return null;
 
-  // Only an aliased specifier can resolve to the empty module through the
-  // alias, so other imports are never resolved here.
-  const mayBeAliased = (request: { value: string }): boolean => specifiers.includes(request.value);
+  // Only an aliased specifier, with or without a query or hash, can resolve to
+  // the empty module through the alias, so other imports are never resolved
+  // here.
+  const mayBeAliased = (request: { value: string }): boolean =>
+    specifiers.includes(request.value.replace(/[?#].*$/s, ""));
 
   let output: MagicString | null = null;
 

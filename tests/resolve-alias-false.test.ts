@@ -11,7 +11,8 @@
 // - `/api/hoisting` and `/api/cycle`: reads before the importing module's body
 //   runs, above the import declarations and from a module cycle;
 // - `/api/escaped`: an escaped specifier;
-// - `/api/subpath`: a subpath of an aliased package, which resolves as usual;
+// - `/api/subpath`: a query on an aliased specifier, which is aliased too, and
+//   a subpath of an aliased package, which resolves as usual;
 // - `/client`: the same imports in a client component, a dependency
 //   pre-bundled for the browser (with an escaped specifier, also after a
 //   comment) and a worker;
@@ -44,8 +45,15 @@ const REEXPORT_VALUES = {
 
 // `partly-aliased-lib` is installed and aliased to `false`. Only the exact
 // specifier is aliased, as Turbopack's `AliasPattern::Exact`
-// (turbopack-core/src/resolve/alias_map.rs) matches it.
-const SUBPATH_VALUES = { root: {}, subValue: "from-subpath" };
+// (turbopack-core/src/resolve/alias_map.rs) matches it. Turbopack matches the
+// request's path without its query (`Request::request_pattern`,
+// turbopack-core/src/resolve/parse.rs), so `?query` is aliased too.
+const SUBPATH_VALUES = {
+  root: {},
+  queried: {},
+  queriedNamedIsUndefined: true,
+  subValue: "from-subpath",
+};
 
 const HOISTING_VALUES = {
   namedImportIsUndefined: true,
@@ -125,7 +133,7 @@ describe("resolve-alias-false (dev)", () => {
   });
 
   describe("subpaths", () => {
-    it("aliases only the exact specifier, so a subpath resolves as usual", async () => {
+    it("aliases the exact specifier with or without a query, and not a subpath", async () => {
       expect(await getJson(baseUrl, "/api/subpath")).toEqual(SUBPATH_VALUES);
     });
   });
@@ -335,7 +343,7 @@ describe("resolve-alias-false (production)", () => {
     expect(await getJson(baseUrl, "/api/cycle")).toEqual(HOISTING_VALUES);
   });
 
-  it("aliases only the exact specifier, so a subpath resolves as usual", async () => {
+  it("aliases the exact specifier with or without a query, and not a subpath", async () => {
     expect(await getJson(baseUrl, "/api/subpath")).toEqual(SUBPATH_VALUES);
   });
 
