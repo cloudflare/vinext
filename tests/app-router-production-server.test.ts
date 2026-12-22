@@ -584,6 +584,15 @@ describe("App Router Production server (startProdServer)", () => {
                 fileName: "vinext-test-literal%2Fname.js",
                 source: "export const encodedDelimiter = true;\n",
               });
+              // Build output outside _next/static/media, which Next.js's image
+              // optimizer does not classify as static.
+              this.emitFile({
+                type: "asset",
+                fileName: "_next/static/chunks/vinext-test-non-media.png",
+                source: fs.readFileSync(
+                  path.resolve(import.meta.dirname, "fixtures/images/test-4x3.png"),
+                ),
+              });
             },
           },
         ],
@@ -2873,6 +2882,65 @@ describe("App Router Production server (startProdServer)", () => {
     expect(head.status).toBe(200);
     expect(head.headers.get("x-nextjs-cache")).toBe("MISS");
     expect(head.headers.get("x-vinext-cache")).toBe("MISS");
+  });
+
+  // Next.js answers a static (`/_next/static/media/*`) source with a ten-year
+  // immutable max-age: setResponseHeaders in
+  // packages/next/src/server/image-optimizer.ts, asserted by
+  // test/e2e/next-image-new/app-dir/app-dir-static.test.ts.
+  it("sends a statically imported /_next/image source a ten-year immutable max-age", async () => {
+    const html = await (await fetch(`${baseUrl}/image-static-source`)).text();
+    const imgTag = html.match(/<img[^>]*id="static-source"[^>]*>/)?.[0];
+    const src = imgTag?.match(/\ssrc="([^"]+)"/)?.[1].replaceAll("&amp;", "&");
+    expect(src).toBeDefined();
+    const imageUrl = new URL(src!, baseUrl);
+    expect(imageUrl.pathname).toBe("/_next/image");
+    expect(imageUrl.searchParams.get("url")).toMatch(/^\/_next\/static\/media\/source\..+\.png$/);
+
+    const res = await fetch(imageUrl);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("image/png");
+    expect(res.headers.get("cache-control")).toBe("public, max-age=315360000, immutable");
+    const etag = res.headers.get("etag");
+    await res.arrayBuffer();
+
+    // fetch() adds `Cache-Control: no-cache` to conditional requests, so
+    // revalidate over raw HTTP like a browser does.
+    const notModified = await rawHttpRequest(imageUrl, { headers: { "If-None-Match": etag! } });
+    expect(notModified.status).toBe(304);
+    expect(notModified.headers["cache-control"]).toBe("public, max-age=315360000, immutable");
+  });
+
+  // Only a `${basePath}/_next/static/media` (or `/_next/static/immutable/media`)
+  // href is static in Next.js (`isStatic` in image-optimizer.ts). Other build
+  // output keeps the larger of minimumCacheTTL and the max-age a direct
+  // request for it gets.
+  it("revalidates a /_next/image source from build output outside _next/static/media", async () => {
+    const source = "/_next/static/chunks/vinext-test-non-media.png";
+    const direct = await fetch(`${baseUrl}${source}`);
+    expect(direct.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+    await direct.arrayBuffer();
+
+    const res = await fetch(`${baseUrl}/_next/image?url=${encodeURIComponent(source)}&w=64&q=75`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("image/png");
+    expect(res.headers.get("cache-control")).toBe("public, max-age=31536000, must-revalidate");
+    await res.arrayBuffer();
+  });
+
+  // Next.js answers a source its static handler refuses as an ImageError,
+  // before it sets the image's Cache-Control.
+  it("sends no image Cache-Control with a static /_next/image source's 405", async () => {
+    const html = await (await fetch(`${baseUrl}/image-static-source`)).text();
+    const src = html
+      .match(/<img[^>]*id="static-source"[^>]*>/)?.[0]
+      .match(/\ssrc="([^"]+)"/)?.[1]
+      .replaceAll("&amp;", "&");
+    expect(src).toBeDefined();
+    const res = await fetch(new URL(src!, baseUrl), { method: "POST", body: "ignored" });
+    expect(res.status).toBe(405);
+    expect(res.headers.get("cache-control")).toBeNull();
+    await res.arrayBuffer();
   });
 
   it("sends no x-nextjs-cache or x-vinext-cache on a 304 or an error from /_next/image", async () => {

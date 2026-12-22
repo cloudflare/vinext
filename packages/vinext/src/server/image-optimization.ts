@@ -625,10 +625,12 @@ export function negotiateImageFormat(acceptHeader: string | null): string {
 }
 
 /**
- * Standard Cache-Control header for optimized images.
- * Optimized images are immutable because the URL encodes the transform params.
+ * Cache-Control for an image made from a static source
+ * ({@link isStaticImageSource}), served as-is or transformed. Like Next.js's `isStatic` image response
+ * (setResponseHeaders in packages/next/src/server/image-optimizer.ts), it is
+ * immutable for ten years: the source's URL carries its content hash.
  */
-export const IMAGE_CACHE_CONTROL = "public, max-age=31536000, immutable";
+export const IMAGE_CACHE_CONTROL = "public, max-age=315360000, immutable";
 
 /** Next.js's default `images.minimumCacheTTL`, in seconds. */
 const DEFAULT_MINIMUM_CACHE_TTL = 14400;
@@ -997,35 +999,50 @@ function cacheControlMaxAge(cacheControl: string | null): number {
   return Number.isNaN(seconds) ? 0 : Math.min(seconds, MAX_DELTA_SECONDS);
 }
 
-const IMAGE_BUILD_ASSET = Symbol.for("vinext.imageBuildAsset");
+const IMAGE_STATIC_SOURCE = Symbol.for("vinext.imageStaticSource");
 
 /**
- * Mark a source the host fetched from its `_next/static` build output, which
- * is served immutably like Next.js' `isStatic` sources. A public file is never
- * marked, whatever its path.
+ * Whether Next.js classifies an image source as static (`isStatic` in
+ * packages/next/src/server/image-optimizer.ts): its href, the `url` parameter,
+ * starts with `${basePath}/_next/static/media` or
+ * `${basePath}/_next/static/immutable/media`. Other build output, and a
+ * source under a path `assetPrefix`, is not static.
  */
-export function markImageBuildAsset(response: Response): Response {
-  Reflect.set(response, IMAGE_BUILD_ASSET, true);
+export function isStaticImageSource(href: string, basePath: string): boolean {
+  return (
+    href.startsWith(`${basePath}/_next/static/media`) ||
+    href.startsWith(`${basePath}/_next/static/immutable/media`)
+  );
+}
+
+/**
+ * Mark a source the host fetched from its build output for an href
+ * {@link isStaticImageSource} accepts, which is served immutably like
+ * Next.js' `isStatic` sources. A public file is never marked, whatever its
+ * path.
+ */
+export function markImageStaticSource(response: Response): Response {
+  Reflect.set(response, IMAGE_STATIC_SOURCE, true);
   return response;
 }
 
-function isImageBuildAsset(response: Response): boolean {
-  return Reflect.get(response, IMAGE_BUILD_ASSET) === true;
+function isImageStaticSource(response: Response): boolean {
+  return Reflect.get(response, IMAGE_STATIC_SOURCE) === true;
 }
 
 /**
- * Next.js's Cache-Control for a source it serves as-is: a build asset stays
+ * Next.js's Cache-Control for a source it serves as-is: a static source stays
  * immutable, and any other source is revalidated after the larger of
  * `images.minimumCacheTTL` and the source's own max-age. Next.js ignores the
  * source's max-age when it falls back after a failed transform, so that
  * fallback passes null.
  */
 export function sourceImageCacheControl(
-  isBuildAsset: boolean,
+  isStatic: boolean,
   upstreamCacheControl: string | null,
   config?: ImageConfig,
 ): string {
-  if (isBuildAsset) return IMAGE_CACHE_CONTROL;
+  if (isStatic) return IMAGE_CACHE_CONTROL;
   const maxAge = Math.max(
     config?.minimumCacheTTL ?? DEFAULT_MINIMUM_CACHE_TTL,
     cacheControlMaxAge(upstreamCacheControl),
@@ -1229,7 +1246,7 @@ async function optimizeImageRequest(
   // A route's buffered body is replayed rather than rendered again.
   const refetchSource = () =>
     replayImageSource(bufferedSource) ?? handlers.fetchAsset(imageUrl, request);
-  const isBuildAsset = isImageBuildAsset(fetchedSource);
+  const isStatic = isImageStaticSource(fetchedSource);
   const source = await withSniffedImageContentType(fetchedSource);
   if (!source.ok || !source.body) {
     return invalidImageSourceResponse();
@@ -1250,7 +1267,7 @@ async function optimizeImageRequest(
   // once dangerouslyAllowSVG admitted it above.
   const sourceMediaType = imageMediaType(sourceContentType);
   const sourceCacheControl = sourceImageCacheControl(
-    isBuildAsset,
+    isStatic,
     source.headers.get("Cache-Control"),
     imageConfig,
   );
@@ -1288,7 +1305,7 @@ async function optimizeImageRequest(
   const readSourceCacheControl = () =>
     readSource === source
       ? sourceCacheControl
-      : sourceImageCacheControl(isBuildAsset, readSource.headers.get("Cache-Control"), imageConfig);
+      : sourceImageCacheControl(isStatic, readSource.headers.get("Cache-Control"), imageConfig);
   if (handlers.transformImage) {
     try {
       let body: ReadableStream<Uint8Array> = source.body;
@@ -1338,7 +1355,7 @@ async function optimizeImageRequest(
         quality,
       });
       const headers = new Headers(transformed.headers);
-      // Like Next.js, a build asset stays immutable, and any other transformed
+      // Like Next.js, a static source stays immutable, and any other transformed
       // source, a public file or a route's, is revalidated after the larger of
       // images.minimumCacheTTL and the max-age of the response it was made from.
       setImageResponseHeaders(headers, readSourceCacheControl(), imageConfig);
@@ -1373,7 +1390,7 @@ async function optimizeImageRequest(
   // the source is served as-is; after a failed transform Next.js keeps it
   // for the minimum TTL only.
   const fallbackCacheControl = handlers.transformImage
-    ? sourceImageCacheControl(isBuildAsset, null, imageConfig)
+    ? sourceImageCacheControl(isStatic, null, imageConfig)
     : sourceCacheControl;
   // A source read whole replays; any other has been read, so a locked body
   // throws and the source is fetched again.
