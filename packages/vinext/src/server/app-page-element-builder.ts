@@ -5,7 +5,6 @@ import {
   withUseCacheLayoutMarker,
 } from "vinext/shims/internal/app-page-props-cache-key";
 import { ClientPageRoot } from "vinext/shims/client-page-root";
-import { LayoutSegmentProvider } from "vinext/shims/layout-segment-context";
 import {
   ErrorBoundary,
   ForbiddenBoundary,
@@ -38,6 +37,7 @@ import {
   createAppPageSourcePage,
   createAppPageTreePath,
   createNestedSlotLayoutProps,
+  createNestedSlotOwnerElement,
   resolveAppPageLayoutSegmentProviderSegments,
   resolveAppPageLoadingModuleAtOrAbove,
   type AppPageErrorModule,
@@ -1149,6 +1149,8 @@ export async function buildPageElements<
               ownerSegments: branchSegments.slice(0, treePosition),
               branchSegments,
               params: effectiveParams,
+              // The intercepting branch's own segments key its layouts' params.
+              ownerStateKey: "",
               providerId: `${SIBLING_PAGE_INTERCEPT_SLOT_KEY}:${treePosition}`,
               makeThenableParams,
               renderPage: (component, props) => createPageElement(component, props, null),
@@ -1169,7 +1171,9 @@ export async function buildPageElements<
           branchPageSlotName ? null : element,
         );
         if (nestedSlotLayoutProps || branchPageSlotName) {
-          element = createElement(LayoutSegmentProvider, {
+          element = createNestedSlotOwnerElement({
+            children: element,
+            nested: nestedSlotLayoutProps,
             providerId: `${SIBLING_PAGE_INTERCEPT_SLOT_KEY}:${treePosition}`,
             segmentMap: {
               children: branchPageSlotName
@@ -1188,10 +1192,7 @@ export async function buildPageElements<
                     ),
                   }
                 : null),
-              ...nestedSlotLayoutProps?.segmentMap,
             },
-            // oxlint-disable-next-line react/no-children-prop
-            children: element,
           });
         }
       }

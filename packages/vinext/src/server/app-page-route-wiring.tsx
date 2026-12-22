@@ -32,7 +32,12 @@ import DefaultNotFound from "vinext/shims/default-not-found";
 import DefaultUnauthorized from "vinext/shims/default-unauthorized";
 import type { AppRouteSemanticIds } from "../routing/app-route-graph.js";
 import { matchRoutePatternRaw } from "../routing/route-pattern.js";
-import { LayoutSegmentProvider } from "vinext/shims/layout-segment-context";
+import {
+  LayoutSegmentProvider,
+  NestedSlotOutlet,
+  NestedSlotsRetention,
+  type NestedSlotRender,
+} from "vinext/shims/layout-segment-context";
 import { withUseCacheLayoutMarker } from "vinext/shims/internal/app-page-props-cache-key";
 import {
   MetadataHead,
@@ -238,11 +243,46 @@ function resolveNestedSlotParams(
 }
 
 type NestedSlotLayoutProps = {
-  /** The nested slots' elements, by prop name. */
+  /** The owning layout's props: an outlet for each nested slot. */
   props: Record<string, ReactNode>;
-  /** The nested slots' selected segments, for the owning layout's segment map. */
-  segmentMap: Record<string, string[]>;
+  /** What each nested slot renders, for `NestedSlotsRetention`. */
+  slots: Record<string, NestedSlotRender>;
+  /** The params of the owning layout and the layouts above it. */
+  ownerParamsKey: string;
 };
+
+/**
+ * Wraps a layout that owns nested slots in its segment provider. With nested
+ * slots, `NestedSlotsRetention` adds their segments and content, and keeps a
+ * slot's page on a soft navigation where it shows its default.
+ */
+export function createNestedSlotOwnerElement(input: {
+  children: ReactNode;
+  key?: string;
+  nested: NestedSlotLayoutProps | null;
+  providerId: string;
+  segmentMap: Readonly<Record<string, string[]>> & { readonly children: string[] };
+}) {
+  return input.nested ? (
+    <NestedSlotsRetention
+      key={input.key}
+      ownerParamsKey={input.nested.ownerParamsKey}
+      providerId={input.providerId}
+      segmentMap={input.segmentMap}
+      slots={input.nested.slots}
+    >
+      {input.children}
+    </NestedSlotsRetention>
+  ) : (
+    <LayoutSegmentProvider
+      key={input.key}
+      providerId={input.providerId}
+      segmentMap={input.segmentMap}
+    >
+      {input.children}
+    </LayoutSegmentProvider>
+  );
+}
 
 /**
  * The props an owning layout inside a slot gets from its own nested slots:
@@ -260,6 +300,8 @@ export function createNestedSlotLayoutProps<TModule extends AppPageModule>(input
   branchSegments: readonly string[];
   /** The enclosing branch's params, including those below the owner. */
   params: AppPageParams;
+  /** The state key of the segments above the enclosing branch's root. */
+  ownerStateKey: string;
   providerId: string;
   makeThenableParams: MakeThenableParams;
   renderPage: (component: AppPageComponent, props: Readonly<Record<string, unknown>>) => ReactNode;
@@ -269,7 +311,14 @@ export function createNestedSlotLayoutProps<TModule extends AppPageModule>(input
   ) => ReactNode;
   searchParams: unknown;
 }): NestedSlotLayoutProps | null {
-  const result: NestedSlotLayoutProps = { props: {}, segmentMap: {} };
+  const result: NestedSlotLayoutProps = {
+    props: {},
+    slots: {},
+    ownerParamsKey: JSON.stringify([
+      input.ownerStateKey,
+      resolveAppPageRouteStateKey(input.ownerSegments, input.params),
+    ]),
+  };
   // Only the params above the owner reach its slots: those the enclosing
   // branch binds below it belong to the owner's `children`.
   const ownerParams = resolveAppPageBranchParams(
@@ -334,30 +383,33 @@ export function createNestedSlotLayoutProps<TModule extends AppPageModule>(input
       });
       // Each layout reads the segments below its own folder, and its own
       // slots' segments, with useSelectedLayoutSegment(s).
-      element = (
-        <LayoutSegmentProvider
-          key={resolveAppPageRouteStateKey(nestedSegments.slice(0, treePosition), params)}
-          providerId={layoutProviderId}
-          segmentMap={{
-            children: resolveAppPageLayoutSegmentProviderSegments(
-              nestedSegments,
-              treePosition,
-              params,
-            ),
-            ...nestedLayoutProps?.segmentMap,
-          }}
-        >
-          {element}
-        </LayoutSegmentProvider>
-      );
+      element = createNestedSlotOwnerElement({
+        children: element,
+        key: resolveAppPageRouteStateKey(nestedSegments.slice(0, treePosition), params),
+        nested: nestedLayoutProps,
+        providerId: layoutProviderId,
+        segmentMap: {
+          children: resolveAppPageLayoutSegmentProviderSegments(
+            nestedSegments,
+            treePosition,
+            params,
+          ),
+        },
+      });
     }
     const segments = resolveAppPageLayoutSegmentProviderSegments(nestedSegments, 0, params);
-    result.props[nestedSlot.name] = (
-      <LayoutSegmentProvider providerId={providerId} segmentMap={{ children: segments }}>
-        {element}
-      </LayoutSegmentProvider>
-    );
-    result.segmentMap[nestedSlot.name] = segments;
+    result.props[nestedSlot.name] = <NestedSlotOutlet name={nestedSlot.name} />;
+    result.slots[nestedSlot.name] = {
+      content: (
+        <LayoutSegmentProvider providerId={providerId} segmentMap={{ children: segments }}>
+          {element}
+        </LayoutSegmentProvider>
+      ),
+      // Only a lone default is Next.js's `__DEFAULT__` segment in the slot's
+      // place; a default inside the slot's root layout is that layout's child.
+      isDefault: !pageComponent && layouts.length === 0,
+      segments,
+    };
   }
   return Object.keys(result.props).length > 0 ? result : null;
 }
@@ -2318,6 +2370,10 @@ export function buildAppPageElements<
               ownerSegments: layoutSegmentsOfBranch.slice(0, treePosition),
               branchSegments: layoutSegmentsOfBranch,
               params: slotParams,
+              ownerStateKey: resolveAppPageRouteStateKey(
+                (options.route.routeSegments ?? []).slice(0, ownerTreePosition),
+                options.matchedParams,
+              ),
               providerId: slotSegmentElementKey(slotId, treePosition),
               makeThenableParams: options.makeThenableParams,
               renderPage: (component, props) =>
@@ -2359,32 +2415,29 @@ export function buildAppPageElements<
           prefetchSlotLoadingEntry ? undefined : resolveSlotNotFoundBoundary(treePosition),
         );
         if (ownsNestedSlots) {
-          layoutElement = (
-            <LayoutSegmentProvider
-              providerId={slotSegmentElementKey(slotId, treePosition)}
-              segmentMap={{
-                children: fillsPageSlot
-                  ? []
-                  : resolveAppPageLayoutSegmentProviderSegments(
+          layoutElement = createNestedSlotOwnerElement({
+            children: layoutElement,
+            nested: nestedSlotLayoutProps,
+            providerId: slotSegmentElementKey(slotId, treePosition),
+            segmentMap: {
+              children: fillsPageSlot
+                ? []
+                : resolveAppPageLayoutSegmentProviderSegments(
+                    layoutSegmentsOfBranch,
+                    treePosition,
+                    slotParams,
+                  ),
+              ...(fillsPageSlot
+                ? {
+                    [pageSlotName]: resolveAppPageLayoutSegmentProviderSegments(
                       layoutSegmentsOfBranch,
-                      treePosition,
+                      treePosition + 1,
                       slotParams,
                     ),
-                ...(fillsPageSlot
-                  ? {
-                      [pageSlotName]: resolveAppPageLayoutSegmentProviderSegments(
-                        layoutSegmentsOfBranch,
-                        treePosition + 1,
-                        slotParams,
-                      ),
-                    }
-                  : null),
-                ...nestedSlotLayoutProps?.segmentMap,
-              }}
-            >
-              {layoutElement}
-            </LayoutSegmentProvider>
-          );
+                  }
+                : null),
+            },
+          });
         }
         // Each layout inside the outermost one reports when SSR reaches it for
         // its stylesheets, as the page does, since an outer one may still be
