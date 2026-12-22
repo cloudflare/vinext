@@ -322,11 +322,12 @@ export function createRequireConditionResolutionPlugin(
         // Synthetic script modules intentionally pass through this transform
         // again so nested package require() calls retain their own conditions.
         for (const { argument, specifier } of requires) {
-          // Where errors are deferred, an import branch that doesn't resolve
-          // is absent: an exports map with only a `require` condition throws
-          // on the import side. A require-side error stays an error where the
-          // `require()` runs, as Node's `require` throws, rather than falling
-          // back to the import branch.
+          // An import branch that doesn't resolve is absent: an exports map
+          // with only a `require` condition throws on the import side, and the
+          // import side is only compared with the require side here. A
+          // require-side error stays an error, where the `require()` runs when
+          // errors are deferred, as Node's `require` throws, rather than
+          // falling back to the import branch.
           const [requireResult, importResolution] = await Promise.all([
             defersErrors
               ? resolveRequire(this.environment, specifier, id).then(
@@ -334,9 +335,7 @@ export function createRequireConditionResolutionPlugin(
                   (error: unknown) => ({ error }),
                 )
               : resolveRequire(this.environment, specifier, id).then((resolved) => ({ resolved })),
-            defersErrors
-              ? resolveImport(this.environment, specifier, id).catch(() => undefined)
-              : resolveImport(this.environment, specifier, id),
+            resolveImport(this.environment, specifier, id).catch(() => undefined),
           ]);
           if ("error" in requireResult) {
             const { error } = requireResult;

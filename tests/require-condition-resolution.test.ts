@@ -196,6 +196,25 @@ describe("vinext:require-condition-resolution", () => {
     expect(JSON.stringify(loaded)).toContain("ERR_PACKAGE_PATH_NOT_EXPORTED");
   });
 
+  it("treats an import branch that doesn't resolve as absent in every module", async () => {
+    // An exports map with only a `require` condition rejects the import side.
+    const resolve = vi.fn(async (specifier: string, _importer: string, isRequire: boolean) => {
+      if (!isRequire) throw new Error(`"." is not exported under the conditions ["import"]`);
+      return `/app/node_modules/${specifier}/index.js`;
+    });
+    const code = `module.exports = require("require-only");`;
+
+    for (const defers of [() => false, () => true]) {
+      const result = await getTransform(createPlugin(resolve, () => true, defers))(
+        code,
+        "/app/node_modules/loose.js",
+      );
+      expect(result?.code).toContain(
+        'require("/app/node_modules/require-only/index.js.vinext-require.js")',
+      );
+    }
+  });
+
   it.each([
     {
       // The imports map defines `#internal` without a `require` condition.

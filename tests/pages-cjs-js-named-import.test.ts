@@ -76,6 +76,13 @@ describe.each([
         expect(requireConditionClient?.code).toContain("require-condition-pkg/require.cjs");
         expect(requireConditionClient?.code).not.toContain("require-condition-pkg/import.mjs");
       }
+      // A package with only a `require` condition has no import branch: the
+      // require() still loads its `require` entry.
+      const requireOnlyClient = await server.environments.client.transformRequest(
+        path.join(fixtureDir, "node_modules/loose-commonjs-require-only.js"),
+      );
+      expect(requireOnlyClient?.code).toContain("vite-plugin-commonjs");
+      expect(requireOnlyClient?.code).toContain("require-only-pkg/index.js");
 
       // A loose `.mjs` file, or a loose `.js` file with ESM syntax (including
       // a top-level `const require` or `for await`), is ESM, so its
