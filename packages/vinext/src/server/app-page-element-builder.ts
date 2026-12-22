@@ -34,9 +34,11 @@ import {
 import { SIBLING_PAGE_INTERCEPT_SLOT_KEY } from "./app-rsc-route-matching.js";
 import {
   buildAppPageElements,
+  createAppPageLayoutEntries,
   createAppPageSourcePage,
   createAppPageTreePath,
   resolveAppPageLoadingModuleAtOrAbove,
+  resolveAppPageSkippedLayoutIds,
   type AppPageErrorModule,
   type AppPageModule,
   type AppPageRouteHead,
@@ -75,6 +77,7 @@ import {
   type AppRscRenderMode,
 } from "./app-rsc-render-mode.js";
 import { createAppPageRenderIdentity } from "./app-page-render-identity.js";
+import { createAppPageLayoutIdentities } from "./app-page-segment-plan.js";
 import {
   createAppPageMetadataSearchParamsObserver,
   makeObservedAppPageSearchParamsThenable,
@@ -452,57 +455,6 @@ export async function buildPageElements<
   // to `pageModule?.default` since `effectivePageModule === pageModule`.
   const EffectivePageComponent = effectivePageModule?.default;
 
-  // Like Next.js's createComponentTree, dev and the build's prerender check
-  // that each segment file the render uses default-exports a React component.
-  // Production requests skip the check. Next.js also runs it when it renders a
-  // static route at runtime (a cache miss or a regeneration, through
-  // prerenderAppPage), which vinext doesn't yet. The empty and loading-shell
-  // prefetches skip it too, as they stop short of the page: Next.js checks
-  // only the segments a render reaches.
-  if (
-    (process.env.NODE_ENV === "development" || process.env.VINEXT_PRERENDER === "1") &&
-    renderMode !== APP_RSC_RENDER_MODE_PREFETCH_EMPTY &&
-    renderMode !== APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL
-  ) {
-    const { assertAppPageSegmentDefaultExports, collectAppPageSegmentFiles } =
-      await import("./app-segment-default-export.js");
-    const mountedSlotsForCheck = isRscRequest ? parseMountedSlotsHeader(mountedSlotsHeader) : null;
-    const { pagePath, files } = collectAppPageSegmentFiles({
-      route,
-      page: effectivePageModule,
-      rootNotFound: rootNotFoundModule,
-      rootForbidden: rootForbiddenModule,
-      rootUnauthorized: rootUnauthorizedModule,
-      authInterrupts: options.authInterrupts === true,
-      intercept: opts,
-      // Beneath its source, the client keeps the source's segments below the
-      // intercepted slot's owner (see `retainedSourceHead` below).
-      retainsInterceptionSource:
-        opts?.rendersInterceptionSource === true && !rendersWholeInterceptingRoute,
-      // A soft navigation keeps a mounted slot's content in place of its
-      // default (see buildAppPageElements). The slot shell's identity isn't
-      // known before the render plan, so a slot the client names counts as
-      // kept, as keepsMountedSlot treats a token without a hash.
-      keepsMountedSlot: mountedSlotsForCheck
-        ? (slot) => {
-            const ownerIndex = slot.layoutIndex >= 0 ? slot.layoutIndex : route.layouts.length - 1;
-            const ownerTreePath =
-              ownerIndex >= 0 && ownerIndex < route.layouts.length
-                ? createAppPageTreePath(
-                    route.routeSegments,
-                    route.layoutTreePositions?.[ownerIndex] ?? 0,
-                  )
-                : "/";
-            return keepsMountedSlot(
-              mountedSlotsForCheck,
-              AppElementsWire.encodeSlotId(slot.name, ownerTreePath),
-              undefined,
-            );
-          }
-        : undefined,
-    });
-    assertAppPageSegmentDefaultExports(pagePath, files);
-  }
   const effectiveParams = isSiblingIntercept ? (opts!.interceptParams ?? params) : params;
   // A whole intercepting route's tree reaches its page through the slot, so
   // its source page is the intercepting page's, without the slot's own
@@ -547,6 +499,82 @@ export async function buildPageElements<
     interceptSlotId:
       isSiblingIntercept || rendersWholeInterceptingRoute ? null : (opts?.interceptSlotId ?? null),
   });
+
+  // Like Next.js's createComponentTree, dev and the build's prerender check
+  // that each segment file the render uses default-exports a React component.
+  // Production requests skip the check. Next.js also runs it when it renders a
+  // static route at runtime (a cache miss or a regeneration, through
+  // prerenderAppPage), which vinext doesn't yet. The empty and loading-shell
+  // prefetches skip it too, as they stop short of the page: Next.js checks
+  // only the segments a render reaches.
+  if (
+    (process.env.NODE_ENV === "development" || process.env.VINEXT_PRERENDER === "1") &&
+    renderMode !== APP_RSC_RENDER_MODE_PREFETCH_EMPTY &&
+    renderMode !== APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL
+  ) {
+    const { assertAppPageSegmentDefaultExports, collectAppPageSegmentFiles } =
+      await import("./app-segment-default-export.js");
+    const mountedSlotsForCheck = isRscRequest ? parseMountedSlotsHeader(mountedSlotsHeader) : null;
+    // The same layouts buildAppPageElements leaves to the client.
+    const checkedLayoutEntries = createAppPageLayoutEntries(route);
+    const skippedLayoutIdsForCheck = resolveAppPageSkippedLayoutIds({
+      hasInterception: renderIdentity.interception !== null,
+      isRscRequest,
+      isUncacheableRender,
+      layoutEntries: checkedLayoutEntries,
+      layoutIdentities: () =>
+        createAppPageLayoutIdentities({
+          layoutEntries: checkedLayoutEntries,
+          resolveRoutePrefixStateKey: (treePosition) =>
+            resolveAppPageRouteStateKey((route.routeSegments ?? []).slice(0, treePosition), params),
+          rootLayoutTreePath: checkedLayoutEntries[0]?.treePath ?? null,
+          route,
+        }),
+      mountedLayouts,
+      renderMode,
+    });
+    const skippedLayoutIndicesForCheck = new Set(
+      checkedLayoutEntries.flatMap((entry, index) =>
+        skippedLayoutIdsForCheck.has(entry.id) ? [index] : [],
+      ),
+    );
+    const { pagePath, files } = collectAppPageSegmentFiles({
+      route,
+      page: effectivePageModule,
+      rootNotFound: rootNotFoundModule,
+      rootForbidden: rootForbiddenModule,
+      rootUnauthorized: rootUnauthorizedModule,
+      authInterrupts: options.authInterrupts === true,
+      intercept: opts,
+      // Beneath its source, the client keeps the source's segments below the
+      // intercepted slot's owner (see `retainedSourceHead` below).
+      retainsInterceptionSource:
+        opts?.rendersInterceptionSource === true && !rendersWholeInterceptingRoute,
+      // A soft navigation keeps a mounted slot's content in place of its
+      // default (see buildAppPageElements). The slot shell's identity isn't
+      // known before the render plan, so a slot the client names counts as
+      // kept, as keepsMountedSlot treats a token without a hash.
+      skippedLayoutIndices: skippedLayoutIndicesForCheck,
+      keepsMountedSlot: mountedSlotsForCheck
+        ? (slot) => {
+            const ownerIndex = slot.layoutIndex >= 0 ? slot.layoutIndex : route.layouts.length - 1;
+            const ownerTreePath =
+              ownerIndex >= 0 && ownerIndex < route.layouts.length
+                ? createAppPageTreePath(
+                    route.routeSegments,
+                    route.layoutTreePositions?.[ownerIndex] ?? 0,
+                  )
+                : "/";
+            return keepsMountedSlot(
+              mountedSlotsForCheck,
+              AppElementsWire.encodeSlotId(slot.name, ownerTreePath),
+              undefined,
+            );
+          }
+        : undefined,
+    });
+    assertAppPageSegmentDefaultExports(pagePath, files);
+  }
 
   // Surface a clear "no default export" error for whichever page will render:
   // the source route page on a normal request, the intercepting page for a

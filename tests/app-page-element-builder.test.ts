@@ -31,6 +31,7 @@ import {
   unauthorized,
 } from "../packages/vinext/src/shims/navigation-errors.js";
 import { resolveAppPageRouteStateKey } from "../packages/vinext/src/server/app-page-segment-state.js";
+import { hashMountedLayoutIdentity } from "../packages/vinext/src/server/app-mounted-layouts.js";
 import { registerFrameworkTracingIntegration } from "../packages/vinext/src/server/tracer.js";
 import type { ResolvedFrameworkSpanDescriptor } from "../packages/vinext/src/server/framework-tracer.js";
 import type { MetadataFileRoute } from "../packages/vinext/src/server/metadata-routes.js";
@@ -4760,6 +4761,47 @@ describe("buildPageElements", () => {
     // default (render-tree.ts, reuseActiveSegmentInDefaultSlot), so the default
     // isn't rendered or checked. A slot the client doesn't hold still renders
     // its default, which is checked.
+    // An uncacheable soft navigation leaves the layouts the client holds out of
+    // its payload (see buildAppPageElements), so they aren't rendered or
+    // checked. A layout below the first one the client doesn't hold renders,
+    // and is checked.
+    it("leaves out the layouts an uncacheable soft navigation leaves to the client", async () => {
+      const route = createSyntheticRoute({
+        layouts: [createSyntheticPageModuleWithoutDefault(), valid],
+        layoutTreePositions: [0, 1],
+        page: valid,
+        pattern: "/dashboard/settings",
+        routeSegments: ["dashboard", "settings"],
+      });
+      const buildNavigation = (mountedLayouts: ReadonlySet<string> | null) => {
+        const options = createBaseOptions({ route, routePath: "/dashboard/settings" });
+        return buildPageElements({
+          ...options,
+          pageRequest: {
+            ...options.pageRequest,
+            isRscRequest: true,
+            isUncacheableRender: true,
+            mountedLayouts,
+          },
+        });
+      };
+      // Production skips the check, so this reads the layouts' identities.
+      const identities = AppElementsWire.readMetadata(
+        (await buildNavigation(null)) as AppElements,
+      ).bfcacheSegmentIdentities;
+      const held = (...layoutIds: string[]) =>
+        new Set(layoutIds.map((id) => hashMountedLayoutIdentity(identities[id] ?? "")));
+
+      vi.stubEnv("NODE_ENV", "development");
+      await expect(buildNavigation(held("layout:/"))).resolves.toBeDefined();
+      await expect(buildNavigation(held("layout:/dashboard"))).rejects.toThrow(
+        'The default export is not a React Component in "/dashboard/settings/layout"',
+      );
+      await expect(buildNavigation(null)).rejects.toThrow(
+        'The default export is not a React Component in "/dashboard/settings/layout"',
+      );
+    });
+
     it("leaves out an unmatched slot's default that a soft navigation keeps mounted", async () => {
       vi.stubEnv("NODE_ENV", "development");
       const buildNavigation = (mountedSlotsHeader: string | null) => {

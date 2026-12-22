@@ -999,6 +999,41 @@ function createAppPageStreamingMetadataBody(elementId: string | null): ReactNode
   );
 }
 
+/**
+ * The layouts an uncacheable soft navigation leaves out of its payload, as the
+ * client holds them: those above the first one it doesn't hold, as a layout
+ * below a re-rendered one renders inside it.
+ */
+export function resolveAppPageSkippedLayoutIds(options: {
+  hasInterception: boolean;
+  isRscRequest: boolean;
+  isUncacheableRender: boolean;
+  layoutEntries: readonly Pick<AppPageLayoutEntry, "id">[];
+  /** The layouts' BFCache identities, by layout id, read only when needed. */
+  layoutIdentities: () => Readonly<Record<string, string>>;
+  mountedLayouts: ReadonlySet<string> | null | undefined;
+  renderMode: AppRscRenderMode;
+}): Set<string> {
+  const skippedLayoutIds = new Set<string>();
+  if (
+    !options.mountedLayouts ||
+    !options.isRscRequest ||
+    !options.isUncacheableRender ||
+    options.renderMode !== APP_RSC_RENDER_MODE_NAVIGATION ||
+    options.hasInterception
+  ) {
+    return skippedLayoutIds;
+  }
+  const identities = options.layoutIdentities();
+  for (const layoutEntry of options.layoutEntries) {
+    const identity = identities[layoutEntry.id];
+    if (identity === undefined) break;
+    if (!options.mountedLayouts.has(hashMountedLayoutIdentity(identity))) break;
+    skippedLayoutIds.add(layoutEntry.id);
+  }
+  return skippedLayoutIds;
+}
+
 export function buildAppPageElements<
   TModule extends AppPageModule,
   TErrorModule extends AppPageErrorModule,
@@ -1323,23 +1358,15 @@ export function buildAppPageElements<
     templateEntries,
   });
   const routeResetKey = segmentPlan.routeResetKey;
-  const skippedLayoutIds = new Set<string>();
-  if (
-    options.mountedLayouts &&
-    options.isRscRequest === true &&
-    options.isUncacheableRender === true &&
-    renderMode === APP_RSC_RENDER_MODE_NAVIGATION &&
-    interception === null
-  ) {
-    // Only the layouts above the first one the client doesn't hold, as a
-    // layout below a re-rendered one renders inside it.
-    for (const layoutEntry of layoutEntries) {
-      const identity = segmentPlan.bfcacheSegmentIdentities[layoutEntry.id];
-      if (identity === undefined) break;
-      if (!options.mountedLayouts.has(hashMountedLayoutIdentity(identity))) break;
-      skippedLayoutIds.add(layoutEntry.id);
-    }
-  }
+  const skippedLayoutIds = resolveAppPageSkippedLayoutIds({
+    hasInterception: interception !== null,
+    isRscRequest: options.isRscRequest === true,
+    isUncacheableRender: options.isUncacheableRender === true,
+    layoutEntries,
+    layoutIdentities: () => segmentPlan.bfcacheSegmentIdentities,
+    mountedLayouts: options.mountedLayouts,
+    renderMode,
+  });
   const routeHeadId = `${APP_ROUTE_HEAD_ID_PREFIX}${routeId}`;
   const retainedElementIds = new Set<string>();
   const interceptionSourceRetention = options.interceptionSourceRetention ?? null;

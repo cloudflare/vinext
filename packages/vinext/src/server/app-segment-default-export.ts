@@ -320,6 +320,12 @@ export function collectAppPageSegmentFiles(options: {
    * client/components/render-tree.ts), so the default isn't checked.
    */
   keepsMountedSlot?: (slot: AppPageSegmentSlot) => boolean;
+  /**
+   * The indices of the route's layouts the render leaves to the client, which
+   * holds them (an uncacheable soft navigation). They aren't rendered, so
+   * aren't checked.
+   */
+  skippedLayoutIndices?: ReadonlySet<number>;
 }): { pagePath: string; files: AppPageSegmentFile[] } {
   const { route, intercept } = options;
   let files: AppPageSegmentFile[] = [];
@@ -361,8 +367,14 @@ export function collectAppPageSegmentFiles(options: {
       ? slotOwnerTreePosition(route, interceptedSlot)
       : null;
 
+  const skippedLayoutIndices = options.skippedLayoutIndices;
   addAll(
-    { modules: route.layouts, positions: route.layoutTreePositions },
+    {
+      modules: skippedLayoutIndices?.size
+        ? route.layouts?.map((layout, index) => (skippedLayoutIndices.has(index) ? null : layout))
+        : route.layouts,
+      positions: route.layoutTreePositions,
+    },
     "layout",
     0,
     (index) => index,
