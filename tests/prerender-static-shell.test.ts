@@ -148,12 +148,12 @@ describe("prerender static shell validation", () => {
     const order: string[] = [];
     const ownSignal = new AbortController().signal;
     const html = beginHtml(owner).render(ownSignal, (signal) => {
-        signal?.addEventListener("abort", () => order.push("html aborted"));
-        const hole = suspendForPrerenderStaticShell<void>("`searchParams`");
-        // A client page catching it, as `use(searchParams.catch(...))` does.
-        void hole?.catch(() => order.push("caught"));
-        return { validating: isInPrerenderStaticShellRender(), hasHole: hole !== null };
-      });
+      signal?.addEventListener("abort", () => order.push("html aborted"));
+      const hole = suspendForPrerenderStaticShell<void>("`searchParams`");
+      // A client page catching it, as `use(searchParams.catch(...))` does.
+      void hole?.catch(() => order.push("caught"));
+      return { validating: isInPrerenderStaticShellRender(), hasHole: hole !== null };
+    });
     expect(html).toEqual({ validating: true, hasHole: true });
 
     expect(await aborted(render, 2_000)).toBe(true);
@@ -180,13 +180,13 @@ describe("prerender static shell validation", () => {
     let htmlSignal: AbortSignal | undefined;
     const ownSignal = new AbortController().signal;
     const html = beginHtml(owner).render(ownSignal, (signal) => {
-        htmlSignal = signal;
-        signal?.addEventListener("abort", () => order.push("html aborted"));
-        // A client page reading `searchParams` outside <Suspense>.
-        const hole = suspendForPrerenderStaticShell<void>("`searchParams`");
-        void hole?.catch(() => order.push("caught"));
-        return { validating: isInPrerenderStaticShellRender(), hasHole: hole !== null };
-      });
+      htmlSignal = signal;
+      signal?.addEventListener("abort", () => order.push("html aborted"));
+      // A client page reading `searchParams` outside <Suspense>.
+      const hole = suspendForPrerenderStaticShell<void>("`searchParams`");
+      void hole?.catch(() => order.push("caught"));
+      return { validating: isInPrerenderStaticShellRender(), hasHole: hole !== null };
+    });
     expect(html).toEqual({ validating: true, hasHole: true });
     expect(htmlSignal?.aborted).toBe(false);
 
