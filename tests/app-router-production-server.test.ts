@@ -2929,6 +2929,15 @@ describe("App Router Production server (startProdServer)", () => {
       expect(notModified.status, ifNoneMatch).toBe(304);
       expect(notModified.headers.etag).toBe(etag);
       expect(notModified.body).toHaveLength(0);
+      // Only the headers Next.js sets before sendEtagResponse ends the response.
+      // (The fixture's headers() rule for /_next/image adds its own CSP and
+      // Content-Type to every response of the endpoint, as Next.js does.)
+      expect(notModified.headers.vary).toBe("Accept");
+      expect(notModified.headers["cache-control"]).toBe(first.headers.get("cache-control"));
+      expect(notModified.headers["content-security-policy"]).toBe("config-csp");
+      for (const name of ["content-disposition", "x-content-type-options", "accept-ranges"]) {
+        expect(notModified.headers[name], name).toBeUndefined();
+      }
     }
     const rawEtag = await rawHttpRequest(imageUrl, { headers: { "If-None-Match": fileEtag! } });
     expect(rawEtag.status).toBe(200);

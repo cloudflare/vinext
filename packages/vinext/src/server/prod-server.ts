@@ -1134,6 +1134,18 @@ async function tryServeStatic(
       return true;
     }
 
+    if (preconditionResult === "not-modified" && imageSource) {
+      res.writeHead(
+        304,
+        imageSourceNotModifiedHeaders(
+          readHeaderCaseInsensitive({ ...notModifiedBaseHeaders, ...extraHeaders }, "cache-control"),
+          effectiveEtag,
+        ),
+      );
+      res.end();
+      return true;
+    }
+
     if (preconditionResult === "not-modified") {
       const notModifiedExtraHeaders = omitContentRange(extraHeaders);
       const notModifiedHeaders = variesByEncoding
@@ -1314,6 +1326,18 @@ async function tryServeStatic(
     return true;
   }
 
+  if (preconditionResult === "not-modified" && imageSource) {
+    res.writeHead(
+      304,
+      imageSourceNotModifiedHeaders(
+        readHeaderCaseInsensitive(baseHeaders, "cache-control"),
+        effectiveEtag,
+      ),
+    );
+    res.end();
+    return true;
+  }
+
   if (preconditionResult === "not-modified") {
     const notModifiedBaseHeaders: Record<string, string | string[]> = {
       "Cache-Control": cacheControl,
@@ -1478,6 +1502,20 @@ function imageSourcePrecondition(
     )
     ? "not-modified"
     : "proceed";
+}
+
+/**
+ * The headers of an image source's 304: only the Vary, Cache-Control and ETag
+ * Next.js's image optimizer sets before sendEtagResponse ends the response.
+ */
+function imageSourceNotModifiedHeaders(
+  cacheControl: string | undefined,
+  etag: string | undefined,
+): Record<string, string> {
+  const headers: Record<string, string> = { Vary: "Accept" };
+  if (cacheControl !== undefined) headers["Cache-Control"] = cacheControl;
+  if (etag !== undefined) headers.ETag = etag;
+  return headers;
 }
 
 function evaluateRequestPreconditions(

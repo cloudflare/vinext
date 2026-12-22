@@ -8556,6 +8556,25 @@ describe("Production server middleware (Pages Router)", () => {
       });
     expect(await revalidate(imageUrl, { "If-None-Match": etag! })).toBe(304);
     expect(await revalidate(imageUrl, { "If-None-Match": `W/${etag}` })).toBe(304);
+    // The 304 has only the headers Next.js sets before sendEtagResponse ends it.
+    const notModifiedHeaders = await new Promise<Record<string, unknown>>((resolve, reject) => {
+      httpGet(imageUrl, { headers: { "If-None-Match": etag! } }, (response) => {
+        response.resume();
+        response.on("end", () => resolve(response.headers));
+      }).on("error", reject);
+    });
+    expect(notModifiedHeaders.etag).toBe(etag);
+    expect(notModifiedHeaders.vary).toBe("Accept");
+    expect(notModifiedHeaders["cache-control"]).toBe(first.headers.get("cache-control"));
+    for (const name of [
+      "content-security-policy",
+      "content-disposition",
+      "x-content-type-options",
+      "content-type",
+      "accept-ranges",
+    ]) {
+      expect(notModifiedHeaders[name], name).toBeUndefined();
+    }
     expect(await revalidate(imageUrl, { "If-None-Match": fileEtag! })).toBe(200);
     // Next.js's image response has no Last-Modified, so fresh() never matches
     // If-Modified-Since, even beside a matching If-None-Match.
