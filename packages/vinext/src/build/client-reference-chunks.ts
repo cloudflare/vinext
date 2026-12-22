@@ -4,6 +4,7 @@ import {
   getClientReferenceHostModuleIds,
   RESOLVED_CLIENT_REFERENCE_CHUNKS_ID,
   RESOLVED_CLIENT_REFERENCE_MODULE_PREFIX,
+  type SharedRouteClientReferences,
 } from "../plugins/rsc-client-reference-loaders.js";
 import type { ClientReferenceChunks } from "../utils/client-reference-chunks.js";
 
@@ -32,12 +33,20 @@ function isStylesheet(file: string): boolean {
  *   the JS chunks to modulepreload, as it does for Vite's preload helper. Its
  *   `resolveDependencies` sees the chunk that dynamically imports each
  *   registering module as the host, as Vite passes it.
+ * @param sharedRouteReferences The references the same routes reach, in the
+ *   order the routes import them, for each set with references without
+ *   rendered exports (see plugins/rsc-client-reference-loaders.ts). No Flight
+ *   row names a reference without rendered exports, so the chunk of each other
+ *   reference of its set (its carrier) links the stylesheets of the whole set,
+ *   in import order. They load whenever a carrier's row does, a client
+ *   navigation's included, while the code without rendered exports never runs.
  */
 export function collectClientReferenceChunks(
   bundle: Rollup.OutputBundle,
   moduleKeys: ReadonlyMap<string, readonly string[]>,
   appBrowserEntry: Rollup.OutputChunk | undefined,
   modulePreload?: ResolvedConfig["build"]["modulePreload"],
+  sharedRouteReferences?: SharedRouteClientReferences,
 ): ClientReferenceChunks | undefined {
   const chunks = new Map<string, Rollup.OutputChunk>();
   let host: Rollup.OutputChunk | undefined;
@@ -156,6 +165,26 @@ export function collectClientReferenceChunks(
       for (const key of hostedKeys) result.references[key] = index;
     }
   }
+  // Each carrier links the stylesheets of every reference of its set, in the
+  // order its routes import them, as a document request links them. Route
+  // groups end a group at a reference without rendered exports (see
+  // planClientReferenceGroups), so its stylesheets keep their place between
+  // those of the carriers before and after it, whichever carrier's row loads
+  // first. Each carrier's chunk registers references of one signature only.
+  const merged = new Map<ClientReferenceChunks["modules"][number], string[]>();
+  for (const members of sharedRouteReferences ?? []) {
+    const modules = members.map(({ key }) => {
+      const index = result.references[key];
+      return index === undefined ? undefined : result.modules[index];
+    });
+    // A stylesheet links once, where the first module to import it does.
+    const css = [...new Set(modules.flatMap((module) => module?.css ?? []))];
+    members.forEach(({ exportless }, index) => {
+      const carrier = exportless ? undefined : modules[index];
+      if (carrier && !merged.has(carrier)) merged.set(carrier, css);
+    });
+  }
+  for (const [module, css] of merged) module.css = css;
   return result.modules.length > 0 ? result : undefined;
 }
 

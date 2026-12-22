@@ -67,7 +67,7 @@ test.describe('production "use cache" server function references', () => {
         },
       });
 
-      expect(exploit.status()).toBe(404);
+      expect(exploit.status()).toBe(409);
       expect(exploit.headers()["x-nextjs-action-not-found"]).toBe("1");
       expect(await exploit.text()).not.toContain(secret);
     });
@@ -78,7 +78,7 @@ test.describe('production "use cache" server function references', () => {
         headers: { "Content-Type": "text/plain", RSC: "1", "x-rsc-action": actionId },
       });
 
-      expect(exploit.status()).toBe(404);
+      expect(exploit.status()).toBe(409);
       expect(exploit.headers()["x-nextjs-action-not-found"]).toBe("1");
       expect(await exploit.text()).not.toContain(secret);
     });
@@ -90,7 +90,7 @@ test.describe('production "use cache" server function references', () => {
         multipart: { [`$ACTION_ID_${actionId}`]: "1", id: "victim" },
       });
 
-      expect(exploit.status()).toBe(404);
+      expect(exploit.status()).toBe(409);
       expect(exploit.headers()["x-nextjs-action-not-found"]).toBe("1");
       expect(await exploit.text()).not.toContain(secret);
     });

@@ -620,7 +620,14 @@ describe("createPagesPageHandler — percent-encoded pathname cache tags", () =>
 
   function makeUsersHandler(getStaticProps: () => Promise<Record<string, unknown>>) {
     const usersRoute: PageRoute = {
-      ...makeRoute("/users/:handle", makePageModule({ getStaticProps })),
+      ...makeRoute(
+        "/users/:handle",
+        makePageModule({
+          getStaticProps,
+          // A dynamic getStaticProps page needs getStaticPaths.
+          getStaticPaths: async () => ({ paths: [], fallback: "blocking" }),
+        }),
+      ),
       params: ["handle"],
     };
     const notFoundRoute = makeRoute(
@@ -970,6 +977,44 @@ describe("createPagesPageHandler — _next/data", () => {
 
     expect(response.headers.getSetCookie()).toEqual(stagedHeaders.getSetCookie());
   });
+
+  // The hybrid App/Pages bridge returns this response as is when no middleware
+  // ran, so a payload dropped for a bodyless status must not keep the framing
+  // headers getServerSideProps set, or a Node client waits for those bytes.
+  it.each([
+    ["props", {}],
+    ["redirect", { redirect: { destination: "/", permanent: false } }],
+  ])(
+    "drops gSSP framing headers with the body of a bodyless %s data response",
+    async (_kind, result) => {
+      const route = makeRoute(
+        "/about",
+        makePageModule({
+          getServerSideProps: async ({
+            res,
+          }: {
+            res: { statusCode: number; setHeader(name: string, value: string): void };
+          }) => {
+            res.statusCode = 205;
+            res.setHeader("Content-Length", "7");
+            res.setHeader("Content-Encoding", "gzip");
+            res.setHeader("Transfer-Encoding", "chunked");
+            return "redirect" in result ? result : { props: {} };
+          },
+        }),
+      );
+      const handler = createPagesPageHandler(makeOpts({ pageRoutes: [route] }));
+      const dataUrl = "/_next/data/test-build-id/about.json";
+      const response = await handler(makeRequest(dataUrl), dataUrl, null, null, null);
+
+      expect(response.status).toBe(205);
+      expect(response.body).toBeNull();
+      expect(response.headers.get("content-type")).toContain("application/json");
+      expect(response.headers.get("content-length")).toBeNull();
+      expect(response.headers.get("content-encoding")).toBeNull();
+      expect(response.headers.get("transfer-encoding")).toBeNull();
+    },
+  );
 
   it("returns 404 JSON for _next/data with wrong buildId", async () => {
     const handler = createPagesPageHandler(makeOpts());
@@ -1628,6 +1673,89 @@ describe("createPagesPageHandler — 405 method check", () => {
     expect(res.status).not.toBe(405);
     // Must not be 405 Allow header either
     expect(res.headers.get("Allow")).toBeNull();
+  });
+
+  // Next.js answers 405 only for a getStaticProps page (base-server.ts
+  // `isSSG`); render.tsx throws the usage error of any other page first.
+  it("throws the getStaticPaths usage error before the 405 for a page without getStaticProps", async () => {
+    const routes = [
+      makeRoute(
+        "/:slug",
+        makePageModule({ getStaticPaths: async () => ({ paths: [], fallback: false }) }),
+      ),
+    ];
+    const handler = createPagesPageHandler(
+      makeOpts({
+        pageRoutes: routes,
+        matchRoute: (_url, r) => ({ route: r[0], params: { slug: "hello" } }),
+      }),
+    );
+    const res = await handler(makeRequest("/hello", "POST"), "/hello", null, null, null);
+    expect(res.status).toBe(500);
+    expect(res.headers.get("Allow")).toBeNull();
+  });
+
+  // Next.js's edge SSR template passes neither getStaticProps nor
+  // getStaticPaths to the render (build/templates/edge-ssr.ts), so an edge
+  // page never throws the usage errors on request.
+  it("renders an edge page whose data methods the render would reject", async () => {
+    const edgeConfig = { runtime: "experimental-edge" };
+    const routes = [
+      makeRoute(
+        "/:slug",
+        makePageModule({
+          config: edgeConfig,
+          getStaticPaths: async () => ({ paths: ["/hello"], fallback: false }),
+        }),
+      ),
+      makeRoute(
+        "/edge-ssg",
+        makePageModule({
+          config: edgeConfig,
+          getStaticPaths: async () => ({ paths: [], fallback: false }),
+          getStaticProps: async () => ({ props: {} }),
+        }),
+      ),
+    ];
+    const handler = createPagesPageHandler(
+      makeOpts({
+        pageRoutes: routes,
+        matchRoute: (url, r) => {
+          const pathname = url.split("?")[0];
+          const route = r.find((rt) => rt.pattern === pathname);
+          const params: Record<string, string> = route ? {} : { slug: pathname.slice(1) };
+          return { route: route ?? r[0], params };
+        },
+      }),
+    );
+    for (const pathname of ["/hello", "/edge-ssg"]) {
+      const res = await handler(makeRequest(pathname), pathname, null, null, null);
+      expect(res.status).toBe(200);
+      expect(await res.text()).not.toContain("getStaticPaths");
+    }
+  });
+
+  it("returns 405 before the getStaticPaths usage error for a getStaticProps page", async () => {
+    const routes = [
+      makeRoute(
+        "/about",
+        makePageModule({
+          getStaticPaths: async () => ({ paths: [], fallback: false }),
+          getStaticProps: async () => ({ props: {} }),
+        }),
+      ),
+    ];
+    const handler = createPagesPageHandler(
+      makeOpts({
+        pageRoutes: routes,
+        matchRoute: (url, r) => {
+          const route = r.find((rt) => rt.pattern === url.split("?")[0]);
+          return route ? { route, params: {} } : null;
+        },
+      }),
+    );
+    const res = await handler(makeRequest("/about", "POST"), "/about", null, null, null);
+    expect(res.status).toBe(405);
   });
 
   it("does not 405 on /404 pattern (error pages are exempt)", async () => {

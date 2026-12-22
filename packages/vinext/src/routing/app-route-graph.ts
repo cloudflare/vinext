@@ -183,6 +183,12 @@ export type AppRoute = {
   pattern: string;
   /** Absolute file path to the page component */
   pagePath: string | null;
+  /**
+   * Set when `pagePath` is the folder's `default` file, rendered as the
+   * children of a layout-only route: not a page entry. Next.js's loader tree
+   * holds it as a `__DEFAULT__` segment.
+   */
+  pageIsDefault?: true;
   /** Absolute file path to the route handler (route.ts) */
   routePath: string | null;
   /**
@@ -2302,6 +2308,7 @@ function directoryToAppRoute(
     }),
     pattern: pattern === "/" ? "/" : pattern,
     pagePath: effectivePagePath,
+    ...(!pagePath && effectivePagePath ? { pageIsDefault: true as const } : {}),
     routePath,
     layouts,
     templates,
