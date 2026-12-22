@@ -1079,39 +1079,52 @@ export async function buildPageElements<
       ]),
     ).sort((left, right) => left - right);
 
-    for (let index = treePositions.length - 1; index >= 0; index--) {
-      const treePosition = treePositions[index];
+    // The boundaries of the segment at `treePosition`, around one of its
+    // layout's parallel routes: Next.js's createComponentTree hands them to the
+    // LayoutRouter of every parallel route of the segment, so they wrap the
+    // layout's own slots as they wrap its children.
+    const wrapInSegmentBoundaries = <TNode extends React.ReactNode>(
+      node: TNode,
+      treePosition: number,
+    ): TNode | ReturnType<typeof createElement> => {
+      let wrapped: TNode | ReturnType<typeof createElement> = node;
       const loadingIndex = loadingIndexesByTreePosition.get(treePosition);
       const LoadingComponent =
         loadingIndex === undefined ? null : opts?.interceptLoadings?.[loadingIndex]?.default;
       if (LoadingComponent) {
-        element = createElement(Suspense, { fallback: createElement(LoadingComponent) }, element);
+        wrapped = createElement(Suspense, { fallback: createElement(LoadingComponent) }, wrapped);
       }
       const NotFoundComponent = notFoundsByTreePosition.get(treePosition);
       if (NotFoundComponent) {
-        element = createElement(NotFoundBoundary, {
+        wrapped = createElement(NotFoundBoundary, {
           fallback: createElement(NotFoundComponent),
           // oxlint-disable-next-line react/no-children-prop
-          children: element,
+          children: wrapped,
         });
       }
       for (const [module, boundaryTreePosition, AccessBoundary] of accessBoundaries) {
         const FallbackComponent = module?.default;
         if (!FallbackComponent || boundaryTreePosition !== treePosition) continue;
-        element = createElement(AccessBoundary, {
+        wrapped = createElement(AccessBoundary, {
           fallback: createElement(FallbackComponent),
           // oxlint-disable-next-line react/no-children-prop
-          children: element,
+          children: wrapped,
         });
       }
       const ErrorComponent = errorsByTreePosition.get(treePosition);
       if (ErrorComponent) {
-        element = createElement(ErrorBoundary, {
+        wrapped = createElement(ErrorBoundary, {
           fallback: ErrorComponent,
           // oxlint-disable-next-line react/no-children-prop
-          children: element,
+          children: wrapped,
         });
       }
+      return wrapped;
+    };
+
+    for (let index = treePositions.length - 1; index >= 0; index--) {
+      const treePosition = treePositions[index];
+      element = wrapInSegmentBoundaries(element, treePosition);
 
       const layoutIndexes = layoutIndexesByTreePosition.get(treePosition) ?? [];
       for (let layoutOffset = layoutIndexes.length - 1; layoutOffset >= 0; layoutOffset--) {
@@ -1158,6 +1171,14 @@ export async function buildPageElements<
               searchParams: pageProps.searchParams,
             })
           : null;
+        if (nestedSlotLayoutProps) {
+          for (const [slotName, slotElement] of Object.entries(nestedSlotLayoutProps.props)) {
+            nestedSlotLayoutProps.props[slotName] = wrapInSegmentBoundaries(
+              slotElement,
+              treePosition,
+            );
+          }
+        }
         element = createElement(
           LayoutComponent,
           withUseCacheLayoutMarker(LayoutComponent, {

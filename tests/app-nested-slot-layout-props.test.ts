@@ -101,6 +101,11 @@ function defineNestedSlotTests(getBaseUrl: () => string): void {
     expect(payload).not.toContain("Actual photo page");
     expect(payload).toContain("Intercepted photo info");
     expect(payload).toContain("Intercepted photo extra default");
+    // (..)photo/loading.tsx wraps each of its layout's parallel routes: the
+    // page in `info` and the nested slot in `extra`.
+    expect(payload.split('["$","p",null,{"children":"Intercepted photo loading"}').length - 1).toBe(
+      2,
+    );
   });
 
   it("still renders the intercepted routes themselves on a document request", async () => {
