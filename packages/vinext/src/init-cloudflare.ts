@@ -18,6 +18,8 @@ export type CloudflareProjectInfo = {
   hasMDX: boolean;
   /** The effective Next.js config sets `output: "export"`. */
   isStaticExport?: boolean;
+  /** Where a static export is written, relative to `root`. Defaults to `dist/client`. */
+  staticExportAssetsDirectory?: string;
 };
 
 const DEFAULT_CLOUDFLARE_INIT_OPTIONS: CloudflareInitOptions = {
@@ -57,6 +59,13 @@ export type CloudflarePlatformSetupContext = {
   existingViteConfigPath?: string;
   hasCssModules?: boolean;
   isStaticExport?: boolean;
+  /** Where a static export is written, relative to `root`. Defaults to `dist/client`. */
+  staticExportAssetsDirectory?: string;
+  /**
+   * Whether a static export's loaded Vite config includes cloudflare(), which
+   * the source match misses when the config composes it.
+   */
+  staticExportViteConfigHasCloudflarePlugin?: boolean;
   packageManager?: string;
   today?: string;
 };
@@ -92,7 +101,22 @@ export function validateCloudflarePlatformSetup(
         `Cloudflare init cannot replace an existing Wrangler config (${existingWrangler}). Migrate its bindings to cloudflare.config.ts first, use --ignore-wrangler-config if it belongs to another Worker, or use --legacy-wrangler-cloudflare-init to keep the Wrangler setup.`,
       );
     }
+    if (context.isStaticExport) {
+      validateStaticExportViteConfig(context);
+      return;
+    }
     const typedConfigPath = path.join(context.root, "cloudflare.config.ts");
+    // Init keeps an existing cloudflare.config.ts, so the assets-only one it
+    // wrote for a static export would leave this Worker with no entrypoint or
+    // bindings. Stop before changing anything.
+    if (
+      fs.existsSync(typedConfigPath) &&
+      fs.readFileSync(typedConfigPath, "utf-8").includes(STATIC_EXPORT_TYPED_CONFIG_MARKER)
+    ) {
+      throw new Error(
+        'cloudflare.config.ts is the assets-only config vinext init writes for a static export, but this app no longer sets output: "export". Delete cloudflare.config.ts and rerun vinext init to generate the Worker config.',
+      );
+    }
     if (cloudflare.cdnCache === "static-assets" && fs.existsSync(typedConfigPath)) {
       throw new Error(
         "Static Assets cache setup for an existing cloudflare.config.ts must be configured manually. " +
@@ -150,6 +174,11 @@ export function validateCloudflarePlatformSetup(
     .map((fileName) => path.join(context.root, fileName))
     .find((candidate) => fs.existsSync(candidate));
   const wranglerCode = wranglerPath ? fs.readFileSync(wranglerPath, "utf-8") : undefined;
+  if (context.isStaticExport) {
+    if (wranglerCode) updateWranglerConfigForCloudflare(wranglerCode, cloudflare, context);
+    validateStaticExportViteConfig(context);
+    return;
+  }
   if (
     !wranglerCode &&
     cloudflare.cdnCache === "response-store" &&
@@ -159,10 +188,7 @@ export function validateCloudflarePlatformSetup(
     readResponseStoreServiceName(context.root, {});
   }
   const updatedWranglerCode = wranglerCode
-    ? updateWranglerConfigForCloudflare(wranglerCode, cloudflare, {
-        root: context.root,
-        isStaticExport: context.isStaticExport,
-      })
+    ? updateWranglerConfigForCloudflare(wranglerCode, cloudflare, { root: context.root })
     : undefined;
   const imagesBinding = updatedWranglerCode
     ? getWranglerImagesBinding(updatedWranglerCode)
@@ -196,6 +222,146 @@ export function validateCloudflarePlatformSetup(
   }
 }
 
+function validateStaticExportViteConfig(context: CloudflarePlatformSetupContext): void {
+  if (!context.existingViteConfigPath) return;
+  const updated = updateViteConfigForStaticExport(
+    context.existingViteConfigPath,
+    fs.readFileSync(context.existingViteConfigPath, "utf-8"),
+  );
+  if (context.hasCssModules) updateViteConfigForCssModules(context.existingViteConfigPath, updated);
+}
+
+/**
+ * Writes the Cloudflare config of a static export: static assets only, with no
+ * Worker entry or bindings, as Next.js gives an export no server. The caller
+ * writes the Vite config, which needs only the vinext plugin.
+ */
+export function setupCloudflareStaticExportFiles(
+  context: Pick<
+    CloudflarePlatformSetupContext,
+    | "root"
+    | "existingViteConfigPath"
+    | "staticExportAssetsDirectory"
+    | "staticExportViteConfigHasCloudflarePlugin"
+    | "today"
+  >,
+  cloudflare: CloudflareInitOptions,
+): Pick<CloudflarePlatformSetupResult, "generatedPlatformFiles" | "nextSteps"> {
+  const projectInfo = {
+    ...detectCloudflareProject(context.root, cloudflare),
+    isStaticExport: true,
+    staticExportAssetsDirectory: context.staticExportAssetsDirectory,
+  };
+  const generatedPlatformFiles: string[] = [];
+  const nextSteps: string[] = [];
+  if (cloudflare.legacyWrangler) {
+    const wranglerPath = ["wrangler.jsonc", "wrangler.json"]
+      .map((fileName) => path.join(context.root, fileName))
+      .find((candidate) => fs.existsSync(candidate));
+    if (!wranglerPath) {
+      fs.writeFileSync(
+        path.join(context.root, "wrangler.jsonc"),
+        generateWranglerConfig(projectInfo, cloudflare, context.today),
+        "utf-8",
+      );
+      generatedPlatformFiles.push("wrangler.jsonc");
+    } else {
+      const code = fs.readFileSync(wranglerPath, "utf-8");
+      const updated = updateWranglerConfigForCloudflare(code, cloudflare, {
+        root: context.root,
+        isStaticExport: true,
+        staticExportAssetsDirectory: context.staticExportAssetsDirectory,
+      });
+      if (updated !== code) {
+        fs.writeFileSync(wranglerPath, updated, "utf-8");
+        generatedPlatformFiles.push(path.basename(wranglerPath));
+      }
+      if (findTopLevelJsonProperty(updated, "main")) {
+        nextSteps.push(
+          `Warning: ${path.basename(wranglerPath)} sets "main", so it deploys a Worker. A static export`,
+          '   deploys as static assets only: remove "main", the assets binding and',
+          '   "assets.run_worker_first", and set "assets.not_found_handling" to "404-page" so',
+          "   unmatched URLs get the exported 404.html.",
+        );
+      } else {
+        if (wranglerAssetsNeedWorker(updated)) {
+          // Wrangler rejects both for an assets-only Worker, as deploy does.
+          nextSteps.push(
+            `Warning: ${path.basename(wranglerPath)} sets "assets.binding" or "assets.run_worker_first",`,
+            "   which need a Worker. A static export deploys as static assets only: remove them.",
+          );
+        }
+        nextSteps.push(
+          ...staticExportWranglerAssetsWarnings(
+            updated,
+            path.basename(wranglerPath),
+            context.root,
+            context.staticExportAssetsDirectory,
+          ),
+        );
+      }
+    }
+  } else {
+    const configPath = path.join(context.root, "cloudflare.config.ts");
+    if (!fs.existsSync(configPath)) {
+      fs.writeFileSync(
+        configPath,
+        generateTypedCloudflareConfig(projectInfo, cloudflare, context.today),
+      );
+      generatedPlatformFiles.push("cloudflare.config.ts");
+    } else {
+      // Like the Wrangler `main` check above, a text match: `cf deploy <dir>`
+      // rejects both a Worker entrypoint and Containers.
+      const existingConfig = fs.readFileSync(configPath, "utf-8");
+      if (existingConfig.includes("entrypoint")) {
+        nextSteps.push(
+          "Warning: cloudflare.config.ts may set a Worker entrypoint. A static export deploys as",
+          "   static assets only: remove the entrypoint and the Worker bindings, and set",
+          '   "assets.notFoundHandling" to "404-page" so unmatched URLs get the exported 404.html.',
+        );
+      }
+      if (
+        !existingConfig.includes("entrypoint") &&
+        !/notFoundHandling\s*:\s*["']404-page["']/.test(existingConfig)
+      ) {
+        nextSteps.push(
+          'Warning: cloudflare.config.ts may not set "assets.notFoundHandling" to "404-page". Set it,',
+          "   so unmatched URLs get the exported 404.html.",
+        );
+      }
+      if (existingConfig.includes("containers")) {
+        nextSteps.push(
+          "Warning: cloudflare.config.ts may configure Containers. A static export deploys as",
+          "   static assets only, with no Worker to run them: remove the containers.",
+        );
+      }
+    }
+  }
+  if (
+    context.existingViteConfigPath &&
+    (context.staticExportViteConfigHasCloudflarePlugin ||
+      viteConfigAddsCloudflarePlugin(
+        context.existingViteConfigPath,
+        fs.readFileSync(context.existingViteConfigPath, "utf-8"),
+      ))
+  ) {
+    nextSteps.push(
+      `Warning: ${path.basename(context.existingViteConfigPath)} adds cloudflare(), so the build emits a Worker.`,
+      "   A static export builds with vinext() alone: remove cloudflare() to deploy static assets only.",
+    );
+  }
+  if (
+    cloudflare.cdnCache !== "none" ||
+    cloudflare.dataCache !== "none" ||
+    cloudflare.warmCdnCache
+  ) {
+    nextSteps.push(
+      "A static export deploys as static assets only, so the selected cache options are not used.",
+    );
+  }
+  return { generatedPlatformFiles, nextSteps };
+}
+
 export function setupCloudflarePlatform(
   context: CloudflarePlatformSetupContext,
   cloudflare: CloudflareInitOptions,
@@ -207,10 +373,7 @@ export function setupCloudflarePlatform(
     .find((candidate) => fs.existsSync(candidate));
   const wranglerCode = wranglerPath ? fs.readFileSync(wranglerPath, "utf-8") : undefined;
   const updatedWranglerCode = wranglerCode
-    ? updateWranglerConfigForCloudflare(wranglerCode, cloudflare, {
-        root: context.root,
-        isStaticExport: context.isStaticExport,
-      })
+    ? updateWranglerConfigForCloudflare(wranglerCode, cloudflare, { root: context.root })
     : undefined;
   const imagesBinding = updatedWranglerCode
     ? getWranglerImagesBinding(updatedWranglerCode)
@@ -285,11 +448,7 @@ export function setupCloudflarePlatform(
   if (!wranglerPath) {
     fs.writeFileSync(
       path.join(context.root, "wrangler.jsonc"),
-      generateWranglerConfig(
-        { ...projectInfo, isStaticExport: context.isStaticExport },
-        cloudflare,
-        context.today,
-      ),
+      generateWranglerConfig(projectInfo, cloudflare, context.today),
       "utf-8",
     );
     generatedPlatformFiles.push("wrangler.jsonc");
@@ -325,9 +484,7 @@ export function setupCloudflarePlatform(
   }
   // Warn only when this run chose the entry: an existing `main` is the app's own.
   const wroteWorkerEntry = !wranglerCode || !findTopLevelJsonProperty(wranglerCode, "main");
-  const nextSteps: string[] = wroteWorkerEntry
-    ? workerEntryWarning(context.root, context.isStaticExport)
-    : [];
+  const nextSteps: string[] = wroteWorkerEntry ? workerEntryWarning(context.root) : [];
   if (
     cloudflare.cdnCache === "response-store" &&
     (cloudflare.responseStoreMode ?? "service-binding") === "service-binding"
@@ -426,14 +583,10 @@ function setupCfPlatform(
   if (!fs.existsSync(configPath)) {
     fs.writeFileSync(
       configPath,
-      generateTypedCloudflareConfig(
-        { ...projectInfo, isStaticExport: context.isStaticExport },
-        cloudflare,
-        context.today,
-      ),
+      generateTypedCloudflareConfig(projectInfo, cloudflare, context.today),
     );
     generatedPlatformFiles.push("cloudflare.config.ts");
-    nextSteps.push(...workerEntryWarning(context.root, context.isStaticExport));
+    nextSteps.push(...workerEntryWarning(context.root));
   }
   if (serviceBinding) {
     nextSteps.push(
@@ -466,6 +619,7 @@ function generateTypedCloudflareConfig(
   options: CloudflareInitOptions,
   today = new Date().toISOString().split("T")[0],
 ): string {
+  if (info.isStaticExport) return generateStaticExportTypedConfig(info, today);
   const serviceBinding =
     options.cdnCache === "response-store" &&
     (options.responseStoreMode ?? "service-binding") === "service-binding";
@@ -519,15 +673,10 @@ export const responseStoreServiceBinding = responseStore.serviceBindingWorker;
     ...(options.imageOptimization === "cloudflare-images" ? ["IMAGES: bindings.images()"] : []),
     ...(options.dataCache === "kv" ? ["VINEXT_KV_CACHE: bindings.kv()"] : []),
   ];
-  const routing = defaultAssetRouting(info, options);
   const assetLines = [
-    ...(routing.htmlHandling ? [`htmlHandling: ${JSON.stringify(routing.htmlHandling)}`] : []),
+    `htmlHandling: ${JSON.stringify(HTML_HANDLING)}`,
     'notFoundHandling: "none"',
-    ...(routing.runWorkerFirst
-      ? [
-          `runWorkerFirst: [${routing.runWorkerFirst.map((pattern) => JSON.stringify(pattern)).join(", ")}]`,
-        ]
-      : []),
+    `runWorkerFirst: [${DEFAULT_RUN_WORKER_FIRST.map((pattern) => JSON.stringify(pattern)).join(", ")}]`,
   ];
   return `${imports.join("\n")}
 
@@ -563,9 +712,7 @@ function resolveWorkerEntry(root: string): string {
  * A `worker/index.*` that never reaches vinext's handler (say, a migrated Vite
  * SPA's API Worker) answers every page route itself, so each one 404s (#4460).
  */
-function workerEntryWarning(root: string, isStaticExport: boolean | undefined): string[] {
-  // A static export serves its pages asset-first, so the Worker never sees them.
-  if (isStaticExport) return [];
+function workerEntryWarning(root: string): string[] {
   const entry = resolveWorkerEntry(root);
   if (entry === "vinext/server/fetch-handler") return [];
   const source = fs.readFileSync(path.join(root, entry), "utf-8");
@@ -578,20 +725,67 @@ function workerEntryWarning(root: string, isStaticExport: boolean | undefined): 
 }
 
 /**
- * Next.js runs no middleware for a static export, and an export with
- * `trailingSlash` relies on the default html_handling to serve `/about/` from
- * `about/index.html`, so export apps keep asset-first serving.
+ * Next.js gives a static export no server, so it deploys as static assets
+ * only: no Worker entry and no bindings. A URL with no exported file gets the
+ * exported 404 page, and the default html_handling serves `/about/` from
+ * `about/index.html` for an export with `trailingSlash`. The directory is
+ * where the export is written, so `wrangler dev` serves it as deployed.
  */
-function defaultAssetRouting(
-  info: Pick<CloudflareProjectInfo, "isStaticExport">,
-  options: Partial<Pick<CloudflareInitOptions, "cdnCache">>,
-): { htmlHandling?: typeof HTML_HANDLING; runWorkerFirst?: string[] } {
-  if (!info.isStaticExport) {
-    return { htmlHandling: HTML_HANDLING, runWorkerFirst: DEFAULT_RUN_WORKER_FIRST };
+function staticExportAssets(directory = "dist/client") {
+  return { directory, not_found_handling: "404-page" };
+}
+
+/**
+ * The directory of a Wrangler `assets` value that is exactly the block init
+ * writes for a static export, or null for any other value.
+ */
+function staticExportAssetsDirectoryOf(assetsSource: string): string | null {
+  let assets: unknown;
+  try {
+    assets = JSON.parse(stripJsonComments(assetsSource));
+  } catch {
+    return null;
   }
-  return options.cdnCache === "static-assets"
-    ? { runWorkerFirst: [STATIC_ASSETS_CACHE_ROUTE] }
-    : {};
+  if (!isUnknownRecord(assets)) return null;
+  const keys = Object.keys(assets).sort();
+  return keys.length === 2 &&
+    keys[0] === "directory" &&
+    keys[1] === "not_found_handling" &&
+    assets.not_found_handling === "404-page" &&
+    typeof assets.directory === "string" &&
+    assets.directory.length > 0
+    ? assets.directory
+    : null;
+}
+
+/** The line that marks the `cloudflare.config.ts` init writes for a static export. */
+const STATIC_EXPORT_TYPED_CONFIG_MARKER =
+  "// A static export deploys as static assets only, with no Worker code.";
+
+function generateStaticExportWranglerConfig(info: CloudflareProjectInfo, today: string): string {
+  const config = {
+    $schema: "node_modules/wrangler/config-schema.json",
+    name: info.projectName,
+    compatibility_date: today,
+    assets: staticExportAssets(info.staticExportAssetsDirectory),
+  };
+  return `${JSON.stringify(config, null, 2)}\n`;
+}
+
+function generateStaticExportTypedConfig(info: CloudflareProjectInfo, today: string): string {
+  return `import { defineConfig, defineWorker } from "cf/config";
+
+${STATIC_EXPORT_TYPED_CONFIG_MARKER}
+export default defineConfig({
+  worker: defineWorker({
+    name: ${JSON.stringify(info.projectName)},
+    compatibilityDate: ${JSON.stringify(today)},
+    assets: {
+      notFoundHandling: "404-page",
+    },
+  }),
+});
+`;
 }
 
 // Cloudflare deployment scaffolding belongs to `vinext init`.
@@ -600,8 +794,8 @@ export function generateWranglerConfig(
   options: CloudflareInitOptions = DEFAULT_CLOUDFLARE_INIT_OPTIONS,
   today = new Date().toISOString().split("T")[0],
 ): string {
+  if (info.isStaticExport) return generateStaticExportWranglerConfig(info, today);
   const workerEntry = resolveWorkerEntry(info.root);
-  const routing = defaultAssetRouting(info, options);
 
   const config: Record<string, unknown> = {
     $schema: "node_modules/wrangler/config-schema.json",
@@ -610,10 +804,10 @@ export function generateWranglerConfig(
     main: workerEntry,
     assets: {
       directory: "dist/client",
-      ...(routing.htmlHandling ? { html_handling: routing.htmlHandling } : {}),
+      html_handling: HTML_HANDLING,
       not_found_handling: "none",
       binding: "ASSETS",
-      ...(routing.runWorkerFirst ? { run_worker_first: routing.runWorkerFirst } : {}),
+      run_worker_first: DEFAULT_RUN_WORKER_FIRST,
     },
   };
 
@@ -1263,7 +1457,7 @@ export function generateResponseStoreWranglerConfig(appWranglerCode: string, roo
 export function updateWranglerConfigForCloudflare(
   code: string,
   options: CloudflareInitOptions,
-  context: { root?: string; isStaticExport?: boolean } = {},
+  context: { root?: string; isStaticExport?: boolean; staticExportAssetsDirectory?: string } = {},
 ): string {
   let parsed: unknown;
   try {
@@ -1280,7 +1474,40 @@ export function updateWranglerConfigForCloudflare(
       'The existing Wrangler config uses "pages_build_output_dir", which cannot be combined with the Worker "main" required by vinext. Remove "pages_build_output_dir" and rerun vinext init.',
     );
   }
+  if (context.isStaticExport) {
+    return updateWranglerConfigForStaticExport(code, context.staticExportAssetsDirectory);
+  }
   let output = code;
+  const workerAssets = (directory: string) =>
+    JSON.stringify(
+      {
+        directory,
+        html_handling: HTML_HANDLING,
+        not_found_handling: "none",
+        binding: "ASSETS",
+        run_worker_first: DEFAULT_RUN_WORKER_FIRST,
+      },
+      null,
+      2,
+    ).replaceAll("\n", "\n  ");
+  // The assets block init writes for a static export serves the 404 page for
+  // any URL with no file, so a Worker behind it would never see page routes.
+  // Once the app is no longer an export, give it the Worker's assets instead,
+  // in the same directory.
+  const staticExportAssets = findTopLevelJsonProperty(output, "main")
+    ? null
+    : findTopLevelJsonProperty(output, "assets");
+  const staticExportDirectory = staticExportAssets
+    ? staticExportAssetsDirectoryOf(
+        output.slice(staticExportAssets.valueStart, staticExportAssets.valueEnd),
+      )
+    : null;
+  if (staticExportAssets && staticExportDirectory !== null) {
+    output =
+      output.slice(0, staticExportAssets.valueStart) +
+      workerAssets(staticExportDirectory) +
+      output.slice(staticExportAssets.valueEnd);
+  }
   // Without `main` and `assets` the Cloudflare plugin builds the project as
   // assets-only: the build emits no `dist/server/wrangler.json`, and the deploy
   // reports success while every route 404s. Keep these in sync with
@@ -1290,20 +1517,7 @@ export function updateWranglerConfigForCloudflare(
     output = appendTopLevelJsonProperty(output, `  "main": ${JSON.stringify(workerEntry)}`);
   }
   if (!findTopLevelJsonProperty(output, "assets")) {
-    // The Static Assets cache block below adds its own route to an export app.
-    const routing = defaultAssetRouting(context, {});
-    const assets = JSON.stringify(
-      {
-        directory: "dist/client",
-        ...(routing.htmlHandling ? { html_handling: routing.htmlHandling } : {}),
-        not_found_handling: "none",
-        binding: "ASSETS",
-        ...(routing.runWorkerFirst ? { run_worker_first: routing.runWorkerFirst } : {}),
-      },
-      null,
-      2,
-    ).replaceAll("\n", "\n  ");
-    output = appendTopLevelJsonProperty(output, `  "assets": ${assets}`);
+    output = appendTopLevelJsonProperty(output, `  "assets": ${workerAssets("dist/client")}`);
   }
   if (options.cdnCache === "static-assets") {
     const assetsProperty = findTopLevelJsonProperty(output, "assets")!;
@@ -1463,6 +1677,85 @@ export function updateWranglerConfigForCloudflare(
     );
   }
   return output;
+}
+
+/**
+ * Whether a Wrangler config's `assets` sets a binding, or `run_worker_first`
+ * to `true` or routes, which Wrangler rejects without a Worker
+ * (validateAssetsArgsAndConfig, resolveAssetOptions). An `assets` block that
+ * can't be parsed is left to deploy.
+ */
+function wranglerAssetsNeedWorker(code: string): boolean {
+  const property = findTopLevelJsonProperty(code, "assets");
+  if (!property) return false;
+  let assets: unknown;
+  try {
+    assets = JSON.parse(stripJsonComments(code.slice(property.valueStart, property.valueEnd)));
+  } catch {
+    return false;
+  }
+  if (!isUnknownRecord(assets)) return false;
+  const runWorkerFirst = assets.run_worker_first;
+  return assets.binding !== undefined || runWorkerFirst === true || Array.isArray(runWorkerFirst);
+}
+
+/**
+ * Warnings for an existing Wrangler `assets` block that init keeps for a
+ * static export but that doesn't serve it as deployed: no `directory`, or one
+ * other than the one the export is written to, which plain `wrangler dev` serves
+ * (deploy uploads the export with `--assets`), or a `not_found_handling`
+ * other than `"404-page"`, so unmatched URLs don't get the exported 404.html.
+ * An `assets` block that can't be parsed is left to deploy.
+ */
+function staticExportWranglerAssetsWarnings(
+  code: string,
+  fileName: string,
+  root: string,
+  assetsDirectory = "dist/client",
+): string[] {
+  const property = findTopLevelJsonProperty(code, "assets");
+  if (!property) return [];
+  let assets: unknown;
+  try {
+    assets = JSON.parse(stripJsonComments(code.slice(property.valueStart, property.valueEnd)));
+  } catch {
+    return [];
+  }
+  if (!isUnknownRecord(assets)) return [];
+  const warnings: string[] = [];
+  if (typeof assets.directory !== "string" || assets.directory.length === 0) {
+    warnings.push(
+      `Warning: ${fileName} doesn't set "assets.directory", so \`wrangler dev\` has no files to serve.`,
+      `   Set "assets.directory" to "${assetsDirectory}", where the static export is written.`,
+    );
+  } else if (path.resolve(root, assets.directory) !== path.resolve(root, assetsDirectory)) {
+    warnings.push(
+      `Warning: ${fileName} sets "assets.directory" to "${assets.directory}", but the static export is`,
+      `   written to "${assetsDirectory}", so \`wrangler dev\` serves other files than deploy uploads.`,
+      `   Set "assets.directory" to "${assetsDirectory}".`,
+    );
+  }
+  if (assets.not_found_handling !== "404-page") {
+    warnings.push(
+      `Warning: ${fileName} doesn't set "assets.not_found_handling" to "404-page", so unmatched`,
+      '   URLs don\'t get the exported 404.html. Set it to "404-page".',
+    );
+  }
+  return warnings;
+}
+
+/**
+ * Adds the static assets of an export to an existing Wrangler config. An
+ * existing `main` or `assets` is the app's own, so it is kept; setup warns
+ * about a `main`, which would deploy a Worker.
+ */
+function updateWranglerConfigForStaticExport(code: string, assetsDirectory?: string): string {
+  if (findTopLevelJsonProperty(code, "assets")) return code;
+  const assets = JSON.stringify(staticExportAssets(assetsDirectory), null, 2).replaceAll(
+    "\n",
+    "\n  ",
+  );
+  return appendTopLevelJsonProperty(code, `  "assets": ${assets}`);
 }
 
 export function getWranglerImagesBinding(code: string): string {
@@ -2868,6 +3161,70 @@ export function updateViteConfigForCssModules(
   };
 }
 
+/** The local name of vinext's default import, adding the import when it is missing. */
+function ensureVinextBinding(
+  program: ESTree.Program,
+  output: MagicString,
+  commonJs: boolean,
+  bindings: Set<string>,
+): string {
+  const existingVinextBinding = commonJs
+    ? findRequiredBinding(program, "vinext", "default")
+    : program.body
+        .filter(
+          (statement): statement is ESTree.ImportDeclaration =>
+            statement.type === "ImportDeclaration",
+        )
+        .find((statement) => statement.source.value === "vinext")
+        ?.specifiers.find(
+          (specifier): specifier is ESTree.ImportDefaultSpecifier =>
+            specifier.type === "ImportDefaultSpecifier",
+        )?.local.name;
+  const vinextLocal = existingVinextBinding ?? allocateBinding(bindings, "vinext");
+  return commonJs
+    ? ensureDefaultRequire(program, output, "vinext", vinextLocal)
+    : ensureDefaultImport(program, output, "vinext", vinextLocal);
+}
+
+/**
+ * A static export builds with the vinext plugin alone: it deploys as static
+ * assets only, so it needs neither the Cloudflare plugin nor Worker adapters.
+ */
+export function updateViteConfigForStaticExport(filePath: string, code: string): string {
+  const program = parseViteConfig(filePath, code);
+  const config = findConfigObject(program);
+  if (!config) {
+    throw new Error(
+      `Could not find a static Vite config object in ${path.basename(filePath)}. Use an object export or defineConfig({...}) so vinext init can update it.`,
+    );
+  }
+  const output = new MagicString(code);
+  const commonJs = usesCommonJsViteConfig(filePath, code);
+  const vinextBinding = ensureVinextBinding(
+    program,
+    output,
+    commonJs,
+    collectTopLevelBindings(program),
+  );
+  ensurePlugins(
+    output,
+    config,
+    [{ expression: `${vinextBinding}()`, binding: vinextBinding }],
+    code,
+  );
+  return formatInlineConfig(filePath, output.toString(), code);
+}
+
+/** Whether the Vite config adds the Cloudflare plugin, which a static export doesn't need. */
+export function viteConfigAddsCloudflarePlugin(filePath: string, code: string): boolean {
+  const program = parseViteConfig(filePath, code);
+  const config = findConfigObject(program);
+  const binding = usesCommonJsViteConfig(filePath, code)
+    ? findRequiredBinding(program, "@cloudflare/vite-plugin", "cloudflare")
+    : findImportedBinding(program, "@cloudflare/vite-plugin", "cloudflare");
+  return Boolean(config && binding && findPluginCall(config, binding));
+}
+
 export function updateViteConfigForCloudflare(
   filePath: string,
   code: string,
@@ -2894,22 +3251,7 @@ export function updateViteConfigForCloudflare(
   // Legacy Wrangler scripts read `dist/server/wrangler.json`.
   const pinPagesWorker = cacheOptions.legacyWrangler === true;
   const bindings = collectTopLevelBindings(program);
-  const existingVinextBinding = commonJs
-    ? findRequiredBinding(program, "vinext", "default")
-    : program.body
-        .filter(
-          (statement): statement is ESTree.ImportDeclaration =>
-            statement.type === "ImportDeclaration",
-        )
-        .find((statement) => statement.source.value === "vinext")
-        ?.specifiers.find(
-          (specifier): specifier is ESTree.ImportDefaultSpecifier =>
-            specifier.type === "ImportDefaultSpecifier",
-        )?.local.name;
-  const vinextLocal = existingVinextBinding ?? allocateBinding(bindings, "vinext");
-  const vinextBinding = commonJs
-    ? ensureDefaultRequire(program, output, "vinext", vinextLocal)
-    : ensureDefaultImport(program, output, "vinext", vinextLocal);
+  const vinextBinding = ensureVinextBinding(program, output, commonJs, bindings);
   const existingVinextCall = findPluginCall(config, vinextBinding);
   const existingImageOptimizer = getVinextImageOptimizer(existingVinextCall);
   const configureCaches = options.cache !== undefined;

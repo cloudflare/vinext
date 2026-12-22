@@ -1,11 +1,9 @@
 {
   "name": "cf-static-export",
   "compatibility_date": "2026-09-15",
-  "compatibility_flags": ["nodejs_compat"],
-  "main": "./worker/index.ts",
+  // A static export deploys as static assets only: no Worker runs.
   "assets": {
-    "binding": "ASSETS",
-    "html_handling": "auto-trailing-slash",
+    "directory": "dist/client",
     "not_found_handling": "404-page",
   },
 }

@@ -35,7 +35,9 @@ import {
   compactResourceName,
   findConfigKeepingWorkerName,
   setupCloudflarePlatform,
+  setupCloudflareStaticExportFiles,
   updateViteConfigForCssModules,
+  updateViteConfigForStaticExport,
   usesCommonJsViteConfig,
   validateCloudflarePlatformSetup,
 } from "./init-cloudflare.js";
@@ -331,6 +333,8 @@ export function addScripts(
     legacyWrangler?: boolean;
     scriptNames?: "namespaced" | "standard";
     workerName?: string;
+    /** A static export deploys static assets only, from the root Wrangler config. */
+    staticExport?: boolean;
   } = {},
 ): string[] {
   const pkgPath = path.join(root, "package.json");
@@ -382,20 +386,38 @@ export function addScripts(
       platform === "cloudflare"
         ? !options.legacyWrangler
           ? "vite preview"
-          : "wrangler dev --config dist/server/wrangler.json"
+          : options.staticExport
+            ? "wrangler dev"
+            : "wrangler dev --config dist/server/wrangler.json"
         : "vinext start",
+      // Earlier inits served a static export's Worker build, and a static
+      // export's assets once an app is no longer an export.
+      options.staticExport ? ["wrangler dev --config dist/server/wrangler.json"] : ["wrangler dev"],
     );
 
     if (platform === "cloudflare") {
       addScript(
         "deploy",
-        !options.legacyWrangler
-          ? options.warmCdnCache
-            ? "vinext-cloudflare deploy --warm-cache"
-            : "vinext-cloudflare deploy"
-          : options.warmCdnCache
-            ? "vinext-cloudflare deploy --config dist/server/wrangler.json --warm-cache"
-            : "vinext-cloudflare deploy --config dist/server/wrangler.json",
+        options.staticExport
+          ? "vinext-cloudflare deploy"
+          : !options.legacyWrangler
+            ? options.warmCdnCache
+              ? "vinext-cloudflare deploy --warm-cache"
+              : "vinext-cloudflare deploy"
+            : options.warmCdnCache
+              ? "vinext-cloudflare deploy --config dist/server/wrangler.json --warm-cache"
+              : "vinext-cloudflare deploy --config dist/server/wrangler.json",
+        // Earlier inits deployed a static export's Worker build, or, for an
+        // app that is no longer an export, its assets.
+        options.staticExport
+          ? [
+              "vinext-cloudflare deploy --warm-cache",
+              "vinext-cloudflare deploy --config dist/server/wrangler.json",
+              "vinext-cloudflare deploy --config dist/server/wrangler.json --warm-cache",
+            ]
+          : options.legacyWrangler
+            ? ["vinext-cloudflare deploy"]
+            : [],
       );
       if (options.deployResponseStore && !pkg.scripts["deploy:response-store"]) {
         pkg.scripts["deploy:response-store"] = !options.legacyWrangler
@@ -428,6 +450,7 @@ export function getInitDependencyGroups(
   cloudflare?: CloudflareInitOptions,
   hasCssModules = false,
   tailwindPostcss = false,
+  staticExport = false,
 ): InitDependencyGroups {
   const dependencies = ["vinext"];
   const devDependencies = ["vite@^8", "@vitejs/plugin-react"];
@@ -435,7 +458,11 @@ export function getInitDependencyGroups(
     dependencies.push("react-server-dom-webpack");
     devDependencies.push("@vitejs/plugin-rsc");
   }
-  if (platform === "cloudflare") {
+  if (platform === "cloudflare" && staticExport) {
+    // A static export builds with vinext alone and deploys static assets only.
+    dependencies.push("@vinext/cloudflare");
+    devDependencies.push(cloudflare?.legacyWrangler ? "wrangler" : "cf@latest");
+  } else if (platform === "cloudflare") {
     dependencies.push("@vinext/cloudflare");
     if (
       cloudflare?.cdnCache === "response-store" &&
@@ -726,20 +753,29 @@ export function updateGitignore(
  * not seen. A config that cannot load here keeps the Worker-first default.
  * The loader is imported lazily because it needs Vite, which create-vinext-app
  * runs without.
+ *
+ * For an export, also returns the client output directory the export is
+ * written to, relative to `root`, read from the same Vite config the way
+ * `vinext-cloudflare deploy` reads it: vinext's `clientOutDir`, otherwise the
+ * client environment's `build.outDir`, otherwise `<build.outDir>/client`,
+ * each relative to the config's root, otherwise `dist/client`.
+ * Returns null for an app that isn't an export.
  */
-async function resolvesToStaticExport(
+async function resolveStaticExport(
   root: string,
   viteConfigPath: string | undefined,
-): Promise<boolean> {
+): Promise<{ clientOutDir: string; viteConfigHasCloudflarePlugin: boolean } | null> {
   let configModule: typeof import("./config/next-config.js");
   let dotenvModule: typeof import("./config/dotenv.js");
+  let prerenderConfigModule: typeof import("./config/prerender.js");
   try {
-    [configModule, dotenvModule] = await Promise.all([
+    [configModule, dotenvModule, prerenderConfigModule] = await Promise.all([
       import("./config/next-config.js"),
       import("./config/dotenv.js"),
+      import("./config/prerender.js"),
     ]);
   } catch {
-    return false;
+    return null;
   }
   const {
     findVinextNextConfigInPlugins,
@@ -763,6 +799,8 @@ async function resolvesToStaticExport(
     // the default envDir live, while an explicit envDir resolves from the CLI root.
     let configRoot = root;
     let envDir: string | false | undefined;
+    let clientOutDir = path.join(root, "dist", "client");
+    let viteConfigHasCloudflarePlugin = false;
     if (viteConfigPath) {
       try {
         const { loadConfigFromFile } = await import("vite");
@@ -781,6 +819,18 @@ async function resolvesToStaticExport(
         else if (typeof configuredEnvDir === "string")
           envDir = path.resolve(root, configuredEnvDir);
         inline = await findVinextNextConfigInPlugins(loaded?.config.plugins);
+        // As `vinext-cloudflare deploy --skip-build` resolves the directory it
+        // uploads (loadDeployViteConfigMetadata).
+        // As deploy decides whether an export still builds a Worker, however
+        // the config composes cloudflare().
+        viteConfigHasCloudflarePlugin = await prerenderConfigModule.hasCloudflarePluginInPlugins(
+          loaded?.config.plugins,
+        );
+        clientOutDir = prerenderConfigModule.resolveViteConfigClientOutDir(
+          root,
+          loaded?.config,
+          await prerenderConfigModule.findVinextRouteRootConfigInPlugins(loaded?.config.plugins),
+        );
       } catch {
         // A Vite config whose plugins are not installed yet cannot load here;
         // next.config still decides.
@@ -793,9 +843,13 @@ async function resolvesToStaticExport(
     const nextConfig = inline
       ? await resolveNextConfigInput(inline, PHASE_PRODUCTION_BUILD)
       : await loadNextConfig(configRoot, PHASE_PRODUCTION_BUILD, { silent: true });
-    return nextConfig?.output === "export";
+    if (nextConfig?.output !== "export") return null;
+    return {
+      clientOutDir: toSlash(path.relative(root, clientOutDir)) || ".",
+      viteConfigHasCloudflarePlugin,
+    };
   } catch {
-    return false;
+    return null;
   } finally {
     for (const key of Object.keys(process.env)) {
       if (!Object.hasOwn(savedEnv, key)) delete process.env[key];
@@ -814,6 +868,10 @@ type PlatformSetupContext = {
   prerender?: boolean;
   hasCssModules: boolean;
   isStaticExport?: boolean;
+  /** A static export's client output directory, relative to `root`. */
+  staticExportAssetsDirectory?: string;
+  /** Whether a static export's loaded Vite config includes cloudflare(). */
+  staticExportViteConfigHasCloudflarePlugin?: boolean;
   today?: string;
 };
 
@@ -859,6 +917,44 @@ function setupNodePlatform(context: PlatformSetupContext): PlatformSetupResult {
     generatedPlatformFiles: [],
     nextSteps: [],
     preservedExistingGenerateScopedName: false,
+  };
+}
+
+/**
+ * A static export deploys to Cloudflare as static assets only, as Next.js
+ * gives an export no server, so its Vite config needs only the vinext plugin.
+ */
+function setupCloudflareStaticExport(
+  context: PlatformSetupContext,
+  cloudflare: CloudflareInitOptions,
+): PlatformSetupResult {
+  let generatedViteConfig = false;
+  let preservedExistingGenerateScopedName = false;
+  if (context.existingViteConfigPath) {
+    const current = fs.readFileSync(context.existingViteConfigPath, "utf-8");
+    let updated = updateViteConfigForStaticExport(context.existingViteConfigPath, current);
+    if (context.hasCssModules) {
+      const cssUpdate = updateViteConfigForCssModules(context.existingViteConfigPath, updated);
+      updated = cssUpdate.code;
+      preservedExistingGenerateScopedName = cssUpdate.preservedExistingGenerateScopedName;
+    }
+    if (updated !== current) {
+      fs.writeFileSync(context.existingViteConfigPath, updated, "utf-8");
+      generatedViteConfig = true;
+    }
+  } else {
+    fs.writeFileSync(
+      path.join(context.root, "vite.config.ts"),
+      generateViteConfig(context.isAppRouter, false, context.hasCssModules),
+      "utf-8",
+    );
+    generatedViteConfig = true;
+  }
+  return {
+    generatedViteConfig,
+    skippedViteConfig: !generatedViteConfig,
+    ...setupCloudflareStaticExportFiles(context, cloudflare),
+    preservedExistingGenerateScopedName,
   };
 }
 
@@ -952,8 +1048,9 @@ export async function init(options: InitOptions): Promise<InitResult> {
   const pmName = detectPackageManagerName(root);
   const shouldInstall = options.install ?? true;
 
-  const isStaticExport =
-    platform === "cloudflare" && (await resolvesToStaticExport(root, existingViteConfigPath));
+  const staticExport =
+    platform === "cloudflare" ? await resolveStaticExport(root, existingViteConfigPath) : null;
+  const isStaticExport = staticExport !== null;
 
   if (platform === "cloudflare") {
     validateCloudflarePlatformSetup(
@@ -1009,6 +1106,7 @@ export async function init(options: InitOptions): Promise<InitResult> {
 
   const deployResponseStore =
     platform === "cloudflare" &&
+    !isStaticExport &&
     options.cloudflare?.cdnCache === "response-store" &&
     (options.cloudflare.responseStoreMode ?? "service-binding") === "service-binding";
   const addedScripts = addScripts(root, options.port, platform, {
@@ -1018,6 +1116,7 @@ export async function init(options: InitOptions): Promise<InitResult> {
     scriptNames: options.scriptNames,
     // An existing config keeps its own Worker names, so --name isn't applied here either.
     workerName: configKeepingWorkerName ? undefined : options.cloudflare?.name,
+    staticExport: isStaticExport,
   });
 
   // ── Step 4: Generate vite.config.ts ────────────────────────────────────
@@ -1032,11 +1131,15 @@ export async function init(options: InitOptions): Promise<InitResult> {
     prerender: options.prerender,
     hasCssModules,
     isStaticExport,
+    staticExportAssetsDirectory: staticExport?.clientOutDir,
+    staticExportViteConfigHasCloudflarePlugin: staticExport?.viteConfigHasCloudflarePlugin,
     today: options._today,
   };
   const platformSetup =
     platform === "cloudflare"
-      ? setupCloudflarePlatform(setupContext, cloudflareOptions!)
+      ? isStaticExport
+        ? setupCloudflareStaticExport(setupContext, cloudflareOptions!)
+        : setupCloudflarePlatform(setupContext, cloudflareOptions!)
       : setupNodePlatform(setupContext);
   const { generatedViteConfig, skippedViteConfig, generatedPlatformFiles } = platformSetup;
 
@@ -1056,6 +1159,7 @@ export async function init(options: InitOptions): Promise<InitResult> {
     options.cloudflare,
     hasCssModules,
     tailwindPostcssSetup === "generate" || tailwindPostcssSetup === "install",
+    isStaticExport,
   );
   const missingDependencies = neededDeps.dependencies.filter((dep) => !isDepInstalled(root, dep));
   const missingDevDependencies = neededDeps.devDependencies.filter(
@@ -1290,9 +1394,11 @@ export async function init(options: InitOptions): Promise<InitResult> {
       : "";
   const startCommandDescription =
     platform === "cloudflare"
-      ? !options.cloudflare?.legacyWrangler
-        ? "Preview the built Worker locally"
-        : "Start the built Worker locally with Wrangler"
+      ? isStaticExport
+        ? "Preview the static export locally"
+        : !options.cloudflare?.legacyWrangler
+          ? "Preview the built Worker locally"
+          : "Start the built Worker locally with Wrangler"
       : "Start vinext production server";
 
   console.log(`

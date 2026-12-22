@@ -10,7 +10,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { createRequire } from "node:module";
+import nodeModule, { createRequire } from "node:module";
 import { spawn, type SpawnOptions } from "node:child_process";
 import { parseArgs as nodeParseArgs, stripVTControlCharacters } from "node:util";
 import { pathToFileURL } from "node:url";
@@ -26,6 +26,8 @@ import {
   type BuildLifecycleInvocation,
 } from "vinext/internal/build/lifecycle";
 import { runPrerender } from "vinext/internal/build/run-prerender";
+import { assertOutputDirIsSafe } from "vinext/internal/build/clean-output";
+import { ensureAssetsIgnore } from "vinext/internal/build/assets-ignore";
 import { printBuildReport } from "vinext/internal/build/report";
 import { loadDotenv } from "vinext/internal/config/dotenv";
 import {
@@ -39,6 +41,7 @@ import {
   findVinextCacheConfigInPlugins,
   findVinextPrerenderConfigInPlugins,
   findVinextRouteRootConfigInPlugins,
+  hasCloudflarePluginInPlugins,
   isConfiguredCdnResponsePolicyHeader,
   hasBuildIdentityResponseHeader,
   hasUncachedRequestRouting,
@@ -50,6 +53,7 @@ import {
   formatVinextPrerenderLabel,
   requiresRouteCacheabilityProbeManifest,
   resolveVinextPrerenderDecision,
+  resolveViteConfigClientOutDir,
   type ResolvedVinextPrerenderConfig,
   type VinextCacheConfig,
   type VinextRouteRootConfig,
@@ -217,13 +221,25 @@ type ProjectWranglerApi = {
     args: { config?: string; env?: string },
     options: {
       hideWarnings: true;
-      preserveOriginalMain: true;
-      useRedirectIfAvailable: true;
+      preserveOriginalMain?: true;
+      useRedirectIfAvailable?: true;
     },
   ): {
     configPath?: string;
+    main?: string;
+    assets?: { binding?: string; run_worker_first?: boolean | string[] };
     version_metadata?: { binding: string };
   };
+};
+
+/** The part of cf's config loader, `@cloudflare/config`, that deploy uses. */
+type ProjectCloudflareConfigApi = {
+  loadAndParseConfig(
+    configPath: string,
+    ctx: { isPreview: boolean; mode: string | undefined },
+  ): Promise<{
+    config: { worker?: { entrypoint?: unknown }; containers?: readonly unknown[] };
+  }>;
 };
 
 type DeployViteConfigMetadata = {
@@ -231,6 +247,17 @@ type DeployViteConfigMetadata = {
   nextConfig: NextConfigInput | null;
   prerenderConfig: ResolvedVinextPrerenderConfig | null;
   routeRootConfig: VinextRouteRootConfig | null;
+  /**
+   * The absolute directory the client environment writes, as the Vite config
+   * file says. A static export is exported into it and uploaded from it.
+   */
+  clientOutDir: string;
+  /** The absolute Vite root, which vinext's `appDir` and Vite's `publicDir` are relative to. */
+  viteRoot: string;
+  /** The absolute public directory, or false when the config disables it. */
+  publicDir: string | false;
+  /** Whether the loaded config's plugins include cloudflare(), however composed. */
+  hasCloudflarePlugin: boolean;
 };
 
 /** The typed cf Vite plugin emits Worker and asset bundles into Build Output. */
@@ -634,6 +661,42 @@ async function loadProjectWranglerApi(root: string): Promise<ProjectWranglerApi>
   return (await import(/* @vite-ignore */ pathToFileURL(wranglerPath).href)) as ProjectWranglerApi;
 }
 
+/**
+ * cf's config loader, `@cloudflare/config`, resolved from the project's cf
+ * install, so cloudflare.config.ts loads as `cf deploy` loads it. Null when it
+ * can't be found, as with a Node.js without `module.findPackageJSON`: cf
+ * still checks the config when it deploys.
+ */
+async function loadProjectCloudflareConfigApi(
+  root: string,
+): Promise<ProjectCloudflareConfigApi | null> {
+  const { findPackageJSON } = nodeModule as {
+    findPackageJSON?: (specifier: string, base: string) => string | undefined;
+  };
+  if (typeof findPackageJSON !== "function") return null;
+  let entry: string;
+  try {
+    const cfPackageJson = fs.realpathSync(
+      createRequire(path.join(root, "package.json")).resolve("cf/package.json"),
+    );
+    // The package is ESM-only, so require.resolve can't resolve it.
+    const configPackageJson = findPackageJSON(
+      "@cloudflare/config",
+      pathToFileURL(cfPackageJson).href,
+    );
+    if (!configPackageJson) return null;
+    const manifest: unknown = JSON.parse(fs.readFileSync(configPackageJson, "utf8"));
+    const exports = isUnknownRecord(manifest) ? manifest.exports : undefined;
+    const rootExport = isUnknownRecord(exports) ? exports["."] : undefined;
+    const importPath = isUnknownRecord(rootExport) ? rootExport.import : undefined;
+    if (typeof importPath !== "string") return null;
+    entry = path.join(path.dirname(configPackageJson), importPath);
+  } catch {
+    return null;
+  }
+  return (await import(/* @vite-ignore */ pathToFileURL(entry).href)) as ProjectCloudflareConfigApi;
+}
+
 export function resolveViteBuildMode(
   deploymentTool: DeploymentTool,
   env: string | undefined,
@@ -656,6 +719,8 @@ async function loadDeployViteConfigMetadata(
   // Vite, resolve a relative outDir, or the default dist, against the
   // config's root.
   const configRoot = loaded?.config.root;
+  const viteRoot = path.resolve(root, configRoot ?? ".");
+  const configPublicDir = loaded?.config.publicDir;
   const configOutDir = loaded?.config.build?.outDir;
   const outDir =
     configOutDir === undefined && configRoot === undefined
@@ -668,6 +733,11 @@ async function loadDeployViteConfigMetadata(
     nextConfig: await findVinextNextConfigInPlugins(plugins),
     prerenderConfig: await findVinextPrerenderConfigInPlugins(plugins),
     routeRootConfig: outDir === undefined ? routeRootConfig : { ...routeRootConfig, outDir },
+    clientOutDir: resolveViteConfigClientOutDir(root, loaded?.config, routeRootConfig),
+    viteRoot,
+    publicDir:
+      configPublicDir === false ? false : path.resolve(viteRoot, configPublicDir ?? "public"),
+    hasCloudflarePlugin: await hasCloudflarePluginInPlugins(plugins),
   };
 }
 
@@ -676,7 +746,12 @@ async function runBuild(
   env: string | undefined,
   mode: string,
   configFile: string | undefined,
-): Promise<string> {
+): Promise<{
+  outDir: string;
+  clientOutDir: string | undefined;
+  viteRoot: string;
+  publicDir: string | false;
+}> {
   console.log("\n  Building for Cloudflare Workers...\n");
 
   const { createBuilder } = await loadProjectViteApi(info.root);
@@ -690,7 +765,7 @@ async function runBuild(
   // config() hook's builder.buildApp override, so writeBundle never fires on
   // the correct environment name.
   let completed = false;
-  const outDir = await withCloudflareEnv(env, async () => {
+  const output = await withCloudflareEnv(env, async () => {
     const invocation: BuildLifecycleInvocation = {
       // Deploy decides platform-specific finalization only after TPR and staged
       // warmup selection.
@@ -706,10 +781,18 @@ async function runBuild(
     } as Parameters<typeof createBuilder>[0]);
     await builder.buildApp();
     // Vite resolves a relative outDir against the resolved root.
-    return path.resolve(builder.config.root, builder.config.build.outDir);
+    const clientOutDir = builder.environments?.client?.config.build.outDir;
+    return {
+      outDir: path.resolve(builder.config.root, builder.config.build.outDir),
+      clientOutDir:
+        clientOutDir === undefined ? undefined : path.resolve(builder.config.root, clientOutDir),
+      viteRoot: builder.config.root,
+      // Vite resolves a disabled publicDir to "".
+      publicDir: builder.config.publicDir ? builder.config.publicDir : (false as const),
+    };
   });
   if (!completed) throw new Error("[vinext] The Cloudflare build lifecycle did not complete.");
-  return outDir;
+  return output;
 }
 
 // ─── Deploy ──────────────────────────────────────────────────────────────────
@@ -731,12 +814,22 @@ export function validateWranglerEnvName(env: string): string {
 }
 
 export function buildWranglerDeployArgs(
-  options: Pick<DeployOptions, "preview" | "env" | "name" | "config" | "message" | "tag">,
+  options: Pick<DeployOptions, "preview" | "env" | "name" | "config" | "message" | "tag"> & {
+    /**
+     * Static assets to upload, relative to the project root. Wrangler uses it
+     * in place of the config's `assets.directory` and keeps its other assets
+     * options.
+     */
+    assetsDirectory?: string;
+  },
 ): WranglerDeployArgs {
   const args = ["deploy"];
   const env = options.env || (options.preview ? "preview" : undefined);
   if (options.config) {
     args.push("--config", options.config);
+  }
+  if (options.assetsDirectory) {
+    args.push("--assets", options.assetsDirectory);
   }
   if (options.name) {
     args.push("--name", options.name);
@@ -766,13 +859,20 @@ export function isCfCliInstalled(
 }
 
 export function buildCfDeployArgs(
-  options: Pick<DeployOptions, "preview" | "env" | "target" | "message" | "tag">,
+  options: Pick<DeployOptions, "preview" | "env" | "target" | "message" | "tag"> & {
+    /** Static assets to deploy as an assets-only Worker, instead of the Build Output. */
+    assetsDirectory?: string;
+  },
 ): CfDeployArgs {
   const mode = options.env || (options.preview ? "preview" : undefined);
   const isPreviewDeploy = options.target?.type === "preview";
   const args = isPreviewDeploy ? ["previews", "deploy"] : ["deploy"];
   if (isPreviewDeploy && options.target?.name) args.push("--preview-name", options.target.name);
-  args.push("--prebuilt");
+  // `cf deploy <directory>` writes the Build Output of an assets-only Worker
+  // from the directory and cloudflare.config.ts, and needs no project build.
+  args.push(
+    ...(options.assetsDirectory === undefined ? ["--prebuilt"] : [options.assetsDirectory]),
+  );
   if (mode) args.push("--mode", validateWranglerEnvName(mode));
   // `cf previews deploy` has no annotation flags; it records CI commit metadata itself.
   if (!isPreviewDeploy) args.push(...buildVersionAnnotationArgs(options));
@@ -890,7 +990,9 @@ export function buildNodeCliInvocation(
 
 export function buildWranglerInvocation(
   root: string,
-  options: Pick<DeployOptions, "preview" | "env" | "name" | "config" | "message" | "tag">,
+  options: Pick<DeployOptions, "preview" | "env" | "name" | "config" | "message" | "tag"> & {
+    assetsDirectory?: string;
+  },
   nodeExecutable: string = process.execPath,
 ): { file: string; args: string[]; env: string | undefined } {
   const wranglerBin = resolveWranglerBin(root);
@@ -910,6 +1012,7 @@ export async function runWranglerDeploy(
     "preview" | "env" | "name" | "config" | "verbose" | "message" | "tag"
   > & {
     promote?: boolean;
+    assetsDirectory?: string;
   },
   execute: typeof spawn = spawn,
 ): Promise<string> {
@@ -966,7 +1069,9 @@ export async function runWranglerDeploy(
 
 export async function runCfDeploy(
   root: string,
-  options: Pick<DeployOptions, "preview" | "env" | "target" | "message" | "tag">,
+  options: Pick<DeployOptions, "preview" | "env" | "target" | "message" | "tag"> & {
+    assetsDirectory?: string;
+  },
   execute: typeof spawn = spawn,
 ): Promise<string> {
   const { args, mode } = buildCfDeployArgs(options);
@@ -2336,6 +2441,225 @@ function withPromotedVersionWarmupNote(error: unknown): Error {
   );
 }
 
+/** A static export has no Worker, so reject the options that warm or stage one. */
+function assertStaticExportDeployOptions(options: DeployOptions): void {
+  const unsupported = Object.entries({
+    "--warm-cache": options.warmCdnCache,
+    "--traffic-aware-warm-cache": options.experimentalTPR,
+    "--warm-cache-certify": options.warmCdnCertify,
+    "--warm-cache-no-promote": options.warmCdnPromote === false,
+  })
+    .filter(([, isSet]) => isSet)
+    .map(([flag]) => flag);
+  if (unsupported.length > 0) {
+    throw new Error(
+      `A static export deploys as static assets only, with no Worker to warm, so it does not support: ${unsupported.join(", ")}.`,
+    );
+  }
+}
+
+/**
+ * The root Wrangler config of a static export, which `wrangler deploy` reads
+ * directly: `--config` keeps a redirect left by an earlier Worker build out.
+ */
+async function resolveStaticExportWranglerConfig(
+  root: string,
+  config: string | undefined,
+  env: string | undefined,
+): Promise<string> {
+  const wrangler = await loadProjectWranglerApi(root);
+  const previousCwd = process.cwd();
+  let resolved: ReturnType<ProjectWranglerApi["unstable_readConfig"]>;
+  try {
+    // Wrangler finds the config relative to cwd.
+    process.chdir(root);
+    resolved = wrangler.unstable_readConfig({ config, env }, { hideWarnings: true });
+  } finally {
+    process.chdir(previousCwd);
+  }
+  if (!resolved.configPath) {
+    throw new Error("Missing Wrangler config. Run `vinext init --platform=cloudflare` first.");
+  }
+  const configName = path.relative(root, resolved.configPath) || resolved.configPath;
+  if (resolved.main) {
+    throw new Error(
+      `${configName} sets "main", but a static export deploys as static assets only, with no Worker. Remove "main" and the assets binding.`,
+    );
+  }
+  // Wrangler rejects both for an assets-only Worker (validateAssetsArgsAndConfig,
+  // resolveAssetOptions); `run_worker_first: false` is allowed.
+  if (resolved.assets?.binding !== undefined) {
+    throw new Error(
+      `${configName} sets "assets.binding", but a static export deploys as static assets only, with no Worker to bind them to. Remove the binding.`,
+    );
+  }
+  const runWorkerFirst = resolved.assets?.run_worker_first;
+  if (runWorkerFirst === true || Array.isArray(runWorkerFirst)) {
+    throw new Error(
+      `${configName} sets "assets.run_worker_first", but a static export deploys as static assets only, with no Worker to run first. Remove it.`,
+    );
+  }
+  return resolved.configPath;
+}
+
+/**
+ * `cf deploy <directory>` deploys only an assets-only project: it rejects a
+ * cloudflare.config.ts with a Worker entrypoint or Containers. Check it the
+ * same way before the build, so a dry run reports it too.
+ * Ported from cf: packages/cli/src/commands/deploy/static-assets.ts
+ */
+async function assertStaticExportCloudflareConfig(
+  root: string,
+  ctx: { isPreview: boolean; mode: string },
+): Promise<void> {
+  const cloudflareConfig = await loadProjectCloudflareConfigApi(root);
+  if (!cloudflareConfig) return;
+  const { config } = await cloudflareConfig.loadAndParseConfig(
+    path.join(root, "cloudflare.config.ts"),
+    ctx,
+  );
+  if (config.worker?.entrypoint !== undefined) {
+    throw new Error(
+      "cloudflare.config.ts sets worker.entrypoint, but a static export deploys as static assets only, with no Worker. Remove the entrypoint and its bindings.",
+    );
+  }
+  if (config.containers !== undefined && config.containers.length > 0) {
+    throw new Error(
+      "cloudflare.config.ts configures Containers, but a static export deploys as static assets only, with no Worker. Remove the containers.",
+    );
+  }
+}
+
+/**
+ * The export is written into the client output directory and that whole
+ * directory is uploaded as public assets, so it may not hold the project, a
+ * Git directory or the app's sources. A build rejects such a directory as it
+ * resolves its config; `--skip-build` doesn't run that check, so run it here.
+ */
+function assertStaticExportDirectoryIsSafe(
+  root: string,
+  assetsDirectory: string,
+  source: { viteRoot: string; appDir: string | undefined; publicDir: string | false },
+): void {
+  // As vinext resolves them: `appDir` against the Vite root, else app/ and
+  // pages/ in the Vite root or its src/.
+  const bases = source.appDir
+    ? [path.resolve(source.viteRoot, source.appDir)]
+    : [source.viteRoot, path.join(source.viteRoot, "src")];
+  const protectedDirs: Record<string, string> = {};
+  for (const name of ["app", "pages"]) {
+    const dir = bases.map((base) => path.join(base, name)).find((dir) => fs.existsSync(dir));
+    if (dir) protectedDirs[name] = dir;
+  }
+  if (source.publicDir && fs.existsSync(source.publicDir)) protectedDirs.public = source.publicDir;
+  assertOutputDirIsSafe("client output directory", assetsDirectory, { root, protectedDirs });
+}
+
+/**
+ * Next.js gives a static export no server, so it deploys as an assets-only
+ * Worker: build, export into the client output directory, and upload that
+ * directory with no Worker code. A URL with no exported file gets what the
+ * Cloudflare config's not-found handling says, the exported 404 page as
+ * `vinext init` writes it.
+ */
+async function deployStaticExport(context: {
+  root: string;
+  info: ProjectInfo;
+  options: DeployOptions;
+  deploymentTool: DeploymentTool;
+  deployEnv: string | undefined;
+  /** The resolved root Wrangler config, with no `main`; undefined with cf. */
+  wranglerConfig: string | undefined;
+  viteMode: string;
+  viteConfigFile: string | undefined;
+  cloudflareEnv: string | undefined;
+  isPreview: boolean;
+  versionAnnotations: Pick<DeployOptions, "message" | "tag">;
+  withBuildContext: <T>(fn: () => Promise<T>) => Promise<T>;
+  viteConfigMetadata: DeployViteConfigMetadata;
+  nextConfig: Awaited<ReturnType<typeof resolveNextConfig>>;
+}): Promise<void> {
+  const { root, info, options, deploymentTool, wranglerConfig, viteConfigMetadata, nextConfig } =
+    context;
+  console.log("  Output:  static export (static assets only)");
+
+  // runPrerender exports into the client output directory, which is uploaded.
+  // The build's resolved client environment says where it is, as Vite resolves
+  // it against the resolved root; without a build, the Vite config file does.
+  let routeRootConfig = viteConfigMetadata.routeRootConfig;
+  let assetsDirectory = viteConfigMetadata.clientOutDir;
+  let { viteRoot, publicDir } = viteConfigMetadata;
+  if (!options.skipBuild) {
+    const output = await context.withBuildContext(() =>
+      runBuild(info, context.cloudflareEnv, context.viteMode, context.viteConfigFile),
+    );
+    assetsDirectory = output.clientOutDir ?? assetsDirectory;
+    ({ viteRoot, publicDir } = output);
+    routeRootConfig = { ...routeRootConfig, outDir: output.outDir };
+  } else {
+    console.log("\n  Skipping build (--skip-build)");
+  }
+  routeRootConfig = { ...routeRootConfig, clientOutDir: assetsDirectory };
+  assertStaticExportDirectoryIsSafe(root, assetsDirectory, {
+    viteRoot,
+    appDir: routeRootConfig.appDir,
+    publicDir,
+  });
+
+  const prerenderDecision = resolveVinextPrerenderDecision({
+    prerenderAllFlag: options.prerenderAll,
+    vinextPrerenderConfig: null,
+    nextOutput: nextConfig.output,
+  });
+  if (prerenderDecision) console.log(`\n  ${formatVinextPrerenderLabel(prerenderDecision)}`);
+  if (nextConfig.enablePrerenderSourceMaps) {
+    process.setSourceMapsEnabled(true);
+    Error.stackTraceLimit = Math.max(Error.stackTraceLimit, 50);
+  }
+  const prerenderResult = await runPrerender({
+    root,
+    concurrency: options.prerenderConcurrency ?? viteConfigMetadata.prerenderConfig?.concurrency,
+    nextConfig,
+    routeRootConfig,
+  });
+  if (!options.skipBuild) {
+    await printBuildReport({
+      root,
+      pageExtensions: nextConfig.pageExtensions,
+      prerenderResult: prerenderResult ?? undefined,
+    });
+    console.log("\n  Build complete.\n");
+  }
+
+  // Without cloudflare(), vinext's build doesn't write the .assetsignore that
+  // keeps Vite's build manifests (`.vite/`) out of the upload. Both Wrangler
+  // and `cf deploy <dir>` read it from the uploaded directory.
+  ensureAssetsIgnore(assetsDirectory);
+
+  let url: string;
+  if (deploymentTool === "cf") {
+    url = await runCfDeploy(root, {
+      env: context.viteMode,
+      target: options.target,
+      ...context.versionAnnotations,
+      assetsDirectory: path.relative(root, assetsDirectory) || ".",
+    });
+  } else {
+    assertWranglerDeployAnnotations(options, readWranglerVersion(root));
+    url = await runWranglerDeploy(root, {
+      env: context.deployEnv,
+      name: options.name,
+      config: wranglerConfig,
+      verbose: options.verbose,
+      ...context.versionAnnotations,
+      // The export's directory, not whatever `assets.directory` says, so a
+      // custom build output directory deploys what was just exported.
+      assetsDirectory: path.relative(root, assetsDirectory) || ".",
+    });
+  }
+  printDeployUrl(context.isPreview ? "Preview URL" : "Deployed to", url);
+}
+
 // ─── Main Entry ──────────────────────────────────────────────────────────────
 
 /** Worker Previews skip production-only steps, so reject options that would otherwise be ignored. */
@@ -2422,6 +2746,19 @@ export async function deploy(options: DeployOptions): Promise<void> {
   const cloudflareEnv = isPreview ? undefined : deployEnv;
   const withBuildContext = <T>(fn: () => Promise<T>): Promise<T> =>
     withCloudflareEnv(cloudflareEnv, () => (isPreview ? withCloudflarePreviewBuild(fn) : fn()));
+  const loadDeployConfig = async () => {
+    const viteConfigMetadata = await withBuildContext(() =>
+      loadDeployViteConfigMetadata(root, viteMode, viteConfigFile),
+    );
+    const nextConfig = await withBuildContext(async () => {
+      const inlineNextConfig = viteConfigMetadata.nextConfig;
+      const rawNextConfig = inlineNextConfig
+        ? await resolveNextConfigInput(inlineNextConfig, PHASE_PRODUCTION_BUILD)
+        : await loadNextConfig(root, PHASE_PRODUCTION_BUILD);
+      return resolveNextConfig(rawNextConfig, root);
+    });
+    return { viteConfigMetadata, nextConfig };
+  };
 
   console.log(
     isPreview ? "\n  vinext-cloudflare previews deploy\n" : "\n  vinext-cloudflare deploy\n",
@@ -2461,7 +2798,28 @@ export async function deploy(options: DeployOptions): Promise<void> {
       `Missing Cloudflare deployment setup: ${missingScaffolding.join(", ")}. Run \`vinext init --platform=cloudflare\` first.`,
     );
   }
-  const missingDeps = getMissingDeps(info);
+  // Next.js gives a static export no server, so it builds with vinext alone and
+  // deploys as static assets only. Only an app without cloudflare() can be one,
+  // so other apps load their config after the dry-run check, as before.
+  const viteConfigLacksCloudflarePlugin =
+    hasViteConfig && !viteConfigHasCloudflarePlugin(root, viteConfigFile);
+  let deployConfig: Awaited<ReturnType<typeof loadDeployConfig>> | undefined;
+  if (viteConfigLacksCloudflarePlugin) {
+    try {
+      deployConfig = await loadDeployConfig();
+    } catch {
+      // A config that can't load can't build either; report the missing plugin.
+    }
+  }
+  // The source scan can miss a cloudflare() the config composes; the loaded
+  // plugins can't, so an export that still builds a Worker keeps it.
+  const isAssetsOnlyExport =
+    deployConfig?.nextConfig.output === "export" &&
+    !deployConfig.viteConfigMetadata.hasCloudflarePlugin;
+  if (isAssetsOnlyExport) assertStaticExportDeployOptions(options);
+  const missingDeps = getMissingDeps(info).filter(
+    (dependency) => !isAssetsOnlyExport || dependency.name !== "@cloudflare/vite-plugin",
+  );
   if (missingDeps.length > 0) {
     throw new Error(
       `Missing deployment dependencies: ${missingDeps.map((dependency) => dependency.name).join(", ")}. Run \`vinext init --platform=cloudflare\` first.`,
@@ -2476,7 +2834,7 @@ export async function deploy(options: DeployOptions): Promise<void> {
   // Fail if an existing Vite config is missing the Cloudflare plugin.
   // This is the most common cause of "could not resolve virtual:vinext-rsc-entry"
   // errors — `vinext init --platform=cloudflare` adds it via an AST update.
-  if (hasViteConfig && !viteConfigHasCloudflarePlugin(root, viteConfigFile)) {
+  if (viteConfigLacksCloudflarePlugin && !isAssetsOnlyExport) {
     throw new Error(
       formatMissingCloudflarePluginError({
         isAppRouter: info.isAppRouter,
@@ -2495,6 +2853,7 @@ export async function deploy(options: DeployOptions): Promise<void> {
   // their Worker entry (setCacheHandler / setDataCacheHandler / setCdnCacheAdapter)
   // are still considered configured and must not be blocked.
   if (
+    !isAssetsOnlyExport &&
     info.hasISR &&
     !viteConfigHasCacheAdapter(root, viteConfigFile) &&
     !workerEntryHasCacheHandler(root)
@@ -2507,9 +2866,20 @@ export async function deploy(options: DeployOptions): Promise<void> {
     );
   }
 
-  if (!viteConfigHasImageAdapter(root, viteConfigFile)) {
+  if (!isAssetsOnlyExport && !viteConfigHasImageAdapter(root, viteConfigFile)) {
     console.log();
     console.log(formatImageOptimizationHint(deploymentTool === "cf", viteConfigFile));
+  }
+
+  // A dry run validates the assets-only Cloudflare config the deploy would use.
+  const staticExportWranglerConfig =
+    isAssetsOnlyExport && deploymentTool === "wrangler"
+      ? await resolveStaticExportWranglerConfig(root, options.config, deployEnv)
+      : undefined;
+  if (isAssetsOnlyExport && deploymentTool === "cf") {
+    // As runCfDeploy passes them: `--mode <viteMode>`, and a Preview for
+    // `cf previews deploy`.
+    await assertStaticExportCloudflareConfig(root, { isPreview, mode: viteMode });
   }
 
   if (options.dryRun) {
@@ -2518,8 +2888,9 @@ export async function deploy(options: DeployOptions): Promise<void> {
   }
 
   // Like `cf previews deploy --prebuilt`, upload the existing Preview Build Output
-  // without evaluating the current config or post-processing the output.
-  if (isPreview && options.skipBuild) {
+  // without evaluating the current config or post-processing the output. A
+  // static export has no Build Output to reuse: it uploads its exported assets.
+  if (isPreview && options.skipBuild && !isAssetsOnlyExport) {
     console.log("\n  Skipping build (--skip-build)");
     printDeployUrl(
       "Preview URL",
@@ -2530,17 +2901,35 @@ export async function deploy(options: DeployOptions): Promise<void> {
 
   // This load is intentionally eager: inline `vinext({ nextConfig })` can decide
   // export/prerender behavior, so deploy cannot safely short-circuit before reading it.
-  const viteConfigMetadata = await withBuildContext(() =>
-    loadDeployViteConfigMetadata(info.root, viteMode, viteConfigFile),
-  );
+  const { viteConfigMetadata, nextConfig } = deployConfig ?? (await loadDeployConfig());
+
+  if (isAssetsOnlyExport) {
+    await deployStaticExport({
+      root,
+      info,
+      options,
+      deploymentTool,
+      deployEnv,
+      wranglerConfig: staticExportWranglerConfig,
+      viteMode,
+      viteConfigFile,
+      cloudflareEnv,
+      isPreview,
+      versionAnnotations,
+      withBuildContext,
+      viteConfigMetadata,
+      nextConfig,
+    });
+    return;
+  }
+  if (nextConfig.output === "export") {
+    console.warn(
+      "\n  Warning: this static export still builds a Worker with cloudflare(). A static export\n" +
+        "  deploys as static assets only: remove cloudflare() from the Vite config, and the Worker\n" +
+        "  entry and bindings from the Cloudflare config.",
+    );
+  }
   const cdnAdapterConfig = resolveCdnAdapterConfig(viteConfigMetadata.cacheConfig);
-  const nextConfig = await withBuildContext(async () => {
-    const inlineNextConfig = viteConfigMetadata.nextConfig;
-    const rawNextConfig = inlineNextConfig
-      ? await resolveNextConfigInput(inlineNextConfig, PHASE_PRODUCTION_BUILD)
-      : await loadNextConfig(info.root, PHASE_PRODUCTION_BUILD);
-    return resolveNextConfig(rawNextConfig, info.root);
-  });
 
   const shouldLoadVinextPrerenderConfig = !options.prerenderAll && nextConfig.output !== "export";
   const vinextPrerenderConfig = shouldLoadVinextPrerenderConfig
@@ -2580,7 +2969,7 @@ export async function deploy(options: DeployOptions): Promise<void> {
   }
   // Step 5: Build
   if (!options.skipBuild) {
-    const outDir = await withBuildContext(() =>
+    const { outDir } = await withBuildContext(() =>
       runBuild(info, cloudflareEnv, viteMode, viteConfigFile),
     );
     // A plugin's config hook may set `build.outDir`, which the config file

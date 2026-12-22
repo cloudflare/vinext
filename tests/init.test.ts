@@ -1538,8 +1538,9 @@ export default { plugins: [vinext({ cache: { cdn: customCdn() } })] };
     }
   });
 
+  // Next.js gives a static export no server, so it deploys static assets only.
   it.each([false, true])(
-    "keeps asset-first serving for a static export (legacy Wrangler: %s)",
+    "sets up a static export as static assets only (legacy Wrangler: %s)",
     async (legacyWrangler) => {
       setupProject(tmpDir, { router: "app" });
       writeFile(
@@ -1547,25 +1548,429 @@ export default { plugins: [vinext({ cache: { cdn: customCdn() } })] };
         "next.config.mjs",
         'export default { output: "export", trailingSlash: true };\n',
       );
-      await runInit(tmpDir, {
+      const { output } = await runInit(tmpDir, {
+        install: false,
+        _today: "2026-09-23",
+        cloudflare: {
+          dataCache: "none",
+          cdnCache: "none",
+          imageOptimization: "cloudflare-images",
+          legacyWrangler,
+        },
+      });
+      if (legacyWrangler) {
+        expect(JSON.parse(readFile(tmpDir, "wrangler.jsonc"))).toEqual({
+          $schema: "node_modules/wrangler/config-schema.json",
+          name: "test-project",
+          compatibility_date: "2026-09-23",
+          assets: { directory: "dist/client", not_found_handling: "404-page" },
+        });
+        expect(fs.existsSync(path.join(tmpDir, "cloudflare.config.ts"))).toBe(false);
+      } else {
+        expect(readFile(tmpDir, "cloudflare.config.ts"))
+          .toBe(`import { defineConfig, defineWorker } from "cf/config";
+
+// A static export deploys as static assets only, with no Worker code.
+export default defineConfig({
+  worker: defineWorker({
+    name: "test-project",
+    compatibilityDate: "2026-09-23",
+    assets: {
+      notFoundHandling: "404-page",
+    },
+  }),
+});
+`);
+        expect(fs.existsSync(path.join(tmpDir, "wrangler.jsonc"))).toBe(false);
+      }
+      const viteConfig = readFile(tmpDir, "vite.config.ts");
+      expect(viteConfig).toContain("plugins: [vinext()]");
+      expect(viteConfig).not.toContain("cloudflare");
+      const pkg = JSON.parse(readFile(tmpDir, "package.json"));
+      expect(pkg.dependencies["@vinext/cloudflare"]).toBeDefined();
+      expect(pkg.devDependencies["@cloudflare/vite-plugin"]).toBeUndefined();
+      expect(pkg.devDependencies[legacyWrangler ? "wrangler" : "cf"]).toBeDefined();
+      expect(pkg.scripts["deploy:vinext"]).toBe("vinext-cloudflare deploy");
+      expect(pkg.scripts["start:vinext"]).toBe(legacyWrangler ? "wrangler dev" : "vite preview");
+      expect(output).not.toContain("Warning:");
+      expect(output).not.toContain("cache options are not used");
+    },
+  );
+
+  // `wrangler dev` serves the root config's assets directory, so it is where
+  // the build writes the export, as deploy reads it from the Vite config.
+  it.each([
+    {
+      name: "a custom build.outDir",
+      viteConfig: 'export default { build: { outDir: "build" } };\n',
+      directory: "build/client",
+    },
+    {
+      name: "a Vite root and build.outDir",
+      viteConfig: 'export default { root: "site", build: { outDir: "out" } };\n',
+      directory: "site/out/client",
+    },
+    {
+      name: "vinext's clientOutDir",
+      viteConfig:
+        'export default { plugins: [{ name: "vinext", __vinextRouteRootConfig: { clientOutDir: "public-out" } }] };\n',
+      directory: "public-out",
+    },
+    // As in Vite, a relative client outDir is relative to the config's root.
+    {
+      name: "vinext's clientOutDir under a Vite root",
+      viteConfig:
+        'export default { root: "site", plugins: [{ name: "vinext", __vinextRouteRootConfig: { clientOutDir: "assets" } }] };\n',
+      directory: "site/assets",
+    },
+    {
+      name: "the client environment's build.outDir",
+      viteConfig: 'export default { environments: { client: { build: { outDir: "static" } } } };\n',
+      directory: "static",
+    },
+    {
+      name: "the client environment's build.outDir under a Vite root",
+      viteConfig:
+        'export default { root: "site", environments: { client: { build: { outDir: "static" } } } };\n',
+      directory: "site/static",
+    },
+  ])(
+    "points a static export's Wrangler assets at the output of $name",
+    async ({ viteConfig, directory }) => {
+      for (const existingWrangler of [false, true]) {
+        const root = path.join(tmpDir, String(existingWrangler));
+        fs.mkdirSync(root);
+        setupProject(root, { router: "app", typeModule: true });
+        writeFile(root, "next.config.mjs", 'export default { output: "export" };\n');
+        if (viteConfig.includes('root: "site"')) {
+          writeFile(root, "site/next.config.mjs", 'export default { output: "export" };\n');
+        }
+        writeFile(root, "vite.config.ts", viteConfig);
+        if (existingWrangler) writeFile(root, "wrangler.jsonc", '{ "name": "existing" }\n');
+        await runInit(root, {
+          install: false,
+          cloudflare: {
+            dataCache: "none",
+            cdnCache: "none",
+            imageOptimization: "none",
+            legacyWrangler: true,
+          },
+        });
+        expect(JSON.parse(readFile(root, "wrangler.jsonc")).assets).toEqual({
+          directory,
+          not_found_handling: "404-page",
+        });
+      }
+    },
+  );
+
+  it("leaves Worker options out of a static export and says so", async () => {
+    setupProject(tmpDir, { router: "app" });
+    writeFile(tmpDir, "next.config.mjs", 'export default { output: "export" };\n');
+    const { output } = await runInit(tmpDir, {
+      install: false,
+      cloudflare: {
+        dataCache: "kv",
+        cdnCache: "response-store",
+        imageOptimization: "cloudflare-images",
+        warmCdnCache: true,
+      },
+    });
+    const config = readFile(tmpDir, "cloudflare.config.ts");
+    expect(config).not.toContain("entrypoint");
+    expect(config).not.toContain("bindings");
+    expect(fs.existsSync(path.join(tmpDir, "wrangler.response-store.jsonc"))).toBe(false);
+    const pkg = JSON.parse(readFile(tmpDir, "package.json"));
+    expect(pkg.dependencies["@cloudflare/workers-response-store"]).toBeUndefined();
+    expect(pkg.scripts["deploy:response-store"]).toBeUndefined();
+    expect(pkg.scripts["deploy:vinext"]).toBe("vinext-cloudflare deploy");
+    expect(output).toContain(
+      "A static export deploys as static assets only, so the selected cache options are not used.",
+    );
+  });
+
+  // An app that drops output: "export" and reruns init deploys a Worker again.
+  it("moves a legacy Wrangler static export setup back to a Worker once the app is no longer an export", async () => {
+    setupProject(tmpDir, { router: "app" });
+    const cloudflare = {
+      dataCache: "none",
+      cdnCache: "none",
+      imageOptimization: "none",
+      legacyWrangler: true,
+    } as const;
+    writeFile(tmpDir, "next.config.mjs", 'export default { output: "export" };\n');
+    await runInit(tmpDir, { install: false, cloudflare });
+    writeFile(tmpDir, "next.config.mjs", "export default {};\n");
+    await runInit(tmpDir, { install: false, cloudflare });
+
+    const wrangler = JSON.parse(readFile(tmpDir, "wrangler.jsonc"));
+    expect(wrangler.main).toBe("vinext/server/fetch-handler");
+    // The static export's assets served 404.html in place of the Worker.
+    expect(wrangler.assets).toMatchObject({
+      directory: "dist/client",
+      not_found_handling: "none",
+      binding: "ASSETS",
+    });
+    expect(readFile(tmpDir, "vite.config.ts")).toContain("cloudflare(");
+    const pkg = JSON.parse(readFile(tmpDir, "package.json"));
+    expect(pkg.scripts["start:vinext"]).toBe("wrangler dev --config dist/server/wrangler.json");
+    expect(pkg.scripts["deploy:vinext"]).toBe(
+      "vinext-cloudflare deploy --config dist/server/wrangler.json",
+    );
+  });
+
+  it("keeps a Wrangler assets block that is not the one init writes for a static export", async () => {
+    setupProject(tmpDir, { router: "app" });
+    writeFile(
+      tmpDir,
+      "wrangler.jsonc",
+      '{ "name": "existing", "assets": { "directory": "public-out", "not_found_handling": "404-page", "binding": "STATIC" } }\n',
+    );
+    await runInit(tmpDir, {
+      install: false,
+      cloudflare: {
+        dataCache: "none",
+        cdnCache: "none",
+        imageOptimization: "none",
+        legacyWrangler: true,
+      },
+    });
+    expect(JSON.parse(readFile(tmpDir, "wrangler.jsonc")).assets).toEqual({
+      directory: "public-out",
+      not_found_handling: "404-page",
+      binding: "STATIC",
+    });
+  });
+
+  it("stops before changing anything when a static export's cloudflare.config.ts no longer fits the app", async () => {
+    setupProject(tmpDir, { router: "app" });
+    const cloudflare = {
+      dataCache: "none",
+      cdnCache: "none",
+      imageOptimization: "none",
+    } as const;
+    writeFile(tmpDir, "next.config.mjs", 'export default { output: "export" };\n');
+    await runInit(tmpDir, { install: false, cloudflare });
+    writeFile(tmpDir, "next.config.mjs", "export default {};\n");
+    const typedConfig = readFile(tmpDir, "cloudflare.config.ts");
+    const viteConfig = readFile(tmpDir, "vite.config.ts");
+
+    await expect(runInit(tmpDir, { install: false, cloudflare })).rejects.toThrow(
+      "cloudflare.config.ts is the assets-only config vinext init writes for a static export",
+    );
+    expect(readFile(tmpDir, "cloudflare.config.ts")).toBe(typedConfig);
+    expect(readFile(tmpDir, "vite.config.ts")).toBe(viteConfig);
+  });
+
+  it("migrates the Worker scripts of an earlier static export setup", async () => {
+    setupProject(tmpDir, {
+      router: "app",
+      extraPkg: {
+        scripts: {
+          "start:vinext": "wrangler dev --config dist/server/wrangler.json",
+          "deploy:vinext": "vinext-cloudflare deploy --config dist/server/wrangler.json",
+        },
+      },
+    });
+    writeFile(tmpDir, "next.config.mjs", 'export default { output: "export" };\n');
+    await runInit(tmpDir, {
+      install: false,
+      cloudflare: {
+        dataCache: "none",
+        cdnCache: "none",
+        imageOptimization: "none",
+        legacyWrangler: true,
+      },
+    });
+    const pkg = JSON.parse(readFile(tmpDir, "package.json"));
+    expect(pkg.scripts["start:vinext"]).toBe("wrangler dev");
+    expect(pkg.scripts["deploy:vinext"]).toBe("vinext-cloudflare deploy");
+  });
+
+  // Wrangler rejects these for an assets-only Worker, as deploy does.
+  it.each(['"binding": "ASSETS"', '"run_worker_first": true', '"run_worker_first": ["/api/*"]'])(
+    "warns about Wrangler assets that set %s for a static export",
+    async (assetsOption) => {
+      setupProject(tmpDir, { router: "app", typeModule: true });
+      writeFile(tmpDir, "next.config.mjs", 'export default { output: "export" };\n');
+      const wrangler = `{ "name": "existing", "assets": { "directory": "dist/client", ${assetsOption} } }\n`;
+      writeFile(tmpDir, "wrangler.jsonc", wrangler);
+      const { output } = await runInit(tmpDir, {
         install: false,
         cloudflare: {
           dataCache: "none",
           cdnCache: "none",
           imageOptimization: "none",
-          legacyWrangler,
+          legacyWrangler: true,
         },
       });
-      if (legacyWrangler) {
-        expect(JSON.parse(readFile(tmpDir, "wrangler.jsonc")).assets).toEqual({
-          directory: "dist/client",
-          not_found_handling: "none",
-          binding: "ASSETS",
-        });
-      } else {
-        const config = readFile(tmpDir, "cloudflare.config.ts");
-        expect(config).toContain('    assets: {\n      notFoundHandling: "none",\n    },\n');
-      }
+      expect(readFile(tmpDir, "wrangler.jsonc")).toBe(wrangler);
+      expect(output).toContain(
+        'Warning: wrangler.jsonc sets "assets.binding" or "assets.run_worker_first"',
+      );
+    },
+  );
+
+  // An assets-only block init keeps: plain `wrangler dev` serves its
+  // directory, and only "404-page" serves the exported 404.html.
+  it.each([
+    {
+      name: "another directory and no not-found handling",
+      assets: '{ "directory": "public" }',
+      warnings: [
+        'Warning: wrangler.jsonc sets "assets.directory" to "public", but the static export is',
+        'Warning: wrangler.jsonc doesn\'t set "assets.not_found_handling" to "404-page"',
+      ],
+    },
+    {
+      name: 'not_found_handling "none"',
+      assets: '{ "directory": "./dist/client", "not_found_handling": "none" }',
+      warnings: ['Warning: wrangler.jsonc doesn\'t set "assets.not_found_handling" to "404-page"'],
+    },
+    {
+      name: "no directory",
+      assets: '{ "not_found_handling": "404-page" }',
+      warnings: [
+        'Warning: wrangler.jsonc doesn\'t set "assets.directory", so `wrangler dev` has no files to serve.',
+        '   Set "assets.directory" to "dist/client", where the static export is written.',
+      ],
+    },
+    {
+      name: "the export's settings",
+      assets: '{ "directory": "dist/client", "not_found_handling": "404-page" }',
+      warnings: [],
+    },
+  ])(
+    "keeps an existing assets-only Wrangler block with $name for a static export",
+    async ({ assets, warnings }) => {
+      setupProject(tmpDir, { router: "app", typeModule: true });
+      writeFile(tmpDir, "next.config.mjs", 'export default { output: "export" };\n');
+      const wrangler = `{ "name": "existing", "assets": ${assets} }\n`;
+      writeFile(tmpDir, "wrangler.jsonc", wrangler);
+      const { output } = await runInit(tmpDir, {
+        install: false,
+        cloudflare: {
+          dataCache: "none",
+          cdnCache: "none",
+          imageOptimization: "none",
+          legacyWrangler: true,
+        },
+      });
+      expect(readFile(tmpDir, "wrangler.jsonc")).toBe(wrangler);
+      for (const warning of warnings) expect(output).toContain(warning);
+      if (warnings.length === 0) expect(output).not.toContain("Warning: wrangler.jsonc");
+    },
+  );
+
+  it("warns when an existing static export cloudflare.config.ts doesn't serve the 404 page", async () => {
+    setupProject(tmpDir, { router: "app", typeModule: true });
+    writeFile(tmpDir, "next.config.mjs", 'export default { output: "export" };\n');
+    const config =
+      'export default { worker: { name: "existing", compatibilityDate: "2026-01-01" } };\n';
+    writeFile(tmpDir, "cloudflare.config.ts", config);
+    const { output } = await runInit(tmpDir, {
+      install: false,
+      cloudflare: { dataCache: "none", cdnCache: "none", imageOptimization: "none" },
+    });
+    expect(readFile(tmpDir, "cloudflare.config.ts")).toBe(config);
+    expect(output).toContain(
+      'Warning: cloudflare.config.ts may not set "assets.notFoundHandling" to "404-page"',
+    );
+  });
+
+  // The source match misses a cloudflare() the Vite config composes from
+  // another module; the loaded config doesn't.
+  it("warns about a cloudflare() a static export's Vite config composes", async () => {
+    setupProject(tmpDir, { router: "app", typeModule: true });
+    writeFile(tmpDir, "next.config.mjs", 'export default { output: "export" };\n');
+    // A stand-in with the plugin name cloudflare() gives its plugins.
+    writeFile(
+      tmpDir,
+      "node_modules/@cloudflare/vite-plugin/package.json",
+      JSON.stringify({ name: "@cloudflare/vite-plugin", type: "module", main: "index.js" }),
+    );
+    writeFile(
+      tmpDir,
+      "node_modules/@cloudflare/vite-plugin/index.js",
+      'export const cloudflare = () => [{ name: "vite-plugin-cloudflare" }];\n',
+    );
+    writeFile(
+      tmpDir,
+      "worker-plugins.ts",
+      'import { cloudflare } from "@cloudflare/vite-plugin";\n\nexport const workerPlugins = () => [cloudflare()];\n',
+    );
+    writeFile(
+      tmpDir,
+      "vite.config.ts",
+      'import { workerPlugins } from "./worker-plugins";\n\nexport default { plugins: [...workerPlugins()] };\n',
+    );
+    const { output } = await runInit(tmpDir, {
+      install: false,
+      cloudflare: { dataCache: "none", cdnCache: "none", imageOptimization: "none" },
+    });
+    expect(output).toContain("Warning: vite.config.ts adds cloudflare()");
+  });
+
+  it("warns about the Worker setup an existing static export config keeps", async () => {
+    setupProject(tmpDir, { router: "app", typeModule: true });
+    writeFile(tmpDir, "next.config.mjs", 'export default { output: "export" };\n');
+    writeFile(
+      tmpDir,
+      "wrangler.jsonc",
+      '{ "name": "existing", "main": "vinext/server/fetch-handler" }\n',
+    );
+    writeFile(
+      tmpDir,
+      "vite.config.ts",
+      'import { cloudflare } from "@cloudflare/vite-plugin";\nimport vinext from "vinext";\nexport default { plugins: [vinext(), cloudflare()] };\n',
+    );
+    const { output } = await runInit(tmpDir, {
+      install: false,
+      cloudflare: {
+        dataCache: "none",
+        cdnCache: "none",
+        imageOptimization: "none",
+        legacyWrangler: true,
+      },
+    });
+    expect(JSON.parse(readFile(tmpDir, "wrangler.jsonc"))).toEqual({
+      name: "existing",
+      main: "vinext/server/fetch-handler",
+      assets: { directory: "dist/client", not_found_handling: "404-page" },
+    });
+    expect(output).toContain('Warning: wrangler.jsonc sets "main"');
+    // An earlier init's assets block, kept as is, sets not_found_handling "none".
+    expect(output).toContain('"assets.not_found_handling" to "404-page"');
+    expect(output).toContain("Warning: vite.config.ts adds cloudflare()");
+  });
+
+  // `cf deploy <directory>` rejects a Worker entrypoint and Containers.
+  it.each([
+    {
+      name: "a Worker entrypoint",
+      worker: 'entrypoint: "./worker/index.ts" ',
+      containers: "",
+      warning: "Warning: cloudflare.config.ts may set a Worker entrypoint",
+    },
+    {
+      name: "Containers",
+      worker: "",
+      containers: ', containers: [{ name: "box", image: { dockerfile: "./Dockerfile" } }]',
+      warning: "Warning: cloudflare.config.ts may configure Containers",
+    },
+  ])(
+    "warns about $name an existing static export cloudflare.config.ts keeps",
+    async ({ worker, containers, warning }) => {
+      setupProject(tmpDir, { router: "app", typeModule: true });
+      writeFile(tmpDir, "next.config.mjs", 'export default { output: "export" };\n');
+      const config = `export default { worker: { name: "existing", compatibilityDate: "2026-01-01", ${worker}}${containers} };\n`;
+      writeFile(tmpDir, "cloudflare.config.ts", config);
+      const { output } = await runInit(tmpDir, {
+        install: false,
+        cloudflare: { dataCache: "none", cdnCache: "none", imageOptimization: "none" },
+      });
+      expect(readFile(tmpDir, "cloudflare.config.ts")).toBe(config);
+      expect(output).toContain(warning);
     },
   );
 
@@ -2004,7 +2409,7 @@ export default { plugins: [vinext({ cache: { data: customData() }, prerender: tr
     },
   );
 
-  it("does not warn about worker/index.ts for a static export, which serves pages asset-first", async () => {
+  it("does not use or warn about worker/index.ts for a static export, which has no Worker", async () => {
     setupProject(tmpDir, { router: "app" });
     writeFile(tmpDir, "next.config.mjs", 'export default { output: "export" };\n');
     writeFile(tmpDir, "worker/index.ts", "export default {};\n");
@@ -2014,7 +2419,7 @@ export default { plugins: [vinext({ cache: { data: customData() }, prerender: tr
       cloudflare: { dataCache: "none", cdnCache: "none", imageOptimization: "none" },
     });
 
-    expect(readFile(tmpDir, "cloudflare.config.ts")).toContain('entrypoint: "./worker/index.ts"');
+    expect(readFile(tmpDir, "cloudflare.config.ts")).not.toContain("entrypoint:");
     expect(output).not.toContain("Warning: worker/index.ts");
   });
 
