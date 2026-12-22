@@ -1038,22 +1038,57 @@ describe("handleImageOptimization source without an image Content-Type", () => {
   // Like a source bound for the optimizer, a refused source that fails while
   // it is read is an invalid upstream response, not typed by a partial head.
   it("answers 500 when a refused source fails while it is read", async () => {
-    const response = await handleImageOptimization(imageRequest("/page"), {
-      fetchAsset: async () => {
-        let sent = false;
-        const body = new ReadableStream<Uint8Array>({
-          pull(controller) {
-            if (sent) return controller.error(new Error("source failed"));
-            sent = true;
-            // Past the 12 signature bytes, so the source fails in the probe.
-            controller.enqueue(new TextEncoder().encode("<!doctype html><html>"));
-          },
-        });
-        return new Response(body, { headers: { "Content-Type": "text/html" } });
+    // `controller.error()` without an argument rejects the read with undefined.
+    for (const reason of [new Error("source failed"), undefined]) {
+      const response = await handleImageOptimization(imageRequest("/page"), {
+        fetchAsset: async () => {
+          let sent = false;
+          const body = new ReadableStream<Uint8Array>({
+            pull(controller) {
+              if (sent) return controller.error(reason);
+              sent = true;
+              // Past the 12 signature bytes, so the source fails in the probe.
+              controller.enqueue(new TextEncoder().encode("<!doctype html><html>"));
+            },
+          });
+          return new Response(body, { headers: { "Content-Type": "text/html" } });
+        },
+      });
+      expect(response.status, String(reason)).toBe(500);
+      expect(await response.text(), String(reason)).toBe(
+        '"url" parameter is valid but upstream response is invalid',
+      );
+    }
+  });
+
+  // Like the reader of a source bound for the optimizer, the probe stops once
+  // a source crosses images.maximumResponseBody, even below its 1000 bytes.
+  it("answers 413 when a refused source crosses a small limit and then stalls", async () => {
+    let cancelled = false;
+    const response = await handleImageOptimization(
+      imageRequest("/page"),
+      {
+        fetchAsset: async () => {
+          let sent = false;
+          const body = new ReadableStream<Uint8Array>({
+            pull(controller) {
+              if (sent) return new Promise<void>(() => {});
+              sent = true;
+              controller.enqueue(new TextEncoder().encode("<!doctype html><html>"));
+            },
+            cancel() {
+              cancelled = true;
+            },
+          });
+          return new Response(body, { headers: { "Content-Type": "text/html" } });
+        },
       },
-    });
-    expect(response.status).toBe(500);
-    expect(await response.text()).toBe('"url" parameter is valid but upstream response is invalid');
+      undefined,
+      { maximumResponseBody: 10 },
+    );
+    expect(response.status).toBe(413);
+    expect(await response.text()).toBe('"url" parameter is valid but internal response is invalid');
+    expect(cancelled).toBe(true);
   });
 
   it("cancels a refused source that stalls when the image request is aborted", async () => {
