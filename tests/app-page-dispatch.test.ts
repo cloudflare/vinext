@@ -3698,6 +3698,80 @@ describe("app page dispatch", () => {
 
       expect(result.renders).toBe(1);
       expect(result.loggedErrors).toEqual([result.renderedErrors[0]]);
+      expect(result.renderedErrors[0]).toHaveProperty("digest");
+      expect(result.reportedErrors).toEqual([result.renderedErrors[0]]);
+    });
+
+    it("leaves a shared error object as it was while an attempt's body is still being read", async () => {
+      // Pages prerender concurrently, and module-scoped errors are shared
+      // between them. Next.js's prospective render attaches no digest.
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      const { renderAppPagePrerenderWithRetry } =
+        await import("../packages/vinext/src/server/app-page-prerender-retry.js");
+      const createOnError = (path: string) =>
+        createRscOnErrorHandler({
+          errorContext: {
+            routerKind: "App Router",
+            routePath: path,
+            routeType: "render",
+            revalidateReason: undefined,
+          },
+          reportRequestError() {},
+          requestInfo: { path, method: "GET", headers: {} },
+        });
+      const shared = new Error("shared");
+      let releaseFirstBody!: () => void;
+      const firstBodyReleased = new Promise<void>((resolve) => {
+        releaseFirstBody = resolve;
+      });
+      let firstErrored!: () => void;
+      const firstHasErrored = new Promise<void>((resolve) => {
+        firstErrored = resolve;
+      });
+      let firstRenders = 0;
+      const sawDigest: boolean[] = [];
+      try {
+        const first = renderAppPagePrerenderWithRetry({
+          async render() {
+            firstRenders += 1;
+            if (firstRenders > 1) return new Response("first");
+            createOnError("/first")(shared);
+            firstErrored();
+            return new Response(
+              new ReadableStream<Uint8Array>({
+                async start(controller) {
+                  await firstBodyReleased;
+                  controller.enqueue(new TextEncoder().encode("discarded"));
+                  controller.close();
+                },
+              }),
+            );
+          },
+          resetRenderState() {},
+          routePattern: "/first",
+        });
+        await firstHasErrored;
+        const second = await renderAppPagePrerenderWithRetry({
+          async render() {
+            sawDigest.push("digest" in shared);
+            return new Response("second");
+          },
+          resetRenderState() {},
+          routePattern: "/second",
+        });
+        releaseFirstBody();
+        const firstResponse = await first;
+
+        expect(sawDigest).toEqual([false]);
+        await expect(second.text()).resolves.toBe("second");
+        expect(firstRenders).toBe(2);
+        await expect(firstResponse.text()).resolves.toBe("first");
+        expect("digest" in shared).toBe(false);
+      } finally {
+        releaseFirstBody();
+        consoleError.mockRestore();
+      }
     });
 
     it("prints a discarded attempt's large-document warning", async () => {

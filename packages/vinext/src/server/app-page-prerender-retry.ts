@@ -89,7 +89,6 @@ export async function renderAppPagePrerenderWithRetry(
 ): Promise<Response> {
   const attempt: PrerenderAttemptErrors = {
     deferredLogs: [],
-    discardEffects: [],
     hasRenderError: false,
     keptEffects: [],
   };
@@ -102,7 +101,6 @@ export async function renderAppPagePrerenderWithRetry(
     return rebuildResponse(result);
   }
 
-  for (const undo of attempt.discardEffects) undo();
   const printsDiscardedErrors = isBuildDebugLoggingEnabled();
   for (const entry of attempt.deferredLogs) {
     entry.release?.();

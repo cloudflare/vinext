@@ -10,7 +10,6 @@ import {
   logOrDeferRenderError,
   notePrerenderAttemptRenderError,
   runWhenPrerenderAttemptKept,
-  undoIfPrerenderAttemptDiscarded,
 } from "./prerender-attempt-errors.js";
 import { logPrerenderPageError } from "./prerender-error-log.js";
 import { isReactLargeShellError } from "./react-large-shell-error.js";
@@ -298,20 +297,21 @@ export function createRscOnErrorHandler(
       !hasDigest(properError) &&
       (properError !== reportableError || options.attachDigest !== false)
     ) {
-      try {
-        Object.assign(properError, { digest });
-        undoIfPrerenderAttemptDiscarded(() => {
-          try {
-            delete properError.digest;
-          } catch {
-            // As best-effort as attaching it.
-          }
-        });
-      } catch {
-        // Digest attachment is best-effort. User code can throw frozen or
-        // otherwise non-extensible Error instances, and the onError handler
-        // must not replace the original failure with a mutation TypeError.
-      }
+      const attachDigest = () => {
+        if (hasDigest(properError)) return;
+        try {
+          Object.assign(properError, { digest });
+        } catch {
+          // Digest attachment is best-effort. User code can throw frozen or
+          // otherwise non-extensible Error instances, and the onError handler
+          // must not replace the original failure with a mutation TypeError.
+        }
+      };
+      // The thrown error itself is left as it was while a prerender attempt
+      // that may be discarded runs, as concurrent renders can share it.
+      // Next.js's prospective render attaches no digest to a thrown error.
+      if (properError === reportableError) runWhenPrerenderAttemptKept(attachDigest);
+      else attachDigest();
     }
     // Like Next.js's formatServerError, before Flight serializes the error, so
     // the browser's error boundary and dev overlay get the actionable message.

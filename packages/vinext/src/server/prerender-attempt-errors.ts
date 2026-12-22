@@ -13,10 +13,11 @@ export type PrerenderAttemptErrors = {
     /** Forgets that the error was logged, so the next attempt logs it again. */
     release?: () => void;
   }>;
-  /** Request error reports held back until the attempt is kept. */
+  /**
+   * What the attempt does only once it is kept: its request error reports,
+   * and the digests it attaches to thrown errors.
+   */
   keptEffects: Array<() => void>;
-  /** Undoes what the attempt did to thrown values, such as a digest. */
-  discardEffects: Array<() => void>;
 };
 
 const prerenderAttemptErrorsAls = getOrCreateAls<PrerenderAttemptErrors>(
@@ -56,7 +57,8 @@ export function logOrDeferRenderError(error: unknown, log: () => void, release?:
 
 /**
  * Runs `effect` now, or once the current prerender attempt is known to be
- * kept. Next.js's prospective render reports no request errors.
+ * kept. Next.js's prospective render reports no request errors and attaches
+ * no digest to a thrown error.
  */
 export function runWhenPrerenderAttemptKept(effect: () => void): void {
   const state = prerenderAttemptErrorsAls.getStore();
@@ -65,13 +67,4 @@ export function runWhenPrerenderAttemptKept(effect: () => void): void {
     return;
   }
   effect();
-}
-
-/**
- * Undoes `undo`'s change if the current prerender attempt is discarded, so
- * the next render throws the values the attempt saw. Next.js's prospective
- * render attaches no digest to a thrown error.
- */
-export function undoIfPrerenderAttemptDiscarded(undo: () => void): void {
-  prerenderAttemptErrorsAls.getStore()?.discardEffects.push(undo);
 }
