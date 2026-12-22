@@ -95,7 +95,7 @@ export function createEdgeAssetUrlsPlugin(options: {
 }): Plugin {
   // Asset module key → the file's id, asset name and base64 bytes, for the
   // files the transform referenced. The asset modules serve only these.
-  const assets = new Map<string, { fileId: string; name: string; base64: string }>();
+  const assets = new Map<string, { fileId: string | undefined; name: string; base64: string }>();
   // Each referenced file's current asset module key. An edited file gets a new
   // key (its name has the content hash), and every module that referenced it
   // watches it and is transformed again, so the old entry is dropped.
@@ -123,7 +123,7 @@ export function createEdgeAssetUrlsPlugin(options: {
         if (asset === undefined) throw new Error(`[vinext] Unknown edge asset module: ${key}`);
         return [
           `import { registerEdgeAsset } from "vinext/shims/fetch-cache";`,
-          `export default registerEdgeAsset(${JSON.stringify(asset.name)}, ${JSON.stringify(asset.base64)}, ${JSON.stringify(asset.fileId)});`,
+          `export default registerEdgeAsset(${[asset.name, asset.base64, ...(asset.fileId === undefined ? [] : [asset.fileId])].map((value) => JSON.stringify(value)).join(", ")});`,
         ].join("\n");
       },
     },
@@ -180,12 +180,15 @@ export function createEdgeAssetUrlsPlugin(options: {
           const hash = createHash("sha256").update(bytes).digest("hex").slice(0, 16);
           const extension = path.extname(filePath);
           const name = `${path.basename(filePath, extension)}.${hash}${extension}`;
-          // The file's id is a hash of its path from the root, so no build
-          // path reaches the output.
-          const fileId = shortHash(path.relative(this.environment.config.root, filePath));
+          // In dev, the file's id lets the registry drop the name an edited
+          // file replaces. It is a hash of the absolute path, so two apps in
+          // one process (each with a `src/data.txt`) never share one. A build's
+          // files don't change, so it passes none, and no path reaches the
+          // output.
+          const fileId = this.environment.mode === "dev" ? shortHash(filePath) : undefined;
           // The module id is a hash too, so it has no file extension (`.txt`,
           // `.json`) for another plugin to load the module by.
-          const key = shortHash(`${fileId}:${name}`);
+          const key = shortHash(`${fileId ?? ""}:${name}`);
           const previousKey = keyByFile.get(filePath);
           if (previousKey !== undefined && previousKey !== key) assets.delete(previousKey);
           keyByFile.set(filePath, key);

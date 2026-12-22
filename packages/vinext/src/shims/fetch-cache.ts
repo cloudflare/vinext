@@ -787,24 +787,29 @@ function getEdgeAssetRegistry(): EdgeAssetRegistry | undefined {
  * under its `blob:<name>` URL, and return that URL. Called when the file's
  * generated asset module loads, which only modules of edge routes import.
  *
- * `fileId` names the source file. In dev, an edited file registers under a new
- * content-hashed name, and the modules that referenced the old one were
+ * `fileId` names the source file, in dev only (a hash of its absolute path, so
+ * two apps in one process never share one). An edited file registers under a
+ * new content-hashed name, and the modules that referenced the old one were
  * transformed again, so the bytes of the name it replaces are dropped unless
- * another file (with the same basename and bytes) still has that name.
+ * another file (with the same basename and bytes) still has that name. A build
+ * passes none: its files don't change, so its names are never dropped.
  *
  * Makes the global fetch serve the file: an edge API route or middleware can
  * fetch before any render has installed the fetch patch. As in Next.js's edge
  * sandbox, that only adds the asset lookup in front of the runtime's fetch; the
  * data cache stays with the renders that install the patch.
  */
-export function registerEdgeAsset(name: string, base64: string, fileId: string): string {
+export function registerEdgeAsset(name: string, base64: string, fileId?: string): string {
   let registry = getEdgeAssetRegistry();
   if (!registry) {
     registry = { bytesByName: new Map(), nameByFile: new Map() };
     _gFetch[_EDGE_ASSETS_KEY] = registry;
   }
-  const previousName = registry.nameByFile.get(fileId);
-  registry.nameByFile.set(fileId, name);
+  // A name registered with no file id is held under its own key, so no
+  // replaced dev file's name drops it.
+  const fileKey = fileId ?? `\0${name}`;
+  const previousName = registry.nameByFile.get(fileKey);
+  registry.nameByFile.set(fileKey, name);
   if (
     previousName !== undefined &&
     previousName !== name &&

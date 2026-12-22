@@ -209,6 +209,35 @@ describe("new URL(asset, import.meta.url) in edge routes", () => {
     });
 
     defineCases(() => baseUrl);
+
+    it("keeps serving its assets while another app in the process registers the same file path", async () => {
+      // A second copy of the app, in its own directory, whose
+      // `src/text-file.txt` differs: both register a file at the same path
+      // from their root.
+      const otherRoot = await prepareFixture("vinext-edge-blob-assets-dev-other-", {
+        workers: false,
+      });
+      let other: ViteDevServer | undefined;
+      try {
+        fs.writeFileSync(path.join(otherRoot, "src/text-file.txt"), "Another app's text file");
+        let otherBaseUrl = "";
+        ({ server: other, baseUrl: otherBaseUrl } = await startFixtureServer(otherRoot, {
+          appDir: otherRoot,
+        }));
+        // This app has registered its file already (the cases above).
+        expect(await (await fetch(`${baseUrl}/api/edge?handler=text-file`)).text()).toContain(TEXT);
+        const otherRes = await fetch(`${otherBaseUrl}/api/edge?handler=text-file`);
+        expect(await otherRes.text()).toContain("Another app's text file");
+
+        const res = await fetch(`${baseUrl}/api/edge?handler=text-file`);
+        const body = await res.text();
+        expect(res.status, body.slice(0, 500)).toBe(200);
+        expect(body).toContain(TEXT);
+      } finally {
+        await other?.close();
+        removeIsolatedFixtureSync(otherRoot);
+      }
+    }, 120_000);
   });
 
   describe("production on Node", () => {

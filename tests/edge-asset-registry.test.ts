@@ -78,4 +78,16 @@ describe("registerEdgeAsset", () => {
     expect(await (await fetch("blob:b.0000000000000002.txt")).text()).toBe("edited");
     expect(runtimeFetch).not.toHaveBeenCalled();
   });
+
+  it("keeps the bytes of a name registered without a file id", async () => {
+    // A build registers its (unchanging) files with no id; a dev file that
+    // had the same name and is then edited doesn't drop it.
+    registerEdgeAsset("c.0000000000000001.txt", toBase64("built"));
+    registerEdgeAsset("c.0000000000000001.txt", toBase64("built"), "file-d");
+    registerEdgeAsset("c.0000000000000002.txt", toBase64("edited"), "file-d");
+
+    runtimeFetch.mockClear();
+    expect(await (await fetch("blob:c.0000000000000001.txt")).text()).toBe("built");
+    expect(runtimeFetch).not.toHaveBeenCalled();
+  });
 });
