@@ -405,12 +405,24 @@ function combineConditions(
 }
 
 /**
- * Whether `node` evaluates to a reference (a binding or a property), through
+ * Whether `node` evaluates to a reference (a binding or a property), or is an
+ * anonymous function, arrow or class that a binding would name, through
  * syntax-only wrappers such as `as` and `!` that type erasure removes.
  */
-function isReference(node: ESTree.Node): boolean {
+function isReferenceOrAnonymousDefinition(node: ESTree.Node): boolean {
   const expression = unwrapExpression(node);
-  return expression?.type === "Identifier" || expression?.type === "MemberExpression";
+  if (!expression) return false;
+  if (
+    expression.type === "Identifier" ||
+    expression.type === "MemberExpression" ||
+    expression.type === "ArrowFunctionExpression"
+  ) {
+    return true;
+  }
+  return (
+    (expression.type === "FunctionExpression" || expression.type === "ClassExpression") &&
+    expression.id === null
+  );
 }
 
 /** The replacements, with the source of the module being folded. */
@@ -600,9 +612,22 @@ export function replaceConsumerEnvironmentConditions(
   const output = new MagicString(code);
   let changed = false;
 
+  // Folds compose: a node's own edits are made before its parent's, and each
+  // fold edits only the gaps around the nodes it keeps. An empty gap's text is
+  // attached to the kept node it touches, so a parent's overwrite of its own
+  // gap next to that node cannot drop it.
   function overwriteGap(start: number, end: number, content: string): void {
     if (start === end) {
       output.appendLeft(start, content);
+    } else {
+      output.overwrite(start, end, content);
+    }
+  }
+
+  /** Like {@link overwriteGap}, for the gap before a kept node starting at `end`. */
+  function overwriteOpeningGap(start: number, end: number, content: string): void {
+    if (start === end) {
+      output.prependRight(end, content);
     } else {
       output.overwrite(start, end, content);
     }
@@ -692,7 +717,7 @@ export function replaceConsumerEnvironmentConditions(
           const effects = result.effects;
           for (const effect of effects) visit(effect, scope);
           visit(selected, scope);
-          overwriteGap(node.start, effects[0].start, "((");
+          overwriteOpeningGap(node.start, effects[0].start, "((");
           for (let index = 1; index < effects.length; index++) {
             overwriteGap(effects[index - 1].end, effects[index].start, "), (");
           }
@@ -704,8 +729,14 @@ export function replaceConsumerEnvironmentConditions(
           visit(selected, scope);
           // A conditional yields the value of its arm, never a reference, so
           // `delete (c ? obj.x : 0)` must not delete and
-          // `(c ? obj.method : f)()` must not bind `obj`.
-          output.overwrite(node.start, selected.start, isReference(selected) ? "(0, " : "(");
+          // `(c ? obj.method : f)()` must not bind `obj`. Nor is it an
+          // anonymous function definition, so `const f = c ? () => {} : 0`
+          // leaves `f.name` empty.
+          output.overwrite(
+            node.start,
+            selected.start,
+            isReferenceOrAnonymousDefinition(selected) ? "(0, " : "(",
+          );
           if (selected.end < node.end) {
             output.overwrite(selected.end, node.end, ")");
           } else {
@@ -723,7 +754,7 @@ export function replaceConsumerEnvironmentConditions(
         const effects = result.effects;
         if (effects.length > 0) {
           for (const effect of effects) visit(effect, scope);
-          overwriteGap(node.start, effects[0].start, "((");
+          overwriteOpeningGap(node.start, effects[0].start, "((");
           for (let index = 1; index < effects.length; index++) {
             overwriteGap(effects[index - 1].end, effects[index].start, "), (");
           }

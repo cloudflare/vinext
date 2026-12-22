@@ -792,6 +792,47 @@ const c = typeof window !== "undefined" ? z : typeof window === "undefined" ? y 
     expect(parseSync("x.js", result!.code).errors).toEqual([]);
   });
 
+  it("keeps the opening parentheses of a selected nested ternary that keeps an operand", () => {
+    const source = `const out = import.meta.env.PROD ? (track() && import.meta.env.DEV ? yes() : no()) : fallback()
+const out2 = import.meta.env.DEV ? fallback() : track() && import.meta.env.DEV ? yes() : no()`;
+    const result = replaceConsumerEnvironmentConditions(source, {
+      importMetaEnv: productionServerEnv,
+      pruneUnreachableTests: true,
+    });
+    expect(parseSync("x.js", result!.code).errors).toEqual([]);
+    expect(result?.code).toContain("const out = (((track()), (no())))");
+    expect(result?.code).toContain("const out2 = (((track()), (no())))");
+    expect(result?.code).not.toContain("yes()");
+    expect(result?.code).not.toContain("fallback()");
+  });
+
+  // `const f = c ? function () {} : 0` leaves `f.name` empty: a conditional is
+  // not an anonymous function definition, so it gets no inferred name.
+  it("keeps a folded anonymous function or class arm unnamed", () => {
+    const source = `const fn = import.meta.env.PROD ? function () {} : null
+const arrow = import.meta.env.PROD ? () => {} : null
+const Klass = import.meta.env.PROD ? class {} : null
+const named = import.meta.env.PROD ? function named() {} : null`;
+    const result = replaceConsumerEnvironmentConditions(source, {
+      importMetaEnv: productionServerEnv,
+    });
+    expect(result?.code).toContain("const fn = (0, function () {})");
+    expect(result?.code).toContain("const arrow = (0, () => {})");
+    expect(result?.code).toContain("const Klass = (0, class {})");
+    expect(result?.code).toContain("const named = (function named() {})");
+    const names = vm.runInNewContext(`${result!.code};
+[fn.name, arrow.name, Klass.name, named.name].join(",")`);
+    expect(names).toBe(",,,named");
+
+    // Type erasure removes `as`, so a wrapped anonymous arm would be named too.
+    const typed = replaceConsumerEnvironmentConditions(
+      `const fn = import.meta.env.PROD ? (function () {} as () => void) : null`,
+      { importMetaEnv: productionServerEnv },
+      "/app/page.ts",
+    );
+    expect(typed?.code).toContain("const fn = (0, function () {} as () => void)");
+  });
+
   it("folds nothing when the user defines import.meta itself", () => {
     const env = { BASE_URL: "/", MODE: "development", DEV: true, PROD: false };
     const define = { "import.meta": "({ env: { DEV: false } })" };
