@@ -170,6 +170,12 @@ function defineCases(getBaseUrl: () => string, options: { workers?: boolean } = 
     }
   });
 
+  it("keeps the URL a magic comment opts out of bundling", async () => {
+    const res = await fetch(`${getBaseUrl()}/api/edge?handler=ignored`);
+    expect(res.status).toBe(200);
+    expectNodeProtocol(await res.text(), "/api/edge?handler=ignored");
+  });
+
   it("keeps the file: URL in a Node.js page's files that edge entries share", async () => {
     // The root not-found, which is also the edge `/_not-found` entry, rendered
     // by a Node.js page's `notFound()`.

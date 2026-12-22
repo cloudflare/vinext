@@ -59,14 +59,23 @@ function isImportMetaUrl(node: ESTree.Node | undefined): boolean {
   );
 }
 
-/** Every `new URL("<string>", import.meta.url)` that calls the global `URL`. */
-function findAssetUrlExpressions(program: ESTree.Program): AssetUrlExpression[] {
+// A `webpackIgnore: true` or `turbopackIgnore: true` magic comment.
+const IGNORE_COMMENT_RE = /\/\*\s*(?:webpack|turbopack)Ignore\s*:\s*true\s*\*\//;
+
+/**
+ * Every `new URL("<string>", import.meta.url)` that calls the global `URL`,
+ * except one a magic comment before its first argument opts out of bundling:
+ * webpack's URLParserPlugin and Turbopack (`visit_new_expr` in
+ * turbopack-ecmascript's analyzer/imports.rs) leave it as written.
+ */
+function findAssetUrlExpressions(program: ESTree.Program, code: string): AssetUrlExpression[] {
   const expressions: AssetUrlExpression[] = [];
   walkAstScopes(program, (node, scope) => {
     if (node.type !== "NewExpression" || !isIdentifierNamed(node.callee, "URL")) return;
     if (node.arguments.length !== 2 || !isImportMetaUrl(node.arguments[1])) return;
     const specifier = staticStringValue(node.arguments[0]);
     if (specifier === null || findAstBindingScope(scope, "URL") !== null) return;
+    if (IGNORE_COMMENT_RE.test(code.slice(node.callee.end, node.arguments[0].start))) return;
     expressions.push({ start: node.start, end: node.end, specifier });
   });
   return expressions;
@@ -141,7 +150,7 @@ export function createEdgeAssetUrlsPlugin(options: {
         } catch {
           return null;
         }
-        const expressions = findAssetUrlExpressions(program);
+        const expressions = findAssetUrlExpressions(program, code);
         if (expressions.length === 0) return null;
 
         const resolveAssetFile = async (specifier: string): Promise<string | null> => {

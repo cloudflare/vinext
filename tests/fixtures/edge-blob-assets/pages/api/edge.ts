@@ -31,6 +31,19 @@ const handlers = new Map<string, () => Promise<Response>>([
       return fetch(url);
     },
   ],
+  [
+    // Opted out of bundling, as webpack and Turbopack read the comment: the
+    // URL stays as written.
+    "ignored",
+    async () => {
+      let protocol = "unresolved";
+      try {
+        protocol = new URL(/* webpackIgnore: true */ "../../src/text-file.txt", import.meta.url)
+          .protocol;
+      } catch {}
+      return new Response(protocol);
+    },
+  ],
 ]);
 
 export default async function handler(req: NextRequestLike): Promise<Response> {
