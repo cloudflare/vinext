@@ -448,6 +448,81 @@ describe("app route handler runtime helpers", () => {
     }
   });
 
+  it("assigns request.cf as a plain request does, and reads it through the policy", () => {
+    const url = "https://example.com/demo";
+    const assigned = { country: "NZ" };
+    let setterValue: unknown;
+    const descriptors: [string, PropertyDescriptor, boolean][] = [
+      [
+        "a writable cf without metadata",
+        { value: undefined, writable: true, enumerable: true, configurable: true },
+        true,
+      ],
+      [
+        "a writable cf with metadata",
+        { value: { country: "AU" }, writable: true, enumerable: true, configurable: true },
+        true,
+      ],
+      [
+        "a cf accessor with a setter",
+        {
+          get: () => setterValue,
+          set: (value: unknown) => {
+            setterValue = value;
+          },
+          enumerable: true,
+          configurable: true,
+        },
+        true,
+      ],
+      [
+        "a read-only cf",
+        { value: { country: "AU" }, writable: false, enumerable: true, configurable: true },
+        false,
+      ],
+      [
+        "a cf getter without a setter",
+        { get: () => ({ country: "AU" }), enumerable: true, configurable: true },
+        false,
+      ],
+    ];
+
+    for (const [name, descriptor, isWritable] of descriptors) {
+      setterValue = undefined;
+      const plain = Object.defineProperty(new NextRequest(url), "cf", descriptor);
+      const accesses: string[] = [];
+      const tracked = createTrackedAppRouteRequest(
+        Object.defineProperty(new NextRequest(url), "cf", descriptor),
+        {
+          onDynamicAccess(access) {
+            accesses.push(access);
+          },
+        },
+      );
+
+      expect(Reflect.set(plain, "cf", assigned), name).toBe(isWritable);
+      setterValue = undefined;
+      expect(Reflect.set(tracked.request, "cf", assigned), name).toBe(isWritable);
+      expect(accesses, name).toEqual([]);
+      if (isWritable) {
+        expect(Reflect.get(tracked.request, "cf"), name).toBe(assigned);
+        expect(Reflect.get(tracked.request.clone(), "cf"), name).toBe(assigned);
+        expect(accesses, name).toContain("request.cf");
+      }
+    }
+
+    // The policy still applies to a value the handler assigned.
+    const errorRequest = createTrackedAppRouteRequest(
+      Object.defineProperty(new NextRequest(url), "cf", descriptors[0][1]),
+      {
+        requestMode: "error",
+        staticGenerationErrorMessage: (expression) => `dynamic access: ${expression}`,
+      },
+    ).request;
+    expect(Reflect.set(errorRequest, "cf", assigned)).toBe(true);
+    expect(() => Reflect.get(errorRequest, "cf")).toThrow("dynamic access: request.cf");
+  });
+
   it("keeps a non-configurable request.cf for force-dynamic route handlers", () => {
     const metadata = { country: "AU" };
     const descriptor = { value: metadata, writable: false, enumerable: true, configurable: false };

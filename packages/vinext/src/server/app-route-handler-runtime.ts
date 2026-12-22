@@ -664,7 +664,7 @@ export function createTrackedAppRouteRequest(
     // Next.js hands `force-dynamic` handlers the request unchanged, and the
     // route is never cached, so there is nothing to track, cf included.
     if (requestMode === "force-dynamic") return nextRequest;
-    const rawCfMetadata = sourceCfAccessor
+    let rawCfMetadata = sourceCfAccessor
       ? undefined
       : sourceCfMetadata === undefined
         ? Reflect.get(nextRequest, "cf", nextRequest)
@@ -672,6 +672,20 @@ export function createTrackedAppRouteRequest(
     const hasCfMetadata = sourceCfAccessor !== undefined || rawCfMetadata !== undefined;
     const originalCfDescriptor =
       sourceCfDescriptor ?? Reflect.getOwnPropertyDescriptor(nextRequest, "cf");
+    const sourceCfSetter =
+      sourceCfDescriptor && !("value" in sourceCfDescriptor) ? sourceCfDescriptor.set : undefined;
+    // An assignment to cf does what it does on a plain request: it runs the
+    // source's setter, replaces a writable value, and fails for a read-only
+    // value or a getter without a setter. Reads still go through the policy.
+    const controlledCfSetter = sourceCfSetter
+      ? (value: unknown): void => {
+          Reflect.apply(sourceCfSetter, requestWithOverrides, [value]);
+        }
+      : originalCfDescriptor?.writable
+        ? (value: unknown): void => {
+            rawCfMetadata = value;
+          }
+        : undefined;
     // An own cf without metadata (`cf: undefined`) would still shadow the
     // intercepting prototype's cf getter, so it gets the policy getter too.
     const controlsOwnCf =
@@ -697,6 +711,7 @@ export function createTrackedAppRouteRequest(
         configurable: true,
         enumerable: originalCfDescriptor?.enumerable ?? false,
         get: controlledCfGetter,
+        set: controlledCfSetter,
       });
     }
     // While a getter or method of the request itself runs (NextRequest's `ip`
@@ -715,14 +730,18 @@ export function createTrackedAppRouteRequest(
     const cloneTrackedRequest = (): NextRequest => {
       const cloned = runOwn(() => nextRequest.clone());
       if (controlsOwnCf) {
+        // A data cf carries its current value, assigned or not.
         Object.defineProperty(
           cloned,
           "cf",
-          sourceCfDescriptor ?? {
-            value: rawCfMetadata,
-            enumerable: originalCfDescriptor?.enumerable ?? false,
-            configurable: true,
-          },
+          sourceCfDescriptor && !("value" in sourceCfDescriptor)
+            ? sourceCfDescriptor
+            : {
+                ...sourceCfDescriptor,
+                value: rawCfMetadata,
+                enumerable: originalCfDescriptor?.enumerable ?? false,
+                configurable: sourceCfDescriptor?.configurable ?? true,
+              },
         );
       }
       return wrapRequest(cloned);
