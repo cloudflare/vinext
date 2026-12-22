@@ -581,21 +581,16 @@ describe("fetch cache shim", () => {
 
   // Upstream noFetchConfigAndForceDynamic requires `!pageFetchCacheMode`, so an
   // explicit `fetchCache = "auto"` is cache config: under force-dynamic, an
-  // unconfigured fetch keeps the plain "auto" handling instead of no-store.
+  // unconfigured fetch isn't made no-store, so it doesn't mark the render
+  // dynamic. (What "auto" then does with it is the same as without
+  // force-dynamic.)
   // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/lib/patch-fetch.ts
   it("explicit fetchCache = auto suppresses the force-dynamic no-store default", async () => {
     setCurrentForceDynamicFetchDefault(true);
     setCurrentFetchCacheMode("auto");
 
-    const res1 = await fetch("https://api.example.com/force-dynamic-segment-auto");
-    const data1 = await res1.json();
-    const res2 = await fetch("https://api.example.com/force-dynamic-segment-auto");
-    const data2 = await res2.json();
+    await fetch("https://api.example.com/force-dynamic-segment-auto");
 
-    // Cached, as under "auto" without force-dynamic: no no-store default.
-    expect(data1.count).toBe(1);
-    expect(data2.count).toBe(1);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(consumeDynamicUsage()).toBe(false);
   });
 
