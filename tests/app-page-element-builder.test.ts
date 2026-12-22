@@ -4754,6 +4754,45 @@ describe("buildPageElements", () => {
         'The default export is not a React Component in "/feed/(.)photo/[id]/layout"',
       );
     });
+
+    // On a soft navigation Next.js's client keeps a mounted slot's active
+    // segment in place of its default and never asks the server for the
+    // default (render-tree.ts, reuseActiveSegmentInDefaultSlot), so the default
+    // isn't rendered or checked. A slot the client doesn't hold still renders
+    // its default, which is checked.
+    it("leaves out an unmatched slot's default that a soft navigation keeps mounted", async () => {
+      vi.stubEnv("NODE_ENV", "development");
+      const buildNavigation = (mountedSlotsHeader: string | null) => {
+        const options = createBaseOptions({
+          route: createSyntheticRoute({
+            layouts: [valid],
+            layoutTreePositions: [0],
+            page: valid,
+            pattern: "/other",
+            routeSegments: ["other"],
+            slots: {
+              "modal@app/@modal": {
+                name: "modal",
+                layoutIndex: 0,
+                ownerTreePosition: 0,
+                default: createSyntheticPageModuleWithoutDefault(),
+                routeSegments: null,
+              },
+            },
+          }),
+          routePath: "/other",
+          mountedSlotsHeader,
+        });
+        return buildPageElements({
+          ...options,
+          pageRequest: { ...options.pageRequest, isRscRequest: true },
+        });
+      };
+      await expect(buildNavigation("slot:modal:/")).resolves.toBeDefined();
+      await expect(buildNavigation(null)).rejects.toThrow(
+        'The default export is not a React Component in "/other/page"',
+      );
+    });
   });
 
   describe("the source route beneath a slot intercept", () => {

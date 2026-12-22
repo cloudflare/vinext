@@ -57,7 +57,7 @@ import {
   traceGetLayoutOrPageModule,
 } from "./app-page-tracing.js";
 import { AppElementsWire, type AppElements } from "./app-elements.js";
-import { parseMountedSlotsHeader } from "./app-mounted-slots-header.js";
+import { keepsMountedSlot, parseMountedSlotsHeader } from "./app-mounted-slots-header.js";
 import type { AppPageParams } from "./app-page-boundary.js";
 import {
   resolveOwnerLevelAccessFile,
@@ -466,6 +466,7 @@ export async function buildPageElements<
   ) {
     const { assertAppPageSegmentDefaultExports, collectAppPageSegmentFiles } =
       await import("./app-segment-default-export.js");
+    const mountedSlotsForCheck = isRscRequest ? parseMountedSlotsHeader(mountedSlotsHeader) : null;
     const { pagePath, files } = collectAppPageSegmentFiles({
       route,
       page: effectivePageModule,
@@ -478,6 +479,27 @@ export async function buildPageElements<
       // intercepted slot's owner (see `retainedSourceHead` below).
       retainsInterceptionSource:
         opts?.rendersInterceptionSource === true && !rendersWholeInterceptingRoute,
+      // A soft navigation keeps a mounted slot's content in place of its
+      // default (see buildAppPageElements). The slot shell's identity isn't
+      // known before the render plan, so a slot the client names counts as
+      // kept, as keepsMountedSlot treats a token without a hash.
+      keepsMountedSlot: mountedSlotsForCheck
+        ? (slot) => {
+            const ownerIndex = slot.layoutIndex >= 0 ? slot.layoutIndex : route.layouts.length - 1;
+            const ownerTreePath =
+              ownerIndex >= 0 && ownerIndex < route.layouts.length
+                ? createAppPageTreePath(
+                    route.routeSegments,
+                    route.layoutTreePositions?.[ownerIndex] ?? 0,
+                  )
+                : "/";
+            return keepsMountedSlot(
+              mountedSlotsForCheck,
+              AppElementsWire.encodeSlotId(slot.name, ownerTreePath),
+              undefined,
+            );
+          }
+        : undefined,
     });
     assertAppPageSegmentDefaultExports(pagePath, files);
   }

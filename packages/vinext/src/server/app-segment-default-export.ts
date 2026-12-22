@@ -313,6 +313,13 @@ export function collectAppPageSegmentFiles(options: {
    * checked.
    */
   retainsInterceptionSource?: boolean;
+  /**
+   * Whether a soft navigation keeps the client's mounted content of an
+   * unmatched slot. Next.js's client then reuses the slot's active segment and
+   * never asks for its default (reuseActiveSegmentInDefaultSlot in
+   * client/components/render-tree.ts), so the default isn't checked.
+   */
+  keepsMountedSlot?: (slot: AppPageSegmentSlot) => boolean;
 }): { pagePath: string; files: AppPageSegmentFile[] } {
   const { route, intercept } = options;
   let files: AppPageSegmentFile[] = [];
@@ -428,7 +435,7 @@ export function collectAppPageSegmentFiles(options: {
     // segment, which holds only the default, none of the slot directory's
     // files.
     if (!isInterceptedSlot && !slot.page) {
-      add(slot.default, "page", base + 1);
+      if (!options.keepsMountedSlot?.(slot)) add(slot.default, "page", base + 1);
       continue;
     }
     add(slot.layout, "layout", base);
