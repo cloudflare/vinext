@@ -139,6 +139,13 @@ function defineCases(getBaseUrl: () => string, options: { workers?: boolean } = 
     for (const [i, protocol] of protocols.entries()) expectNodeProtocol(protocol, `URL ${i}`);
   });
 
+  it("leaves a package file its exports map leaves out as written", async () => {
+    const res = await fetch(`${getBaseUrl()}/api/edge?handler=unexported`);
+    const body = await res.text();
+    expect(res.status, body.slice(0, 500)).toBe(200);
+    expectNodeProtocol(body, "react/LICENSE");
+  });
+
   it("keeps the URLs the first argument's leading comments opt out of bundling", async () => {
     const res = await fetch(`${getBaseUrl()}/api/edge?handler=ignored`);
     expect(res.status).toBe(200);

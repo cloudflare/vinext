@@ -208,21 +208,22 @@ export function createEdgeAssetUrlsPlugin(options: {
           const relative = path.resolve(path.dirname(modulePath), request);
           if (isFile(relative)) return relative;
           if (request.startsWith(".")) return null;
-          // A request the resolver rejects (a subpath a package's `exports`
-          // map leaves out) names no file either: the URL stays as written.
-          let resolved: Awaited<ReturnType<typeof this.resolve>> = null;
+          let resolved: Awaited<ReturnType<typeof this.resolve>>;
           try {
             resolved = await this.resolve(request, id, { skipSelf: true });
           } catch {
-            // Rejected: fall through to the package-file lookup below, and
-            // leave the URL as written when that finds no file either.
+            // The resolver rejects the request (a subpath a package's
+            // `exports` map leaves out): it names no file the package
+            // exposes, so the URL stays as written rather than failing the
+            // build, and the package-file lookup below doesn't bypass the map.
+            return null;
           }
           if (resolved && !resolved.external) {
             const resolvedPath = stripViteModuleQuery(resolved.id);
             if (path.isAbsolute(resolvedPath) && isFile(resolvedPath)) return resolvedPath;
           }
-          // A package file a package without a manifest (or an `exports`
-          // map that leaves it out) holds, as Node.js resolves it.
+          // A file of a package without a manifest, which the resolver
+          // doesn't find, as Node.js resolves it.
           const packageFile = findInNodeModules(path.dirname(modulePath), request);
           return packageFile !== null && isFile(packageFile) ? packageFile : null;
         };

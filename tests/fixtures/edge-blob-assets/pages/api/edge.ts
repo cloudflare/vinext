@@ -51,6 +51,18 @@ const handlers = new Map<string, () => Promise<Response>>([
     },
   ],
   [
+    // A file on disk that the package's `exports` map leaves out: the request
+    // names no file the package exposes, so it stays as written.
+    "unexported",
+    async () => {
+      let protocol = "unresolved";
+      try {
+        protocol = new URL("react/LICENSE", import.meta.url).protocol;
+      } catch {}
+      return new Response(protocol);
+    },
+  ],
+  [
     // Opted out of bundling by the first argument's leading comments, as
     // Turbopack reads them (each `<name>Ignore: <bool>`, block or line, the
     // last one winning): the URLs stay as written.
