@@ -1117,6 +1117,7 @@ const CJS_GLOBAL_NAMES = new Set(["__filename", "__dirname", "require", "module"
  * Node's `Module._compile`. Property names, object keys, import and export
  * names and labels aren't reads; neither is a name in a comment or a string,
  * nor one the source binds itself, at its top level or in a nested scope.
+ * A direct `eval(…)` call reads every global the source doesn't bind there.
  * `null` when the source doesn't parse: the runner reports its syntax error.
  */
 export function readCjsGlobals(source: string, lang: ScriptParserLanguage): Set<string> | null {
@@ -1146,6 +1147,17 @@ export function readCjsGlobals(source: string, lang: ScriptParserLanguage): Set<
       node.type === "ContinueStatement"
     ) {
       if (node.label) notReads.add(node.label);
+    } else if (
+      node.type === "CallExpression" &&
+      node.callee.type === "Identifier" &&
+      node.callee.name === "eval"
+    ) {
+      // A direct eval sees the scope it's called in, so its code may read
+      // any global no scope of the source binds there. A module can't bind
+      // `eval` itself.
+      for (const name of CJS_GLOBAL_NAMES) {
+        if (!findAstBindingScope(scope, name)) reads.add(name);
+      }
     } else if (
       node.type === "Identifier" &&
       CJS_GLOBAL_NAMES.has(node.name) &&

@@ -826,6 +826,24 @@ describe("readCjsGlobals", () => {
     ]);
   });
 
+  it("counts every global the source doesn't bind as read by a direct eval", () => {
+    expect(reads(`eval("module.exports = {}");`)).toEqual([
+      "__dirname",
+      "__filename",
+      "exports",
+      "module",
+      "require",
+    ]);
+    expect(reads(`const module = { exports: {} }; eval("module.exports = {}");`)).toEqual([
+      "__dirname",
+      "__filename",
+      "exports",
+      "require",
+    ]);
+    // An indirect eval runs in the global scope.
+    expect(reads(`(0, eval)("module.exports = {}"); globalThis.eval("x");`)).toEqual([]);
+  });
+
   it("returns null for source that doesn't parse", () => {
     expect(readCjsGlobals(`module.exports = {`, "ts")).toBeNull();
   });
@@ -879,6 +897,13 @@ describe("loadNextConfig CJS vs ESM unwrap", () => {
       path.resolve(import.meta.dirname, "fixtures/next-config-cjs-shapes/object-assign"),
     );
     expect(config?.env?.SHAPE).toBe("assigned");
+  });
+
+  it("reads module.exports assigned in a direct eval", async () => {
+    const config = await loadNextConfig(
+      path.resolve(import.meta.dirname, "fixtures/next-config-cjs-shapes/direct-eval"),
+    );
+    expect(config?.env?.SHAPE).toBe("evaluated");
   });
 
   it("keeps the module namespace for a null default export", async () => {

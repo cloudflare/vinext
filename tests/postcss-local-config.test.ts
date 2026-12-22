@@ -482,6 +482,35 @@ describe("experimental.turbopackLocalPostcssConfig: true, production build", () 
     expect(rebuilt).toMatch(/color\s*:\s*(teal|#008080)/);
     expect(counter.__dir1PostcssConfigLoads).toBe(1);
   }, 180_000);
+
+  it("loads an edited config again when a failed environment build is retried", async () => {
+    // builder.build(environment) runs no buildApp hook, and a build that
+    // fails before it has a bundle no closeBundle.
+    const configPath = path.join(dir, "styles/dir1/postcss.config.js");
+    const source = await fs.readFile(configPath, "utf8");
+    const pluginCall = /require\("\.\.\/postcss-plugin\.js"\)\(\{ color: "\w+" \}\)/;
+    await fs.writeFile(
+      configPath,
+      source.replace(
+        pluginCall,
+        '{ postcssPlugin: "fail", Once() { throw new Error("dir1 plugin failed"); } }',
+      ),
+    );
+    const { builder, outDir } = await createAppFixtureBuilder(dir);
+    outDirs.push(outDir);
+    const counter = globalThis as { __dir1PostcssConfigLoads?: number };
+    counter.__dir1PostcssConfigLoads = 0;
+    await expect(builder.build(builder.environments.rsc)).rejects.toThrow(/dir1 plugin failed/);
+    expect(counter.__dir1PostcssConfigLoads).toBe(1);
+
+    await fs.writeFile(
+      configPath,
+      source.replace(pluginCall, 'require("../postcss-plugin.js")({ color: "olive" })'),
+    );
+    counter.__dir1PostcssConfigLoads = 0;
+    await builder.build(builder.environments.rsc);
+    expect(counter.__dir1PostcssConfigLoads).toBe(1);
+  }, 120_000);
 });
 
 describe("TypeScript per-directory config, loaded by published vinext", () => {
