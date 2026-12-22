@@ -18,18 +18,19 @@ const NATIVE_ADDON_LOADERS = ["bindings", "node-gyp-build", "@mapbox/node-pre-gy
 const NODE_MODULES_FILE_RE = /[\\/]node_modules[\\/][^?#]+(?:\?v=[\w-]+)?$/;
 
 /**
- * The root of the installed package that owns `file`: the directory below its
- * last `node_modules` segment (two for a scoped package). Null for a file
- * that isn't inside an installed package.
+ * The installed package that owns `file`: its name, and its root, the
+ * directory below the file's last `node_modules` segment (two for a scoped
+ * package). Null for a file that isn't inside an installed package.
  */
-function installedPackageRoot(file: string): string | null {
+function installedPackage(file: string): { name: string; root: string } | null {
   const marker = "/node_modules/";
   const index = file.lastIndexOf(marker);
   if (index === -1) return null;
   const segments = file.slice(index + marker.length).split("/");
   const nameLength = segments[0]?.startsWith("@") ? 2 : 1;
   if (segments.length <= nameLength) return null;
-  return file.slice(0, index + marker.length) + segments.slice(0, nameLength).join("/");
+  const name = segments.slice(0, nameLength).join("/");
+  return { name, root: file.slice(0, index + marker.length) + name };
 }
 
 /**
@@ -79,6 +80,12 @@ function isNativeAddonPackage(packageRoot: string): boolean {
  */
 export function createDevNativeAddonExternalsPlugin(options: {
   isEnabled: () => boolean;
+  /**
+   * Packages the server must bundle (`transpilePackages`,
+   * `optimizePackageImports`): they stay in Vite's pipeline, as
+   * `mergeServerExternalPackages` keeps them out of the external defaults.
+   */
+  getBundledPackages: () => ReadonlySet<string>;
   /** Whether `id` is a dependency file Node loads as CommonJS. */
   isCommonJsDependency: (id: string) => boolean;
 }): Plugin {
@@ -101,12 +108,12 @@ export function createDevNativeAddonExternalsPlugin(options: {
         // The dependency optimizer's output is bundled ESM, not the package.
         const environment: Environment = this.environment;
         if ((environment as DevEnvironment).depsOptimizer?.isOptimizedDepFile(id)) return null;
-        const packageRoot = installedPackageRoot(file);
-        if (!packageRoot) return null;
-        let isNative = nativeAddonPackages.get(packageRoot);
+        const installed = installedPackage(file);
+        if (!installed || options.getBundledPackages().has(installed.name)) return null;
+        let isNative = nativeAddonPackages.get(installed.root);
         if (isNative === undefined) {
-          isNative = isNativeAddonPackage(packageRoot);
-          nativeAddonPackages.set(packageRoot, isNative);
+          isNative = isNativeAddonPackage(installed.root);
+          nativeAddonPackages.set(installed.root, isNative);
         }
         // An ES module stays in the module runner: loading it with `require`
         // needs Node's require(esm), which not every supported Node has.

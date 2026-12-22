@@ -3750,6 +3750,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     // (Cloudflare/Nitro) don't run dev on Node, and keep bundling it.
     createDevNativeAddonExternalsPlugin({
       isEnabled: () => !hasCloudflarePlugin && !hasNitroPlugin,
+      getBundledPackages: () => pagesBundledPackages,
       isCommonJsDependency: (id) => importMetaUrlCapability.isBundledCommonJsDependencyId(id),
     }),
     // Preserve the `require` package-export condition before the CommonJS
