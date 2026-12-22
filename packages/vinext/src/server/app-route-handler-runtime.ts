@@ -675,14 +675,30 @@ export function createTrackedAppRouteRequest(
     const sourceCfSetter =
       sourceCfDescriptor && !("value" in sourceCfDescriptor) ? sourceCfDescriptor.set : undefined;
     // An assignment to cf does what it does on a plain request: it runs the
-    // source's setter, replaces a writable value, and fails for a read-only
-    // value or a getter without a setter. Reads still go through the policy.
+    // source's setter with the receiver as `this`, replaces a writable value
+    // (unless the request is frozen), adds an own property to an object
+    // inheriting from the request, and fails for a read-only value or a
+    // getter without a setter. Reads of the request's cf still go through the
+    // policy.
+    const writableCfHolder: { cf: unknown } = { cf: undefined };
     const controlledCfSetter = sourceCfSetter
-      ? (value: unknown): void => {
-          Reflect.apply(sourceCfSetter, requestWithOverrides, [value]);
+      ? function (this: unknown, value: unknown): void {
+          Reflect.apply(sourceCfSetter, this, [value]);
         }
       : originalCfDescriptor?.writable
-        ? (value: unknown): void => {
+        ? function (this: unknown, value: unknown): void {
+            if (this !== nextRequest) {
+              // A data property on the prototype chain: the receiver gets an
+              // own property, as an ordinary assignment gives it.
+              if (!Reflect.set(writableCfHolder, "cf", value, this)) {
+                throw new TypeError("Cannot assign to read only property 'cf'");
+              }
+              return;
+            }
+            // Freezing a plain request makes its cf read-only.
+            if (Object.isFrozen(nextRequest)) {
+              throw new TypeError("Cannot assign to read only property 'cf'");
+            }
             rawCfMetadata = value;
           }
         : undefined;
@@ -696,13 +712,14 @@ export function createTrackedAppRouteRequest(
       markDynamicAccess("request.cf", false);
       return read();
     };
-    const controlledCfGetter = (): unknown =>
-      accessCf(
-        sourceCfAccessor
-          ? () => Reflect.apply(sourceCfAccessor, requestWithOverrides, [])
-          : () => rawCfMetadata,
+    // A source accessor runs with the receiver as `this`, as it does on the
+    // NextRequest it is copied to.
+    const controlledCfGetter = function (this: unknown): unknown {
+      return accessCf(
+        sourceCfAccessor ? () => Reflect.apply(sourceCfAccessor, this, []) : () => rawCfMetadata,
         undefined,
       );
+    };
     // Keep request-specific Workers metadata behind one target-owned policy
     // boundary. Request methods stay bound to this branded target, so indirect
     // reads from branded Web APIs still reach the controlled accessor.
@@ -729,8 +746,11 @@ export function createTrackedAppRouteRequest(
     };
     const cloneTrackedRequest = (): NextRequest => {
       const cloned = runOwn(() => nextRequest.clone());
-      if (controlsOwnCf) {
-        // A data cf carries its current value, assigned or not.
+      // The clone gets the request's current cf: none once the handler
+      // deleted it, the handler's own once it redefined it, and otherwise the
+      // source's, with the current value of a data cf.
+      const currentCfDescriptor = Reflect.getOwnPropertyDescriptor(nextRequest, "cf");
+      if (currentCfDescriptor?.get === controlledCfGetter) {
         Object.defineProperty(
           cloned,
           "cf",
@@ -743,6 +763,8 @@ export function createTrackedAppRouteRequest(
                 configurable: sourceCfDescriptor?.configurable ?? true,
               },
         );
+      } else if (currentCfDescriptor !== undefined) {
+        Object.defineProperty(cloned, "cf", currentCfDescriptor);
       }
       return wrapRequest(cloned);
     };
