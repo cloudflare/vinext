@@ -3590,4 +3590,164 @@ describe("experimental.parallelRouteMetadata branch selection", () => {
     expect(prepared.selectedParallelRouteIndex).toBe(1);
     await expect(prepared.metadata).resolves.toMatchObject({ title: "inner layout title" });
   });
+
+  // walkMetadataTree marks a layer as defining head data from its own folder's
+  // static metadata (hasStaticMetadataFiles), and next-app-loader gives a page
+  // in an explicit `@children` folder that folder's files.
+  it("counts the files of an explicit `@children` page's folder as `children`'s definition", () => {
+    const prepared = prepareAppPageHead<Record<string, unknown>>({
+      layoutModules: [{}, {}],
+      layoutTreePositions: [0, 1],
+      metadataRoutes: [
+        {
+          type: "icon",
+          isDynamic: false,
+          filePath: "/tmp/app/foo/@children/icon.png",
+          routePrefix: "/foo",
+          routeSegments: ["foo", "@children"],
+          childrenFolderHasPage: true,
+          servedUrl: "/foo/icon.png",
+          contentType: "image/png",
+        },
+      ],
+      // app/foo/@children/page.tsx, without metadata of its own.
+      pageModule: {},
+      parallelRouteMetadata: true,
+      parallelRoutes: [
+        {
+          pageModule: { metadata: { title: "slot title" } },
+          params: {},
+          routeSegments: [],
+          slotPageSegments: [],
+          slotSegments: ["foo", "@slot"],
+          slotTreePositions: [0],
+        },
+      ],
+      params: {},
+      routePath: "/foo",
+      routeSegments: ["foo"],
+    });
+
+    expect(prepared.selectedParallelRouteIndex).toBe(-1);
+  });
+});
+
+// Next.js's collectMetadataAndViewport starts each layer's resolveStaticMetadata()
+// before it calls the layer's generators, and accumulateMetadataLayer awaits
+// the parent accumulator, then the layer's files, then its generator
+// (lib/metadata/resolve-metadata-parallel.ts).
+describe("experimental.parallelRouteMetadata image files", () => {
+  const imageFile = (routeSegments: string[], generateImageMetadata: () => unknown) => ({
+    type: "opengraph-image" as const,
+    isDynamic: true,
+    filePath: `/tmp/app/${routeSegments.map((segment) => `${segment}/`).join("")}opengraph-image.tsx`,
+    routePrefix: routeSegments.length > 0 ? `/${routeSegments.join("/")}` : "",
+    routeSegments,
+    servedUrl: `${routeSegments.length > 0 ? `/${routeSegments.join("/")}` : ""}/opengraph-image`,
+    contentType: "image/png",
+    module: { generateImageMetadata },
+  });
+  // The root layout's @slot, which forks the head.
+  const rootSlot = {
+    pageModule: {},
+    params: {},
+    routeSegments: [],
+    slotPageSegments: [],
+    slotSegments: ["@slot"],
+    slotTreePositions: [0],
+  };
+
+  it("starts each segment's image files right before its generators", async () => {
+    const calls: string[] = [];
+    const generator = (name: string) => () => {
+      calls.push(name);
+      return {};
+    };
+    const prepared = prepareAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      layoutModules: [
+        { generateMetadata: generator("root layout") },
+        { generateMetadata: generator("a layout") },
+      ],
+      layoutTreePositions: [0, 1],
+      metadataRoutes: [
+        imageFile([], () => {
+          calls.push("root file");
+          return [{ id: "root" }];
+        }),
+        imageFile(["a"], () => {
+          calls.push("a file");
+          return [{ id: "a" }];
+        }),
+      ],
+      pageModule: { generateMetadata: generator("page") },
+      parallelRouteMetadata: true,
+      parallelRoutes: [rootSlot],
+      params: {},
+      routePath: "/a",
+      routeSegments: ["a"],
+    });
+
+    expect(calls).toEqual(["root file", "root layout", "a file", "a layout", "page"]);
+    await prepared.routeErrors;
+  });
+
+  it("fails an outlet with an ancestor's error while a deeper image file hangs", async () => {
+    const prepared = prepareAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      layoutModules: [
+        {
+          generateMetadata: async () => {
+            throw new Error("root layout failed");
+          },
+        },
+      ],
+      layoutTreePositions: [0],
+      metadataRoutes: [imageFile(["a"], () => new Promise(() => {}))],
+      pageModule: { metadata: { title: "page" } },
+      parallelRouteMetadata: true,
+      parallelRoutes: [rootSlot],
+      params: {},
+      routePath: "/a",
+      routeSegments: ["a"],
+    });
+
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const hung = new Promise((resolve) => {
+      timeout = setTimeout(() => resolve("hung"), 1000);
+    });
+    try {
+      await expect(Promise.race([prepared.routeErrors, hung])).rejects.toThrow(
+        "root layout failed",
+      );
+    } finally {
+      clearTimeout(timeout);
+    }
+  });
+
+  it("fails an outlet with a segment's image file before its own generator's error", async () => {
+    const prepared = prepareAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      layoutModules: [{ metadata: { title: "root" } }],
+      layoutTreePositions: [0],
+      metadataRoutes: [
+        imageFile(
+          ["a"],
+          () => new Promise((_, reject) => setTimeout(() => reject(new Error("file failed")), 10)),
+        ),
+      ],
+      pageModule: {
+        generateMetadata: async () => {
+          throw new Error("page failed");
+        },
+      },
+      parallelRouteMetadata: true,
+      parallelRoutes: [rootSlot],
+      params: {},
+      routePath: "/a",
+      routeSegments: ["a"],
+    });
+
+    await expect(prepared.routeErrors).rejects.toThrow("file failed");
+  });
 });
