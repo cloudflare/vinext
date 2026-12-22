@@ -116,6 +116,9 @@ function createLazyComponent<P>(loader: LoaderFn<P>, share: ShareLoad = (load) =
 
 // Installed by server/isolate-shared-promise.ts; keep the key in sync.
 const SHARE_ISOLATE_PROMISE_KEY = Symbol.for("vinext.shareIsolatePromise");
+// Installed by server/app-ssr-work-unit.ts; keep the key in sync. A client
+// prerender ends only once the loads it tracks settle.
+const TRACK_PENDING_IMPORT_KEY = Symbol.for("vinext.trackPendingImport");
 
 /**
  * The server React.lazy is created once per dynamic() call, so every request
@@ -126,9 +129,12 @@ const SHARE_ISOLATE_PROMISE_KEY = Symbol.for("vinext.shareIsolatePromise");
  * alive until the load settles, without this shim importing request state.
  */
 const shareServerLoad: ShareLoad = (load) => {
-  const share = (globalThis as { [SHARE_ISOLATE_PROMISE_KEY]?: ShareLoad })[
-    SHARE_ISOLATE_PROMISE_KEY
-  ];
+  const globals = globalThis as {
+    [SHARE_ISOLATE_PROMISE_KEY]?: ShareLoad;
+    [TRACK_PENDING_IMPORT_KEY]?: (load: Promise<unknown>) => void;
+  };
+  globals[TRACK_PENDING_IMPORT_KEY]?.(load);
+  const share = globals[SHARE_ISOLATE_PROMISE_KEY];
   return share ? share(load) : load;
 };
 

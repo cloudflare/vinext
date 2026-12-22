@@ -9,7 +9,8 @@
  *
  * In a `prerender-client` work unit, `io()` hangs. Like Next.js's final client
  * prerender, the render is aborted one task after the server payload is
- * complete: React's render first, then the work unit's `renderSignal`, so a
+ * complete and the modules it loads (client references, next/dynamic) are
+ * loaded: React's render first, then the work unit's `renderSignal`, so a
  * hanging promise rejects only once React no longer waits on it. The boundary
  * around it keeps its fallback in the static shell.
  *
@@ -49,6 +50,53 @@ function afterTask(callback: () => void): void {
   }, 0);
 }
 
+// Like Next.js's module loading signal, the dynamic imports in flight in the
+// isolate, whichever render started them: an import shared across renders
+// delays each render that waits on it. next/dynamic reports its server loads
+// here (shims/dynamic.ts), as Next.js's `trackDynamicImport` reports each
+// `import()` of the SSR layer.
+//
+// Ported from Next.js:
+// packages/next/src/server/app-render/module-loading/track-module-loading.instance.ts
+let pendingImports = 0;
+let importsSettledListeners: Array<() => void> = [];
+
+function trackPendingImport(load: Promise<unknown>): void {
+  pendingImports++;
+  const settle = (): void => {
+    pendingImports--;
+    if (pendingImports > 0) return;
+    const listeners = importsSettledListeners;
+    importsSettledListeners = [];
+    for (const listener of listeners) listener();
+  };
+  load.then(settle, settle);
+}
+
+// Shims bundled for the browser too, such as next/dynamic, can't import this
+// module, so the tracker is published on a global symbol. Keep the key in sync
+// with shims/dynamic.ts.
+const TRACK_PENDING_IMPORT_KEY = Symbol.for("vinext.trackPendingImport");
+(globalThis as { [TRACK_PENDING_IMPORT_KEY]?: typeof trackPendingImport })[
+  TRACK_PENDING_IMPORT_KEY
+] ??= trackPendingImport;
+
+/**
+ * Calls `callback` a task after the render's work settles, and once no dynamic
+ * import is in flight: a settled import pings React, whose render can start
+ * another. Next.js waits for them (`trackPendingModules`) before its final
+ * client prerender, whose abort they can't cut short.
+ */
+function afterRenderWork(callback: () => void): void {
+  afterTask(() => {
+    if (pendingImports === 0) {
+      callback();
+      return;
+    }
+    importsSettledListeners.push(() => afterRenderWork(callback));
+  });
+}
+
 function createPrerenderClient(): {
   prerenderClient: AppSsrPrerenderClient;
   renderSignal: AbortSignal;
@@ -62,7 +110,7 @@ function createPrerenderClient(): {
   };
   let held: Promise<unknown> = Promise.resolve();
   const scheduleAbort = (): void => {
-    const abortAfterTask = (): void => afterTask(abort);
+    const abortAfterTask = (): void => afterRenderWork(abort);
     void held.then(abortAfterTask, abortAfterTask);
   };
   let watched = false;
