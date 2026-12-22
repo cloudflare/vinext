@@ -919,8 +919,11 @@ function passthroughImageEtag(source: Response, routeSource: boolean): string | 
  * its bytes when it sent no ETag (extractEtag), a source without an ETag is
  * read whole, within `images.maximumResponseBody`, so the image carries a
  * validator; past the limit it answers 413, as Next.js does. A source with an
- * ETag streams. A body that was already read throws, for the caller to fetch
- * the source again.
+ * ETag streams, unless the request's If-None-Match holds that ETag: Next.js
+ * reads the source within the limit before its ETag check, so the source is
+ * read whole first, and one past the limit or that fails answers as it would
+ * without the header rather than with a 304. A body that was already read
+ * throws, for the caller to fetch the source again.
  */
 async function servePassthroughImage(
   source: Response,
@@ -930,12 +933,13 @@ async function servePassthroughImage(
   options: {
     config: ImageConfig | undefined;
     limit: number;
-    signal: AbortSignal;
+    request: Request;
     readLength: number | null;
   },
 ): Promise<Response> {
-  const { config, limit, signal, readLength } = options;
-  if (etag !== null) {
+  const { config, limit, request, readLength } = options;
+  const { signal } = request;
+  if (etag !== null && !isFreshImageRequest(request, etag)) {
     return createPassthroughImageResponse(source, body, cacheControl, etag, config, readLength);
   }
   // Like the streamed path, a body that is locked or was partly read (its
@@ -959,7 +963,7 @@ async function servePassthroughImage(
     source,
     bytes,
     cacheControl,
-    await imageEtag(bytes),
+    etag ?? (await imageEtag(bytes)),
     config,
     bytes.byteLength,
   );
@@ -1032,24 +1036,25 @@ export async function handleImageOptimization(
   return notModifiedImageResponse(request, response);
 }
 
+/** Whether Next.js's sendEtagResponse would answer the request with a 304. */
+function isFreshImageRequest(request: Request, etag: string): boolean {
+  return isFreshForEtag(
+    {
+      cacheControl: request.headers.get("Cache-Control") ?? undefined,
+      ifModifiedSince: request.headers.get("If-Modified-Since") ?? undefined,
+      ifNoneMatch: request.headers.get("If-None-Match") ?? undefined,
+    },
+    etag,
+  );
+}
+
 /**
  * Next.js's sendEtagResponse: a 304 for a request the image's ETag keeps
  * fresh, with only the Vary, Cache-Control and ETag Next.js sets before it.
  */
 function notModifiedImageResponse(request: Request, response: Response): Response {
   const etag = response.headers.get("ETag");
-  if (
-    response.status !== 200 ||
-    etag === null ||
-    !isFreshForEtag(
-      {
-        cacheControl: request.headers.get("Cache-Control") ?? undefined,
-        ifModifiedSince: request.headers.get("If-Modified-Since") ?? undefined,
-        ifNoneMatch: request.headers.get("If-None-Match") ?? undefined,
-      },
-      etag,
-    )
-  ) {
+  if (response.status !== 200 || etag === null || !isFreshImageRequest(request, etag)) {
     return response;
   }
   response.body?.cancel().catch(() => {
@@ -1131,7 +1136,7 @@ async function optimizeImageRequest(
       body,
       cacheControl,
       passthroughImageEtag(served, state.routeSource),
-      { config: imageConfig, limit, signal: request.signal, readLength },
+      { config: imageConfig, limit, request, readLength },
     );
   if (BYPASS_IMAGE_CONTENT_TYPES.has(sourceMediaType)) {
     const response = await passthrough(source, source.body, sourceCacheControl);

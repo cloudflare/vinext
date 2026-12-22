@@ -605,6 +605,46 @@ describe("handleImageOptimization fallback after the optimizer rejects early", (
     expect(hashed.status).toBe(413);
     expect(await hashed.text()).toBe('"url" parameter is valid but internal response is invalid');
   });
+
+  it("checks a source within images.maximumResponseBody before answering its ETag with 304", async () => {
+    // Next.js reads the source within the limit before its ETag check, so a
+    // conditional request for a source it cannot serve gets no 304.
+    const handlers = { fetchAsset: source(null, '"v1"').fetchAsset, transformImage: rejectUnread };
+    const full = await handleImageOptimization(imageRequest, handlers);
+    const etag = full.headers.get("ETag")!;
+    expect(etag).toBeTruthy();
+    const conditional = new Request(imageRequest.url, { headers: { "If-None-Match": etag } });
+
+    const tooLarge = await handleImageOptimization(conditional, handlers, undefined, {
+      maximumResponseBody: 80,
+    });
+    expect(tooLarge.status).toBe(413);
+    expect(await tooLarge.text()).toBe('"url" parameter is valid but internal response is invalid');
+
+    const withinLimit = await handleImageOptimization(conditional, handlers, undefined, {
+      maximumResponseBody: 158,
+    });
+    expect(withinLimit.status).toBe(304);
+    expect(withinLimit.headers.get("ETag")).toBe(etag);
+
+    // A source served as-is that fails while it streams.
+    const failing = await handleImageOptimization(conditional, {
+      fetchAsset: async () => {
+        let sent = false;
+        const body = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (sent) return controller.error(new Error("source failed"));
+            sent = true;
+            controller.enqueue(new Uint8Array([0, 0, 1, 0]));
+          },
+        });
+        return new Response(body, {
+          headers: { "Content-Type": "image/x-icon", ETag: '"v1"' },
+        });
+      },
+    });
+    expect(failing.status).toBe(500);
+  });
 });
 
 describe("handleImageOptimization animation detection memory", () => {
