@@ -1,0 +1,119 @@
+import fs from "node:fs";
+import path from "pathslash";
+import type { DevEnvironment, Environment, Plugin } from "vite";
+import { stripViteModuleQuery } from "../utils/path.js";
+import { isUnknownRecord } from "../utils/record.js";
+import { runsOnModuleRunner } from "./commonjs-module-runner.js";
+
+/**
+ * The loaders native addons use to find their compiled binary relative to
+ * their own installed location. Turbopack models these same modules as
+ * well-known functions and resolves the binary itself, which is why such
+ * packages render in `next dev`: turbopack/crates/turbopack-ecmascript/src/utils.rs
+ * (`NodeBindings`, `NodeGypBuild`, `NodePreGyp`) in Next.js.
+ */
+const NATIVE_ADDON_LOADERS = ["bindings", "node-gyp-build", "@mapbox/node-pre-gyp", "node-pre-gyp"];
+
+// A file under node_modules, with no query or only Vite's `?v=` dep version.
+const NODE_MODULES_FILE_RE = /[\\/]node_modules[\\/][^?#]+(?:\?v=[\w-]+)?$/;
+
+/**
+ * The root of the installed package that owns `file`: the directory below its
+ * last `node_modules` segment (two for a scoped package). Null for a file
+ * that isn't inside an installed package.
+ */
+function installedPackageRoot(file: string): string | null {
+  const marker = "/node_modules/";
+  const index = file.lastIndexOf(marker);
+  if (index === -1) return null;
+  const segments = file.slice(index + marker.length).split("/");
+  const nameLength = segments[0]?.startsWith("@") ? 2 : 1;
+  if (segments.length <= nameLength) return null;
+  return file.slice(0, index + marker.length) + segments.slice(0, nameLength).join("/");
+}
+
+/**
+ * Whether the package at `packageRoot` loads a native addon: it ships a
+ * `binding.gyp` (node-gyp's input), or depends on one of the loaders above.
+ */
+function isNativeAddonPackage(packageRoot: string): boolean {
+  if (fs.existsSync(path.join(packageRoot, "binding.gyp"))) return true;
+  let packageJson: unknown;
+  try {
+    packageJson = JSON.parse(fs.readFileSync(path.join(packageRoot, "package.json"), "utf-8"));
+  } catch {
+    // A package without a readable package.json declares no loader.
+    return false;
+  }
+  if (!isUnknownRecord(packageJson)) return false;
+  return ["dependencies", "optionalDependencies"].some((field) => {
+    const dependencies = packageJson[field];
+    return (
+      isUnknownRecord(dependencies) &&
+      NATIVE_ADDON_LOADERS.some((loader) => Object.hasOwn(dependencies, loader))
+    );
+  });
+}
+
+/**
+ * Keeps a dependency that loads a native addon out of Vite's module runner in
+ * dev, on Node targets.
+ *
+ * Dev server environments force `noExternal: true`, so the module runner
+ * evaluates such a package. Its loader (`bindings` and the like) finds the
+ * binary from the path of the file that calls it, read off the stack trace,
+ * and under the module runner that lookup lands outside the package, so the
+ * page fails to render. Externalizing the package, as `serverExternalPackages`
+ * does, fixes it, but the dev server can't know these packages up front
+ * without scanning dependencies at startup.
+ *
+ * So the check runs when the module runner first loads a CommonJS file of an
+ * installed package: when the package loads a native addon, the file's code
+ * becomes a one-line module that loads the file with Node's own `require`.
+ * Node then loads the package, its loader and its binary from their installed
+ * location, as it does for an external package, and the CommonJS conversion
+ * gives importers its `module.exports` as it would the original file's.
+ *
+ * Vite's dev import analysis ignores `external: true` from `resolveId`, so a
+ * plugin can't externalize a bare import found at request time there.
+ */
+export function createDevNativeAddonExternalsPlugin(options: {
+  isEnabled: () => boolean;
+  /** Whether `id` is a dependency file Node loads as CommonJS. */
+  isCommonJsDependency: (id: string) => boolean;
+}): Plugin {
+  // Package roots already checked, so each package's files cost one check.
+  // Bounded by the installed packages the dev server loads.
+  const nativeAddonPackages = new Map<string, boolean>();
+
+  return {
+    name: "vinext:dev-native-addon-externals",
+    apply: "serve",
+    enforce: "pre",
+    applyToEnvironment(environment) {
+      return options.isEnabled() && runsOnModuleRunner(environment);
+    },
+    load: {
+      filter: { id: NODE_MODULES_FILE_RE },
+      handler(id) {
+        const file = stripViteModuleQuery(id);
+        if (!path.isAbsolute(file)) return null;
+        // The dependency optimizer's output is bundled ESM, not the package.
+        const environment: Environment = this.environment;
+        if ((environment as DevEnvironment).depsOptimizer?.isOptimizedDepFile(id)) return null;
+        const packageRoot = installedPackageRoot(file);
+        if (!packageRoot) return null;
+        let isNative = nativeAddonPackages.get(packageRoot);
+        if (isNative === undefined) {
+          isNative = isNativeAddonPackage(packageRoot);
+          nativeAddonPackages.set(packageRoot, isNative);
+        }
+        // An ES module stays in the module runner: loading it with `require`
+        // needs Node's require(esm), which not every supported Node has.
+        if (!isNative || !options.isCommonJsDependency(id)) return null;
+        const literal = JSON.stringify(file);
+        return `module.exports = require("node:module").createRequire(${literal})(${literal});\n`;
+      },
+    },
+  };
+}

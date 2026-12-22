@@ -469,6 +469,7 @@ import {
   runsOnModuleRunner,
 } from "./plugins/commonjs-module-runner.js";
 import { commonJsProloguePlugin } from "./plugins/commonjs-prologue.js";
+import { createDevNativeAddonExternalsPlugin } from "./plugins/dev-native-addon-externals.js";
 import { COMMONJS_SYNTAX_CODE_FILTER } from "./plugins/commonjs-syntax.js";
 import {
   createConditionalRequireTargets,
@@ -3743,6 +3744,14 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     // Next.js ignores requests without any statically known path component
     // during graph analysis and leaves a deterministic runtime failure.
     createIgnoreDynamicRequestsPlugin(() => nextConfig?.turbopackTranspilePackages ?? []),
+    // Node dev: load a dependency that finds its native addon from its own
+    // installed location (`bindings` and the like) with Node's require,
+    // instead of evaluating it in the module runner. Bundled runtimes
+    // (Cloudflare/Nitro) don't run dev on Node, and keep bundling it.
+    createDevNativeAddonExternalsPlugin({
+      isEnabled: () => !hasCloudflarePlugin && !hasNitroPlugin,
+      isCommonJsDependency: (id) => importMetaUrlCapability.isBundledCommonJsDependencyId(id),
+    }),
     // Preserve the `require` package-export condition before the CommonJS
     // transform below turns literal require() calls into static imports.
     // A module vinext:commonjs-module-runner converts is pre-resolved even

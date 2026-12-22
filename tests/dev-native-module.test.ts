@@ -1,0 +1,72 @@
+/**
+ * A dependency that loads a native addon through `bindings` must render in
+ * `vinext dev` on Node, as it does in `next dev`, where Turbopack resolves
+ * `bindings` itself (turbopack/crates/turbopack-ecmascript/src/utils.rs).
+ *
+ * Ported from Next.js: test/e2e/prerender-native-module.test.ts
+ * https://github.com/vercel/next.js/blob/canary/test/e2e/prerender-native-module.test.ts
+ *
+ * Vinext forces `noExternal: true` in dev, so without the fix the addon's
+ * package is evaluated by Vite's module runner and `bindings` can't find the
+ * package root from its caller's file name. The stand-in packages live in
+ * `fixtures/dev-native-module/node_modules`, shared by both apps; the
+ * "binaries" are JSON stubs. `native-addon` ships a `binding.gyp` and requires
+ * `bindings` without declaring it, as in the Next.js fixture;
+ * `loader-dependency-addon` ships no `binding.gyp` and declares `bindings`.
+ */
+import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import path from "node:path";
+import type { ViteDevServer } from "vite-plus";
+import { startFixtureServer } from "./helpers.js";
+
+const FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/dev-native-module");
+
+const expectedUsers = [
+  { id: 1, first_name: "john", last_name: "deux" },
+  { id: 2, first_name: "zeit", last_name: "geist" },
+];
+
+function readProps(html: string): unknown {
+  const match = html.match(/<p id="props">([^<]*)<\/p>/);
+  if (!match) throw new Error(`no #props in ${html.slice(0, 2000)}`);
+  return JSON.parse(match[1].replaceAll("&quot;", '"'));
+}
+
+for (const router of ["pages-router", "app-router"] as const) {
+  describe(`vinext dev with a native addon loaded through bindings (${router})`, () => {
+    let server: ViteDevServer;
+    let baseUrl: string;
+
+    beforeAll(async () => {
+      ({ server, baseUrl } = await startFixtureServer(path.join(FIXTURE_DIR, router)));
+    }, 60_000);
+
+    afterAll(async () => {
+      await server?.close();
+    });
+
+    it("renders /blog/first with the addon's exports", async () => {
+      const res = await fetch(`${baseUrl}/blog/first`);
+      const html = await res.text();
+      expect(html).not.toContain("bindings:");
+      expect(res.status).toBe(200);
+      expect(html).toContain('<p id="blog">blog page</p>');
+      expect(readProps(html)).toEqual({
+        params: { slug: "first" },
+        blog: true,
+        contextAware: true,
+        users: expectedUsers,
+      });
+    });
+
+    if (router === "pages-router") {
+      it("renders a page whose addon is found by its declared loader dependency", async () => {
+        const res = await fetch(`${baseUrl}/declared-loader`);
+        const html = await res.text();
+        expect(html).not.toContain("bindings:");
+        expect(res.status).toBe(200);
+        expect(readProps(html)).toEqual({ loadedFromPackage: true });
+      });
+    }
+  });
+}
