@@ -878,6 +878,32 @@ describe("App Router route graph builder", () => {
       for (const pattern of omitted) expect(patterns).not.toContain(pattern);
     });
 
+    // Ported from Next.js normalize-catchall-routes.test.ts ("prunes every
+    // incomplete matcher inside an interception subtree").
+    it("omits interception matchers missing a slot below their marker", async () => {
+      const interceptPages = (graph: Awaited<ReturnType<typeof buildAppRouteGraph>>) =>
+        new Set(
+          graph.routes.flatMap((route) =>
+            route.parallelSlots.flatMap((slot) =>
+              slot.interceptingRoutes.map((intercept) => path.relative(appDir, intercept.pagePath)),
+            ),
+          ),
+        );
+      const catchAll = "intercept-subtree/@modal/(.)photo/@catchall/[...slug]/page.tsx";
+      const specific = "intercept-subtree/@modal/(.)photo/@specific/specific/page.tsx";
+      const kept = "intercept-subtree/@modal/(.)kept/[id]/page.tsx";
+
+      const strict = interceptPages(await buildAppRouteGraph(appDir, createValidFileMatcher()));
+      expect(strict.has(catchAll)).toBe(false);
+      expect(strict.has(specific)).toBe(false);
+      expect(strict.has(kept)).toBe(true);
+
+      const loose = interceptPages(
+        await buildAppRouteGraph(appDir, createValidFileMatcher(), { strictRouteMatching: false }),
+      );
+      expect([...loose]).toEqual(expect.arrayContaining([catchAll, specific, kept]));
+    });
+
     it("keeps every matcher with loose route matching", async () => {
       const graph = await buildAppRouteGraph(appDir, createValidFileMatcher(), {
         strictRouteMatching: false,

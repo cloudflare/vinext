@@ -1165,10 +1165,16 @@ export async function buildAppRouteGraph(
 
   if (options.strictRouteMatching ?? true) {
     await addSlotAppPaths(allAppPaths, [...routes, ...ghostParentRoutes], appDir, scanMatcher);
+    const intercepts = routes.flatMap((route) => [
+      ...route.parallelSlots.flatMap((slot) => slot.interceptingRoutes),
+      ...route.siblingIntercepts,
+    ]);
+    for (const intercept of intercepts) allAppPaths.add(toPageAppPath(intercept.pagePath, appDir));
     const topology = collectParallelRouteTopology(allAppPaths, appDir, scanMatcher);
     for (let i = routes.length - 1; i >= 0; i--) {
       if (hasIncompleteParallelRoute(routes[i], topology)) routes.splice(i, 1);
     }
+    pruneIncompleteInterceptMatchers(routes, intercepts, appDir, topology);
   }
 
   // Sort: static routes first, then dynamic, then catch-all
@@ -1262,11 +1268,11 @@ type ParallelRouteTopology = {
  */
 function forEachAppPathPrefix(
   segments: readonly string[],
-  visit: (parentKey: string, segmentBelow: string) => void,
+  visit: (parentKey: string, segmentBelow: string, depth: number) => void,
 ): void {
   let parentKey = "";
   for (let i = 0; i < segments.length; i++) {
-    visit(parentKey, segments[i]);
+    visit(parentKey, segments[i], i);
     parentKey = i === 0 ? segments[0] : `${parentKey}/${segments[i]}`;
   }
 }
@@ -1375,6 +1381,17 @@ function collectParallelRouteTopology(
         allAppPaths.add(defaultAppPath);
         splitAppPaths.push(defaultAppPath.split("/"));
       }
+      // The slot scan only walks slot folders a route has; the slots below an
+      // interception marker outside them are probed here.
+      for (const slot of level.namedSlots) {
+        const defaultAppPath = getDefaultAppPath(level.parentSegments, slot);
+        if (
+          !allAppPaths.has(defaultAppPath) &&
+          findFile(path.join(appDir, ...level.parentSegments, slot), "default", matcher)
+        ) {
+          allAppPaths.add(defaultAppPath);
+        }
+      }
     }
     for (const segments of splitAppPaths) {
       forEachAppPathPrefix(segments, (parentKey, segment) => {
@@ -1411,8 +1428,8 @@ function collectParallelRouteTopology(
  * A route's pages here are the ones Next.js puts in its matcher: the pages at
  * its URL pattern, plus the required catch-alls `normalizeCatchAllRoutes`
  * adds to it, never other pages the route graph lets fill a slot (such as
- * `@slot/[id]` at `/specific`). Its interception handling doesn't apply:
- * interceptions aren't routes here.
+ * `@slot/[id]` at `/specific`). Interception pages are matchers of their
+ * own (pruneIncompleteInterceptMatchers).
  */
 function hasIncompleteParallelRoute(
   route: AppRouteGraphRoute,
@@ -1432,11 +1449,31 @@ function hasIncompleteParallelRoute(
     }
   }
 
-  // The slots each level the route's pages pass through has a page in.
+  return hasUnmatchedSlot(matchedAppPaths, { allAppPaths, levelsByParent });
+}
+
+/**
+ * Whether a matcher's pages leave a slot without a page or default at a level
+ * they pass through. As in Next.js, an interception page's levels at or above
+ * its marker are skipped: the client keeps the slots there, and only the
+ * slots below the marker are rendered.
+ *
+ * Ported from Next.js `hasIncompleteParallelRoute`
+ * (packages/next/src/server/lib/router-utils/normalize-catchall-routes.ts).
+ */
+function hasUnmatchedSlot(
+  matchedAppPaths: Iterable<string>,
+  { allAppPaths, levelsByParent }: Pick<ParallelRouteTopology, "allAppPaths" | "levelsByParent">,
+): boolean {
+  // The slots each level the pages pass through has a page in.
   const matchedSlotsByLevel = new Map<string, Set<string>>();
+  const retainedLevels = new Set<string>();
   for (const appPath of matchedAppPaths) {
-    forEachAppPathPrefix(appPath.split("/"), (parentKey, segment) => {
+    const segments = appPath.split("/");
+    const markerIndex = segments.slice(0, -1).findIndex(isInterceptionMarkerDir);
+    forEachAppPathPrefix(segments, (parentKey, segment, depth) => {
       if (!levelsByParent.has(parentKey)) return;
+      if (markerIndex !== -1 && depth <= markerIndex) retainedLevels.add(parentKey);
       const slot = isMatchableSlot(segment) ? segment : "children";
       const matchedSlots = matchedSlotsByLevel.get(parentKey);
       if (matchedSlots) matchedSlots.add(slot);
@@ -1446,7 +1483,7 @@ function hasIncompleteParallelRoute(
 
   for (const [parentKey, matchedSlots] of matchedSlotsByLevel) {
     const level = levelsByParent.get(parentKey);
-    if (!level) continue;
+    if (!level || retainedLevels.has(parentKey)) continue;
     const slots = level.hasChildrenSlot ? ["children", ...level.namedSlots] : level.namedSlots;
     for (const slot of slots) {
       if (
@@ -1458,6 +1495,59 @@ function hasIncompleteParallelRoute(
     }
   }
   return false;
+}
+
+/** A page file as its app path from app/, e.g. `blog/@modal/(.)photo/page`. */
+function toPageAppPath(pagePath: string, appDir: string): string {
+  return [...path.relative(appDir, path.dirname(pagePath)).split(path.sep), "page"]
+    .filter(Boolean)
+    .join("/");
+}
+
+/**
+ * Removes the intercepting pages whose interception matcher can't construct
+ * every slot below its marker, as strict route matching omits it in Next.js,
+ * so a client navigation to its URL isn't intercepted. Next.js groups
+ * interception pages into matchers by their app path with route groups and
+ * slots left out (`normalizeAppPath`), its marker kept, and never adds a
+ * catch-all to them.
+ *
+ * Ported from Next.js `pruneUnrenderableRoutes`
+ * (packages/next/src/server/lib/router-utils/normalize-catchall-routes.ts).
+ */
+function pruneIncompleteInterceptMatchers(
+  routes: readonly AppRouteGraphRoute[],
+  intercepts: readonly InterceptingRoute[],
+  appDir: string,
+  topology: ParallelRouteTopology,
+): void {
+  if (intercepts.length === 0 || topology.levelsByParent.size === 0) return;
+  const pagePathsByMatcher = new Map<string, Map<string, string>>();
+  for (const { pagePath } of intercepts) {
+    const appPath = toPageAppPath(pagePath, appDir);
+    const matcher = appPath
+      .split("/")
+      .slice(0, -1)
+      .filter((segment) => !isInvisibleSegment(segment))
+      .join("/");
+    const pages = pagePathsByMatcher.get(matcher) ?? new Map<string, string>();
+    pages.set(appPath, pagePath);
+    pagePathsByMatcher.set(matcher, pages);
+  }
+  const prunedPagePaths = new Set<string>();
+  for (const pages of pagePathsByMatcher.values()) {
+    if (hasUnmatchedSlot(pages.keys(), topology)) {
+      for (const pagePath of pages.values()) prunedPagePaths.add(pagePath);
+    }
+  }
+  if (prunedPagePaths.size === 0) return;
+  const isKept = (intercept: InterceptingRoute) => !prunedPagePaths.has(intercept.pagePath);
+  for (const route of routes) {
+    for (const slot of route.parallelSlots) {
+      slot.interceptingRoutes = slot.interceptingRoutes.filter(isKept);
+    }
+    route.siblingIntercepts = route.siblingIntercepts.filter(isKept);
+  }
 }
 
 /**
