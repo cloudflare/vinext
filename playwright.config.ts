@@ -148,6 +148,7 @@ const projectServers = {
       "app-router-prod/settled-prefetch-suspense.spec.ts",
       "app-router-prod/prefetch-queue-viewport.spec.ts",
       "app-router-prod/prefetched-shell-async-metadata.spec.ts",
+      "app-router-prod/metadata-streaming-head-prefetch.spec.ts",
       "app-router-prod/soft-nav-rsc-cache.spec.ts",
       "app-router-prod/rsc-miss-document.spec.ts",
       "app-router-prod/every-param-cache.spec.ts",

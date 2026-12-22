@@ -54,6 +54,7 @@ const nextConfig: NextConfig = {
     localPatterns: [
       { pathname: "/**", search: "" },
       { pathname: "/heart.png", search: "?v=listed" },
+      { pathname: "/heart.png", search: "?etag=staged" },
       { pathname: "/logo/logo.svg", search: "?.png" },
     ],
   },
@@ -531,6 +532,13 @@ const nextConfig: NextConfig = {
           { key: "Cache-Control", value: "public, max-age=3600" },
           { key: "X-Dev-Cache-Control-Config", value: "1" },
         ],
+      },
+      // Used by Vitest: app-router-production-server.test.ts. The image
+      // endpoint encodes a public file's staged ETag.
+      {
+        source: "/heart.png",
+        has: [{ type: "query", key: "etag", value: "staged" }],
+        headers: [{ key: "ETag", value: '"staged-source-etag"' }],
       },
       // Used by Vitest: app-router-dev-server.test.ts, app-router-production-server.test.ts.
       // An unmatched path's 404 keeps its never-cache policy over this rule.

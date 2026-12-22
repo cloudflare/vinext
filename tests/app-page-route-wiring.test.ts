@@ -2302,9 +2302,10 @@ describe("app page route wiring helpers", () => {
   });
 
   // Next.js: a pre-PPR prefetch with no loading boundary returns only the
-  // router state and a [null, null] head (walkTreeWithFlightRouterState()):
+  // router state (walkTreeWithFlightRouterState()), and its scheduler asks for
+  // the head in the same request (segment-cache/scheduler.ts):
   // https://github.com/vercel/next.js/blob/v16.2.6/packages/next/src/server/app-render/walk-tree-with-flight-router-state.tsx
-  it("renders only the route tree for loading-shell prefetches without a loading boundary", () => {
+  it("renders only the route tree and the head for loading-shell prefetches without a loading boundary", () => {
     const elements = buildAppPageElements({
       element: createElement(PageProbe),
       makeThenableParams(params) {
@@ -2345,8 +2346,8 @@ describe("app page route wiring helpers", () => {
       routeTreeOnlyPrefetchShell: true,
     });
 
-    // A render that may be stored too: no layout runs, so nothing in it
-    // depends on the request.
+    // No layout, template, slot or page runs. The streamed metadata comes
+    // beside the route, for a navigation to show until its own arrives.
     expect(elements[APP_PREFETCH_LOADING_SHELL_MARKER_KEY]).toBeUndefined();
     expect(elements["page:/dashboard"]).toBeNull();
     expect(elements["route:/dashboard"]).toBeNull();
@@ -2358,7 +2359,8 @@ describe("app page route wiring helpers", () => {
           key.startsWith("slot:") ||
           key.startsWith("__vinext_streaming_metadata"),
       ),
-    ).toEqual([]);
+    ).toEqual(["__vinext_streaming_metadata_body:route:/dashboard"]);
+    expect(elements["__vinext_streaming_metadata_body:route:/dashboard"]).not.toBeNull();
     // The route's metadata still describes the whole route.
     expect(elements[APP_LAYOUT_IDS_KEY]).toEqual(["layout:/", "layout:/dashboard"]);
     expect(elements[APP_ROOT_LAYOUT_KEY]).toBe("/");
