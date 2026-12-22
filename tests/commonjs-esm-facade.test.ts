@@ -306,6 +306,16 @@ describe("addModuleExportsObjectKeys", () => {
     expect(added).toBeUndefined();
   });
 
+  it.each([[`get [key]() { throw new Error("getter ran"); }`], [`set [key](value) {}`]])(
+    "leaves every key alone when an accessor's name isn't static: %s",
+    async (accessor) => {
+      const source = [`const key = "foo";`, `module.exports = { foo: 1, ${accessor} };`].join("\n");
+      const { added } = await transformAndAdd(source);
+
+      expect(added).toBeUndefined();
+    },
+  );
+
   it.each([
     [
       `module.exports = new Proxy({}, { getOwnPropertyDescriptor() { throw new Error("trap ran"); } });`,

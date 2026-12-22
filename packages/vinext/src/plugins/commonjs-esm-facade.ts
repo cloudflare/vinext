@@ -333,6 +333,8 @@ function moduleExportsObjectKeys(program: ESTree.Program): Set<string> {
         : property.key.type === "Identifier"
           ? property.key.name
           : staticStringValue(property.key);
+      // An accessor whose name isn't static may define any key.
+      if (key === null && property.kind !== "init") return new Set();
       if (key !== null) (property.kind === "init" ? keys : accessorKeys).add(key);
     }
   }
