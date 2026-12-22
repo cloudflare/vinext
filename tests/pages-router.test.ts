@@ -8530,6 +8530,34 @@ describe("Production server middleware (Pages Router)", () => {
     expect(await revalidate({ "x-mw-drop-if-none-match": "1" })).toBe(200);
   });
 
+  // Next.js's optimizer fetches a public file through its static handler and
+  // serves it with that response's ETag base64url-encoded (extractEtag),
+  // unquoted, answering it with a 304 (sendEtagResponse).
+  it("sends a public /_next/image source's ETag encoded and answers it with a 304", async () => {
+    const direct = await fetch(`${prodUrl}/heart.png`);
+    const fileEtag = direct.headers.get("etag");
+    expect(fileEtag).toMatch(/^W\/"/);
+    await direct.arrayBuffer();
+
+    const imageUrl = new URL(`${prodUrl}/_next/image?url=%2Fheart.png&w=64&q=75`);
+    const first = await fetch(imageUrl);
+    expect(first.status).toBe(200);
+    const etag = first.headers.get("etag");
+    expect(etag).toBe(Buffer.from(fileEtag!).toString("base64url"));
+    await first.arrayBuffer();
+
+    const revalidate = (ifNoneMatch: string) =>
+      new Promise<number>((resolve, reject) => {
+        httpGet(imageUrl, { headers: { "If-None-Match": ifNoneMatch } }, (response) => {
+          response.resume();
+          response.on("end", () => resolve(response.statusCode ?? 0));
+        }).on("error", reject);
+      });
+    expect(await revalidate(etag!)).toBe(304);
+    expect(await revalidate(`W/${etag}`)).toBe(304);
+    expect(await revalidate(fileEtag!)).toBe(200);
+  });
+
   // Next.js' fetchInternalImage runs the source with the image request's
   // method, and HEAD as GET.
   it("runs an API route /_next/image source with the image request's method", async () => {

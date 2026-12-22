@@ -341,7 +341,7 @@ async function routeImageSourceEtag(upstreamEtag: string | null, bytes: Uint8Arr
 }
 
 /** Next.js's `extractEtag` for a source that sent an ETag: it base64url-encodes it. */
-function encodeUpstreamEtag(upstreamEtag: string): string {
+export function encodeUpstreamEtag(upstreamEtag: string): string {
   return base64url(new TextEncoder().encode(upstreamEtag));
 }
 

@@ -56,6 +56,7 @@ import {
   routeResponseImageSource,
   DEFAULT_DEVICE_SIZES,
   DEFAULT_IMAGE_SIZES,
+  encodeUpstreamEtag,
   type ImageConfig,
   type ImageOptimizationSignal,
 } from "./image-optimization.js";
@@ -138,7 +139,7 @@ import {
   resolveResponseCompression,
 } from "./response-compression.js";
 import { ifRangeAllowsRange, parseByteRange, type ByteRange } from "./http-range.js";
-import { evaluateStaticPreconditions } from "./http-conditional.js";
+import { evaluateStaticPreconditions, isFreshForEtag } from "./http-conditional.js";
 import { parseHttpDate } from "./http-date.js";
 import type { NextI18nConfig } from "../config/next-config.js";
 import { readTrustedRevalidationHostname } from "./revalidation-host.js";
@@ -981,6 +982,10 @@ function withNoBodyStatusFraming(
  * `stagedHeaders` go on every response for the file. `representationHeaders` go
  * only on responses that carry the file's bytes (200 and 206), never on a 304,
  * 412, 416 or 405.
+ *
+ * `imageSource` serves the file as Next.js's image optimizer serves a source
+ * as-is: with its ETag base64url-encoded (`extractEtag`), and a 304 decided as
+ * `sendEtagResponse` decides it (see `imageSourcePrecondition`).
  */
 async function tryServeStatic(
   req: IncomingMessage,
@@ -992,12 +997,13 @@ async function tryServeStatic(
   stagedHeaders?: Record<string, string | string[]>,
   statusCode?: number,
   representationHeaders?: Record<string, string>,
+  imageSource?: boolean,
 ): Promise<boolean> {
   if (pathname === "/") return false;
   // A Cache-Control from middleware or config headers replaces the file's
   // default, as Next.js's `send` only sets one when none is present. Staged
   // names arrive lowercased, so match the default's casing for the spreads.
-  const extraHeaders = stagedHeaders && withHeaderName(stagedHeaders, "Cache-Control");
+  let extraHeaders = stagedHeaders && withHeaderName(stagedHeaders, "Cache-Control");
   const responseStatus = statusCode ?? 200;
   const omitBody = isNoBodyResponseStatus(responseStatus);
   // Match Next.js's `send` behavior: HEAD evaluates Range like GET, then omits
@@ -1068,6 +1074,7 @@ async function tryServeStatic(
       : omitVaryToken(entry.original.headers, "Accept-Encoding");
     const variantHeaders = variant === entry.original ? originalHeaders : variant.headers;
 
+    if (imageSource) extraHeaders = { ...extraHeaders, ETag: encodeUpstreamEtag(entry.etag) };
     const validators = extraHeaders
       ? resolveStaticValidators(entry.etag, entry.mtimeMs, extraHeaders)
       : undefined;
@@ -1075,9 +1082,11 @@ async function tryServeStatic(
     const effectiveMtimeMs = validators ? validators.mtimeMs : entry.mtimeMs;
 
     const preconditionResult =
-      responseStatus === 200
-        ? evaluateRequestPreconditions(req, effectiveEtag, effectiveMtimeMs)
-        : "proceed";
+      responseStatus !== 200
+        ? "proceed"
+        : imageSource
+          ? imageSourcePrecondition(req, effectiveEtag, effectiveMtimeMs)
+          : evaluateRequestPreconditions(req, effectiveEtag, effectiveMtimeMs);
 
     if (preconditionResult === "precondition-failed") {
       res.writeHead(412, {
@@ -1225,6 +1234,7 @@ async function tryServeStatic(
   const etag =
     (isHashed && etagFromFilenameHash(resolved.path, ext)) ||
     `W/"${resolved.size}-${Math.floor(resolved.mtimeMs / 1000)}"`;
+  if (imageSource) extraHeaders = { ...extraHeaders, ETag: encodeUpstreamEtag(etag) };
   const baseHeaders: Record<string, string | string[]> = {
     "Content-Type": ct,
     "Cache-Control": cacheControl,
@@ -1251,9 +1261,11 @@ async function tryServeStatic(
   const effectiveEtag = validators ? validators.etag : etag;
   const effectiveMtimeMs = validators ? validators.mtimeMs : resolved.mtimeMs;
   const preconditionResult =
-    responseStatus === 200
-      ? evaluateRequestPreconditions(req, effectiveEtag, effectiveMtimeMs)
-      : "proceed";
+    responseStatus !== 200
+      ? "proceed"
+      : imageSource
+        ? imageSourcePrecondition(req, effectiveEtag, effectiveMtimeMs)
+        : evaluateRequestPreconditions(req, effectiveEtag, effectiveMtimeMs);
 
   if (preconditionResult === "precondition-failed") {
     res.writeHead(412, baseHeaders);
@@ -1401,6 +1413,42 @@ function resolveStaticValidators(
     }
   }
   return { etag: effectiveEtag, mtimeMs: effectiveMtimeMs };
+}
+
+/**
+ * Next.js's `sendEtagResponse` for an image its optimizer serves:
+ * `fresh(req.headers, { etag })` picks a 304 or the image, with no If-Match or
+ * If-Unmodified-Since check. The ETag is unquoted, so If-None-Match is matched
+ * as `fresh` matches it (isFreshForEtag). Unlike Next.js's image, the file
+ * carries a Last-Modified, which `fresh` checks If-Modified-Since against.
+ */
+function imageSourcePrecondition(
+  req: IncomingMessage,
+  etag: string | undefined,
+  mtimeMs: number,
+): "proceed" | "not-modified" {
+  const cacheControl = req.headers["cache-control"];
+  const ifNoneMatch = req.headers["if-none-match"];
+  const ifModifiedSince = req.headers["if-modified-since"];
+  if (!ifNoneMatch && !ifModifiedSince) return "proceed";
+  if (ifNoneMatch) {
+    if (etag === undefined || !isFreshForEtag({ cacheControl, ifNoneMatch }, etag)) {
+      return "proceed";
+    }
+  } else if (cacheControl && /(?:^|,)\s*?no-cache\s*?(?:,|$)/.test(cacheControl)) {
+    return "proceed";
+  }
+  if (ifModifiedSince) {
+    const modifiedSinceMs = parseHttpDate(ifModifiedSince);
+    if (
+      !Number.isFinite(modifiedSinceMs) ||
+      !Number.isFinite(mtimeMs) ||
+      Math.floor(mtimeMs / 1000) > Math.floor(modifiedSinceMs / 1000)
+    ) {
+      return "proceed";
+    }
+  }
+  return "not-modified";
 }
 
 function evaluateRequestPreconditions(
@@ -2281,6 +2329,7 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
         withImageSourceCacheControl(imageSecurityHeaders, publicFileCacheControl, imageConfig),
         undefined,
         IMAGE_REPRESENTATION_HEADERS,
+        true,
       );
 
     // Serve the source only as an anonymous direct request would receive it.
@@ -3381,6 +3430,7 @@ async function createPagesRouterRequestHandler(
                 ),
                 undefined,
                 IMAGE_REPRESENTATION_HEADERS,
+                true,
               );
 
             // Serve the source only as an anonymous direct request would
