@@ -2288,7 +2288,7 @@ describe("App Router entry templates", () => {
       'import * as __pagesRequestEntry from "virtual:vinext-pages-request-entry"',
     );
     expect(code).toContain(
-      "matchPagesRoute(pathname, request) {\n    return __matchPagesFallbackRoute(__pagesRequestEntry, pathname, request);",
+      "matchPagesRoute(pathname, request, noFallbackRoutes) {\n    return __matchPagesFallbackRoute(__pagesRequestEntry, pathname, request, noFallbackRoutes);",
     );
     expect(code).not.toContain("virtual:vinext-rsc-entry");
     expect(code).toContain(
@@ -2766,28 +2766,33 @@ describe("App Router entry templates", () => {
     ).toThrow("[vinext] Failed to read metadata route file /tmp/test/app/missing-icon.tsx");
   });
 
-  it("generateRscEntry fails with a path-specific error when static image dimensions cannot be read", () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-entry-metadata-"));
-    const filePath = path.join(tmpDir, "icon.png");
-    fs.writeFileSync(filePath, "not a png");
+  it("generateRscEntry fails with Turbopack's image processing issue when a static image cannot be decoded", () => {
+    // Turbopack's ImageProcessingIssue names the file relative to the project
+    // root: turbopack/crates/turbopack-image/src/process/mod.rs
+    const projectRoot = path.resolve("tests/fixtures/app-metadata-invalid-image-file");
     const metadataRoutes: MetadataFileRoute[] = [
       {
-        type: "icon",
+        type: "favicon",
         isDynamic: false,
-        filePath,
+        filePath: path.join(projectRoot, "app/favicon.ico"),
         routePrefix: "",
-        servedUrl: "/icon.png",
-        contentType: "image/png",
+        servedUrl: "/favicon.ico",
+        contentType: "image/x-icon",
       },
     ];
 
-    try {
-      expect(() =>
-        generateRscEntry("/tmp/test/app", minimalAppRoutes, null, metadataRoutes, null, "", false),
-      ).toThrow(`[vinext] Failed to read metadata image dimensions for ${filePath} (/icon.png)`);
-    } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
+    expect(() =>
+      generateRscEntry(
+        path.join(projectRoot, "app"),
+        minimalAppRoutes,
+        null,
+        metadataRoutes,
+        null,
+        "",
+        false,
+        { projectRoot },
+      ),
+    ).toThrow("./app/favicon.ico\nProcessing image failed\nunable to decode image data");
   });
 
   it("generateRscEntry does not read image dimensions for static text metadata files", () => {
@@ -2843,7 +2848,7 @@ describe("App Router entry templates", () => {
 
     expect(() => parseAst(code)).not.toThrow();
     expect(code).toContain(
-      "async matchPagesRoute(pathname, request) {\n    return __matchPagesFallbackRoute(await __ensureHybridPagesApplication(), pathname, request);",
+      "async matchPagesRoute(pathname, request, noFallbackRoutes) {\n    return __matchPagesFallbackRoute(await __ensureHybridPagesApplication(), pathname, request, noFallbackRoutes);",
     );
   });
 
@@ -4076,6 +4081,7 @@ describe("Pages Router entry template", () => {
       expect(overlayImportIndex).toBeGreaterThanOrEqual(0);
       expect(pageLoadIndex).toBeGreaterThanOrEqual(0);
       expect(hydrateRootIndex).toBeGreaterThanOrEqual(0);
+      expect(code).toContain("overlay.interceptPagesDevConsoleErrors()");
       expect(code).toContain("overlay.installDevErrorOverlay()");
       expect(code).toContain("overlay.installViteHmrErrorHandler(import.meta.hot)");
       expect(code).toContain("overlay.reportInitialDevServerErrors()");

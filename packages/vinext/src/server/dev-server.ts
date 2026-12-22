@@ -1,6 +1,7 @@
 import type { ViteDevServer } from "vite";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
+import { stripVTControlCharacters } from "node:util";
 import type { Route } from "../routing/pages-router.js";
 import { matchRoute, patternToNextFormat } from "../routing/pages-router.js";
 import { matchRouteWithTrieRawPathnameExcluding } from "../routing/route-matching.js";
@@ -87,6 +88,11 @@ import {
 } from "./pages-page-data.js";
 import { sanitizeDestination } from "../config/config-matchers.js";
 import { collectPagesDevInitialStylesheetHeadHTML } from "./pages-dev-stylesheets.js";
+import {
+  assertPagesStaticPathsUsage,
+  callPagesStaticPaths,
+  rendersPagesStaticPathsUsageCheck,
+} from "./pages-static-paths-usage.js";
 import { createPagesDevModuleUrl } from "./pages-dev-module-url.js";
 import {
   createPagesDevHydrationScript,
@@ -250,6 +256,8 @@ function writeGsspRedirect(
     basePath: string;
     method: "getStaticProps" | "getServerSideProps";
     routeUrl: string;
+    /** Status of a `_next/data` redirect response; defaults to 200. */
+    dataStatus?: number;
   },
 ): void {
   const resolved = resolvePagesRedirect(redirect, {
@@ -301,12 +309,9 @@ function writeGsspRedirect(
     if (deploymentId) {
       dataHeaders[NEXTJS_DEPLOYMENT_ID_HEADER] = deploymentId;
     }
-    res.writeHead(200, dataHeaders);
-    res.end(
-      JSON.stringify({
-        ...redirectProps,
-      }),
-    );
+    // Serialize first, as for a data response.
+    const dataJson = JSON.stringify({ ...redirectProps });
+    endDevPagesDataResponse(res, options.dataStatus ?? 200, dataHeaders, dataJson);
     return;
   }
 
@@ -317,6 +322,31 @@ function writeGsspRedirect(
     ...(resolved.statusCode === 308 ? { Refresh: `0;url=${location}` } : {}),
   });
   res.end(location);
+}
+
+/**
+ * End a `_next/data` JSON response. Node drops the body for 204 and 304 but
+ * not for 205, which production sends with no body; there, framing headers
+ * getServerSideProps set would describe bytes that never arrive.
+ */
+function endDevPagesDataResponse(
+  res: ServerResponse,
+  status: number,
+  headers: Record<string, string | string[] | number>,
+  json: string,
+): void {
+  if (status !== 205) {
+    res.writeHead(status, headers);
+    res.end(json);
+    return;
+  }
+  const framing = new Set(["content-encoding", "content-length", "transfer-encoding"]);
+  const bodylessHeaders = Object.fromEntries(
+    Object.entries(headers).filter(([name]) => !framing.has(name.toLowerCase())),
+  );
+  for (const name of framing) res.removeHeader(name);
+  res.writeHead(status, bodylessHeaders);
+  res.end();
 }
 
 function stripDevPagesNotFoundFramingHeaders(res: ServerResponse): void {
@@ -983,6 +1013,22 @@ export function createSSRHandler(
     }
 
     const { route, params } = match;
+    // Like Next.js (base-server.ts, then the route module's `prepare`), decide
+    // the data request's matched path before the page renders, and before a
+    // direct /404 or /500 request gets its status: a status getServerSideProps
+    // sets, a notFound or a failed render keeps it.
+    if (isDataReq && (statusCode ?? res.statusCode) === 200) {
+      // Like Next.js's removeTrailingSlash, a locale root is `/fr`, not `/fr/`.
+      const routePathname = patternToNextFormat(route.pattern);
+      res.setHeader(
+        "x-nextjs-matched-path",
+        locale
+          ? routePathname === "/"
+            ? `/${locale}`
+            : `/${locale}${routePathname}`
+          : routePathname,
+      );
+    }
     // Like Next.js base-server.ts, a direct /404 or /500 page request answers
     // with that status. Next exempts only /404 data requests. As in the prod
     // handler, a middleware rewrite status wins.
@@ -1106,6 +1152,23 @@ export function createSSRHandler(
             })
           : ({ data: false, shouldClear: false } satisfies PagesPreviewState);
         const requestPreviewData = requestPreview.data;
+        // Next.js derives draft mode from the request alone (route-module.ts
+        // `isDraftMode`), whatever data methods the page has, and skips the
+        // getStaticPaths admission gate below for it (pages-handler.ts
+        // `hasStaticPaths && !isDraftMode`). A page without either props
+        // method (getStaticPaths alone) then reaches the render's usage error.
+        // An edge page keeps its previous behaviour here (no draft mode).
+        // Next.js never runs this gate for one: next-server.ts
+        // `renderPageComponent` runs edge pages before base-server.ts's dev
+        // getStaticPaths block.
+        const isDraftModeRequest = supportsPreview
+          ? requestPreviewData !== false
+          : !isEdgeRuntimeRender &&
+            getPagesPreviewState(req.headers.cookie, {
+              isOnDemandRevalidate: isOnDemandRevalidateRequest(
+                req.headers[PRERENDER_REVALIDATE_HEADER],
+              ),
+            }).data !== false;
         setCurrentFetchDraftMode(requestPreviewData !== false);
         const pagesNextData = {
           ...buildPagesReadinessNextData({
@@ -1160,9 +1223,15 @@ export function createSSRHandler(
         // (those go through the JSON envelope path), and renders that are
         // already a status-override (e.g. middleware-set 404). Mirrors
         // Next.js's base-server.ts L2277 carve-outs.
+        //
+        // A page with getStaticPaths but no getStaticProps never gets that
+        // 405: Next.js answers it only for a getStaticProps page (base-server.ts
+        // `isSSG`), so the request reaches getStaticPaths below and then the
+        // render's usage error (render.tsx), for any method.
         {
           const routePattern = patternToNextFormat(route.pattern);
           if (
+            !(pageModule.getStaticPaths && !pageModule.getStaticProps) &&
             !isDataReq &&
             routePattern !== "/_error" &&
             routePattern !== "/404" &&
@@ -1199,8 +1268,19 @@ export function createSSRHandler(
         // Handle getStaticPaths for dynamic routes: validate the path,
         // respect `fallback: false` (return 404 for unlisted paths), and
         // render the loading shell for unlisted paths under `fallback: true`.
-        if (typeof pageModule.getStaticPaths === "function" && route.isDynamic) {
-          const pathsResult = await pageModule.getStaticPaths({
+        // Next.js dev calls any truthy export (base-server.ts), so one that
+        // isn't a function fails the request. An edge page never reaches that
+        // call (next-server.ts `renderPageComponent` runs it as an edge
+        // function first), so it keeps its previous behaviour: only a function
+        // is called.
+        if (
+          pageModule.getStaticPaths &&
+          route.isDynamic &&
+          (!isEdgeRuntimeRender || typeof pageModule.getStaticPaths === "function")
+        ) {
+          const pathsResult = await callPagesStaticPaths<
+            { fallback?: boolean | "blocking"; paths?: PagesStaticPathsEntry[] } | undefined
+          >(pageModule.getStaticPaths, {
             locales: i18nConfig?.locales ?? [],
             defaultLocale: i18nConfig?.defaultLocale ?? "",
           });
@@ -1217,7 +1297,7 @@ export function createSSRHandler(
             }),
           );
 
-          if (fallback === false && !isValidPath && requestPreviewData === false) {
+          if (fallback === false && !isValidPath && !isDraftModeRequest) {
             // Next.js throws `NoFallbackError` here and routes the request on
             // to the next matching route (router-server.ts). This page's 404
             // answers only when the request pipeline finds none.
@@ -1271,7 +1351,7 @@ export function createSSRHandler(
             !isValidPath &&
             !isDataReq &&
             !isBotRequest &&
-            requestPreviewData === false
+            !isDraftModeRequest
           ) {
             // Next.js never reads the Pages response cache in development, so
             // an unlisted fallback:true HTML request always renders the
@@ -1292,6 +1372,20 @@ export function createSSRHandler(
               });
             }
           }
+        }
+
+        // The render's data-method checks (render.tsx). Next.js dev calls a
+        // dynamic page's getStaticPaths before rendering, even without
+        // getStaticProps, so an unlisted `fallback: false` path 404s above
+        // first (base-server.ts, pages-handler.ts `NoFallbackError`), unless
+        // the request is in draft mode. An edge page never throws them on
+        // request (`rendersPagesStaticPathsUsageCheck`).
+        if (rendersPagesStaticPathsUsageCheck(pageModule, isEdgeRuntimeRender, false)) {
+          assertPagesStaticPathsUsage(
+            pageModule,
+            patternToNextFormat(route.pattern),
+            route.isDynamic,
+          );
         }
 
         // Headers set by getServerSideProps for explicit forwarding to
@@ -1410,6 +1504,10 @@ export function createSSRHandler(
               basePath,
               method: "getServerSideProps",
               routeUrl: url,
+              // Next.js ends a data redirect on the same res getServerSideProps
+              // wrote, so a status it set there is kept. A middleware rewrite
+              // status wins, as in production.
+              dataStatus: statusCode ?? res.statusCode,
             });
             return;
           }
@@ -1694,10 +1792,6 @@ export function createSSRHandler(
             dataHeaders["Cache-Control"] = DEV_PAGES_CACHE_CONTROL;
             dataHeaders[NEXTJS_CACHE_HEADER] = isOnDemandRevalidate ? "REVALIDATED" : "HIT";
           }
-          if ((statusCode ?? 200) === 200) {
-            const matchedPathname = `${locale ? `/${locale}` : ""}${patternToNextFormat(route.pattern)}`;
-            dataHeaders["x-nextjs-matched-path"] = matchedPathname;
-          }
           if (gsspExtraHeaders) {
             for (const [k, v] of Object.entries(gsspExtraHeaders)) {
               dataHeaders[k] = v;
@@ -1717,8 +1811,10 @@ export function createSSRHandler(
               dataHeaders[NEXTJS_DEPLOYMENT_ID_HEADER] = deploymentId;
             }
           }
-          res.writeHead(statusCode ?? 200, dataHeaders);
-          res.end(JSON.stringify(renderProps));
+          // Serialize first, so props JSON can't serialize still fail the
+          // request.
+          const dataJson = JSON.stringify(renderProps);
+          endDevPagesDataResponse(res, statusCode ?? 200, dataHeaders, dataJson);
           _renderEnd = now();
           return;
         }
@@ -2055,6 +2151,21 @@ export function createSSRHandler(
 }
 
 /**
+ * The development shape of a render error in `__NEXT_DATA__.err`.
+ *
+ * Ported from Next.js: `errorToJSON` in `packages/next/src/server/render.tsx`.
+ */
+function serializeDevPagesError(err: Error): Record<string, unknown> {
+  return {
+    name: err.name,
+    source: "server",
+    message: stripVTControlCharacters(err.message),
+    stack: err.stack,
+    digest: (err as Error & { digest?: unknown }).digest,
+  };
+}
+
+/**
  * Render a custom error page (404.tsx, 500.tsx, or _error.tsx).
  *
  * Next.js resolution order:
@@ -2306,6 +2417,9 @@ async function renderErrorPage(
           locales: context.locales,
           defaultLocale: context.defaultLocale,
           notFoundSrcPage: context.notFoundSrcPage,
+          // Next.js serializes the render error into the development error
+          // page's data (render.tsx `serializeError` / `errorToJSON`).
+          err: err ? serializeDevPagesError(err) : undefined,
           __vinext: {
             pageModuleUrl: errorModuleUrl ?? undefined,
             appModuleUrl: appModuleUrl ?? undefined,

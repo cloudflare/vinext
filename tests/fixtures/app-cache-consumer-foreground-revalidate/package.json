@@ -1,0 +1,5 @@
+{
+  "name": "app-cache-consumer-foreground-revalidate-fixture",
+  "private": true,
+  "type": "module"
+}
