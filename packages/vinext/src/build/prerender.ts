@@ -2219,7 +2219,6 @@ export async function prerenderApp({
             const linkHeader = response.headers.get("link");
             const responseCacheLife = readPrerenderCacheLifeHeader(response.headers);
             const cacheTags = readPrerenderCacheTagsHeader(response.headers);
-            const fatal = response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1";
             // As in Next.js's build, the page's own special error that
             // escaped the shell is written with its status and location. A
             // static export writes an access fallback's document, as Next.js's
@@ -2232,6 +2231,10 @@ export async function prerenderApp({
                 : markedSpecialError;
             const isSpecialError = specialError !== null;
             const ok = response.ok || isSpecialError;
+            // The server marks a render that failed on its plain 500. A rendered
+            // page can still carry the marker's name from a config or
+            // middleware header, which must not hide a failed after() task.
+            const fatal = !ok && response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1";
             // A route reached past a dynamicParams = false route that rejected
             // the path keeps a cache entry of its own, which the rejecting
             // route does not read: the build seeds that entry when this route

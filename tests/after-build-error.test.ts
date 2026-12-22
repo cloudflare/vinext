@@ -25,7 +25,10 @@ import path from "node:path";
 import { buildAppFixture } from "./helpers.js";
 import type { PrerenderResult } from "../packages/vinext/src/build/prerender.js";
 import type { NextConfigInput } from "../packages/vinext/src/config/next-config.js";
-import { VINEXT_PRERENDER_AFTER_ERROR_HEADER } from "../packages/vinext/src/server/headers.js";
+import {
+  VINEXT_PRERENDER_AFTER_ERROR_HEADER,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+} from "../packages/vinext/src/server/headers.js";
 
 const FIXTURE = path.resolve(import.meta.dirname, "./fixtures/app-after-build-error");
 // Every page's payload renders not-found.tsx, so its 404 case has an app of
@@ -80,6 +83,16 @@ describe("after() errors at build time fail the build", () => {
             source: "/page-throws-in-after/no-store",
             headers: [{ key: "Cache-Control", value: "no-store" }],
           },
+          // Nor does the build's render-error header name on a page that
+          // rendered, whether it answers 200 or with a special error.
+          {
+            source: "/page-throws-in-after/render-error-header",
+            headers: [{ key: VINEXT_PRERENDER_RENDER_ERROR_HEADER, value: "1" }],
+          },
+          {
+            source: "/page-throws-in-after/not-found",
+            headers: [{ key: VINEXT_PRERENDER_RENDER_ERROR_HEADER, value: "1" }],
+          },
         ];
       },
     });
@@ -95,6 +108,7 @@ describe("after() errors at build time fail the build", () => {
     "/page-throws-in-after/long-message",
     "/page-throws-in-after/lone-surrogate",
     "/page-throws-in-after/no-store",
+    "/page-throws-in-after/render-error-header",
     "/page-throws-in-after/redirect",
     "/page-throws-in-after/not-found",
     "/callback/:myParam",
