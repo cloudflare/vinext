@@ -218,7 +218,7 @@ describe("handleImageOptimization formats Next.js does not optimize", () => {
         fetchAsset: async () => markImageBuildAsset(await imageHandlers.fetchAsset()),
       },
     );
-    expect(buildAsset.headers.get("Cache-Control")).toBe("public, max-age=31536000, immutable");
+    expect(buildAsset.headers.get("Cache-Control")).toBe("public, max-age=315360000, immutable");
     const publicFile = await handleImageOptimization(
       imageRequest("/avatars/_next/static/favicon.ico"),
       imageHandlers,

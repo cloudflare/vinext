@@ -869,13 +869,6 @@ function staticCacheLookupPath(pathname: string): string | null {
 }
 
 /**
- * Give a Node image passthrough Next.js's image Cache-Control instead of the
- * public-file default: a build asset keeps its immutable default, and a public
- * file, whatever its path, is revalidated after `images.minimumCacheTTL`, or
- * after the max-age a direct request for it gets (from middleware or
- * `headers()`, else the public-file default) when that is longer.
- */
-/**
  * A file `/_next/image` serves as-is. `etag` is the ETag the source's pipeline
  * staged (middleware or `headers()`), which replaces the file's own as `send`
  * keeps a preset ETag; `requestHeaders` are the image request's headers after
@@ -895,19 +888,30 @@ function withoutImageLastModified(
     : headersRecord;
 }
 
+/**
+ * Give a Node image passthrough Next.js's image Cache-Control instead of the
+ * file's default: a build asset (`publicFileCacheControl` undefined) is
+ * immutable for ten years, not the one year a direct request for it gets, and
+ * a public file, whatever its path, is revalidated after
+ * `images.minimumCacheTTL`, or after the max-age a direct request for it gets
+ * (from middleware or `headers()`, else the public-file default) when that is
+ * longer.
+ */
 function withImageSourceCacheControl(
   headers: Record<string, string>,
   publicFileCacheControl: string | null | undefined,
   config: ImageConfig | undefined,
 ): Record<string, string> {
-  if (publicFileCacheControl === undefined) return headers;
   return {
     ...headers,
-    "Cache-Control": sourceImageCacheControl(
-      false,
-      publicFileCacheControl ?? staticFileCacheControl(false),
-      config,
-    ),
+    "Cache-Control":
+      publicFileCacheControl === undefined
+        ? sourceImageCacheControl(true, null, config)
+        : sourceImageCacheControl(
+            false,
+            publicFileCacheControl ?? staticFileCacheControl(false),
+            config,
+          ),
   };
 }
 

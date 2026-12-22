@@ -2875,6 +2875,33 @@ describe("App Router Production server (startProdServer)", () => {
     expect(head.headers.get("x-vinext-cache")).toBe("MISS");
   });
 
+  // Next.js answers a static (`/_next/static/media/*`) source with a ten-year
+  // immutable max-age: setResponseHeaders in
+  // packages/next/src/server/image-optimizer.ts, asserted by
+  // test/e2e/next-image-new/app-dir/app-dir-static.test.ts.
+  it("sends a statically imported /_next/image source a ten-year immutable max-age", async () => {
+    const html = await (await fetch(`${baseUrl}/image-static-source`)).text();
+    const imgTag = html.match(/<img[^>]*id="static-source"[^>]*>/)?.[0];
+    const src = imgTag?.match(/\ssrc="([^"]+)"/)?.[1].replaceAll("&amp;", "&");
+    expect(src).toBeDefined();
+    const imageUrl = new URL(src!, baseUrl);
+    expect(imageUrl.pathname).toBe("/_next/image");
+    expect(imageUrl.searchParams.get("url")).toMatch(/^\/_next\/static\/media\/source\..+\.png$/);
+
+    const res = await fetch(imageUrl);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("image/png");
+    expect(res.headers.get("cache-control")).toBe("public, max-age=315360000, immutable");
+    const etag = res.headers.get("etag");
+    await res.arrayBuffer();
+
+    // fetch() adds `Cache-Control: no-cache` to conditional requests, so
+    // revalidate over raw HTTP like a browser does.
+    const notModified = await rawHttpRequest(imageUrl, { headers: { "If-None-Match": etag! } });
+    expect(notModified.status).toBe(304);
+    expect(notModified.headers["cache-control"]).toBe("public, max-age=315360000, immutable");
+  });
+
   it("sends no x-nextjs-cache or x-vinext-cache on a 304 or an error from /_next/image", async () => {
     const imageUrl = `${baseUrl}/_next/image?url=%2Fheart.png&w=64&q=75`;
     const first = await fetch(imageUrl);

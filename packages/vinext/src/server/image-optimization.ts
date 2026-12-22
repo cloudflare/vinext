@@ -600,10 +600,12 @@ export function negotiateImageFormat(acceptHeader: string | null): string {
 }
 
 /**
- * Standard Cache-Control header for optimized images.
- * Optimized images are immutable because the URL encodes the transform params.
+ * Cache-Control for an image made from a build asset (`/_next/static/*`),
+ * served as-is or transformed. Like Next.js's `isStatic` image response
+ * (setResponseHeaders in packages/next/src/server/image-optimizer.ts), it is
+ * immutable for ten years: the source's URL carries its content hash.
  */
-export const IMAGE_CACHE_CONTROL = "public, max-age=31536000, immutable";
+export const IMAGE_CACHE_CONTROL = "public, max-age=315360000, immutable";
 
 /** Next.js's default `images.minimumCacheTTL`, in seconds. */
 const DEFAULT_MINIMUM_CACHE_TTL = 14400;

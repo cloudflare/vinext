@@ -240,7 +240,7 @@ describe("Worker image source Cache-Control", () => {
   it("keeps build output immutable", async () => {
     const { options } = sourceOptions({ assets: { fetch: async () => icon() } });
     const response = await serve("/_next/static/media/a.ico", options);
-    expect(response.headers.get("Cache-Control")).toBe("public, max-age=31536000, immutable");
+    expect(response.headers.get("Cache-Control")).toBe("public, max-age=315360000, immutable");
   });
 
   it("revalidates a public file under a _next/static folder", async () => {
@@ -841,7 +841,7 @@ describe("public-file image sources", () => {
       { fetchAsset: async () => markImageBuildAsset(publicFile()), transformImage },
       [64],
     );
-    expect(response.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+    expect(response.headers.get("cache-control")).toBe("public, max-age=315360000, immutable");
   });
 
   it("gives a transformed public file the ETag of its optimized bytes and answers it with 304", async () => {
