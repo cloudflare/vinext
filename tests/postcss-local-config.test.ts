@@ -368,6 +368,28 @@ describe("experimental.turbopackLocalPostcssConfig: true", () => {
     expect(code).toMatch(/color\s*:\s*sienna/);
   });
 
+  it("uses the default export of a .cjs config marked __esModule", async () => {
+    // styles/esmodule-cjs sets `exports.__esModule` and `exports.default`.
+    // Turbopack imports its default, as Vite's postcss-load-config does.
+    const { code } = await preprocessCSS(
+      ".x { color: red; }",
+      path.join(dir, "styles/esmodule-cjs/x.css"),
+      server.config,
+    );
+    expect(code).toMatch(/color\s*:\s*plum/);
+  });
+
+  it("calls a CommonJS plugin's factory in the turn its module loads", async () => {
+    // styles/microtask-order's plugin queues a microtask when it loads, and
+    // records whether its factory ran first, as in Turbopack's loader.
+    const { code } = await preprocessCSS(
+      ".x { color: red; }",
+      path.join(dir, "styles/microtask-order/x.css"),
+      server.config,
+    );
+    expect(code).toMatch(/color\s*:\s*khaki/);
+  });
+
   it("uses the default export of a .cts config marked __esModule", async () => {
     // styles/esmodule-cts sets `exports.__esModule` and `exports.default`, as
     // TypeScript compiles `export default`. Turbopack imports its default.

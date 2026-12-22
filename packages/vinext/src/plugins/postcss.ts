@@ -529,7 +529,17 @@ async function importPostcssConfigValue(
   onRunnerKeptOpen: (close: () => Promise<void>) => void,
 ): Promise<unknown> {
   if (configPath.endsWith(".cjs")) {
-    const config = loadCommonJsModule(configPath);
+    let config = loadCommonJsModule(configPath);
+    // Turbopack's default import of a CommonJS module marked `__esModule` is
+    // its `default`, as for a runner-loaded `.cts` config.
+    if (
+      (typeof config === "object" || typeof config === "function") &&
+      config !== null &&
+      (config as { __esModule?: unknown }).__esModule &&
+      "default" in config
+    ) {
+      config = config.default;
+    }
     return typeof config === "function" ? config({ ...POSTCSS_CONFIG_CONTEXT }) : config;
   }
   if (!configPath.endsWith(".js")) {
@@ -617,8 +627,11 @@ async function loadPostcssConfigPlugins(
       continue;
     }
     const [arg, options] = entry;
-    let factory: unknown =
-      typeof arg === "string" ? (await requirePluginModule(req.resolve(arg))).exports : arg;
+    let factory: unknown = arg;
+    if (typeof arg === "string") {
+      const pluginModule = requirePluginModule(req.resolve(arg));
+      factory = (pluginModule instanceof Promise ? await pluginModule : pluginModule).exports;
+    }
     // As in Turbopack's loader, a truthy `default` wins, even on a function.
     const factoryDefault =
       typeof factory === "function" || isUnknownRecord(factory)
@@ -637,9 +650,13 @@ async function loadPostcssConfigPlugins(
  * Load a plugin a per-directory config names, as the `require()` Turbopack's
  * loader resolves it with returns it: a CommonJS module's exports, or an ES
  * module's namespace, whose `default` the loader then picks once. The value
- * comes wrapped, so an async return doesn't resolve a thenable export.
+ * comes wrapped, so an async return doesn't resolve a thenable export. Only an
+ * ES module `require()` can't load comes back as a Promise; a CommonJS one
+ * loads synchronously, so its factory runs in the same turn, as in Turbopack.
  */
-async function requirePluginModule(resolvedPath: string): Promise<{ exports: unknown }> {
+function requirePluginModule(
+  resolvedPath: string,
+): { exports: unknown } | Promise<{ exports: unknown }> {
   try {
     return { exports: createRequire(resolvedPath)(resolvedPath) };
   } catch (error) {
@@ -650,6 +667,10 @@ async function requirePluginModule(resolvedPath: string): Promise<{ exports: unk
       return { exports: loadCommonJsModule(resolvedPath) };
     }
   }
+  return importPluginModule(resolvedPath);
+}
+
+async function importPluginModule(resolvedPath: string): Promise<{ exports: unknown }> {
   try {
     return { exports: await import(pathToFileURL(resolvedPath).href) };
   } catch (error) {
