@@ -888,8 +888,7 @@ export class VinextCachedResponse extends WorkerEntrypoint<unknown, unknown> {
       // with a validator, so a conditional revalidation proves the entry
       // stored for this build was admitted, and Next.js regenerates such a
       // path without calling getStaticPaths().
-      ...((isAppResponseStageInvocation(dispatch) || isPagesPage) &&
-      revalidatesStoredEntry(request)
+      ...((isAppResponseStageInvocation(dispatch) || isPagesPage) && revalidatesStoredEntry(request)
         ? { regeneratesStoredEntry: true }
         : {}),
     };
