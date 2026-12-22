@@ -1,4 +1,5 @@
 import { workUnitAsyncStorage } from "vinext/shims/internal/work-unit-async-storage";
+import { getRequestExecutionContext } from "vinext/shims/request-context";
 import { copyLinkHeaderProvenance } from "./app-response-header-provenance.js";
 import { preserveFullyBufferedBodyMetadata } from "./fully-buffered-response.js";
 import { isReactLargeShellError } from "./react-large-shell-error.js";
@@ -54,6 +55,23 @@ async function readAttempt(render: () => Promise<Response>): Promise<PrerenderAt
   }
 }
 
+/**
+ * Holds back the special error the attempt records for the prerender server,
+ * which trusts any recorded marker whose status matches the response it gets,
+ * so that only a kept attempt's marker reaches it. Returns the restore.
+ */
+function deferPrerenderSpecialErrorMarker(attempt: PrerenderAttemptErrors): () => void {
+  const ctx = getRequestExecutionContext();
+  const record = ctx?.recordPrerenderSpecialError;
+  if (!ctx || !record) return () => {};
+  ctx.recordPrerenderSpecialError = (marker) => {
+    attempt.keptEffects.push(() => record(marker));
+  };
+  return () => {
+    ctx.recordPrerenderSpecialError = record;
+  };
+}
+
 function rebuildResponse(result: Extract<PrerenderAttemptResult, { kind: "response" }>): Response {
   const { bodyError, response } = result;
   const body = bodyError
@@ -92,7 +110,13 @@ export async function renderAppPagePrerenderWithRetry(
     hasRenderError: false,
     keptEffects: [],
   };
-  const result = await runWithPrerenderAttemptErrors(attempt, () => readAttempt(options.render));
+  const restoreMarker = deferPrerenderSpecialErrorMarker(attempt);
+  let result: PrerenderAttemptResult;
+  try {
+    result = await runWithPrerenderAttemptErrors(attempt, () => readAttempt(options.render));
+  } finally {
+    restoreMarker();
+  }
 
   if (!attempt.hasRenderError) {
     for (const effect of attempt.keptEffects) effect();

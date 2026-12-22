@@ -47,6 +47,7 @@ import { appPagePprRuntime } from "../packages/vinext/src/server/app-page-ppr-ru
 import {
   runWithExecutionContext,
   type ExecutionContextLike,
+  type PrerenderSpecialErrorMarker,
 } from "../packages/vinext/src/shims/request-context.js";
 import {
   CACHEABILITY_REQUEST_STATE,
@@ -3559,6 +3560,8 @@ describe("app page dispatch", () => {
       extraErrors?: (render: number) => unknown[];
       /** Renders whose RSC stream fails. */
       failingStreams?: (render: number) => boolean;
+      /** The request's execution context, as the prerender server installs it. */
+      executionContext?: ExecutionContextLike;
     }) {
       vi.stubEnv("VINEXT_PRERENDER", "1");
       const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -3603,7 +3606,11 @@ describe("app page dispatch", () => {
         },
       });
       try {
-        const response = await dispatchAppPage(dispatchOptions);
+        const response = options.executionContext
+          ? await runWithExecutionContext(options.executionContext, () =>
+              dispatchAppPage(dispatchOptions),
+            )
+          : await dispatchAppPage(dispatchOptions);
         const body = await response.text();
         return {
           body,
@@ -3666,6 +3673,59 @@ describe("app page dispatch", () => {
       expect(result.renders).toBe(2);
       expect(hadDigestAtRetry).toBe(false);
       expect(result.reportedErrors).toEqual([]);
+    });
+
+    it("drops the special-error marker of an attempt it discards", async () => {
+      // The prerender server trusts any recorded marker whose status matches
+      // the response, so the discarded attempt's must not reach it.
+      const recorded: PrerenderSpecialErrorMarker[] = [];
+      const record = (marker: PrerenderSpecialErrorMarker) => {
+        recorded.push(marker);
+      };
+      const executionContext: ExecutionContextLike = {
+        waitUntil() {},
+        recordPrerenderSpecialError: record,
+      };
+      const result = await prerender({
+        executionContext,
+        failingRenders: (render) => render === 1,
+        onRender(render) {
+          if (render === 1) {
+            executionContext.recordPrerenderSpecialError?.({
+              headers: { location: "/stale" },
+              status: 200,
+            });
+          }
+        },
+      });
+
+      expect(result.renders).toBe(2);
+      expect(result.status).toBe(200);
+      expect(recorded).toEqual([]);
+      expect(executionContext.recordPrerenderSpecialError).toBe(record);
+    });
+
+    it("keeps the special-error marker of an attempt it keeps", async () => {
+      const recorded: PrerenderSpecialErrorMarker[] = [];
+      const record = (marker: PrerenderSpecialErrorMarker) => {
+        recorded.push(marker);
+      };
+      const executionContext: ExecutionContextLike = {
+        waitUntil() {},
+        recordPrerenderSpecialError: record,
+      };
+      const marker = { headers: { location: "/kept" }, status: 200 };
+      const result = await prerender({
+        executionContext,
+        failingRenders: () => false,
+        onRender() {
+          executionContext.recordPrerenderSpecialError?.(marker);
+        },
+      });
+
+      expect(result.renders).toBe(1);
+      expect(recorded).toEqual([marker]);
+      expect(executionContext.recordPrerenderSpecialError).toBe(record);
     });
 
     it("renders a prerender once without Cache Components", async () => {
