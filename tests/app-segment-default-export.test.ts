@@ -201,6 +201,17 @@ describe("assertAppPageSegmentDefaultExports", () => {
           page,
         ]),
       ).toBeNull();
+      // `dynamic = "error"` keeps the force-static it inherits.
+      expect(
+        assertThrows([
+          {
+            module: { dynamic: "force-static", default: Component },
+            convention: "layout",
+            depth: 0,
+          },
+          { module: { dynamic: "error", revalidate: 0 }, convention: "page", depth: 2 },
+        ]),
+      ).toContain('"/blog/page"');
     } finally {
       vi.unstubAllEnvs();
     }

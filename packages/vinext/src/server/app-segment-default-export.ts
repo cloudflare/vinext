@@ -165,8 +165,8 @@ const CONVENTION_ORDER: Readonly<Record<SegmentConvention, number>> = {
  * exports `dynamic = "force-dynamic"`, or `revalidate = 0` without force-static
  * in effect, before it checks that segment's files, so neither they nor the
  * files below it are checked: the route renders at runtime instead
- * (createComponentTreeInternal). Each segment that sets `dynamic` decides
- * whether force-static is in effect from there down.
+ * (createComponentTreeInternal). Each segment that sets `dynamic`, other than
+ * to "error", decides whether force-static is in effect from there down.
  */
 export function assertAppPageSegmentDefaultExports(
   pagePath: string,
@@ -183,8 +183,9 @@ export function assertAppPageSegmentDefaultExports(
   for (const { module, convention } of ordered) {
     if (isPrerendering && module && (convention === "layout" || convention === "page")) {
       const dynamic = module.dynamic;
-      if (typeof dynamic === "string") {
-        if (dynamic === "force-dynamic") return;
+      if (dynamic === "force-dynamic") return;
+      // `dynamic = "error"` keeps the force-static it inherits.
+      if (typeof dynamic === "string" && dynamic !== "error") {
         forceStatic = dynamic === "force-static";
       }
       if (module.revalidate === 0 && !forceStatic) return;
