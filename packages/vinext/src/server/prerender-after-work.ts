@@ -133,10 +133,23 @@ const BUILD_AFTER_HEADERS = [
  */
 function isAfterDynamicUsageError(error: unknown, isRouteHandler: boolean): boolean {
   return (
-    (isValidNavigationSignalError(error) && !isUntypedCanonicalRedirect(error)) ||
+    (isValidNavigationSignalError(error) &&
+      !isLegacyNotFound(error) &&
+      !isUntypedCanonicalRedirect(error)) ||
     isDynamicServerError(error) ||
     (isRouteHandler && isBailoutToCSRError(error))
   );
+}
+
+/**
+ * The legacy `NEXT_NOT_FOUND` digest. isValidNavigationSignalError still
+ * accepts it, but Next.js' isHTTPAccessFallbackError
+ * (client/components/http-access-fallback/http-access-fallback.ts) accepts
+ * only `NEXT_HTTP_ERROR_FALLBACK;<401|403|404>`, the digest vinext's own
+ * notFound() throws, so this one isn't an access fallback.
+ */
+function isLegacyNotFound(error: unknown): boolean {
+  return (error as { digest: string }).digest === "NEXT_NOT_FOUND";
 }
 
 /**

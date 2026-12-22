@@ -2606,14 +2606,24 @@ export async function prerenderApp({
     let completedApp = 0;
     const appResults = await runWithConcurrency(urlsToRender, concurrency, async (urlToRender) => {
       const pageKey = formatLoggedExportPageKey(urlToRender.routePattern, urlToRender.urlPath);
-      const result = await retryAfterTimeouts(pageKey, async () => {
+      let timedOut = false;
+      const lastAttempt = await retryAfterTimeouts(pageKey, async () => {
         const attempt = await renderUrl(urlToRender);
+        const timeoutSeconds = afterTimeoutSeconds.get(attempt) ?? null;
+        if (timeoutSeconds !== null) timedOut = true;
         return {
           value: attempt,
           failed: attempt.status === "error",
-          timeoutSeconds: afterTimeoutSeconds.get(attempt) ?? null,
+          timeoutSeconds,
         };
       });
+      // Once the page timed out, a failed last attempt fails it, as Next.js
+      // fails a page whose last attempt fails: a non-fatal error there must
+      // not replace the fatal timeout and let the build pass.
+      const result: PrerenderRouteResult =
+        timedOut && lastAttempt.status === "error" && lastAttempt.fatal !== true
+          ? { ...lastAttempt, fatal: true }
+          : lastAttempt;
       onProgress?.({
         completed: ++completedApp,
         total: urlsToRender.length,

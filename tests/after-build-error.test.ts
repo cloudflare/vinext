@@ -147,6 +147,7 @@ describe("after() errors at build time fail the build", () => {
     "/page-throws-in-after/malformed-redirect-digest",
     "/page-throws-in-after/malformed-redirect-type",
     "/page-throws-in-after/malformed-fallback-digest",
+    "/page-throws-in-after/legacy-not-found-digest",
     "/page-throws-in-after/not-found",
     "/callback/:myParam",
     "/rewrite-overlap/:rest+",
@@ -492,6 +493,22 @@ describe("staticPageGenerationTimeout and after() work at build time", () => {
       "Failed to build /page-slow-then-throws-in-after (attempt 1 of 3) because it took more than 1 seconds. Retrying again shortly.",
       "Failed to build /page-slow-then-throws-in-after (attempt 2 of 3). Retrying again shortly.",
     ]);
+  });
+
+  it("fails a timed-out page as fatal when its last attempt fails non-fatally", () => {
+    expect(
+      infoMessages.filter((message) => message.includes("/page-slow-then-unavailable")),
+    ).toEqual([
+      "Failed to build /page-slow-then-unavailable (attempt 1 of 3) because it took more than 1 seconds. Retrying again shortly.",
+      "Failed to build /page-slow-then-unavailable (attempt 2 of 3). Retrying again shortly.",
+      "Failed to build /page-slow-then-unavailable after 3 attempts.",
+    ]);
+    expect(result.routes.find((r) => r.route === "/page-slow-then-unavailable")).toEqual({
+      route: "/page-slow-then-unavailable",
+      status: "error",
+      error: "RSC handler returned 500",
+      fatal: true,
+    });
   });
 
   it("fails a static page as fatal once staticPageGenerationTimeout runs out", () => {
