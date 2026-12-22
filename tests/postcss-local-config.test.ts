@@ -370,8 +370,12 @@ describe("experimental.turbopackLocalPostcssConfig: true, production build", () 
   let dir: string;
   const outDirs: string[] = [];
   let css: string;
+  let firstBuildLoads: unknown;
 
+  /** Builds the app, and counts how many times styles/dir1's config loads. */
   async function buildCss(): Promise<string> {
+    const counter = globalThis as { __dir1PostcssConfigLoads?: number };
+    counter.__dir1PostcssConfigLoads = 0;
     const serverEntry = await buildAppFixture(dir);
     const outDir = path.dirname(path.dirname(serverEntry));
     outDirs.push(outDir);
@@ -388,9 +392,12 @@ describe("experimental.turbopackLocalPostcssConfig: true, production build", () 
       "vinext-app-postcss-local-configs-build-",
     );
     css = await buildCss();
+    firstBuildLoads = (globalThis as { __dir1PostcssConfigLoads?: number })
+      .__dir1PostcssConfigLoads;
   }, 120_000);
 
   afterAll(async () => {
+    delete (globalThis as { __dir1PostcssConfigLoads?: number }).__dir1PostcssConfigLoads;
     for (const outDir of outDirs) await fs.rm(outDir, { recursive: true, force: true });
     if (dir) removeIsolatedFixtureSync(dir);
   });
@@ -403,16 +410,23 @@ describe("experimental.turbopackLocalPostcssConfig: true, production build", () 
     expect(css).toMatch(/color\s*:\s*orange/);
   });
 
+  it("loads a config once for all of buildApp()'s environment builds", () => {
+    // @vitejs/plugin-rsc builds rsc, ssr, rsc, client and ssr one after
+    // another. The configs stay loaded until the last of them has built.
+    expect(firstBuildLoads).toBe(1);
+  });
+
   it("loads an edited config again in a later build in the same process", async () => {
     // Programmatic builds don't have to exit after buildApp(). The configs a
-    // build loaded are dropped once its last environment has built, so the
-    // next build reads styles/dir1's config from its file again.
+    // build loaded are dropped once buildApp() has built every environment,
+    // so the next build reads styles/dir1's config from its file again.
     const configPath = path.join(dir, "styles/dir1/postcss.config.js");
     const source = await fs.readFile(configPath, "utf8");
     await fs.writeFile(configPath, source.replace('color: "blue"', 'color: "lime"'));
     const rebuilt = await buildCss();
     expect(rebuilt).toMatch(/color\s*:\s*(lime|#0f0)/);
     expect(rebuilt).not.toMatch(/color\s*:\s*(blue|#00f)/);
+    expect((globalThis as { __dir1PostcssConfigLoads?: number }).__dir1PostcssConfigLoads).toBe(1);
   }, 120_000);
 });
 

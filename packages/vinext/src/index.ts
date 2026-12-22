@@ -12,6 +12,7 @@ import type {
   ResolverFunction,
   SassPreprocessorOptions,
   UserConfig,
+  ViteBuilder,
   ViteDevServer,
 } from "vite";
 import {
@@ -2481,20 +2482,34 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // Closes the module runners per-directory PostCSS configs were loaded
   // through, and drops the loaded configs, once no environment compiles CSS
   // with a resolved config any more: when a dev server closes, or when a
-  // build's last environment using it has built. Keyed by the resolved
-  // config, for the same reason. Every environment calls `end` from
-  // closeBundle. Vite closes a dev server's environments concurrently, each
-  // after only its own transforms, so it closes on the last environment's
-  // call: another environment may still be running a config's plugins until
-  // then. A build environment uses the config from its buildStart, which
-  // calls `start`, to its closeBundle. The post-ordered
-  // `vinext:postcss-config` config hook leaves the closer pending until
-  // configResolved.
+  // build is done with it. Keyed by the resolved config, for the same reason.
+  // Every environment calls `end` from closeBundle. Vite closes a dev
+  // server's environments concurrently, each after only its own transforms,
+  // so it closes on the last environment's call: another environment may
+  // still be running a config's plugins until then. A build environment uses
+  // the config from its buildStart, which calls `start`, to its closeBundle.
+  // Within createBuilder().buildApp(), environments build one after another,
+  // some more than once (@vitejs/plugin-rsc builds rsc, ssr, rsc, client and
+  // ssr), so `holdForBuildApp` keeps the configs loaded until `buildAppDone`.
+  // The post-ordered `vinext:postcss-config` config hook leaves the closer
+  // pending until configResolved.
   const closePostcssConfigRunners = new WeakMap<
     ResolvedConfig,
-    { start: (environment: object) => void; end: (environment: object) => Promise<void> }
+    {
+      start: (environment: object) => void;
+      end: (environment: object) => Promise<void>;
+      holdForBuildApp: () => void;
+      /** `environmentsLeft`: builds Vite still runs after the buildApp hooks. */
+      buildAppDone: (environmentsLeft: number) => Promise<void>;
+    }
   >();
   let pendingPostcssConfigRunnersClose: (() => Promise<void>) | undefined;
+  /** The resolved configs a builder's environments build with. */
+  const builderConfigs = (builder: ViteBuilder): Set<ResolvedConfig> =>
+    new Set([
+      builder.config,
+      ...Object.values(builder.environments).map((environment) => environment.getTopLevelConfig()),
+    ]);
   // Workers must keep this module inside their deployable output directory.
   // An App Router ssr output nested inside the rsc output (the default
   // dist/server/ssr, and Cloudflare's child ssr environment) ships with it,
@@ -6027,15 +6042,37 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                 openEnvironments -= 1;
                 if (openEnvironments === 0) await closeRunners();
               },
+              holdForBuildApp: () => {},
+              buildAppDone: async () => {},
             });
           } else {
             const building = new Set<object>();
+            let held = false;
+            // Builds Vite runs itself after the buildApp hooks, when none
+            // of them built an environment.
+            let buildsLeft = 0;
             closePostcssConfigRunners.set(config, {
               start: (environment) => {
                 building.add(environment);
               },
               end: async (environment) => {
-                if (building.delete(environment) && building.size === 0) await closeRunners();
+                if (!building.delete(environment)) return;
+                if (buildsLeft > 0) {
+                  buildsLeft -= 1;
+                  if (buildsLeft === 0) held = false;
+                }
+                if (!held && building.size === 0) await closeRunners();
+              },
+              holdForBuildApp: () => {
+                held = true;
+              },
+              buildAppDone: async (environmentsLeft) => {
+                if (environmentsLeft > 0) {
+                  buildsLeft = environmentsLeft;
+                  return;
+                }
+                held = false;
+                if (building.size === 0) await closeRunners();
               },
             });
           }
@@ -9494,6 +9531,17 @@ export const loadServerActionClient = ${
           ?.start(this.environment);
       },
 
+      // Runs before the other buildApp hooks, which may build environments.
+      buildApp: {
+        order: "pre",
+        handler(builder) {
+          for (const config of builderConfigs(builder)) {
+            closePostcssConfigRunners.get(config)?.holdForBuildApp();
+          }
+          return Promise.resolve();
+        },
+      },
+
       // Vite runs closeBundle for each dev environment on server.close(), and
       // for each build environment once it has built.
       async closeBundle() {
@@ -9502,6 +9550,27 @@ export const loadServerActionClient = ${
         await closePostcssConfigRunners
           .get(this.environment.getTopLevelConfig())
           ?.end(this.environment);
+      },
+    },
+    {
+      name: "vinext:postcss-config-build-app",
+      apply: "build",
+      // Runs after the other buildApp hooks and the builder's own buildApp,
+      // which build the environments. When none of them built one, Vite
+      // builds each environment once after this hook.
+      buildApp: {
+        order: "post",
+        async handler(builder) {
+          const environments = Object.values(builder.environments);
+          const noneBuilt = environments.every((environment) => !environment.isBuilt);
+          for (const config of builderConfigs(builder)) {
+            const environmentsLeft = noneBuilt
+              ? environments.filter((environment) => environment.getTopLevelConfig() === config)
+                  .length
+              : 0;
+            await closePostcssConfigRunners.get(config)?.buildAppDone(environmentsLeft);
+          }
+        },
       },
     },
     createAppSegmentConfigPlugin("pre"),
