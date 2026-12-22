@@ -1,16 +1,14 @@
 "use client";
 
 /**
- * Client wrapper that owns the router-filter state shared by the contribution
- * grid and the line chart. Lifting state up here lets a single Tabs control
- * filter both visualisations in lockstep — the alternative (two independent
+ * Client wrapper that renders the router-filter tabs shared by the
+ * contribution grid and the line chart. One Tabs control lets a single filter
+ * drive both visualisations in lockstep — the alternative (two independent
  * filter rows, or one row that lives inside one of the components and somehow
  * mirrors to the other) is worse for users and worse for the code.
  *
- * The filter state itself lives in CompatibilityVersionProvider so it is
- * shared by every version's panel.
- *
- * State scope: router filter only. The grid still owns its own internal
+ * The filter state lives in CompatibilityVersionProvider so it is shared by
+ * every version's panel and survives a version switch. The grid still owns its own internal
  * concerns (column-count measurement, hover tooltip, etc.).
  *
  * The trend chart receives full per-router series (one number per router per

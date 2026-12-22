@@ -4,7 +4,8 @@
  * Supported-surface and overall pass rates over time. One point per recorded
  * run, oldest left to newest right. Pure SVG — no ECharts dependency.
  *
- * The chart respects a router filter, owned by the parent (CompatibilityViews).
+ * The chart respects a router filter, owned by CompatibilityVersionProvider
+ * and passed down by CompatibilityViews.
  * Each TrendPoint carries per-router rollups (`all` / `app` / `pages` / `both`
  * / `unknown`); the active filter picks which slice to plot. That keeps the
  * query work on the server (one round-trip producing all five series) and the
@@ -253,6 +254,25 @@ export function CompatibilityLineChart({
                 strokeWidth={2}
                 strokeLinejoin="round"
               />
+              {/* A one-run version draws no line, so mark its run with dots. */}
+              {line.nextRef !== selected && line.xy.length === 1 ? (
+                <>
+                  <circle
+                    cx={line.xy[0].x}
+                    cy={line.xy[0].overallY}
+                    r={3}
+                    fill={OVERALL_COLOR}
+                    fillOpacity={opacity}
+                  />
+                  <circle
+                    cx={line.xy[0].x}
+                    cy={line.xy[0].supportedY}
+                    r={3}
+                    fill={SUPPORTED_COLOR}
+                    fillOpacity={opacity}
+                  />
+                </>
+              ) : null}
             </g>
           );
         })}
