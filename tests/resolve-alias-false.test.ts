@@ -25,6 +25,8 @@
 // - `/api/per-compiler` and `/client`: webpack aliases set to `false` for one
 //   compiler only (`isServer`), which vinext ignores;
 // - `#optional?query`: a package-internal specifier is aliased only exactly;
+// - `/api/uri`: a URI specifier (`optional-uri:other?raw`) is aliased only
+//   exactly, its query included;
 // - `/api/mdx`: imports in MDX, which the production build compiles with a
 //   user MDX plugin listed after vinext().
 
@@ -174,6 +176,28 @@ describe("resolve-alias-false (dev)", () => {
       expect(await resolve("#optional")).toBe(EMPTY_ALIAS_MODULE_ID);
       expect(await resolve("#optional?query")).toBeNull();
       expect(await resolve("#optional#fragment")).toBeNull();
+    });
+  });
+
+  describe("URI specifiers", () => {
+    it("aliases a URI specifier only exactly, query included", async () => {
+      // Turbopack keeps a URI request whole as its path (`Request::Uri`,
+      // turbopack-core/src/resolve/parse.rs), so a key matches it only
+      // exactly. A query that makes a request a URI (`?a:b`) does too.
+      const importer = path.join(FIXTURE_DIR, "app/api/uri/route.js");
+      const resolve = async (id: string) =>
+        (await server.environments.rsc.pluginContainer.resolveId(id, importer))?.id ?? null;
+      expect(await resolve("optional-uri:lib")).toBe(EMPTY_ALIAS_MODULE_ID);
+      expect(await resolve("optional-uri:lib?query")).not.toBe(EMPTY_ALIAS_MODULE_ID);
+      expect(await resolve("optional-uri:lib#fragment")).not.toBe(EMPTY_ALIAS_MODULE_ID);
+      expect(await resolve("optional-uri:other?raw")).toBe(EMPTY_ALIAS_MODULE_ID);
+      expect(await resolve("optional-uri:other")).not.toBe(EMPTY_ALIAS_MODULE_ID);
+      expect(await resolve("partly-aliased-lib?query")).toBe(EMPTY_ALIAS_MODULE_ID);
+      expect(await resolve("partly-aliased-lib?a:b")).not.toBe(EMPTY_ALIAS_MODULE_ID);
+    });
+
+    it("resolves named and default imports of a URI key with a query", async () => {
+      expect(await getJson(baseUrl, "/api/uri")).toEqual(CLIENT_VALUES);
     });
   });
 
@@ -422,6 +446,10 @@ describe("resolve-alias-false (production)", () => {
 
   it("resolves a specifier spelled with an escape to the empty module", async () => {
     expect(await getJson(baseUrl, "/api/escaped")).toEqual(CLIENT_VALUES);
+  });
+
+  it("resolves named and default imports of a URI key with a query", async () => {
+    expect(await getJson(baseUrl, "/api/uri")).toEqual(CLIENT_VALUES);
   });
 
   it("resolves a source-phase import to undefined", async () => {

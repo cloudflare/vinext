@@ -10,6 +10,10 @@ const aliases = {
   "partly-aliased-lib": false,
   // A package-internal (`#`) specifier.
   "#optional": false,
+  // URI specifiers, matched exactly, query included: neither
+  // `optional-uri:lib?query` nor `optional-uri:other` is aliased.
+  "optional-uri:lib": false,
+  "optional-uri:other?raw": false,
 };
 
 export default {

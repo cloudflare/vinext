@@ -1829,7 +1829,8 @@ function buildResolveAliasEntries(
             }
           : replacement === EMPTY_ALIAS_TARGET
             ? // A `false` alias matches only its exact key (and a query or
-              // hash after it), where a string find would also match `key/...`.
+              // hash after it, where Turbopack ignores one), where a string
+              // find would also match `key/...`.
               { find: falseAliasFind(find), replacement }
             : { find, replacement },
     ),

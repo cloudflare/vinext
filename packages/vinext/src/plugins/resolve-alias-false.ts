@@ -24,30 +24,40 @@ export const EMPTY_ALIAS_TARGET = toSlash(
   fileURLToPath(new URL("./empty-alias-module.css", import.meta.url)),
 );
 
+// Turbopack's `URI_PATH` and `WINDOWS_PATH` (turbopack-core/src/resolve/parse.rs).
+const URI_REQUEST_PATTERN = "[^/\\\\:]+:[^\\n]";
+const URI_REQUEST_RE = new RegExp(`^${URI_REQUEST_PATTERN}`);
+const WINDOWS_PATH_RE = /^[A-Za-z]:[/\\]|^\\\\/;
+
 /**
- * The pattern of a `false` alias key, in a RegExp: the key, then an optional
- * query or hash. Turbopack matches a request's path without its query or
- * fragment (`Request::request_pattern`, turbopack-core/src/resolve/parse.rs),
- * except a package-internal request (`#optional`), whose whole string is its
- * path (`Request::PackageInternal`), so its key matches only exactly.
+ * The pattern of a `false` alias key, in a RegExp. Turbopack matches a key on
+ * the request's path (`Request::request_pattern`,
+ * turbopack-core/src/resolve/parse.rs). That is the whole request for a
+ * package-internal (`#optional`) or URI (`node:fs`, `//host/x`, `data:…`)
+ * request, so such a key matches only exactly, query and hash included.
+ * Otherwise it is the request without its query or fragment, so the key matches
+ * with an optional query or hash after it, unless that suffix makes the request
+ * a URI (`some-lib?a:b`).
  */
 function falseAliasKeyPattern(key: string): string {
-  return key.startsWith("#") ? escapeRegExp(key) : `${escapeRegExp(key)}(?:[?#].*)?`;
+  if (key.startsWith("#") || key.startsWith("//")) return escapeRegExp(key);
+  const suffix = "(?:[?#].*)?";
+  if (key.startsWith("/") || key.startsWith("./") || key.startsWith("../")) {
+    return `${escapeRegExp(key)}${suffix}`;
+  }
+  if (WINDOWS_PATH_RE.test(key)) return `${escapeRegExp(key)}${suffix}`;
+  if (URI_REQUEST_RE.test(key)) return escapeRegExp(key);
+  return `(?!${URI_REQUEST_PATTERN})${escapeRegExp(key)}${suffix}`;
 }
 
 /**
  * The `resolve.alias` find of a `false` alias key. It matches only the exact
  * key, as Turbopack's `AliasPattern::Exact` does, where a string find would
- * also match `key/...`, and takes a query or hash with it, so a stylesheet
- * reads the target from disk.
+ * also match `key/...`, and takes the query or hash Turbopack ignores with it,
+ * so a stylesheet reads the target from disk.
  */
 export function falseAliasFind(key: string): RegExp {
   return new RegExp(`^${falseAliasKeyPattern(key)}$`, "s");
-}
-
-/** The request without the query or hash a `false` alias key ignores. */
-function falseAliasRequestKey(request: string): string {
-  return request.startsWith("#") ? request : request.replace(/^(.+?)[?#].*$/s, "$1");
 }
 
 /** The empty ES module a script's import of `EMPTY_ALIAS_TARGET` loads. */
@@ -204,7 +214,7 @@ function createEmptyAliasModulePlugin(specifiers: string[]): Plugin | null {
         return rewriteEmptyAliasImports(
           code,
           scriptParserLanguage(id) ?? "jsx",
-          specifiers,
+          specifierRe,
           isEmptyAliasModule,
         );
       },
@@ -245,17 +255,15 @@ function emptyExportsSpecifier(names: Iterable<string>): string {
 async function rewriteEmptyAliasImports(
   code: string,
   lang: ScriptParserLanguage,
-  specifiers: readonly string[],
+  specifierRe: RegExp,
   isEmptyAliasModule: (specifier: string) => Promise<boolean>,
 ): Promise<MagicStringTransformResult | null> {
   const record = parseModuleRecord(code, lang);
   if (!record) return null;
 
-  // Only an aliased specifier, with or without a query or hash, can resolve to
-  // the empty module through the alias, so other imports are never resolved
-  // here. A package-internal specifier (`#optional`) is matched whole.
-  const mayBeAliased = (request: { value: string }): boolean =>
-    specifiers.includes(falseAliasRequestKey(request.value));
+  // Only a request the `false` alias matches can resolve to the empty module
+  // through it, so other imports are never resolved here.
+  const mayBeAliased = (request: { value: string }): boolean => specifierRe.test(request.value);
 
   let output: MagicString | null = null;
 
