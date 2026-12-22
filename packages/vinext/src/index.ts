@@ -487,6 +487,7 @@ import { hasMdxFiles, loadMdxEsmReader, pageExtensionsIncludeMdx } from "./utils
 import { scanPublicFileRoutes, scanPublicFiles } from "./utils/public-routes.js";
 import { publicFileRouteKey } from "./utils/public-file-path.js";
 import { markStylesheetOnlyAlias } from "./utils/stylesheet-only-alias.js";
+import { isOnPreprocessorLoadPath } from "./utils/stylesheet-load-paths.js";
 import {
   methodNotAllowedResponse,
   notFoundStaticAssetResponse,
@@ -1706,42 +1707,15 @@ const QUERY_OR_HASH_RE = /[?#]/;
  * Stylesheet requests that vinext resolves itself: `.css` files, which Vite's
  * postcss-import and Lightning CSS bundling inline for `@import`. Sass leaves
  * a `.css` `@import` to CSS, so a `.scss`/`.sass` file's ones arrive here too.
+ * Only the path counts: `./icon.png?v=.css` is not a `.css` request.
  */
-const CSS_IMPORT_REQUEST_RE = /\.css(?=[?#]|$)/i;
+const CSS_IMPORT_REQUEST_RE = /^[^?#]*\.css(?=[?#]|$)/i;
 const URL_SCHEME_RE = /^[a-z][a-z\d+.-]*:/i;
-const PREPROCESSOR_IMPORTER_RE = /\.(scss|sass|less)$/i;
 
 type StylesheetResolveContext = {
   resolve: ResolveFromImporter;
   environment?: { config: { css?: { preprocessorOptions?: Record<string, unknown> } } };
 };
-
-/**
- * Whether a Sass or Less importer's own load paths hold `request`. Sass runs
- * Vite's importer, and so this resolver, before its `loadPaths`, as Less does
- * before its `paths`: a file found there is the preprocessor's to load.
- */
-function isOnPreprocessorLoadPath(
-  context: StylesheetResolveContext,
-  request: string,
-  importer: string,
-): boolean {
-  const lang = PREPROCESSOR_IMPORTER_RE.exec(stripViteModuleQuery(importer))?.[1]?.toLowerCase();
-  if (!lang) return false;
-  const options = context.environment?.config.css?.preprocessorOptions?.[lang] as
-    | { loadPaths?: unknown; paths?: unknown }
-    | undefined;
-  const dirs = lang === "less" ? options?.paths : options?.loadPaths;
-  if (!Array.isArray(dirs)) return false;
-  const file = request.split(QUERY_OR_HASH_RE)[0]!;
-  return dirs.some((dir) => {
-    if (typeof dir !== "string") return false;
-    const candidate = path.resolve(dir, file);
-    // Sass also tries the partial, `_name.css`.
-    const partial = path.join(path.dirname(candidate), `_${path.basename(candidate)}`);
-    return fs.existsSync(candidate) || (lang !== "less" && fs.existsSync(partial));
-  });
-}
 
 /**
  * Resolve a stylesheet's `.css` request, as written, and report one that
@@ -1765,7 +1739,12 @@ async function resolveStylesheetCssRequest(
   if (path.isAbsolute(request) || request.startsWith("//") || URL_SCHEME_RE.test(request)) {
     return null;
   }
-  if (isOnPreprocessorLoadPath(this, request, importer)) return null;
+  // A file a preprocessor finds on its own load paths is its to load.
+  if (
+    isOnPreprocessorLoadPath(this.environment?.config.css?.preprocessorOptions, request, importer)
+  ) {
+    return null;
+  }
   throw new Error(
     `Module not found: Can't resolve '${request}'\n\nhttps://nextjs.org/docs/messages/module-not-found`,
   );

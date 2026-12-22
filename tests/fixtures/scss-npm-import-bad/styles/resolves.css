@@ -3,3 +3,11 @@
 .imported {
   background: url("./missing-image.png");
 }
+
+.query {
+  background: url("./missing-image.png?fallback=.css");
+}
+
+.fragment {
+  background: url("./missing-image.png#icon.css");
+}

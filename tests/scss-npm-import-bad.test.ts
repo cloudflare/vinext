@@ -16,6 +16,7 @@ import path from "node:path";
 import { createBuilder, createServer, type ViteDevServer } from "vite-plus";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
+import { isOnPreprocessorLoadPath } from "../packages/vinext/src/utils/stylesheet-load-paths.js";
 import { createIsolatedFixture, removeIsolatedFixture } from "./helpers.js";
 
 const FIXTURE = path.resolve(import.meta.dirname, "fixtures/scss-npm-import-bad");
@@ -154,10 +155,71 @@ describe("CSS Import from node_modules (unresolvable), dev", () => {
     const result = await server.environments.client.transformRequest("/styles/resolves.css");
     expect(result?.code).toContain(".base");
     expect(result?.code).toContain("missing-image.png");
+    // `.css` in a query or fragment doesn't make the image a `.css` request.
+    expect(result?.code).toContain("missing-image.png?fallback=.css");
+    expect(result?.code).toContain("missing-image.png#icon.css");
   });
 
   it("leaves a Sass `@use` of a .css file on the load paths to Sass", async () => {
     const result = await server.environments.client.transformRequest("/styles/load-path.scss");
     expect(result?.code).toContain(".theme");
+  });
+});
+
+// Sass also loads from the `SASS_PATH` directories, after Vite's importer.
+describe("CSS Import from node_modules (unresolvable), SASS_PATH", () => {
+  let root: string;
+  let server: ViteDevServer;
+  const previousSassPath = process.env.SASS_PATH;
+
+  beforeAll(async () => {
+    root = await createIsolatedFixture(FIXTURE, "vinext-scss-npm-import-bad-sass-path-");
+    process.env.SASS_PATH = path.join(root, "sass-lib");
+    server = await createServer({
+      root,
+      configFile: false,
+      plugins: [vinext({ appDir: root, disableAppRouter: true })],
+      logLevel: "silent",
+      server: { port: 0 },
+    });
+  }, 60_000);
+
+  afterAll(async () => {
+    if (previousSassPath === undefined) delete process.env.SASS_PATH;
+    else process.env.SASS_PATH = previousSassPath;
+    await server?.close();
+    if (root) await removeIsolatedFixture(root);
+  });
+
+  it("leaves a Sass `@use` of a .css file on SASS_PATH to Sass", async () => {
+    const result = await server.environments.client.transformRequest("/styles/load-path.scss");
+    expect(result?.code).toContain(".theme");
+  });
+});
+
+// `less` isn't a dependency here, so Vite can't compile a `.less` file in a
+// test. Vite's Less resolver passes a synthetic `<dir>/*` importer, as
+// postcss-import does; Less then tries its `paths`.
+describe("isOnPreprocessorLoadPath", () => {
+  const importer = path.join(FIXTURE, "styles", "*");
+  const lessPaths = { less: { paths: [path.join(FIXTURE, "sass-lib")] } };
+
+  it("leaves a request on the Less `paths` to Less", () => {
+    expect(isOnPreprocessorLoadPath(lessPaths, "theme.css", importer, {})).toBe(true);
+    expect(isOnPreprocessorLoadPath(lessPaths, "theme.css?inline", importer, {})).toBe(true);
+  });
+
+  it("reports a request that no Less path holds", () => {
+    expect(isOnPreprocessorLoadPath(lessPaths, "missing.css", importer, {})).toBe(false);
+    expect(isOnPreprocessorLoadPath(undefined, "theme.css", importer, {})).toBe(false);
+  });
+
+  it("reads SASS_PATH only for Sass importers", () => {
+    const env = { SASS_PATH: path.join(FIXTURE, "sass-lib") };
+    const scss = path.join(FIXTURE, "styles", "load-path.scss");
+    expect(isOnPreprocessorLoadPath(undefined, "theme.css", scss, env)).toBe(true);
+    expect(isOnPreprocessorLoadPath(undefined, "theme.css", scss, {})).toBe(false);
+    const css = path.join(FIXTURE, "styles", "plain.css");
+    expect(isOnPreprocessorLoadPath(undefined, "theme.css", css, env)).toBe(false);
   });
 });
