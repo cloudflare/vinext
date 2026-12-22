@@ -26,19 +26,25 @@ import {
 } from "./ast-utils.js";
 
 /**
- * The names the CommonJS interop adds to a config, before
+ * The local bindings the CommonJS interop adds to a config, before
  * {@link pickCjsHelperNames} makes them unique to it.
  */
 const CJS_HELPER_BASE_NAMES = {
-  /** Named export holding the wrapper `module` object a config's CommonJS exports land on. */
-  exportsKey: "__vinext_cjs_exports",
-  /** Named export holding the wrapper's initial `exports`, to tell whether the config touched it. */
-  initialKey: "__vinext_cjs_initial_exports",
-  /** Local binding of the wrapper's initial `exports`. */
-  initialLocal: "__vinextInitialExports",
-  /** Local binding of `node:module`'s `createRequire`. */
+  /** The wrapper `module` object a config's CommonJS exports land on. */
+  cjsModule: "__vinextCjsModule",
+  /** The wrapper's initial `exports`, also a CommonJS config's top-level `this`. */
+  initialExports: "__vinextInitialExports",
+  /** `node:module`'s `createRequire`. */
   createRequire: "__vinextCreateRequire",
 } as const;
+
+/**
+ * The module holding a config's wrapper `module` object. The config imports
+ * it when the interop gives it `module`, `exports` or `this`, and the loader
+ * reads the wrapper from it, never from the config's own exports, which a
+ * config can name as it likes (`export *` included).
+ */
+const CJS_MODULE_ID = "virtual:vinext-postcss-config-cjs-module";
 
 export type CjsHelperNames = Record<keyof typeof CJS_HELPER_BASE_NAMES, string>;
 
@@ -77,6 +83,10 @@ export function readCjsGlobals(source: string, lang: ScriptParserLanguage): Set<
   } catch {
     return null;
   }
+  return readCjsGlobalsOfProgram(program);
+}
+
+function readCjsGlobalsOfProgram(program: ESTree.Program): Set<string> {
   const notReads = new Set<ESTree.Node>();
   const reads = new Set<string>();
   walkAstScopes(program, (node, scope) => {
@@ -124,45 +134,138 @@ export function readCjsGlobals(source: string, lang: ScriptParserLanguage): Set<
 }
 
 /**
- * Names for the CommonJS interop's helper bindings and sentinel exports that
- * the config's source uses nowhere: no identifier of its program (a binding,
- * a reference or an export name) and no string (an `export { x as "…" }`
- * name) has them, so the interop neither redeclares a binding of the config
- * nor reads one of its exports as a sentinel. Each base name takes the first
- * `_<n>` suffix that clears them all. Source that doesn't parse keeps the
- * base names: the runner reports its syntax error.
+ * Names for the CommonJS interop's local bindings that the config's program
+ * uses nowhere: no identifier of it (a binding or a reference) has them, so
+ * the interop never redeclares or shadows one of the config's names. Each
+ * base name takes the first `_<n>` suffix that clears them all.
  */
-export function pickCjsHelperNames(source: string, lang: ScriptParserLanguage): CjsHelperNames {
+export function pickCjsHelperNames(program: ESTree.Program): CjsHelperNames {
   const used = new Set<string>();
-  try {
-    walkAst(parseProgram(source, { lang, sourceType: "module" }), (node) => {
-      if (node.type === "Identifier") used.add(node.name);
-      else if (node.type === "Literal" && typeof node.value === "string") used.add(node.value);
-    });
-  } catch {
-    // Keep the base names.
-  }
+  walkAst(program, (node) => {
+    if (node.type === "Identifier") used.add(node.name);
+  });
   const bases = Object.values(CJS_HELPER_BASE_NAMES);
   let suffix = 0;
   const withSuffix = (base: string) => (suffix === 0 ? base : `${base}_${suffix}`);
   while (bases.some((base) => used.has(withSuffix(base)))) suffix++;
   return {
-    exportsKey: withSuffix(CJS_HELPER_BASE_NAMES.exportsKey),
-    initialKey: withSuffix(CJS_HELPER_BASE_NAMES.initialKey),
-    initialLocal: withSuffix(CJS_HELPER_BASE_NAMES.initialLocal),
+    cjsModule: withSuffix(CJS_HELPER_BASE_NAMES.cjsModule),
+    initialExports: withSuffix(CJS_HELPER_BASE_NAMES.initialExports),
     createRequire: withSuffix(CJS_HELPER_BASE_NAMES.createRequire),
   };
 }
 
 /**
+ * Whether Turbopack evaluates the program as an ES module
+ * (`ImportMap::is_esm` in `turbopack-ecmascript/src/analyzer/imports.rs`):
+ * when it exports anything, or, for a file whose extension doesn't make it
+ * CommonJS (`.ts`), when it imports or awaits at its top level. Its analysis
+ * runs after TypeScript's types are stripped, so type-only imports and
+ * exports don't count.
+ */
+function isEsmProgram(program: ESTree.Program, specifiedCommonJs: boolean): boolean {
+  let hasImports = false;
+  for (const statement of program.body) {
+    if (statement.type === "ExportNamedDeclaration" || statement.type === "ExportAllDeclaration") {
+      if (statement.exportKind !== "type") return true;
+    } else if (statement.type === "ExportDefaultDeclaration") {
+      if (statement.declaration.type !== "TSInterfaceDeclaration") return true;
+    } else if (
+      statement.type === "ImportDeclaration" &&
+      statement.importKind !== "type" &&
+      !(
+        statement.specifiers.length > 0 &&
+        statement.specifiers.every(
+          (specifier) => specifier.type === "ImportSpecifier" && specifier.importKind === "type",
+        )
+      )
+    ) {
+      hasImports = true;
+    }
+  }
+  if (specifiedCommonJs) return false;
+  return hasImports || hasTopLevelAwait(program);
+}
+
+/** Whether the program awaits outside any function (`await …`, `for await`). */
+function hasTopLevelAwait(program: ESTree.Program): boolean {
+  let found = false;
+  walkAst(program, (node) => {
+    if (found || isFunctionLike(node)) return false;
+    if (node.type === "AwaitExpression" || (node.type === "ForOfStatement" && node.await)) {
+      found = true;
+      return false;
+    }
+  });
+  return found;
+}
+
+function isFunctionLike(node: ESTree.Node): boolean {
+  return (
+    node.type === "FunctionDeclaration" ||
+    node.type === "FunctionExpression" ||
+    node.type === "ArrowFunctionExpression" ||
+    node.type === "TSDeclareFunction"
+  );
+}
+
+/**
+ * The spans of a CommonJS program's top-level `this`: every `this` that no
+ * non-arrow function, class field, static block or namespace rebinds. Turbopack
+ * replaces each with the module's exports object (the `this` free variable in
+ * `turbopack-ecmascript/src/references/mod.rs`), as Node's CommonJS wrapper
+ * calls a module with `this` set to its initial `exports`. An ES module's
+ * top-level `this` stays `undefined`, so it has none.
+ */
+export function freeThisSpans(
+  program: ESTree.Program,
+  specifiedCommonJs: boolean,
+): Array<{ start: number; end: number }> {
+  if (isEsmProgram(program, specifiedCommonJs)) return [];
+  const spans: Array<{ start: number; end: number }> = [];
+  collectFreeThis(program, spans);
+  return spans.sort((a, b) => a.start - b.start);
+}
+
+function collectFreeThis(root: ESTree.Node, spans: Array<{ start: number; end: number }>): void {
+  walkAst(root, (node) => {
+    if (node.type === "ThisExpression") {
+      spans.push({ start: node.start, end: node.end });
+      return false;
+    }
+    if (
+      node.type === "FunctionDeclaration" ||
+      node.type === "FunctionExpression" ||
+      node.type === "TSDeclareFunction" ||
+      node.type === "StaticBlock" ||
+      node.type === "TSModuleDeclaration" ||
+      node.type === "TSTypeAnnotation" ||
+      node.type === "TSTypeAliasDeclaration" ||
+      node.type === "TSInterfaceDeclaration"
+    ) {
+      return false;
+    }
+    if (node.type === "PropertyDefinition" || node.type === "AccessorProperty") {
+      // A field's initializer sees the instance (or class); a computed key
+      // sees the enclosing `this`.
+      if (node.computed) collectFreeThis(node.key, spans);
+      return false;
+    }
+  });
+}
+
+/**
  * Prepends the CommonJS globals a CommonJS-flavoured TypeScript config reads
  * (`.ts`, `.cts`) to its source, as Turbopack's module pipeline gives such a
- * config a CommonJS module scope. `module` and `exports` share a wrapper
- * object exported under `names.exportsKey`, so every CommonJS export form
- * (`module.exports = …`, `exports.x = …`, `Object.assign(exports, …)`,
- * `Object.defineProperty(module.exports, …)`) lands on it.
+ * config a CommonJS module scope. Each is a `let`, as the parameters of
+ * Node's CommonJS wrapper are writable. `module` and `exports` start as the
+ * wrapper object of {@link CJS_MODULE_ID} and its `exports`, so every
+ * CommonJS export form (`module.exports = …`, `exports.x = …`,
+ * `Object.assign(exports, …)`, `Object.defineProperty(module.exports, …)`)
+ * lands on it. A CommonJS config's top-level `this` becomes the wrapper's
+ * initial `exports` (see {@link freeThisSpans}).
  */
-function cjsGlobalsInjectorPlugin(configPath: string, names: CjsHelperNames) {
+function cjsGlobalsInjectorPlugin(configPath: string) {
   const normalizedTarget = safeRealpath(path.resolve(configPath));
   return {
     name: "vinext:postcss-config-cjs-globals",
@@ -170,36 +273,52 @@ function cjsGlobalsInjectorPlugin(configPath: string, names: CjsHelperNames) {
     transform(code: string, id: string) {
       const idPath = id.startsWith("file://") ? fileURLToPath(id) : id.split("?")[0];
       if (safeRealpath(path.resolve(idPath)) !== normalizedTarget) return null;
-      if (!referencesCjsGlobals(code)) return null;
+      if (!referencesCjsGlobals(code) && !/\bthis\b/.test(code)) return null;
+      let program: ESTree.Program;
+      try {
+        program = parseProgram(code, {
+          lang: scriptParserLanguage(normalizedTarget) ?? "ts",
+          sourceType: "module",
+        });
+      } catch {
+        // The runner reports the syntax error.
+        return null;
+      }
       // A config's own binding of a global's name, at any level, keeps it.
-      const reads = readCjsGlobals(code, scriptParserLanguage(normalizedTarget) ?? "ts");
-      if (!reads || reads.size === 0) return null;
+      const reads = readCjsGlobalsOfProgram(program);
+      const thisSpans = freeThisSpans(program, normalizedTarget.endsWith(".cts"));
+      if (reads.size === 0 && thisSpans.length === 0) return null;
 
+      const names = pickCjsHelperNames(program);
       const dirname = path.dirname(normalizedTarget);
-      const moduleLines =
-        reads.has("module") || reads.has("exports")
-          ? `const ${names.initialLocal} = {};\n` +
-            `export const ${names.exportsKey} = { exports: ${names.initialLocal} };\n` +
-            (reads.has("module") ? `const module = ${names.exportsKey};\n` : "") +
-            // Writable, as in CommonJS: `exports = module.exports = …`.
-            (reads.has("exports") ? `let exports = ${names.initialLocal};\n` : "") +
-            `export const ${names.initialKey} = ${names.initialLocal};\n`
-          : "";
+      const imported = [
+        ...(reads.has("module") ? [`cjsModule as ${names.cjsModule}`] : []),
+        ...(reads.has("exports") || thisSpans.length > 0
+          ? [`cjsInitialExports as ${names.initialExports}`]
+          : []),
+      ];
       // The preamble runs after ESM imports are hoisted.
       const preamble =
         (reads.has("require")
           ? `import { createRequire as ${names.createRequire} } from "node:module";\n` +
-            `const require = ${names.createRequire}(${JSON.stringify(path.join(dirname, "package.json"))});\n`
+            `let require = ${names.createRequire}(${JSON.stringify(path.join(dirname, "package.json"))});\n`
           : "") +
-        (reads.has("__filename")
-          ? `const __filename = ${JSON.stringify(normalizedTarget)};\n`
+        (reads.has("__filename") ? `let __filename = ${JSON.stringify(normalizedTarget)};\n` : "") +
+        (reads.has("__dirname") ? `let __dirname = ${JSON.stringify(dirname)};\n` : "") +
+        (imported.length > 0
+          ? `import { ${imported.join(", ")} } from ${JSON.stringify(CJS_MODULE_ID)};\n`
           : "") +
-        (reads.has("__dirname") ? `const __dirname = ${JSON.stringify(dirname)};\n` : "") +
-        moduleLines;
+        (reads.has("module") ? `let module = ${names.cjsModule};\n` : "") +
+        (reads.has("exports") ? `let exports = ${names.initialExports};\n` : "");
+      let body = code;
+      for (let i = thisSpans.length - 1; i >= 0; i--) {
+        const { start, end } = thisSpans[i];
+        body = body.slice(0, start) + names.initialExports + body.slice(end);
+      }
       // A hashbang is only valid at the start of the source.
-      const hashbang = HASHBANG_RE.exec(code)?.[0] ?? "";
+      const hashbang = HASHBANG_RE.exec(body)?.[0] ?? "";
       return {
-        code: hashbang ? `${hashbang}\n${preamble}${code.slice(hashbang.length)}` : preamble + code,
+        code: hashbang ? `${hashbang}\n${preamble}${body.slice(hashbang.length)}` : preamble + body,
         map: null,
       };
     },
@@ -230,18 +349,7 @@ export async function importPostcssConfigThroughRunner(
   const normalizedConfigPath = safeRealpath(path.resolve(configPath));
   const virtualConfigId = "virtual:vinext-resolved-postcss-config";
   const resolvedVirtualConfigId = `\0${virtualConfigId}`;
-  // Read here, so the loader and the injector agree on the names. A config
-  // that can't be read fails in the runner, with its own error.
-  let configSource = "";
-  try {
-    configSource = fs.readFileSync(normalizedConfigPath, "utf8");
-  } catch {
-    // The runner reports it.
-  }
-  const helperNames = pickCjsHelperNames(
-    configSource,
-    scriptParserLanguage(normalizedConfigPath) ?? "ts",
-  );
+  const resolvedCjsModuleId = `\0${CJS_MODULE_ID}`;
   const inlineConfig: InlineConfig = {
     root: path.dirname(configPath),
     logLevel: "error",
@@ -261,14 +369,23 @@ export async function importPostcssConfigThroughRunner(
         name: "vinext:resolve-postcss-config-value",
         resolveId(id: string) {
           if (id === virtualConfigId) return resolvedVirtualConfigId;
+          if (id === CJS_MODULE_ID) return resolvedCjsModuleId;
         },
         load(id: string) {
+          if (id === resolvedCjsModuleId) {
+            return (
+              `export const cjsInitialExports = {};\n` +
+              `export const cjsModule = { exports: cjsInitialExports };\n`
+            );
+          }
           if (id !== resolvedVirtualConfigId) return;
+          // The config evaluates first, and with it the wrapper module when it
+          // imports it; only a config given `module`, `exports` or `this` can
+          // touch the wrapper.
           return (
             `import * as configModule from ${JSON.stringify(configPath)};\n` +
-            `const cjsModule = configModule[${JSON.stringify(helperNames.exportsKey)}];\n` +
-            `const cjsInitial = configModule[${JSON.stringify(helperNames.initialKey)}];\n` +
-            `const cjsTouched = cjsModule != null && (cjsModule.exports !== cjsInitial || Reflect.ownKeys(cjsInitial).length > 0);\n` +
+            `import { cjsModule, cjsInitialExports as cjsInitial } from ${JSON.stringify(CJS_MODULE_ID)};\n` +
+            `const cjsTouched = cjsModule.exports !== cjsInitial || Reflect.ownKeys(cjsInitial).length > 0;\n` +
             `const cjsExports = cjsTouched ? cjsModule.exports : undefined;\n` +
             `const cjsDefault = (typeof cjsExports === "object" || typeof cjsExports === "function") && cjsExports !== null && cjsExports.__esModule && "default" in cjsExports;\n` +
             `const value = cjsTouched ? (cjsDefault ? cjsExports.default : cjsExports) : "default" in configModule ? configModule.default : configModule;\n` +
@@ -276,7 +393,7 @@ export async function importPostcssConfigThroughRunner(
           );
         },
       },
-      ...(options.injectCjsGlobals ? [cjsGlobalsInjectorPlugin(configPath, helperNames)] : []),
+      ...(options.injectCjsGlobals ? [cjsGlobalsInjectorPlugin(configPath)] : []),
       // The config file itself goes through the injector instead: both would
       // declare `module`.
       commonjs({

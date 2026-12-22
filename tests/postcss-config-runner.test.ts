@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
+import { parseProgram } from "../packages/vinext/src/plugins/ast-utils.js";
 import {
+  freeThisSpans,
   pickCjsHelperNames,
   readCjsGlobals,
 } from "../packages/vinext/src/plugins/postcss-config-runner.js";
@@ -81,39 +83,75 @@ describe("readCjsGlobals", () => {
 
 describe("pickCjsHelperNames", () => {
   const base = {
-    exportsKey: "__vinext_cjs_exports",
-    initialKey: "__vinext_cjs_initial_exports",
-    initialLocal: "__vinextInitialExports",
+    cjsModule: "__vinextCjsModule",
+    initialExports: "__vinextInitialExports",
     createRequire: "__vinextCreateRequire",
   };
+  const pick = (source: string) => pickCjsHelperNames(parseProgram(source, { lang: "ts" }));
+  const suffixed = (n: number) =>
+    Object.fromEntries(Object.entries(base).map(([key, name]) => [key, `${name}_${n}`]));
 
   it("keeps the base names when the source uses none of them", () => {
-    expect(pickCjsHelperNames(`module.exports = { plugins: [] };`, "ts")).toEqual(base);
+    expect(pick(`module.exports = { plugins: [] };`)).toEqual(base);
   });
 
-  it("moves every name past one the source binds, references or exports", () => {
-    const suffixed = (n: number) =>
-      Object.fromEntries(Object.entries(base).map(([key, name]) => [key, `${name}_${n}`]));
-    expect(pickCjsHelperNames(`const __vinextInitialExports = 1;`, "ts")).toEqual(suffixed(1));
-    expect(pickCjsHelperNames(`__vinextCreateRequire();`, "ts")).toEqual(suffixed(1));
-    expect(pickCjsHelperNames(`export const __vinext_cjs_exports = {};`, "js")).toEqual(
-      suffixed(1),
-    );
-    expect(
-      pickCjsHelperNames(`const x = 1; export { x as "__vinext_cjs_initial_exports" };`, "js"),
-    ).toEqual(suffixed(1));
-    expect(
-      pickCjsHelperNames(`const __vinext_cjs_exports = 1, __vinext_cjs_exports_1 = 2;`, "ts"),
-    ).toEqual(suffixed(2));
+  it("moves every name past one the source binds or references", () => {
+    expect(pick(`const __vinextInitialExports = 1;`)).toEqual(suffixed(1));
+    expect(pick(`__vinextCreateRequire();`)).toEqual(suffixed(1));
+    expect(pick(`function f(__vinextCjsModule) {}`)).toEqual(suffixed(1));
+    expect(pick(`const __vinextCjsModule = 1, __vinextCjsModule_1 = 2;`)).toEqual(suffixed(2));
   });
 
   it("decodes escaped identifiers", () => {
-    expect(pickCjsHelperNames(`const \\u005f_vinextCreateRequire = 1;`, "ts").createRequire).toBe(
+    expect(pick(`const \\u005f_vinextCreateRequire = 1;`).createRequire).toBe(
       "__vinextCreateRequire_1",
     );
   });
+});
 
-  it("keeps the base names for source that doesn't parse", () => {
-    expect(pickCjsHelperNames(`const __vinextInitialExports = {`, "ts")).toEqual(base);
+describe("freeThisSpans", () => {
+  const spans = (source: string, specifiedCommonJs = false) =>
+    freeThisSpans(parseProgram(source, { lang: "ts" }), specifiedCommonJs).map(({ start, end }) =>
+      source.slice(start, end),
+    );
+  const count = (source: string, specifiedCommonJs = false) =>
+    freeThisSpans(parseProgram(source, { lang: "ts" }), specifiedCommonJs).length;
+
+  it("finds a CommonJS program's top-level this, arrow functions included", () => {
+    expect(spans(`this.a = 1; const f = () => this;`)).toEqual(["this", "this"]);
+  });
+
+  it("skips this that a function, class field, static block or namespace rebinds", () => {
+    expect(
+      count(
+        `function f() { this; } const g = function () { this; };
+         class C { x = this; static { this; } m() { this; } [this.k] = 1; }
+         namespace N { this; }`,
+      ),
+    ).toBe(1);
+  });
+
+  it("finds none in a program Turbopack treats as an ES module", () => {
+    expect(count(`export const a = 1; this;`)).toBe(0);
+    expect(count(`export default {}; this;`, true)).toBe(0);
+    expect(count(`import x from "x"; this;`)).toBe(0);
+    expect(count(`await 0; this;`)).toBe(0);
+  });
+
+  it("counts a .cts file's imports and top-level await as CommonJS", () => {
+    expect(count(`import x from "x"; this;`, true)).toBe(1);
+    expect(count(`await 0; this;`, true)).toBe(1);
+  });
+
+  it("ignores type-only imports and exports, and export assignments", () => {
+    expect(count(`import type { A } from "a"; import { type B } from "b"; this;`)).toBe(1);
+    expect(count(`export type T = 1; export interface I {} export declare const d: 1; this;`)).toBe(
+      1,
+    );
+    expect(count(`export = this;`)).toBe(1);
+  });
+
+  it("doesn't count await inside a function as top-level", () => {
+    expect(count(`const f = async () => { await 0; }; this;`)).toBe(1);
   });
 });

@@ -252,13 +252,42 @@ describe("experimental.turbopackLocalPostcssConfig: true", () => {
     expect(code).toMatch(/color\s*:\s*olive/);
   });
 
-  it("reads an .mjs config's default export when it exports the interop's sentinel names", async () => {
+  it("reads an .mjs config's default export when it exports values shaped like the interop's wrapper", async () => {
+    // styles/helper-names-mjs exports such values directly and through
+    // `export *`.
     const { code } = await preprocessCSS(
       ".x { color: red; }",
       path.join(dir, "styles/helper-names-mjs/x.css"),
       server.config,
     );
     expect(code).toMatch(/color\s*:\s*orchid/);
+  });
+
+  it("gives a .cts config's top-level this as module.exports, as CommonJS does", async () => {
+    const { code } = await preprocessCSS(
+      ".x { color: red; }",
+      path.join(dir, "styles/this-cts/x.css"),
+      server.config,
+    );
+    expect(code).toMatch(/color\s*:\s*teal/);
+  });
+
+  it("leaves an ES module .ts config's top-level this undefined", async () => {
+    const { code } = await preprocessCSS(
+      ".x { color: red; }",
+      path.join(dir, "styles/this-esm-ts/x.css"),
+      server.config,
+    );
+    expect(code).toMatch(/color\s*:\s*plum/);
+  });
+
+  it("lets a .cts config reassign the CommonJS wrapper's parameters", async () => {
+    const { code } = await preprocessCSS(
+      ".x { color: red; }",
+      path.join(dir, "styles/reassign-cts/x.css"),
+      server.config,
+    );
+    expect(code).toMatch(/color\s*:\s*sienna/);
   });
 
   it("treats a null export of a natively imported .js config as empty, as Turbopack does", async () => {
