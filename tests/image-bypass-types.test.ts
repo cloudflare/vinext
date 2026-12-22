@@ -925,6 +925,27 @@ describe("handleImageOptimization source without an image Content-Type", () => {
     }
   });
 
+  // image-size's SVG pattern, /<svg\s([^>"']|"[^"]*"|'[^']*')*>/, matched in
+  // one pass: a quoted `>` does not close the root, an unclosed quote fails
+  // that start but not a later `<svg`, and many unclosed starts stay cheap.
+  // Each body starts with a space, so the `<svg` signature does not type it.
+  it("types SVG bytes as image-size's root element pattern does", async () => {
+    for (const [body, message] of [
+      [" <svg a=\">\" b='>'>", IMAGE_TYPE_NOT_ALLOWED_MESSAGE],
+      [' <svg a="<svg b>', IMAGE_TYPE_NOT_ALLOWED_MESSAGE],
+      [' <svg a=">', "The requested resource isn't a valid image."],
+      [" <svg>", "The requested resource isn't a valid image."],
+      [" " + "<svg ".repeat(200), "The requested resource isn't a valid image."],
+    ] as const) {
+      const response = await handleImageOptimization(imageRequest("/page"), {
+        fetchAsset: async () =>
+          new Response(body, { status: 200, headers: { "Content-Type": "text/html" } }),
+      });
+      expect(response.status, body).toBe(400);
+      expect(await response.text(), body).toBe(message);
+    }
+  });
+
   // Next.js' detectContentType types the bytes, never the declared type, so
   // HTML served as SVG is not a valid image, and an SVG is still refused as one.
   it("answers a refused image Content-Type as its bytes are typed", async () => {

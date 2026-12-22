@@ -395,12 +395,36 @@ async function bufferRouteImageSource(
  * that starts with a BOM, whitespace or a comment. Next.js' other fallback
  * detectors are not ported.
  */
-const SVG_ROOT_ELEMENT = /<svg\s([^>"']|"[^"]*"|'[^']*')*>/;
 const SVG_DETECTION_LENGTH = 1000;
 function detectSvgContentType(bytes: Uint8Array): string | null {
-  return SVG_ROOT_ELEMENT.test(new TextDecoder().decode(bytes.subarray(0, SVG_DETECTION_LENGTH)))
+  return hasSvgRootElement(new TextDecoder().decode(bytes.subarray(0, SVG_DETECTION_LENGTH)))
     ? "image/svg+xml"
     : null;
+}
+
+/**
+ * Whether `text` matches image-size's SVG root pattern,
+ * `/<svg\s([^>"']|"[^"]*"|'[^']*')*>/`, in one pass: every `<svg` and
+ * whitespace starts a scan outside quotes, and the scans are kept as the set
+ * of quote states they are in, so overlapping starts cost nothing extra.
+ */
+function hasSvgRootElement(text: string): boolean {
+  let outside = false;
+  let inDouble = false;
+  let inSingle = false;
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i];
+    if (outside && char === ">") return true;
+    const nextOutside: boolean =
+      (outside && char !== '"' && char !== "'") ||
+      (inDouble && char === '"') ||
+      (inSingle && char === "'") ||
+      (i >= 4 && text.startsWith("<svg", i - 4) && /\s/.test(char));
+    inDouble = (outside && char === '"') || (inDouble && char !== '"');
+    inSingle = (outside && char === "'") || (inSingle && char !== "'");
+    outside = nextOutside;
+  }
+  return false;
 }
 
 type StreamRead = { bytes: Uint8Array<ArrayBuffer>; chunkCount: number };
