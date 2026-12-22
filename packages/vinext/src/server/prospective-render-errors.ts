@@ -1,4 +1,8 @@
 import { getDigestForWellKnownError } from "./app-rsc-errors.js";
+import {
+  isNavigationSignalError,
+  isValidNavigationSignalError,
+} from "../utils/navigation-signal.js";
 
 /** Like Next.js, a discarded first render's errors print only when build debugging is on. */
 export function isBuildDebugLoggingEnabled(): boolean {
@@ -16,7 +20,13 @@ export function printDebugThrownValueForProspectiveRender(
   thrownValue: unknown,
   route: string,
 ): void {
-  if (getDigestForWellKnownError(thrownValue) !== undefined) return;
+  // Like Next.js's isNextRouterError, a malformed navigation digest is an
+  // ordinary error, printed like any other.
+  const isMalformedNavigationSignal =
+    isNavigationSignalError(thrownValue) && !isValidNavigationSignalError(thrownValue);
+  if (getDigestForWellKnownError(thrownValue) !== undefined && !isMalformedNavigationSignal) {
+    return;
+  }
 
   const preamble = `Route ${route} errored during the prospective render. These errors are normally ignored and may not prevent the route from prerendering but are logged here because build debugging is enabled.`;
   let message: string | undefined;

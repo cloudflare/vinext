@@ -6,6 +6,7 @@ import {
 import { isAppRenderAbortError } from "./app-render-abort-error.js";
 import { getProperError } from "./proper-error.js";
 import {
+  deferPrerenderAttemptDebugError,
   logOrDeferRenderError,
   notePrerenderAttemptRenderError,
 } from "./prerender-attempt-errors.js";
@@ -254,6 +255,7 @@ export function createRscOnErrorHandler(
       // error tracker classifies it.
       if (isRscRender && isNavigationSignalError(error) && !isValidNavigationSignalError(error)) {
         notePrerenderAttemptRenderError();
+        deferPrerenderAttemptDebugError(reportableError);
       }
       return wellKnownDigest;
     }

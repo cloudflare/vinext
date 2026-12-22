@@ -2070,8 +2070,9 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       render: renderResponse,
       resetRenderState() {
         discardAppPageRenderState();
-        // The page's tags are the kept render's alone.
+        // The page's tags and fetch revalidate are the kept render's alone.
         discardCollectedFetchTags();
+        setCurrentFetchRevalidate(currentRevalidateSeconds);
         // The discarded attempt may have cleared the request's context once
         // its document was read. Setting it again also resets the render's
         // dynamic usage.

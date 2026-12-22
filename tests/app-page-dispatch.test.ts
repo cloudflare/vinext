@@ -5,7 +5,10 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vite-p
 import { AppElementsWire } from "../packages/vinext/src/server/app-elements.js";
 import { dispatchAppPage } from "../packages/vinext/src/server/app-page-dispatch.js";
 import { createRscOnErrorHandler } from "../packages/vinext/src/server/app-rsc-errors.js";
-import { addCollectedRequestTags } from "../packages/vinext/src/shims/fetch-cache-state.js";
+import {
+  addCollectedRequestTags,
+  getFetchCacheState,
+} from "../packages/vinext/src/shims/fetch-cache-state.js";
 import { renderAppPageHttpAccessFallback } from "../packages/vinext/src/server/app-page-boundary-render.js";
 import { resolveAppPageInterceptSegmentConfig } from "../packages/vinext/src/server/app-page-intercept-segment-config.js";
 import {
@@ -3682,6 +3685,38 @@ describe("app page dispatch", () => {
       });
 
       expect(result.renders).toBe(2);
+    });
+
+    it("renders a page again with the fetch revalidate seeded for it", async () => {
+      const revalidateAtRenderStart: Array<number | null> = [];
+      const result = await prerender({
+        failingRenders: (render) => render === 1,
+        onRender(render) {
+          revalidateAtRenderStart.push(getFetchCacheState().currentFetchRevalidate);
+          // An uncached fetch in the discarded attempt lowers it to zero.
+          if (render === 1) getFetchCacheState().currentFetchRevalidate = 0;
+        },
+      });
+
+      expect(result.renders).toBe(2);
+      expect(revalidateAtRenderStart[1]).toBe(revalidateAtRenderStart[0]);
+    });
+
+    it("prints a discarded attempt's malformed navigation signal when build debugging is on", async () => {
+      vi.stubEnv("NEXT_DEBUG_BUILD", "1");
+      const result = await prerender({
+        extraErrors: (render) =>
+          render === 1
+            ? [Object.assign(new Error("broken"), { digest: "NEXT_REDIRECT;broken" })]
+            : [],
+        failingRenders: () => false,
+      });
+
+      expect(result.renders).toBe(2);
+      expect(result.loggedErrors.map((error) => error.message)).toEqual([
+        expect.stringContaining("Route /posts/[slug] errored during the prospective render."),
+      ]);
+      expect(result.loggedErrors[0].message).toContain("Original Error: broken");
     });
 
     it("prints a PPR fallback shell warm-up's large-document warning", async () => {

@@ -30,6 +30,14 @@ export function notePrerenderAttemptRenderError(): void {
 }
 
 /**
+ * Holds back an error the current prerender attempt never logs, so that a
+ * discarded attempt can still print it when build debugging is on.
+ */
+export function deferPrerenderAttemptDebugError(error: unknown): void {
+  prerenderAttemptErrorsAls.getStore()?.deferredLogs.push({ error, log() {} });
+}
+
+/**
  * Logs a render error, or holds it back while a prerender attempt that may be
  * discarded is running.
  */
