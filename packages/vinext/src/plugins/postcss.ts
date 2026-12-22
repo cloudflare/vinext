@@ -60,12 +60,21 @@ export const POSTCSS_CONFIG_FILES = [
  * postcss-load-config's lilconfig search does.
  */
 function findPostcssConfigFile(searchPath: string, stopDir: string): string | null {
+  const found = findVitePostcssConfig(searchPath, stopDir);
+  return found && path.basename(found) === "package.json" ? null : found;
+}
+
+/**
+ * The PostCSS config Vite would load, as {@link findPostcssConfigFile} finds
+ * it, but a `package.json` with a `postcss` field is returned too.
+ */
+function findVitePostcssConfig(searchPath: string, stopDir: string): string | null {
   let dir = searchPath;
   while (true) {
     try {
       const pkg = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf-8"));
       // Like the loader, a falsy `postcss` field doesn't count.
-      if (pkg?.postcss) return null;
+      if (pkg?.postcss) return path.join(dir, "package.json");
     } catch {
       // No package.json, or one the loader can't read either.
     }
@@ -597,20 +606,19 @@ async function loadPostcssConfigPlugins(
   }
 
   const req = createRequire(configPath);
-  // Named plugin modules load first, ES modules asynchronously. Factories are
-  // then called synchronously, as in Turbopack's loader, so what one returns
-  // reaches PostCSS as it is: a Promise is `not a PostCSS plugin`.
-  const modules = await Promise.all(
-    entries.map((entry) =>
-      Array.isArray(entry) && typeof entry[0] === "string"
-        ? requirePluginModule(req.resolve(entry[0]))
-        : Promise.resolve(undefined),
-    ),
-  );
-  return entries.map((entry, index) => {
-    if (!Array.isArray(entry)) return entry;
+  // As in Turbopack's loader, each entry's module loads and its factory runs
+  // before the next entry's module loads. Factories are called synchronously,
+  // so what one returns reaches PostCSS as it is: a Promise is `not a PostCSS
+  // plugin`.
+  const loaded: unknown[] = [];
+  for (const entry of entries) {
+    if (!Array.isArray(entry)) {
+      loaded.push(entry);
+      continue;
+    }
     const [arg, options] = entry;
-    let factory: unknown = typeof arg === "string" ? modules[index] : arg;
+    let factory: unknown =
+      typeof arg === "string" ? (await requirePluginModule(req.resolve(arg))).exports : arg;
     // As in Turbopack's loader, a truthy `default` wins, even on a function.
     const factoryDefault =
       typeof factory === "function" || isUnknownRecord(factory)
@@ -620,31 +628,33 @@ async function loadPostcssConfigPlugins(
     if (typeof factory !== "function") {
       throw new Error(`PostCSS plugin ${String(arg)} in ${configPath} is not a function`);
     }
-    return factory(options);
-  });
+    loaded.push(factory(options));
+  }
+  return loaded;
 }
 
 /**
  * Load a plugin a per-directory config names, as the `require()` Turbopack's
  * loader resolves it with returns it: a CommonJS module's exports, or an ES
- * module's namespace, whose `default` the loader then picks once.
+ * module's namespace, whose `default` the loader then picks once. The value
+ * comes wrapped, so an async return doesn't resolve a thenable export.
  */
-async function requirePluginModule(resolvedPath: string): Promise<unknown> {
+async function requirePluginModule(resolvedPath: string): Promise<{ exports: unknown }> {
   try {
-    return createRequire(resolvedPath)(resolvedPath);
+    return { exports: createRequire(resolvedPath)(resolvedPath) };
   } catch (error) {
     const code = (error as { code?: unknown } | null)?.code;
     // An ES module `require()` can't load synchronously.
     if (code !== "ERR_REQUIRE_ESM" && code !== "ERR_REQUIRE_ASYNC_MODULE") {
       if (!shouldRetryAsCommonJs(error, resolvedPath)) throw error;
-      return loadCommonJsModule(resolvedPath);
+      return { exports: loadCommonJsModule(resolvedPath) };
     }
   }
   try {
-    return await import(pathToFileURL(resolvedPath).href);
+    return { exports: await import(pathToFileURL(resolvedPath).href) };
   } catch (error) {
     if (!shouldRetryAsCommonJs(error, resolvedPath)) throw error;
-    return loadCommonJsModule(resolvedPath);
+    return { exports: loadCommonJsModule(resolvedPath) };
   }
 }
 
@@ -798,10 +808,9 @@ export function resolvePerFilePostcssConfig(
     return plugins ? { configPath, plugins } : null;
   }
 
-  // The config Vite applied to every stylesheet before per-file selection:
-  // the project's, when Vite finds it. Per-file selection only runs with such
-  // a config when the flag is on and vinext can read it.
-  const viteConfig = projectConfig && isFoundByVite(projectConfig) ? projectConfig : null;
+  // The config Vite applied to every stylesheet before per-file selection,
+  // found with Vite's own search list and order, which differ from Turbopack's.
+  const viteConfig = findVitePostcssConfig(projectRoot, stopDir);
   const warnedMixedImports = new Set<string>();
 
   const plugin = {

@@ -26,7 +26,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { preprocessCSS, resolveConfig, type UserConfig, type ViteDevServer } from "vite";
-import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import type { NextConfigInput } from "../packages/vinext/src/config/next-config.js";
 import { resolvePerFilePostcssConfig } from "../packages/vinext/src/plugins/postcss.js";
 import {
@@ -377,6 +377,36 @@ describe("experimental.turbopackLocalPostcssConfig: true", () => {
       server.config,
     );
     expect(code).toMatch(/color\s*:\s*orchid/);
+  });
+
+  it("runs each plugin factory before the next plugin module loads", async () => {
+    // styles/factory-order's first plugin factory sets the color its second
+    // plugin module reads when it is evaluated, as Turbopack's loader
+    // requires each plugin and calls its factory in turn.
+    const probe = globalThis as { __postcssFactoryOrderColor?: string };
+    delete probe.__postcssFactoryOrderColor;
+    try {
+      const { code } = await preprocessCSS(
+        ".x { color: red; }",
+        path.join(dir, "styles/factory-order/x.css"),
+        server.config,
+      );
+      expect(code).toMatch(/color\s*:\s*lime/);
+    } finally {
+      delete probe.__postcssFactoryOrderColor;
+    }
+  });
+
+  it("rejects a plugin module whose exports are a Promise of a factory", async () => {
+    // styles/thenable-export's plugin is `module.exports = Promise.resolve(f)`.
+    // Turbopack's loader calls what `require()` returns, which isn't a function.
+    await expect(
+      preprocessCSS(
+        ".x { color: red; }",
+        path.join(dir, "styles/thenable-export/x.css"),
+        server.config,
+      ),
+    ).rejects.toThrow(/is not a function/);
   });
 
   it("passes what an async plugin factory returns to PostCSS, which rejects it", async () => {
@@ -1082,6 +1112,39 @@ describe("experimental.turbopackLocalPostcssConfig: true, parent package.json po
       );
       expect(code).toMatch(/color\s*:\s*red/);
     } finally {
+      await perFile?.close();
+    }
+  });
+});
+
+describe("experimental.turbopackLocalPostcssConfig: true, root configs Vite and Turbopack order differently", () => {
+  // tests/fixtures/postcss-root-config-names/vite-order has both
+  // `.postcssrc.js` (crimson), which Turbopack's search picks, and
+  // `.postcssrc.ts` (teal), which Vite's picks. styles/local/mixed.css
+  // selects styles/local's config (gold) and @imports styles/shared.css, which
+  // selects the root's, so the inlined tree keeps the config Vite applied
+  // before per-file selection.
+  const root = path.resolve(import.meta.dirname, "fixtures/postcss-root-config-names/vite-order");
+
+  it("falls back to the root config Vite's search picks", async () => {
+    const perFile = resolvePerFilePostcssConfig(root, true, []);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const config = await resolveConfig(
+        {
+          root,
+          configFile: false,
+          logLevel: "silent",
+          css: { postcss: perFile?.config as PostcssOption },
+        },
+        "serve",
+      );
+      const file = path.join(root, "styles/local/mixed.css");
+      const { code } = await preprocessCSS(await fs.readFile(file, "utf8"), file, config);
+      expect(code).toMatch(/\.shared\s*\{\s*color\s*:\s*teal/);
+      expect(code).toMatch(/\.local\s*\{\s*color\s*:\s*teal/);
+    } finally {
+      warn.mockRestore();
       await perFile?.close();
     }
   });
