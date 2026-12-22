@@ -199,6 +199,20 @@ describe("dev Cache-Control (Pages Router, failing error page)", () => {
     TIMEOUT,
   );
 
+  // base-server.ts renderErrorToResponseImpl() falls back to a 500 when the
+  // error page fails for an unmatched route too, and `pipe()` sends it with the
+  // development `no-store`. The fixture has no 404 page, so `_error` renders.
+  it(
+    "sends no-store for the plain-text 500 fallback of an unmatched route",
+    async () => {
+      const res = await fetch(`${baseUrl}/does-not-exist-anywhere`);
+      expect(await res.text()).toContain("Internal Server Error");
+      expect(res.status).toBe(500);
+      expect(res.headers.get("cache-control")).toBe("no-store");
+    },
+    TIMEOUT,
+  );
+
   // Next.js's renderError() sets its never-cache policy before the error
   // page's hooks run, over the next.config `Cache-Control` the fixture sets,
   // and `pipe()` only sends `no-store` over it for a response it sends itself.
@@ -595,9 +609,10 @@ describe("dev Cache-Control (Pages Router, Cloudflare dev)", () => {
   );
 
   // Only the handler's own mark keeps a policy: a page that sets the marker's
-  // header itself (from getServerSideProps and next.config, neither of which
-  // may reach the response), or renders with a 3xx status but no redirect result, still
-  // reaches pages-handler.ts's development `no-store`.
+  // header itself (from getServerSideProps and next.config, whose copy, the
+  // app's own header, may reach the response), or renders with a 3xx status
+  // but no redirect result, still reaches pages-handler.ts's development
+  // `no-store`.
   for (const [route, status] of [
     ["/spoofed-marker", 200],
     ["/redirect-status", 301],
@@ -609,7 +624,6 @@ describe("dev Cache-Control (Pages Router, Cloudflare dev)", () => {
         await res.text();
         expect(res.status).toBe(status);
         expect(res.headers.get("cache-control")).toBe("no-store");
-        expect(res.headers.has("x-vinext-pages-own-cache-control")).toBe(false);
       },
       TIMEOUT,
     );

@@ -1034,20 +1034,34 @@ export function createSSRHandler(
       res.on("close", closeRequest);
       await runWithRequestContext(requestContext, async () => {
         await _alsRegistration;
-        await renderErrorPage(
-          server,
-          runner,
-          req,
-          res,
-          url,
-          pagesDir,
-          404,
-          undefined,
-          matcher,
-          undefined,
-          reactStrictMode,
-          errorPageContext,
-        );
+        try {
+          await renderErrorPage(
+            server,
+            runner,
+            req,
+            res,
+            url,
+            pagesDir,
+            404,
+            undefined,
+            matcher,
+            undefined,
+            reactStrictMode,
+            errorPageContext,
+          );
+        } catch (fallbackErr) {
+          // As for a matched route: base-server.ts falls back to a 500 when the
+          // error page fails, sent through `pipe()` with `no-store` in dev.
+          logRequestError(fallbackErr);
+          if (res.headersSent) {
+            res.end();
+            return;
+          }
+          res.statusCode = 500;
+          res.setHeader("Cache-Control", DEV_PAGES_CACHE_CONTROL);
+          res.setHeader("Content-Type", "text/plain");
+          res.end(`Internal Server Error: ${(fallbackErr as Error).message}`);
+        }
       });
       return;
     }
