@@ -32,6 +32,11 @@ type AppRscInterceptForMatching = {
    * of the intercept's own (request-stage metadata only).
    */
   forceDynamic?: boolean;
+  /**
+   * The same when the request renders the intercepting route whole, which
+   * leaves out the other slots' nested slots.
+   */
+  wholeRouteForceDynamic?: boolean;
   targetPattern: string;
   /**
    * URL pattern of the *intercepting route* (the path that owns the slot,
@@ -222,6 +227,8 @@ type AppRscInterceptLookupEntry = {
    */
   ownerIsInterceptingRoute: boolean;
   forceDynamic: boolean;
+  /** A slot intercept's flag when the request renders the intercepting route whole. */
+  wholeRouteForceDynamic?: boolean;
   /** A sibling intercept's flag for its own layouts and page alone. */
   branchForceDynamic?: boolean;
   slotKey: string;
@@ -609,12 +616,21 @@ export function createAppRscRouteMatcher<Route extends AppRscRouteForMatching>(
           entry.slotKey === SIBLING_PAGE_INTERCEPT_SLOT_KEY && !entry.ownerIsInterceptingRoute
             ? renderedSourceRoute?.layoutTreeForceDynamic
             : undefined;
+        // Rendered whole, the intercepting route shows the other slots'
+        // defaults, without their nested slots.
+        const interceptCopyForceDynamic =
+          rendersWholeInterceptingRoute &&
+          typeof renderedInterceptCopy?.wholeRouteForceDynamic === "boolean"
+            ? renderedInterceptCopy.wholeRouteForceDynamic
+            : renderedInterceptCopy?.forceDynamic;
         const forceDynamic =
           typeof renderedLayoutTreeForceDynamic === "boolean"
             ? entry.branchForceDynamic === true || renderedLayoutTreeForceDynamic
-            : typeof renderedInterceptCopy?.forceDynamic === "boolean"
-              ? renderedInterceptCopy.forceDynamic
-              : entry.forceDynamic;
+            : typeof interceptCopyForceDynamic === "boolean"
+              ? interceptCopyForceDynamic
+              : rendersWholeInterceptingRoute
+                ? (entry.wholeRouteForceDynamic ?? entry.forceDynamic)
+                : entry.forceDynamic;
         const match = {
           ...entry,
           page: entry.__loadState.page,
@@ -947,6 +963,10 @@ function createInterceptLookup<Route extends AppRscRouteForMatching>(
             sourceRouteIndex: ownerRouteIndex,
             ownerIsInterceptingRoute: false,
             forceDynamic: intercept.forceDynamic === true,
+            wholeRouteForceDynamic:
+              typeof intercept.wholeRouteForceDynamic === "boolean"
+                ? intercept.wholeRouteForceDynamic
+                : intercept.forceDynamic === true,
             slotKey,
             slotId: typeof slotModule.id === "string" ? slotModule.id : null,
             targetRouteGraphId: resolveTargetRouteGraphId(intercept.targetPattern),

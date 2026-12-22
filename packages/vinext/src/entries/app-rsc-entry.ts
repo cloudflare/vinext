@@ -362,13 +362,16 @@ type AppRouteIntercept = AppRoute["siblingIntercepts"][number];
  * and the other slots of the owner's layouts. The source route's page is not
  * among them. The owner's `default` and the other slots' defaults only take
  * part when the request renders the intercepting route whole; they are read
- * either way.
+ * either way. The other slots' nested slots render only when it isn't
+ * rendered whole (see resolveAppPageInterceptSegmentConfig), so
+ * `withNestedSlots: false` gives the flag for a whole render.
  */
 function interceptForcesDynamic(
   route: AppRoute,
   intercept: AppRouteIntercept,
   slot: AppRouteSlot | null,
   forcesDynamic: ForcesDynamic,
+  withNestedSlots = true,
 ): boolean {
   const ownerPosition = slot
     ? (slot.ownerTreePosition ??
@@ -392,15 +395,18 @@ function interceptForcesDynamic(
     ...intercept.layoutPaths,
     intercept.pagePath,
     ...(slot ? [intercept.ownerDefaultPath] : []),
-    ...otherSlots.flatMap((other) => [
-      ...(other.pagePath
-        ? [other.layoutPath, ...(other.configLayoutPaths ?? []), other.pagePath]
-        : other.nestedSlots?.length
-          ? [other.layoutPath]
-          : []),
-      other.defaultPath,
-      ...collectNestedParallelSlotFiles(other.nestedSlots),
-    ]),
+    ...otherSlots.flatMap((other) => {
+      const nestedSlots = withNestedSlots ? other.nestedSlots : undefined;
+      return [
+        ...(other.pagePath
+          ? [other.layoutPath, ...(other.configLayoutPaths ?? []), other.pagePath]
+          : nestedSlots?.length
+            ? [other.layoutPath]
+            : []),
+        other.defaultPath,
+        ...collectNestedParallelSlotFiles(nestedSlots),
+      ];
+    }),
   ].some(forcesDynamic);
 }
 
@@ -474,6 +480,13 @@ function buildAppRequestRouteMetadata(routes: AppRoute[]): unknown[] {
           slotParamNames: slot.slotParamNames ?? null,
           intercepts: slot.interceptingRoutes.map((intercept) => ({
             forceDynamic: interceptForcesDynamic(route, intercept, slot, forcesDynamic),
+            wholeRouteForceDynamic: interceptForcesDynamic(
+              route,
+              intercept,
+              slot,
+              forcesDynamic,
+              false,
+            ),
             id: intercept.id ?? null,
             targetPattern: intercept.targetPattern,
             sourceMatchPattern: intercept.sourceMatchPattern,

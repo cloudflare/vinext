@@ -54,8 +54,10 @@ export function fontRouteFiles(route: FontOwnerRoute): string[] {
     parallelSlots: route.parallelSlots.map((slot) => ({
       ...slot,
       defaultPath: slot.pagePath ? null : slot.defaultPath,
-      // The renderer wraps only a slot's page in its layout, not its default.
-      layoutPath: slot.pagePath ? slot.layoutPath : null,
+      // The renderer wraps a slot's page in its layout, and its default only
+      // when one of that layout's own slots matches (see
+      // findNestedParallelSlots, which leaves `nestedSlots` empty otherwise).
+      layoutPath: slot.pagePath || slot.nestedSlots?.length ? slot.layoutPath : null,
       interceptingRoutes: [],
     })),
     siblingIntercepts: [],

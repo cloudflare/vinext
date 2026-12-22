@@ -198,7 +198,8 @@ describe("fontRouteFiles", () => {
     expect(files).toContain("/app/@modal/page.tsx");
     expect(files).not.toContain("/app/@modal/default.tsx");
     expect(files).toContain("/app/@side/default.tsx");
-    // The slot's layout wraps its page, never its default.
+    // The slot's layout wraps its page, and its default only when one of the
+    // layout's own slots matches (tests/app-nested-slot-layout-props.test.ts).
     expect(files).toContain("/app/@modal/layout.tsx");
     expect(files).not.toContain("/app/@side/layout.tsx");
     expect(files.some((file) => file.includes("(.)item"))).toBe(false);
