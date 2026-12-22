@@ -4673,6 +4673,27 @@ describe("Pages Router dev server origin check", () => {
     expect(Buffer.from(await res.arrayBuffer()).equals(file)).toBe(true);
   });
 
+  // As withImageSignalHeaders does on the App Router, only an image replaces a
+  // staged Content-Encoding, so an error keeps it.
+  it("keeps middleware's Content-Encoding on a dev /_next/image error", async () => {
+    const headers = await new Promise<IncomingHttpHeaders & { status?: number }>(
+      (resolve, reject) => {
+        httpGet(
+          `${baseUrl}/_next/image?url=%2Fheart.png&w=1&q=75`,
+          { headers: { "x-mw-representation-headers": "1" } },
+          (response) => {
+            response.resume();
+            response.on("end", () => resolve({ ...response.headers, status: response.statusCode }));
+          },
+        ).on("error", reject);
+      },
+    );
+    expect(headers.status).toBe(400);
+    expect(headers["x-mw-image"]).toBe("1");
+    expect(headers["content-encoding"]).toBe("gzip");
+    expect(headers["content-range"]).toBeUndefined();
+  });
+
   it("refuses an SVG dev /_next/image source without dangerouslyAllowSVG", async () => {
     const res = await fetch(`${baseUrl}/_next/image?url=%2Flogo.svg&w=64&q=75`, {
       redirect: "manual",

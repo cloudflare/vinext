@@ -119,6 +119,21 @@ describe("createNodeImageSourceHost", () => {
     await expect(response!.arrayBuffer()).rejects.toThrow();
   });
 
+  it("destroys a source piped into it after the image request was aborted", async () => {
+    let response: ServerResponse | undefined;
+    // A middleware still resolving the source when the request is aborted.
+    const host = createNodeImageSourceHost((_req, res) => {
+      response = res;
+    });
+    const controller = new AbortController();
+    const pending = host(imageRequest, "/source.png", "GET", controller.signal, 50_000_000);
+    controller.abort();
+    expect(await pending).toBeNull();
+    const source = createReadStream(FILE);
+    source.pipe(response!);
+    expect(source.destroyed).toBe(true);
+  });
+
   it("answers 413 for a source past images.maximumResponseBody", async () => {
     const host = createNodeImageSourceHost((_req, res) => {
       res.writeHead(200, { "Content-Type": "image/png" });

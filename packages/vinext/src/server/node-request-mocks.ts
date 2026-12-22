@@ -105,7 +105,12 @@ class MockedResponse extends Writable {
         this.destroy();
       },
     });
-    this.on("pipe", (source: Readable) => this.#sources.add(source));
+    this.on("pipe", (source: Readable) => {
+      // Piped after an abort destroyed the response, while a middleware was
+      // still resolving the source.
+      if (this.destroyed) source.destroy();
+      else this.#sources.add(source);
+    });
     this.on("unpipe", (source: Readable) => this.#sources.delete(source));
     // A destroy with an error is reported to the reader, never thrown.
     this.on("error", () => {});

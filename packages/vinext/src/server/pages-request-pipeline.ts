@@ -156,11 +156,21 @@ function headersFromRecord(record: HeaderRecord): Headers {
   return headers;
 }
 
-/** The staged headers an image endpoint response keeps, as on the App Router. */
-function withoutImageRepresentationHeaders(record: HeaderRecord): HeaderRecord {
+/**
+ * The staged headers an image endpoint response keeps, as on the App Router
+ * (withImageSignalHeaders): only an image replaces a staged Content-Encoding,
+ * so an error keeps it.
+ */
+function withoutImageRepresentationHeaders(record: HeaderRecord, status: number): HeaderRecord {
   const kept: HeaderRecord = {};
   for (const [name, value] of Object.entries(record)) {
-    if (!IMAGE_REPRESENTATION_HEADER_NAMES.has(name.toLowerCase())) kept[name] = value;
+    const lowerName = name.toLowerCase();
+    if (
+      !IMAGE_REPRESENTATION_HEADER_NAMES.has(lowerName) ||
+      (status >= 400 && lowerName === "content-encoding")
+    ) {
+      kept[name] = value;
+    }
   }
   return kept;
 }
@@ -693,7 +703,9 @@ export async function runPagesRequest(
       const merge = isImageEndpoint ? mergeHeaders : mergeStaticFileHeaders;
       const response = merge(
         served,
-        isImageEndpoint ? withoutImageRepresentationHeaders(middlewareHeaders) : middlewareHeaders,
+        isImageEndpoint
+          ? withoutImageRepresentationHeaders(middlewareHeaders, served.status)
+          : middlewareHeaders,
         isStaticMethodNotAllowed || !served.ok || served.status === 206
           ? undefined
           : middlewareStatus,
