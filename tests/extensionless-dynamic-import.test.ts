@@ -3,8 +3,9 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { build } from "vite";
+import { build, type Alias } from "vite";
 import { createExtensionlessDynamicImportPlugin } from "../packages/vinext/src/plugins/extensionless-dynamic-import.js";
+import { markStylesheetOnlyAlias } from "../packages/vinext/src/utils/stylesheet-only-alias.js";
 import {
   exactRegExpLiteral,
   prefixRegExpLiteral,
@@ -99,6 +100,30 @@ describe("query-aware exact aliases and template imports", () => {
         "await import(`fake-tsconfig-exact-lib/messages/greeting${modifier}.js`)",
       ),
     ).toBeNull();
+  });
+
+  // vinext's stylesheet `.css` alias resolves only stylesheet importers, so a
+  // script's template import can't reach it, while an unmarked alias with the
+  // same arbitrary regular expression may match and makes the plugin step back.
+  it("skips stylesheet-only aliases", () => {
+    const code = "await import(`fake-tsconfig-exact-lib/messages/${name}`)";
+    const transformWith = (alias: Alias) => {
+      const plugin = createExtensionlessDynamicImportPlugin();
+      unwrapHook(plugin.configResolved).call(plugin, {
+        resolve: { alias: [alias], conditions: [], extensions: [".js"] },
+      });
+      return unwrapHook(plugin.transform).call(plugin, code, path.join(APP_BASIC, "app/entry.ts"));
+    };
+    const stylesheetAlias = () => ({
+      find: /\.css(?=[?#]|$)/i,
+      replacement: "$&",
+      customResolver: () => null,
+    });
+
+    expect(transformWith(stylesheetAlias())).toBeNull();
+    expect(transformWith(markStylesheetOnlyAlias(stylesheetAlias()))?.code).toContain(
+      "import.meta.glob",
+    );
   });
 });
 

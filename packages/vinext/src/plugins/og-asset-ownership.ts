@@ -4,6 +4,7 @@ import { promisify } from "node:util";
 import type { Alias } from "vite";
 import { packageNameFromSpecifier } from "../utils/package-name.js";
 import { isPathInsideOrEqual, stripViteModuleQuery } from "../utils/path.js";
+import { scriptAliases } from "../utils/stylesheet-only-alias.js";
 
 const promisifiedRealpathNative = promisify(fs.realpath.native);
 // fs.realpath.native reports native separators on Windows; keep results in slash space.
@@ -175,7 +176,9 @@ export class OgAssetOwnership {
     this.stringAliasesByFirstCharacter.clear();
     this.regularExpressionAliases = [];
     this.configuredAliases = [];
-    for (const [index, alias] of aliases.entries()) {
+    // Asset ownership follows script imports: stylesheet-only aliases never
+    // apply to them.
+    for (const [index, alias] of scriptAliases(aliases).entries()) {
       const indexedAlias = { ...alias, index };
       this.configuredAliases.push(indexedAlias);
       if (typeof alias.find === "string") {

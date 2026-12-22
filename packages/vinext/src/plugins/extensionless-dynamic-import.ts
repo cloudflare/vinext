@@ -14,6 +14,7 @@ import { createTransformCache } from "./transform-cache.js";
 import { magicStringTransformResult } from "./transform-result.js";
 import { NODE_MODULES_PATH_RE } from "../utils/path.js";
 import { isUnknownRecord } from "../utils/record.js";
+import { scriptAliases } from "../utils/stylesheet-only-alias.js";
 import {
   escapeRegExp,
   exactRegExpLiteral,
@@ -711,7 +712,7 @@ function getExportConditions(config: TransformEnvironmentConfig): ReadonlySet<st
 
 function createTransformConfig(config: TransformEnvironmentConfig): TransformConfig {
   return {
-    aliases: config.resolve.alias ?? [],
+    aliases: scriptAliases(config.resolve.alias ?? []),
     moduleExtensions: getModuleExtensions(config),
     exportConditions: getExportConditions(config),
   };

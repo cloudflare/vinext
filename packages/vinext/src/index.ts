@@ -486,6 +486,7 @@ import {
 import { hasMdxFiles, loadMdxEsmReader, pageExtensionsIncludeMdx } from "./utils/mdx-scan.js";
 import { scanPublicFileRoutes, scanPublicFiles } from "./utils/public-routes.js";
 import { publicFileRouteKey } from "./utils/public-file-path.js";
+import { markStylesheetOnlyAlias } from "./utils/stylesheet-only-alias.js";
 import {
   methodNotAllowedResponse,
   notFoundStaticAssetResponse,
@@ -1772,9 +1773,11 @@ async function resolveStylesheetCssRequest(
 
 /**
  * The last `resolve.alias` entry: a stylesheet's `.css` request that no other
- * alias matched. Every other importer gets `null`, as with no match.
+ * alias matched. Every other importer gets `null`, as with no match, so it is
+ * marked stylesheet-only: script-side alias analyses (bare dynamic imports)
+ * skip it instead of treating its regular expression as one that may match.
  */
-const stylesheetCssRequestAlias: Alias = {
+const stylesheetCssRequestAlias: Alias = markStylesheetOnlyAlias({
   find: CSS_IMPORT_REQUEST_RE,
   replacement: "$&",
   customResolver: async function (
@@ -1786,7 +1789,7 @@ const stylesheetCssRequestAlias: Alias = {
     if (!importer || !isStylesheetImporter(importer)) return null;
     return resolveStylesheetCssRequest.call(this, id, importer, options);
   } as unknown as ResolverFunction,
-};
+});
 
 function createTsconfigAliasCustomResolver(
   replacement: string,
