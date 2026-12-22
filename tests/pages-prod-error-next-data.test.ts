@@ -150,11 +150,14 @@ describe("Pages production error page __NEXT_DATA__.err through a notFound /500"
   });
 
   // The 404 page is part of the forced /500 render, so when it throws as well
-  // the server answers the plain 500 rather than rendering /500 again.
+  // the server answers the plain 500 rather than rendering /500 again. The
+  // fixture's `_error` stops throwing after a few rounds, so if the server
+  // loops, this gets the "error loop not ended" page instead of hanging.
   it("ends the error render when the 404 page rendered for it throws", async () => {
-    const res = await fetch(`${baseUrl}/error-loop`, { signal: AbortSignal.timeout(10_000) });
+    const res = await fetch(`${baseUrl}/error-loop`);
     expect(res.status).toBe(500);
     const html = await res.text();
+    expect(html).not.toContain("error loop not ended");
     expect(html).not.toContain("error page");
     expect(html).not.toContain("error page failed");
   });
