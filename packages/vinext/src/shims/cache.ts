@@ -26,6 +26,7 @@ import {
 import { getOrCreateAls } from "./internal/als-registry.js";
 import { sha256Hex } from "../utils/hash.js";
 import { isInsideUnifiedScope, getRequestContext } from "./unified-request-context.js";
+import { cacheForRequest } from "./cache-for-request.js";
 import { workUnitAsyncStorage, type WorkUnitStore } from "./internal/work-unit-async-storage.js";
 import { recordUseCacheInvalidDynamicUsageError } from "./internal/headers-state.js";
 import { makeHangingPromise } from "./internal/make-hanging-promise.js";
@@ -778,31 +779,80 @@ function waitUntilUnstableCacheRevalidation(promise: Promise<void>): void {
   getRequestContext().executionContext?.waitUntil(promise);
 }
 
+// The request's refreshes of stale unstable_cache entries, by key, background
+// and foreground alike, like Next.js's `workStore.pendingRevalidates`. Each
+// resolves to the fresh value, or to the stale value if the refresh fails.
+const getRequestUnstableCacheRefreshes = cacheForRequest(() => new Map<string, Promise<unknown>>());
+
+function startUnstableCacheRefresh(
+  cacheKey: string,
+  staleValue: unknown,
+  refresh: () => Promise<unknown>,
+  failureMessage: string,
+): Promise<unknown> {
+  const refreshing = refresh().catch((err: unknown) => {
+    console.error(`[vinext] ${failureMessage} for ${cacheKey}:`, err);
+    return staleValue;
+  });
+  getRequestUnstableCacheRefreshes().set(cacheKey, refreshing);
+  return refreshing;
+}
+
 function scheduleUnstableCacheBackgroundRevalidation(
   cacheKey: string,
+  staleValue: unknown,
   refresh: () => Promise<unknown>,
 ): void {
+  // Isolate-wide, so concurrent requests don't each refresh the entry.
   const pending = getPendingUnstableCacheRevalidations();
-  if (pending.has(cacheKey)) return;
+  if (pending.has(cacheKey) || getRequestUnstableCacheRefreshes().has(cacheKey)) return;
 
   // As with a "use cache" regeneration (regenerateInBackground), the refresh
   // feeds neither its cache life nor its tags back into the request, a layout
   // probe, or an enclosing cache that served the stale value.
-  const revalidation = runWithDetachedCacheObservations(() =>
-    runWithDetachedFetchObservations(() => _useCacheContextAls.exit(refresh)),
-  )
+  const revalidation = startUnstableCacheRefresh(
+    cacheKey,
+    staleValue,
+    () =>
+      runWithDetachedCacheObservations(() =>
+        runWithDetachedFetchObservations(() => _useCacheContextAls.exit(refresh)),
+      ),
+    "unstable_cache background revalidation failed",
+  );
+  const trackedRevalidation = revalidation
     .then(() => undefined)
-    .catch((err) => {
-      console.error(`[vinext] unstable_cache background revalidation failed for ${cacheKey}:`, err);
+    .finally(() => {
+      if (pending.get(cacheKey) === trackedRevalidation) {
+        pending.delete(cacheKey);
+      }
     });
-  const trackedRevalidation = revalidation.finally(() => {
-    if (pending.get(cacheKey) === trackedRevalidation) {
-      pending.delete(cacheKey);
-    }
-  });
 
   pending.set(cacheKey, trackedRevalidation);
   waitUntilUnstableCacheRevalidation(trackedRevalidation);
+}
+
+/**
+ * Refresh a stale entry before returning it, as Next.js does inside a work
+ * store when the entry's consumer will persist the result: the request's
+ * reads of the entry share one refresh, including one a read outside a cache
+ * scope started in the background, and if it fails they get the stale value,
+ * with the error logged.
+ * Source: https://github.com/vercel/next.js/blob/canary/packages/next/src/server/web/spec-extension/unstable-cache.ts
+ */
+function refreshStaleUnstableCacheEntryInForeground(
+  cacheKey: string,
+  staleValue: unknown,
+  refresh: () => Promise<unknown>,
+): Promise<unknown> {
+  return (
+    getRequestUnstableCacheRefreshes().get(cacheKey) ??
+    startUnstableCacheRefresh(
+      cacheKey,
+      staleValue,
+      refresh,
+      "unstable_cache revalidation failed; using the stale value",
+    )
+  );
 }
 
 function runUnstableCacheCallback<Args extends unknown[], Result>(
@@ -937,8 +987,8 @@ export function unstable_cache<T extends (...args: any[]) => Promise<any>>(
     // fresh result is still stored.
     if (!isDraftMode && !isNestedUnstableCacheCall() && !_isOnDemandRevalidate()) {
       // Try to get from cache. Stale entries are usable in normal App Router
-      // requests, but foreground-refresh inside revalidation scopes so the
-      // regenerated page/route stores fresh data.
+      // requests, but foreground-refresh inside revalidation scopes and inside
+      // an enclosing "use cache", so what stores the result stores fresh data.
       const softTags = getCurrentFetchSoftTags();
       const existing = _hasPendingRevalidatedTag([...tags, ...softTags])
         ? null
@@ -954,7 +1004,7 @@ export function unstable_cache<T extends (...args: any[]) => Promise<any>>(
         if (cached.ok) {
           if (existing.cacheState === "stale") {
             if (shouldServeStaleUnstableCacheEntry()) {
-              scheduleUnstableCacheBackgroundRevalidation(cacheKey, () =>
+              scheduleUnstableCacheBackgroundRevalidation(cacheKey, cached.value, () =>
                 refreshUnstableCacheResult(
                   fn,
                   args,
@@ -969,6 +1019,24 @@ export function unstable_cache<T extends (...args: any[]) => Promise<any>>(
               );
               return cached.value;
             }
+            if (isInsideWorkStoreScope()) {
+              return await refreshStaleUnstableCacheEntryInForeground(cacheKey, cached.value, () =>
+                refreshUnstableCacheResult(
+                  fn,
+                  args,
+                  keyedArgs,
+                  cacheKey,
+                  tags,
+                  revalidateSeconds,
+                  staleEntry,
+                  cacheRead,
+                  false,
+                ),
+              );
+            }
+            // Like Next.js without a work store (Pages Router, outside a
+            // render), the refresh below runs on its own and its failure
+            // propagates.
           } else {
             return cached.value;
           }
