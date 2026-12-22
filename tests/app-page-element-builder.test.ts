@@ -4943,7 +4943,7 @@ describe("buildPageElements", () => {
     // cache miss or a regeneration, through prerenderAppPage with
     // isPrerendering), but not a dynamic one.
     it("checks a production render of a page that may be stored", async () => {
-      const buildProduction = (isUncacheableRender: boolean) => {
+      const buildProduction = (isUncacheableRender: boolean, isStorableRender?: boolean) => {
         const options = createBaseOptions({
           route: createSyntheticRoute({
             layouts: [createSyntheticPageModuleWithoutDefault()],
@@ -4956,13 +4956,23 @@ describe("buildPageElements", () => {
         });
         return buildPageElements({
           ...options,
-          pageRequest: { ...options.pageRequest, isProduction: true, isUncacheableRender },
+          pageRequest: {
+            ...options.pageRequest,
+            isProduction: true,
+            isUncacheableRender,
+            isStorableRender,
+          },
         });
       };
       await expect(buildProduction(false)).rejects.toThrow(
         'The default export is not a React Component in "/blog/layout"',
       );
       await expect(buildProduction(true)).resolves.toBeDefined();
+      // An interception says whether its own render may be stored.
+      await expect(buildProduction(true, true)).rejects.toThrow(
+        'The default export is not a React Component in "/blog/layout"',
+      );
+      await expect(buildProduction(false, false)).resolves.toBeDefined();
     });
 
     // The wiring reports the files a loading shell renders: a parallel slot's

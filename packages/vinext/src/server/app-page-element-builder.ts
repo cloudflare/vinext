@@ -303,6 +303,12 @@ export type AppPagePageRequest<TModule extends AppPageModule = AppPageModule> = 
   isForceStatic?: boolean;
   /** The render can never be stored (see buildAppPageElements). */
   isUncacheableRender?: boolean;
+  /**
+   * Whether this render may be stored, so a production render of it checks
+   * segment default exports as Next.js's prerenderAppPage does. Defaults to
+   * `!isUncacheableRender`; an interception passes its own.
+   */
+  isStorableRender?: boolean;
   /** A loading shell without a loading boundary is the route tree (see buildAppPageElements). */
   routeTreeOnlyPrefetchShell?: boolean;
   /** Layouts the navigating client holds (see buildAppPageElements). */
@@ -425,6 +431,7 @@ export async function buildPageElements<
     observePageSearchParamsAccess = false,
     isForceStatic = false,
     isUncacheableRender = false,
+    isStorableRender = !isUncacheableRender,
     routeTreeOnlyPrefetchShell = false,
     mountedLayouts = null,
     serveStreamingMetadata,
@@ -507,7 +514,7 @@ export async function buildPageElements<
   // as it wires it (see buildAppPageElements), so only the segments the render
   // reaches are checked; an empty prefetch reaches none.
   const isPrerenderingRender =
-    process.env.VINEXT_PRERENDER === "1" || (isProduction && !isUncacheableRender);
+    process.env.VINEXT_PRERENDER === "1" || (isProduction && isStorableRender);
   const segmentFiles: AppPageSegmentFile[] | null =
     (process.env.NODE_ENV === "development" || isPrerenderingRender) &&
     renderMode !== APP_RSC_RENDER_MODE_PREFETCH_EMPTY

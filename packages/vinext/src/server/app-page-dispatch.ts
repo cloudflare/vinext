@@ -401,6 +401,8 @@ export type DispatchAppPageOptions<TRoute extends AppPageDispatchRoute> = {
     options?: {
       isForceStatic?: boolean;
       isUncacheableRender?: boolean;
+      /** Whether this render may be stored; defaults to `!isUncacheableRender`. */
+      isStorableRender?: boolean;
       routeTreeOnlyPrefetchShell?: boolean;
       /** Layouts the navigating client holds, which the render may leave out. */
       mountedLayouts?: ReadonlySet<string> | null;
@@ -1608,6 +1610,15 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   // Whether it is force-static or dynamic = "error", so its render can't read
   // the request.
   let isInterceptRequestIndependent = false;
+  // Whether the intercepted response may be stored: one that can't be static,
+  // a render known dynamic before it starts, or a draft-mode request never is,
+  // like a page's own render. In production, nor is any other interception
+  // that can read the request.
+  const isInterceptStorable = (): boolean =>
+    (options.pprRuntime !== undefined || interceptConfig?.isStaticEligible === true) &&
+    !isDraftMode &&
+    !isInterceptKnownDynamic &&
+    !(options.isProduction && !isInterceptRequestIndependent);
   // The head the page's render prepared, for its special-error fallback.
   const renderedRouteHead: RouteHeadRef = {
     observeSearchParams: !isForceStatic,
@@ -1710,6 +1721,10 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
             observeMetadataSearchParamsAccess: interceptDynamicConfig !== "force-static",
             observePageSearchParamsAccess: interceptDynamicConfig !== "force-static",
             isUncacheableRender,
+            // The response renders the interception, so whether it may be
+            // stored follows the interception's own config (see the
+            // response's Cache-Control below), not the matched target's.
+            isStorableRender: isInterceptStorable(),
             routeTreeOnlyPrefetchShell,
             serveStreamingMetadata: placeGeneratedMetadataInBody,
             placeStreamedMetadataInHead: options.renderWholeDocument === true,
@@ -1786,21 +1801,11 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
         );
       }
       // This response renders the interception, so it takes the interception's
-      // cacheability and dynamic config, not the matched target's. One that
-      // can't be static, a render known dynamic before it starts, or a
-      // draft-mode request is never cacheable, like a page's own render. In
-      // production, so is any other interception that can read the request:
-      // this response is never stored and can still reach a dynamic API as it
-      // streams. Middleware's policy still wins, merged after, as in the RSC
-      // builder.
-      const isInterceptStaticEligible =
-        options.pprRuntime !== undefined || interceptConfig?.isStaticEligible === true;
-      if (
-        !isInterceptStaticEligible ||
-        isDraftMode ||
-        isInterceptKnownDynamic ||
-        (options.isProduction && !isInterceptRequestIndependent)
-      ) {
+      // cacheability and dynamic config, not the matched target's (see
+      // isInterceptStorable). An interception that can read the request can
+      // still reach a dynamic API as it streams. Middleware's policy still
+      // wins, merged after, as in the RSC builder.
+      if (!isInterceptStorable()) {
         interceptHeaders.set("Cache-Control", resolveUncacheableCacheControl(options.isProduction));
       }
       mergeMiddlewareResponseHeaders(interceptHeaders, options.middlewareContext.headers);

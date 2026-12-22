@@ -7323,6 +7323,9 @@ describe("app page dispatch", () => {
       {
         isForceStatic: false,
         isUncacheableRender: true,
+        // The dynamic = "error" interception's own render may be stored,
+        // whatever the matched target's.
+        isStorableRender: true,
         routeTreeOnlyPrefetchShell: true,
         observeMetadataSearchParamsAccess: true,
         observePageSearchParamsAccess: true,
@@ -9391,6 +9394,45 @@ describe("app page dispatch", () => {
       );
       expect(options.renderErrorBoundaryPage).not.toHaveBeenCalled();
     });
+
+    // A production render that may be stored checks segment default exports
+    // (buildPageElements). An interception's response may be stored by its own
+    // config, not the matched target's (isInterceptStorable).
+    it.each([
+      ["force-dynamic", false],
+      ["force-static", true],
+    ] as const)(
+      "tells a production %s interception's tree whether its render may be stored",
+      async (dynamic, isStorableRender) => {
+        const sourceRoute = createRoute({ pattern: "/feed", routeSegments: ["feed"] });
+        const buildPageElement = vi.fn(async () => React.createElement("main", null, "modal"));
+        const { options } = createDispatchOptions({
+          buildPageElement,
+          cleanPathname: "/photos/1",
+          findIntercept: () => ({
+            matchedParams: { id: "1" },
+            page: { default: "photo-modal", dynamic },
+            slotKey: "modal@app/feed/@modal",
+            sourceRouteIndex: 1,
+          }),
+          getSourceRoute: (sourceRouteIndex) => (sourceRouteIndex === 1 ? sourceRoute : undefined),
+          interceptionContext: "/feed",
+          isProduction: true,
+          isRscRequest: true,
+          params: { id: "1" },
+          route: createRoute({ isDynamic: true, params: ["id"], pattern: "/photos/[id]" }),
+        });
+
+        await dispatchAppPage(options);
+        expect(buildPageElement).toHaveBeenCalledWith(
+          expect.anything(),
+          expect.anything(),
+          expect.anything(),
+          expect.anything(),
+          expect.objectContaining({ isStorableRender }),
+        );
+      },
+    );
 
     // A loading-shell prefetch checks its segments too (buildPageElements).
     it.each([
