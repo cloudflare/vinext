@@ -5008,6 +5008,32 @@ describe("fetch cache shim", () => {
       expect(fetchMock).not.toHaveBeenCalled();
     });
 
+    // A promise the render created and a later request consumes: once the
+    // render's request is done it rejects instead of hanging that request.
+    it("rejects a promise derived from an unissued fetch once the render's request is done", async () => {
+      const { owner, render } = startStaticShellRender();
+      const derived = runInPrerenderStaticShellRender(render, () =>
+        fetch("https://api.example.com/static-shell-derived").then((response) => response.status),
+      );
+      disposePrerenderStaticShellOwner(owner);
+      await expect(derived).rejects.toThrow(
+        "Route /page used fetch() during prerendering but the render was aborted.",
+      );
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it("leaves an explicit no-store fetch unissued, and rejects it once the render's request is done", async () => {
+      const { owner, render } = startStaticShellRender();
+      const pending = runInPrerenderStaticShellRender(render, () =>
+        fetch("https://api.example.com/static-shell-no-store", { cache: "no-store" }),
+      );
+      disposePrerenderStaticShellOwner(owner);
+      await expect(pending).rejects.toThrow(
+        "Route /page used fetch() during prerendering but the render was aborted.",
+      );
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
     it("issues a Request whose own next.revalidate configures it", async () => {
       const { owner, render } = startStaticShellRender();
       // Next.js's `getNextField` reads a Request input's `next` when `init`

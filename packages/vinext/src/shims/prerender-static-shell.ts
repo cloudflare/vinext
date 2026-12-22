@@ -54,7 +54,7 @@ export type PrerenderStaticShellRender = {
   /**
    * Aborted when the render's request is done. The render stops validating,
    * also in work that outlives it with its async context (an `after()`
-   * callback), and the fetches it left unissued reject.
+   * callback), and its holes and the fetches it left unissued reject.
    */
   readonly lifetime: AbortController;
   readonly holeKinds: Set<PrerenderStaticShellHoleKind>;
@@ -117,13 +117,20 @@ export function runWithPrerenderStaticShellOwner<T>(
   return ownerAls.run(owner, fn);
 }
 
-/** Ends the owner's render once its request is done. */
+/**
+ * Ends the owner's render once its request is done. A render still waiting on
+ * a hole is aborted first, in one step, so React marks its tasks aborted
+ * before the holes reject on the render's lifetime.
+ */
 export function disposePrerenderStaticShellOwner(owner: PrerenderStaticShellOwner): void {
   const render = owner.render;
   if (!render) return;
   if (render.abortTimer) {
     clearTimeout(render.abortTimer);
     render.abortTimer = null;
+  }
+  if (render.holeKinds.size > 0 && isRenderValidating(render)) {
+    render.abortController.abort(new PrerenderStaticShellAbort(holeDigestKind(render)));
   }
   render.lifetime.abort();
 }
@@ -208,19 +215,23 @@ export function makePrerenderStaticShellHangingPromise<T>(expression: string): P
  * Suspends a request data access in the page render of a build prerender that
  * validates its static shell, as Next.js's prerender does. Returns null
  * anywhere else, where the caller reads the request as usual.
+ *
+ * The hole stays pending while the render validates, so no application code
+ * can catch it and complete the shell. Like Next.js's hanging promises on
+ * their prerender's signal, it rejects once the render's request is done,
+ * after the Flight render was aborted: a promise kept past the render, such
+ * as one a later request awaits through module scope, doesn't hang forever.
  */
 export function suspendForPrerenderStaticShell<T>(
   kind: PrerenderStaticShellHoleKind,
+  expression: string,
 ): Promise<T> | null {
   const render = activeRender();
   if (!render) return null;
   render.holeKinds.add(kind);
   for (const task of taskStackAls.getStore() ?? []) task.settle();
   scheduleAbortCheck(render);
-  // Never settles, so no application code can catch it and go on: the code
-  // after the access must not run in the prerender, and the abandoned
-  // continuation is collected with the request.
-  return new Promise<T>(() => {});
+  return makeHangingPromise<T>(render.lifetime.signal, render.route, expression);
 }
 
 /**

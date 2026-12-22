@@ -51,7 +51,7 @@ describe("prerender static shell validation", () => {
       await later;
       return {
         validating: isInPrerenderStaticShellRender(),
-        hole: suspendForPrerenderStaticShell("dynamic"),
+        hole: suspendForPrerenderStaticShell("dynamic", "connection()"),
         task: await trackPrerenderStaticShellTask(async () => "ran"),
       };
     });
@@ -65,12 +65,60 @@ describe("prerender static shell validation", () => {
     expect(await aborted(render, 120)).toBe(false);
   });
 
+  // Like Next.js's `makeDynamicHangingPromise` on its prerender's signal
+  // (server/dynamic-rendering-utils.ts).
+  it("keeps a hole pending through the render's abort, and rejects it once the request is done", async () => {
+    const { owner, render } = startRender();
+    const settled: string[] = [];
+    const hole = runInPrerenderStaticShellRender(render, () =>
+      suspendForPrerenderStaticShell<void>("dynamic", "connection()"),
+    );
+    if (!hole) throw new Error("expected a hole");
+    // Kept past the render, such as in module scope for a later request.
+    const kept = hole.then(
+      () => settled.push("resolved"),
+      (error: unknown) => {
+        settled.push("rejected");
+        throw error;
+      },
+    );
+
+    expect(await aborted(render, 2_000)).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(settled).toEqual([]);
+
+    disposePrerenderStaticShellOwner(owner);
+    await expect(kept).rejects.toThrow(
+      "Route /page used connection() during prerendering but the render was aborted.",
+    );
+    expect(settled).toEqual(["rejected"]);
+  });
+
+  it("aborts a render still waiting on a hole before the hole rejects", async () => {
+    const { owner, render } = startRender();
+    const order: string[] = [];
+    render.abortController.signal.addEventListener("abort", () => order.push("abort"));
+    const hole = runInPrerenderStaticShellRender(render, () =>
+      suspendForPrerenderStaticShell<void>("runtime", "cookies()"),
+    );
+    if (!hole) throw new Error("expected a hole");
+    const rejected = hole.catch(() => order.push("reject"));
+
+    // The request ends before the quiet window does.
+    disposePrerenderStaticShellOwner(owner);
+    await rejected;
+    expect(order).toEqual(["abort", "reject"]);
+    expect(render.abortController.signal.reason).toMatchObject({
+      digest: "VINEXT_PRERENDER_STATIC_SHELL_HOLE:runtime",
+    });
+  });
+
   it("doesn't wait for a cache call whose argument waits on a hole", async () => {
     const { owner, render } = startRender();
     // `const live = connection(); await cached(live)`: the hole opens first,
     // then the call starts and its argument never encodes.
     const call = runInPrerenderStaticShellRender(render, () => {
-      const live = suspendForPrerenderStaticShell<void>("dynamic");
+      const live = suspendForPrerenderStaticShell<void>("dynamic", "connection()");
       return trackPrerenderStaticShellTask(
         async (inputReady) => {
           await live;
@@ -94,7 +142,7 @@ describe("prerender static shell validation", () => {
       finishFill = resolve;
     });
     const call = runInPrerenderStaticShellRender(render, () => {
-      void suspendForPrerenderStaticShell("dynamic");
+      void suspendForPrerenderStaticShell("dynamic", "connection()");
       return trackPrerenderStaticShellTask(
         async (inputReady) => {
           inputReady();
