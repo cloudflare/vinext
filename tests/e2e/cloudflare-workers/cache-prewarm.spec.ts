@@ -433,15 +433,22 @@ test("revalidateTag with a cacheLife profile serves the stale value while it reg
     const headers = response.headers();
     expect(response.ok(), JSON.stringify({ backend, headers })).toBe(true);
     const match =
-      /data-testid="getter-args-tagged" data-produced-at="(\d+)" data-requested-at="(\d+)">([^<]+)</.exec(
+      /data-testid="getter-args-tagged" data-produced-at="(\d+)" data-requested-at="(\d+)" data-produced-here="(true|false)">([^<]+)</.exec(
         await response.text(),
       );
-    expect(match?.[3], JSON.stringify({ backend, headers })).toMatch(new RegExp(`^${tag}:`));
+    expect(match?.[4], JSON.stringify({ backend, headers })).toMatch(new RegExp(`^${tag}:`));
     const producedAt = Number(match![1]);
     const requestedAt = Number(match![2]);
     // Both times come from the server, so the age needs no client clock. It is
     // negative for a value this request produced.
-    return { value: match![3], producedAt, requestedAt, age: requestedAt - producedAt, headers };
+    return {
+      value: match![4],
+      producedAt,
+      requestedAt,
+      age: requestedAt - producedAt,
+      producedHere: match![3] === "true",
+      headers,
+    };
   };
   const reads: Awaited<ReturnType<typeof read>>[] = [];
   const trace = () => JSON.stringify({ backend, reads: reads.slice(-6) });
@@ -493,13 +500,15 @@ test("revalidateTag with a cacheLife profile serves the stale value while it reg
     .not.toBe(before);
   // The value stays fresh for five minutes, so only the revalidated tag can have
   // made it stale. The first new value proves a read saw the marker and served
-  // the old value stale: it was produced after the warm-up, and before the read
-  // that first returned it asked for it, so in the background of an earlier
-  // read, which returned the old value. A read that treated the tag as expired
-  // would block on the regeneration and return a value it produced itself.
+  // the old value stale: it was produced after the warm-up, and not by the read
+  // that first returned it, so in the background of an earlier read, which
+  // returned the old value. A read that treated the tag as expired would block
+  // on the regeneration and return a value it produced itself. The page tells
+  // which request produced it, so a regeneration still running when that read
+  // starts doesn't matter.
   const regenerated = reads.slice(revalidated).find((entry) => entry.value !== before)!;
   expect(regenerated.producedAt, trace()).toBeGreaterThan(settled.requestedAt);
-  expect(regenerated.producedAt, trace()).toBeLessThan(regenerated.requestedAt);
+  expect(regenerated.producedHere, trace()).toBe(false);
 });
 
 test("useSearchParams() inside Suspense keeps the query out of a static page", async ({

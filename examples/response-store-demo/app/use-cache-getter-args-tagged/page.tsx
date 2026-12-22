@@ -1,17 +1,29 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { cacheLife, cacheTag } from "next/cache";
 import { connection } from "next/server";
+
+// The id of the request whose page called the cached function. A background
+// regeneration keeps the id of the request that started it, or none when the
+// Response Store calls the function itself.
+const pageRequest = new AsyncLocalStorage<string>();
 
 // Flight serializes a getter's value, so the Response Store regenerates this value by
 // calling the function with the encoded argument. It stays fresh for five minutes,
 // longer than a deployed KV test takes even with the colo caching each read for a
 // minute, so only revalidating its tag makes it stale within a test.
-// The value carries when it was produced, and the page when it asked for it, so a
-// test can tell how old a cached value is and which request produced it.
-async function getValue(value: { id: string }): Promise<{ value: string; producedAt: number }> {
+// The value carries when it was produced, and by which request, so a test can tell
+// how old a cached value is and whether the request that returned it produced it.
+async function getValue(
+  value: { id: string },
+): Promise<{ value: string; producedAt: number; producedBy: string | null }> {
   "use cache: remote";
   cacheLife({ revalidate: 300, expire: 600 });
   cacheTag(value.id);
-  return { value: `${value.id}:${crypto.randomUUID()}`, producedAt: Date.now() };
+  return {
+    value: `${value.id}:${crypto.randomUUID()}`,
+    producedAt: Date.now(),
+    producedBy: pageRequest.getStore() ?? null,
+  };
 }
 
 export default async function UseCacheGetterArgsTaggedPage({
@@ -32,15 +44,17 @@ export default async function UseCacheGetterArgsTaggedPage({
       return id;
     },
   };
-  // A value produced before the page asked for it came from the cache: stored by an
-  // earlier request, or regenerated in its background.
+  const requestId = crypto.randomUUID();
   const requestedAt = Date.now();
-  const { value, producedAt } = await getValue(input);
+  const { value, producedAt, producedBy } = await pageRequest.run(requestId, () =>
+    getValue(input),
+  );
   return (
     <output
       data-testid="getter-args-tagged"
       data-produced-at={producedAt}
       data-requested-at={requestedAt}
+      data-produced-here={String(producedBy === requestId)}
     >
       {value}
     </output>
