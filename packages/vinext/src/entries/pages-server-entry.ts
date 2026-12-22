@@ -678,6 +678,11 @@ ${pageRouteEntries.join(",\n")}
 export function getPagesAppComponent() {
   return AppComponent;
 }
+// The _error page, which the build renders as the static 404 when there is no
+// custom /404. The prerender's static-paths endpoint checks its data methods.
+export function getPagesErrorPageRoute() {
+  return _errorPageRoute;
+}
 export const publicFiles = new Set(${JSON.stringify(publicFiles)});
 export const clientBuildFiles = new Set(__pagesClientAssets.clientBuildFiles ?? []);
 const _pageRouteTrie = _buildRouteTrie(pageRoutes);

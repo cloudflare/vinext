@@ -940,6 +940,10 @@ async function __loadPrerenderPagesAppComponent() {
   const __gspSsrEntry = await __ensureHybridPagesApplication();
   return __gspSsrEntry.getPagesAppComponent?.() ?? null;
 }
+async function __loadPrerenderPagesErrorPageRoute() {
+  const __gspSsrEntry = await __ensureHybridPagesApplication();
+  return __gspSsrEntry.getPagesErrorPageRoute?.() ?? null;
+}
 `
     : "export function __ensureHybridPagesApplication() {}";
   const applicationInitializationCode = instrumentationPath
@@ -2253,7 +2257,8 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
   ${
     hasPagesDir
       ? `loadPrerenderPagesRoutes: __loadPrerenderPagesRoutes,
-  loadPrerenderPagesAppComponent: __loadPrerenderPagesAppComponent,`
+  loadPrerenderPagesAppComponent: __loadPrerenderPagesAppComponent,
+  loadPrerenderPagesErrorPageRoute: __loadPrerenderPagesErrorPageRoute,`
       : ""
   }
   ${

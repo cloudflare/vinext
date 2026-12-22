@@ -8650,6 +8650,33 @@ describe("Production server middleware (Pages Router)", () => {
     expect(await html.text()).toBe("The requested resource isn't a valid image.");
   });
 
+  // Ported from Next.js: test/e2e/image-optimizer/util.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/image-optimizer/util.ts
+  // ("should error if the resource isn't a valid image", "should not allow html
+  // because detectContentType returns null").
+  it("refuses a public file that is no image as an invalid /_next/image source", async () => {
+    for (const source of ["/dedupe-script.js", "/html-alias.html"]) {
+      const res = await fetch(`${prodUrl}/_next/image?url=${encodeURIComponent(source)}&w=64&q=75`);
+      expect(res.status, source).toBe(400);
+      expect(await res.text(), source).toBe("The requested resource isn't a valid image.");
+    }
+
+    const svg = await fetch(`${prodUrl}/_next/image?url=%2Flogo.svg&w=64&q=75`);
+    expect(svg.status).toBe(400);
+    expect(await svg.text()).toBe('"url" parameter is valid but image type is not allowed');
+  });
+
+  // Next.js' detectContentType types a source by its bytes, not its name.
+  it("answers a refused public file as its bytes are typed, not its extension", async () => {
+    const svgAsText = await fetch(`${prodUrl}/_next/image?url=%2Fsvg-as-text.txt&w=64&q=75`);
+    expect(svgAsText.status).toBe(400);
+    expect(await svgAsText.text()).toBe('"url" parameter is valid but image type is not allowed');
+
+    const textAsSvg = await fetch(`${prodUrl}/_next/image?url=%2Ftext-as-image.svg&w=64&q=75`);
+    expect(textAsSvg.status).toBe(400);
+    expect(await textAsSvg.text()).toBe("The requested resource isn't a valid image.");
+  });
+
   it("rejects res.appendHeader after the API route wrote its headers in production", async () => {
     const res = await fetch(`${prodUrl}/api/append-header-after-write`);
     expect(res.status).toBe(200);
