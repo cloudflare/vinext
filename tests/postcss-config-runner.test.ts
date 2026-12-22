@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vite-plus/test";
-import { readCjsGlobals } from "../packages/vinext/src/plugins/postcss-config-runner.js";
+import {
+  pickCjsHelperNames,
+  readCjsGlobals,
+} from "../packages/vinext/src/plugins/postcss-config-runner.js";
 
 describe("readCjsGlobals", () => {
   const reads = (source: string) => [...(readCjsGlobals(source, "ts") ?? [])].sort();
@@ -73,5 +76,44 @@ describe("readCjsGlobals", () => {
 
   it("returns null for source that doesn't parse", () => {
     expect(readCjsGlobals(`module.exports = {`, "ts")).toBeNull();
+  });
+});
+
+describe("pickCjsHelperNames", () => {
+  const base = {
+    exportsKey: "__vinext_cjs_exports",
+    initialKey: "__vinext_cjs_initial_exports",
+    initialLocal: "__vinextInitialExports",
+    createRequire: "__vinextCreateRequire",
+  };
+
+  it("keeps the base names when the source uses none of them", () => {
+    expect(pickCjsHelperNames(`module.exports = { plugins: [] };`, "ts")).toEqual(base);
+  });
+
+  it("moves every name past one the source binds, references or exports", () => {
+    const suffixed = (n: number) =>
+      Object.fromEntries(Object.entries(base).map(([key, name]) => [key, `${name}_${n}`]));
+    expect(pickCjsHelperNames(`const __vinextInitialExports = 1;`, "ts")).toEqual(suffixed(1));
+    expect(pickCjsHelperNames(`__vinextCreateRequire();`, "ts")).toEqual(suffixed(1));
+    expect(pickCjsHelperNames(`export const __vinext_cjs_exports = {};`, "js")).toEqual(
+      suffixed(1),
+    );
+    expect(
+      pickCjsHelperNames(`const x = 1; export { x as "__vinext_cjs_initial_exports" };`, "js"),
+    ).toEqual(suffixed(1));
+    expect(
+      pickCjsHelperNames(`const __vinext_cjs_exports = 1, __vinext_cjs_exports_1 = 2;`, "ts"),
+    ).toEqual(suffixed(2));
+  });
+
+  it("decodes escaped identifiers", () => {
+    expect(pickCjsHelperNames(`const \\u005f_vinextCreateRequire = 1;`, "ts").createRequire).toBe(
+      "__vinextCreateRequire_1",
+    );
+  });
+
+  it("keeps the base names for source that doesn't parse", () => {
+    expect(pickCjsHelperNames(`const __vinextInitialExports = {`, "ts")).toEqual(base);
   });
 });

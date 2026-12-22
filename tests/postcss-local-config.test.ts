@@ -242,6 +242,25 @@ describe("experimental.turbopackLocalPostcssConfig: true", () => {
     expect(code).toMatch(/color\s*:\s*khaki/);
   });
 
+  it("keeps the CommonJS interop's helper names clear of a .cts config's own bindings", async () => {
+    // styles/helper-names-cts declares each name the interop used to inject.
+    const { code } = await preprocessCSS(
+      ".x { color: red; }",
+      path.join(dir, "styles/helper-names-cts/x.css"),
+      server.config,
+    );
+    expect(code).toMatch(/color\s*:\s*olive/);
+  });
+
+  it("reads an .mjs config's default export when it exports the interop's sentinel names", async () => {
+    const { code } = await preprocessCSS(
+      ".x { color: red; }",
+      path.join(dir, "styles/helper-names-mjs/x.css"),
+      server.config,
+    );
+    expect(code).toMatch(/color\s*:\s*orchid/);
+  });
+
   it("treats a null export of a natively imported .js config as empty, as Turbopack does", async () => {
     // styles/null-js's `.js` config sets `module.exports = null`. Turbopack's
     // loader for a `.js` config exports `mod.default ?? mod`, the namespace
