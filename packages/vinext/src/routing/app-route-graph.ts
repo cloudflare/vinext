@@ -2657,7 +2657,20 @@ function findMirroredSlotPage(
           : null
         : scoreCatchAllPropagation(slotUrl.urlSegments, routeUrl.urlSegments, slotSegments.length);
     if (score === null) continue;
-    if (!best || score > best.score) {
+    // Next.js tries equally deep catch-alls in its sorted scan's order
+    // (recursiveReadDir's `pathnames.sort()`), not this scan's folder order,
+    // which puts @children first: @right/(g)/[...b] before
+    // @right/@children/[...a].
+    const winsTie =
+      mode === "catch-all" &&
+      best !== null &&
+      score === best.score &&
+      score !== Number.MAX_SAFE_INTEGER &&
+      compareStrings(
+        toSlash(path.relative(slotDir, pagePath)),
+        toSlash(path.relative(slotDir, best.pagePath)),
+      ) < 0;
+    if (!best || score > best.score || winsTie) {
       best = {
         pagePath,
         segments: slotSegments,
@@ -2723,7 +2736,8 @@ function patternsCompatible(slotParts: readonly string[], routeParts: readonly s
  * prefix of the route. Next.js tries catch-alls deepest file path first
  * (`appPath.split("/").length`, route groups and `@children` included) and
  * the first one that fits fills the slot, so `rawDepth` (the page's segments
- * below the slot directory) ranks them, ties keeping scan order. Next.js
+ * below the slot directory) ranks them, ties going in app path order
+ * (`findMirroredSlotPage`). Next.js
  * leaves optional catch-alls and dynamic pages out
  * (packages/next/src/server/lib/router-utils/normalize-catchall-routes.ts).
  */
