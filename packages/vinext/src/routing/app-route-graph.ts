@@ -1056,23 +1056,13 @@ export async function buildAppRouteGraph(
 
   // Process page files in a single pass
   // Use function form of exclude for Node < 22.14 compatibility (string arrays require >= 22.14)
-  for await (const file of scanWithExtensions(
-    "**/page",
-    appDir,
-    scanMatcher.extensions,
-    excludeDir,
-  )) {
+  for (const file of await scanAppConventionFiles("page", appDir, scanMatcher, excludeDir)) {
     const route = fileToAppRoute(file, appDir, "page", scanMatcher);
     if (route) routes.push(route);
   }
 
   // Process route handler files (API routes) in a single pass
-  for await (const file of scanWithExtensions(
-    "**/route",
-    appDir,
-    scanMatcher.extensions,
-    excludeDir,
-  )) {
+  for (const file of await scanAppConventionFiles("route", appDir, scanMatcher, excludeDir)) {
     const route = fileToAppRoute(file, appDir, "route", scanMatcher);
     if (route) routes.push(route);
   }
@@ -1089,13 +1079,7 @@ export async function buildAppRouteGraph(
   const ghostParentRoutes: AppRouteGraphRoute[] = [];
   // Layouts resolve through `findFileWithExts` everywhere else (see
   // `discoverLayouts`), so declaration files stay layout candidates here too.
-  for await (const file of scanWithExtensions(
-    "**/layout",
-    appDir,
-    scanMatcher.extensions,
-    excludeDir,
-    { keepDeclarationFiles: true },
-  )) {
+  for (const file of await scanAppConventionFiles("layout", appDir, scanMatcher, excludeDir)) {
     const dir = path.dirname(file);
     const routeDir = dir === "." ? appDir : path.join(appDir, dir);
     if (!hasParallelSlotDirectory(routeDir)) continue;
@@ -1838,6 +1822,32 @@ function findCatchAllPage(dir: string, matcher: ValidFileMatcher): string | null
     if (page) return page;
   }
   return null;
+}
+
+/**
+ * Like Next.js, select one convention file per stem and directory using the
+ * configured pageExtensions order. A compound extension is the entire suffix
+ * after the fixed convention stem, not just the last dot-delimited part.
+ * Distinct directories still participate in ordinary route conflict checks.
+ */
+async function scanAppConventionFiles(
+  stem: "page" | "route" | "layout",
+  appDir: string,
+  matcher: ValidFileMatcher,
+  exclude: (name: string) => boolean,
+): Promise<string[]> {
+  const selected = new Map<string, { file: string; priority: number }>();
+  for await (const file of scanWithExtensions(`**/${stem}`, appDir, matcher.extensions, exclude, {
+    keepDeclarationFiles: stem === "layout",
+  })) {
+    const dir = path.dirname(file);
+    const extension = path.basename(file).slice(stem.length + 1);
+    const priority = matcher.extensions.indexOf(extension);
+    if (priority < 0) continue;
+    const previous = selected.get(dir);
+    if (!previous || priority < previous.priority) selected.set(dir, { file, priority });
+  }
+  return Array.from(selected.values(), ({ file }) => file);
 }
 
 /**
