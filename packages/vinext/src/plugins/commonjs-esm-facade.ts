@@ -349,8 +349,8 @@ function moduleExportsObjectKeys(program: ESTree.Program): Set<string> {
   return keys;
 }
 
-// An id with an explicit ESM extension, before any query.
-const ESM_EXTENSION_RE = /\.m[jt]s(?:[?#]|$)/;
+// A path (without its query or hash) with an explicit ESM extension.
+const ESM_EXTENSION_RE = /\.m[jt]s$/i;
 
 // A `\uXXXX` or `\u{X…}` escape, which can spell an identifier.
 const UNICODE_ESCAPE_RE = /\\u(?:\{([\da-f]+)\}|([\da-f]{4}))/gi;
@@ -391,7 +391,7 @@ export function addModuleExportsObjectKeys(
   id: string,
 ): string | undefined {
   // A `.mjs` or `.mts` file is ESM by its extension, whatever its syntax.
-  if (ESM_EXTENSION_RE.test(id)) return undefined;
+  if (ESM_EXTENSION_RE.test(id.split(/[?#]/, 1)[0])) return undefined;
   const start = output.lastIndexOf(EXPORT_FACADE_START);
   if (start === -1) return undefined;
   const end = output.indexOf(EXPORT_FACADE_END, start);

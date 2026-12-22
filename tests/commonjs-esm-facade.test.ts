@@ -366,6 +366,17 @@ describe("addModuleExportsObjectKeys", () => {
     },
   );
 
+  it("still exports the keys of a .js file whose query ends in .mjs", async () => {
+    const source = `module.exports = { foo: 1 };`;
+    const queryId = `${id}?source=dep.mjs`;
+    const output = (await transformCommonJs(source, queryId))?.code;
+
+    expect(output).toBeDefined();
+    const added = addModuleExportsObjectKeys(source, output!, queryId);
+    expect(added).toBeDefined();
+    expect(await exportedValues(added!)).toMatchObject({ foo: 1 });
+  });
+
   it("still exports the keys when module.exports is only read, extended or checked", async () => {
     const source = [
       `module.exports = { foo: 1 };`,
