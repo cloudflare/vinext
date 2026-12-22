@@ -1,7 +1,7 @@
 "use client";
 
 import { useTransition } from "react";
-import { redirectAction } from "../actions/actions";
+import { permanentRedirectAction, redirectAction } from "../actions/actions";
 
 export default function RedirectForm() {
   const [isPending, startTransition] = useTransition();
@@ -19,6 +19,22 @@ export default function RedirectForm() {
         }}
       >
         {isPending ? "Redirecting..." : "Redirect to About"}
+      </button>
+      <button
+        type="button"
+        data-testid="permanent-redirect-btn"
+        disabled={isPending}
+        onClick={() => startTransition(() => void permanentRedirectAction())}
+      >
+        Permanently redirect to About
+      </button>
+      <button
+        type="button"
+        data-testid="permanent-redirect-replace-btn"
+        disabled={isPending}
+        onClick={() => startTransition(() => void permanentRedirectAction("replace"))}
+      >
+        Permanently redirect and replace history
       </button>
     </div>
   );

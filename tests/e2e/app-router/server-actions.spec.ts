@@ -99,6 +99,34 @@ test.describe("Server Actions", () => {
     await expect(page.locator("h1")).toHaveText("About");
   });
 
+  // Ported from Next.js: test/e2e/app-dir/actions/app-action-navigation.test.ts
+  // https://github.com/vercel/next.js/blob/df9f1a39967906ef8597fd12c90e4d7cca421f38/test/e2e/app-dir/actions/app-action-navigation.test.ts
+  for (const { button, backTo, label } of [
+    {
+      button: "permanent-redirect-btn",
+      backTo: "/action-redirect-test",
+      label: "pushes by default",
+    },
+    {
+      button: "permanent-redirect-replace-btn",
+      backTo: "/",
+      label: "honors explicit replace",
+    },
+  ]) {
+    test(`permanentRedirect() in a server action ${label}`, async ({ page }) => {
+      await page.goto(`${BASE}/`);
+      await page.goto(`${BASE}/action-redirect-test`);
+      await waitForAppRouterHydration(page);
+
+      await page.getByTestId(button).click();
+      await expect(page).toHaveURL(`${BASE}/about`);
+      await expect(page.locator("h1")).toHaveText("About");
+
+      await page.goBack();
+      await expect(page).toHaveURL(`${BASE}${backTo}`);
+    });
+  }
+
   // Ported from Next.js: test/e2e/app-dir/actions/app-action.test.ts
   // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/actions/app-action.test.ts
   test("server action posts to the visible route and exposes text/plain failures", async ({

@@ -15,6 +15,7 @@ import {
   throwOnServerActionNotFound,
 } from "../packages/vinext/src/server/server-action-not-found.js";
 import {
+  permanentRedirect,
   redirect,
   unstable_isUnrecognizedActionError,
 } from "../packages/vinext/src/shims/navigation.js";
@@ -3672,7 +3673,7 @@ describe("app server action execution helpers", () => {
         },
         loadServerAction() {
           return Promise.resolve(() => {
-            throw { digest: "NEXT_REDIRECT;;%2Ftarget%3Fok%3D1;308" };
+            permanentRedirect("/target?ok=1");
           });
         },
         middlewareHeaders: new Headers([["x-middleware", "present"]]),
