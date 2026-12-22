@@ -563,9 +563,7 @@ describe("resolveAppPageSegmentConfig", () => {
     expect(
       resolveAppPageSegmentConfig({
         page: {},
-        parallelBranches: [
-          { isDefault: true, layout: { dynamic: "force-dynamic" }, page: {} },
-        ],
+        parallelBranches: [{ isDefault: true, layout: { dynamic: "force-dynamic" }, page: {} }],
       }).prerenderDynamicBailout,
     ).toBeUndefined();
     // A matched slot's layouts are in the tree, so their force-static does.
