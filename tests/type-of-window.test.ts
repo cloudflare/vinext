@@ -754,6 +754,44 @@ if ((enabled && import.meta.env.DEV) ?? fallback) require("nullish-dep")`;
     expect(result?.code ?? source).toBe(source);
   });
 
+  // A conditional applies GetValue to its arm, so a folded arm must not become
+  // a reference that `delete` or a call can see.
+  it("keeps a folded conditional arm a value, not a reference", () => {
+    const source = `delete (import.meta.env.PROD ? obj.x : 0)
+const value = (import.meta.env.PROD ? obj.method : fallback)()
+const name = import.meta.env.PROD ? local : other`;
+    const result = replaceConsumerEnvironmentConditions(source, {
+      importMetaEnv: productionServerEnv,
+    });
+    expect(result?.code).toContain("delete ((0, obj.x))");
+    expect(result?.code).toContain("const value = ((0, obj.method))()");
+    expect(result?.code).toContain("const name = (0, local)");
+    const run = new Function(
+      "obj",
+      "fallback",
+      result!.code.replace("const name = (0, local)", "").replaceAll("const ", "var "),
+    );
+    const obj = {
+      x: 1,
+      method(this: unknown) {
+        return this;
+      },
+    };
+    run(obj, () => null);
+    expect(obj.x).toBe(1);
+  });
+
+  it("folds nothing when the user defines import.meta itself", () => {
+    const env = { BASE_URL: "/", MODE: "development", DEV: true, PROD: false };
+    const define = { "import.meta": "({ env: { DEV: false } })" };
+    expect(getImportMetaEnvReplacement({ config: { consumer: "server", env, define } })).toEqual(
+      {},
+    );
+    expect(
+      getImportMetaEnvReplacement({ config: { consumer: "server", env, define, isBundled: true } }),
+    ).toEqual({});
+  });
+
   it("leaves import.meta.env keys out of the replacement unfolded", () => {
     const source = `if (!import.meta.env.SSR) require("client-only-dep")`;
     const result = replaceConsumerEnvironmentConditions(source, {

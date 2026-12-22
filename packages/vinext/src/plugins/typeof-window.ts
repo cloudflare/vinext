@@ -121,12 +121,15 @@ const FOLDED_IMPORT_META_ENV_KEYS = ["DEV", "PROD", "MODE", "BASE_URL", "SSR"] a
  *   so a user-defined `SSR` is only folded in its property forms.
  * - In an unbundled environment, a user define of the whole `import.meta.env`
  *   object replaces every read, so nothing is folded. Bundled builds overwrite
- *   that define with their own object.
+ *   that define with their own object. A define of `import.meta` itself turns
+ *   the fold off everywhere.
  */
 export function getImportMetaEnvReplacement(
   environment: ImportMetaEnvEnvironment,
 ): Pick<ConsumerEnvironmentReplacements, "importMetaEnv" | "importMetaEnvPropertyOnly"> {
   const { consumer, env, define = {}, isBundled = false } = environment.config;
+  // A define of `import.meta` itself can replace every read too.
+  if (Object.hasOwn(define, "import.meta")) return {};
   if (!isBundled && Object.hasOwn(define, "import.meta.env")) return {};
   const values: Record<string, string | boolean> = {};
   for (const key of FOLDED_IMPORT_META_ENV_KEYS) {
@@ -398,6 +401,15 @@ function combineConditions(
     effects: [...left.effects, ...right.effects],
     environment: left.environment || right.environment,
   };
+}
+
+/** Whether `node` evaluates to a reference (a binding or a property). */
+function isReference(node: ESTree.Node): boolean {
+  return (
+    node.type === "Identifier" ||
+    node.type === "MemberExpression" ||
+    node.type === "ChainExpression"
+  );
 }
 
 /** The replacements, with the source of the module being folded. */
@@ -681,7 +693,10 @@ export function replaceConsumerEnvironmentConditions(
           overwriteGap(effects.at(-1)!.end, selected.start, "), (");
           overwriteGap(selected.end, node.end, "))");
         } else {
-          output.overwrite(node.start, selected.start, "(");
+          // A conditional yields the value of its arm, never a reference, so
+          // `delete (c ? obj.x : 0)` must not delete and
+          // `(c ? obj.method : f)()` must not bind `obj`.
+          output.overwrite(node.start, selected.start, isReference(selected) ? "(0, " : "(");
           if (selected.end < node.end) {
             output.overwrite(selected.end, node.end, ")");
           } else {
