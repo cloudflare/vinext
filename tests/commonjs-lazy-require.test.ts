@@ -111,6 +111,18 @@ describe("functionScopedRequireCallees", () => {
     ).toEqual([]);
   });
 
+  it("skips calls with more than one argument, and the calls in their arguments", () => {
+    // webpack bundles only a one-argument require(). vite-plugin-commonjs
+    // hoists a longer call with every call in its arguments, which would
+    // drop a hidden one, and Rolldown would drop the arguments of a call it
+    // bundled.
+    const code = [
+      `function load() { return require("a", require("b"), () => require("c")); }`,
+      `function loadLazy() { return require("lazy"); }`,
+    ].join("\n");
+    expect(calledSpecifiers(code)).toEqual(["lazy"]);
+  });
+
   it("parses TypeScript sources by their extension", () => {
     expect(
       calledSpecifiers(
@@ -226,37 +238,21 @@ describe("hideFunctionScopedRequires", () => {
     expect(retried!.restore(output)).toBe(`import * as d from './dir/__vn000.js';\n${code}`);
   });
 
-  it("refuses to restore when the transform deletes as many hidden callees as it generates", () => {
+  it("keeps calls in a hoisted call's arguments for vite-plugin-commonjs to hoist", async () => {
+    const id = path.join(import.meta.dirname, "fixtures/module.js");
     const code = [
-      `require("./side-effect", () => require("a"), () => require("b"), () => require("c"));`,
-      `function load(name) { return require("./dynamic/" + name); }`,
+      `export function load() { return require("a", require("b")); }`,
+      `export function loadLazy() { return require("lazy"); }`,
     ].join("\n");
-    const hidden = hideFunctionScopedRequires(code, "/app/page.js");
+    const hidden = hideFunctionScopedRequires(code, id);
     expect(hidden).not.toBeNull();
-    expect(hidden!.code.match(/__vn000/g)).toHaveLength(3);
-    // vite-plugin-commonjs hoists the outer call, deleting its arguments and
-    // the three hidden callees in them, and writes `dynamic/__vn000.js`
-    // three times: as many occurrences as were hidden.
-    const generated = [
-      `import * as __CJS__import__0__ from "./side-effect";`,
-      `import * as d from './dynamic/__vn000.js';`,
-      `function __matchRequireRuntime0__(path) {`,
-      `  switch(path) {`,
-      `    case './dynamic/__vn000':`,
-      `    case './dynamic/__vn000.js':`,
-      `      return d;`,
-      `  }`,
-      `}`,
-      `__CJS__import__0__;`,
-      `function load(name) { return __matchRequireRuntime0__("./dynamic/" + name); }`,
-    ].join("\n");
-    expect(generated.match(/__vn000/g)).toHaveLength(3);
-    expect(hidden!.restore(generated)).toBeNull();
-
-    const retried = hideFunctionScopedRequires(code, "/app/page.js", generated);
-    expect(retried).not.toBeNull();
-    expect(retried!.code).not.toContain("__vn000");
-    expect(retried!.restore(generated)).toBe(generated);
+    const transformed = await createCommonJsTransform()(hidden!.code, id);
+    const restored = hidden!.restore(transformed.code)!;
+    // As before this change: the plugin hoists both, so `b` is still
+    // evaluated, at load, rather than dropped.
+    expect(restored).toMatch(/import \* as \w+ from "b"/);
+    expect(restored).toMatch(/import \* as \w+ from "a"/);
+    expect(restored).toContain(`return require("lazy");`);
   });
 
   it("restores a module with a dynamic require() that the transform leaves as it is", () => {

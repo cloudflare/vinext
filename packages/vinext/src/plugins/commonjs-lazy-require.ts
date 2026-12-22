@@ -48,20 +48,37 @@ export function requirePlaceholder(code: string): string | null {
   return null;
 }
 
-/**
- * Whether a call inside a function is one the build leaves to Rolldown: a
- * call of `require` (plain, parenthesized, optional, with comments or with
- * unicode escapes) whose first argument is a literal string. Rolldown bundles
- * such a call behind an initializer the call runs, as webpack does. A
- * non-literal argument is left out: vite-plugin-commonjs maps it to the files
- * it may load, and Rolldown can't.
- */
-export function isLazyRequireCall(node: ESTree.CallExpression): boolean {
+// A call of `require` (plain, parenthesized, optional, with comments or with
+// unicode escapes) whose first argument is a literal string.
+function isLiteralRequireCall(node: ESTree.CallExpression): boolean {
   return (
     node.arguments.length > 0 &&
     isIdentifierNamed(unwrapExpression(node.callee), "require") &&
     staticStringValue(unwrapExpression(node.arguments[0])) !== null
   );
+}
+
+/**
+ * Whether a call inside a function is one the build leaves to Rolldown: a
+ * literal `require()` call with exactly one argument, the only form webpack's
+ * CommonJS parser bundles (it skips any call whose `arguments.length !== 1`).
+ * Rolldown bundles such a call behind an initializer the call runs, as
+ * webpack does; it lowers a call with more arguments to its first one,
+ * dropping the others. A non-literal argument is left out:
+ * vite-plugin-commonjs maps it to the files it may load, and Rolldown can't.
+ */
+export function isLazyRequireCall(node: ESTree.CallExpression): boolean {
+  return node.arguments.length === 1 && isLiteralRequireCall(node);
+}
+
+/**
+ * Whether vite-plugin-commonjs hoists `node` and replaces the whole call, its
+ * extra arguments included: a literal `require()` call with more than one
+ * argument. A call in those arguments must stay where the plugin finds it,
+ * which hoists it too, as before: hidden, the plugin would delete it.
+ */
+export function hoistsRequireArguments(node: ESTree.CallExpression): boolean {
+  return node.arguments.length > 1 && isLiteralRequireCall(node);
 }
 
 const LINE_TERMINATOR_RE = /[\n\r\u2028\u2029]/;
@@ -138,6 +155,9 @@ function analyzeRequireCalls(
   const callees: Callee[] = [];
   const cooked: string[] = [];
   let hasDynamicRequire = false;
+  // The calls the plugin replaces with their arguments
+  // ({@link hoistsRequireArguments}) around the node being visited.
+  const enclosingHoistedCalls: ESTree.Node[] = [];
   // The lazy scopes entered around the node being visited, innermost last:
   // the walk is pre-order, so a scope ending before a node no longer encloses
   // it. An instance field's key is visited after the field, but before its
@@ -147,10 +167,16 @@ function analyzeRequireCalls(
     while (enclosingLazyScopes.length > 0 && enclosingLazyScopes.at(-1)!.end <= node.start) {
       enclosingLazyScopes.pop();
     }
-    if (node.type === "CallExpression" && !isLazyRequireCall(node)) {
+    while (enclosingHoistedCalls.length > 0 && enclosingHoistedCalls.at(-1)!.end <= node.start) {
+      enclosingHoistedCalls.pop();
+    }
+    if (node.type === "CallExpression" && hoistsRequireArguments(node)) {
+      enclosingHoistedCalls.push(node);
+    } else if (node.type === "CallExpression" && !isLazyRequireCall(node)) {
       hasDynamicRequire ||= isIdentifierNamed(unwrapExpression(node.callee), "require");
     } else if (
       node.type === "CallExpression" &&
+      enclosingHoistedCalls.length === 0 &&
       enclosingLazyScopes.some((lazy) => lazy.start <= node.start && node.end <= lazy.end)
     ) {
       const callee = unwrapExpression(node.callee)!;
@@ -233,12 +259,11 @@ export function hideFunctionScopedRequires(
     code: hidden,
     // `null` when the output may hold a placeholder vite-plugin-commonjs
     // generated: for a dynamic require() it writes the names of the files it
-    // finds, and one may contain the placeholder. Counting occurrences can't
-    // tell those from the hidden callees, since the plugin also deletes
-    // hidden callees with a hoisted call's extra arguments. The names don't
-    // depend on the placeholder, so the caller hides again with one absent
-    // from this output (`avoid`), and every occurrence of it is a callee.
-    // The hidden code itself, left as is, generated nothing.
+    // finds, and one may contain the placeholder, where nothing tells it from
+    // a hidden callee. The names don't depend on the placeholder, so the
+    // caller hides again with one absent from this output (`avoid`), and
+    // every occurrence of it is a callee. The hidden code itself, left as is,
+    // generated nothing.
     restore: (transformed) =>
       hasDynamicRequire && !avoid && transformed !== hidden && transformed.includes(placeholder)
         ? null

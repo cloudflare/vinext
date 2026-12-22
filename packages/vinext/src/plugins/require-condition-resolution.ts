@@ -22,7 +22,12 @@ import {
   isFunctionNode,
   type AstScope,
 } from "./ast-scope.js";
-import { isLazyRequireCall, lazyScopeOf, requirePlaceholder } from "./commonjs-lazy-require.js";
+import {
+  hoistsRequireArguments,
+  isLazyRequireCall,
+  lazyScopeOf,
+  requirePlaceholder,
+} from "./commonjs-lazy-require.js";
 import { magicStringTransformResult } from "./transform-result.js";
 import { stripViteModuleQuery } from "../utils/path.js";
 
@@ -132,6 +137,8 @@ function collectLiteralRequires(
 
   const root = ast;
   const requires: LiteralRequire[] = [];
+  // How many calls `hoistsRequireArguments` accepts enclose the node visited.
+  let hoistedCallDepth = 0;
   const rootScope = createAstScope(null);
   collectDirectScopeBindings(root, rootScope);
   collectVarScopeBindings(root, rootScope);
@@ -203,7 +210,18 @@ function collectLiteralRequires(
     if (node.type === "CallExpression") {
       // The CommonJS transform hides this call from its hoist, and the
       // bundler resolves it under the `require` conditions itself.
-      if (skipFunctionScoped && inFunction && isLazyRequireCall(node)) return;
+      if (skipFunctionScoped && hoistedCallDepth === 0 && inFunction && isLazyRequireCall(node)) {
+        return;
+      }
+      // vite-plugin-commonjs hoists this call with every call in its
+      // arguments, even in a function there, so the CommonJS transform
+      // doesn't hide them.
+      if (hoistsRequireArguments(node)) {
+        hoistedCallDepth++;
+        forEachAstChild(node, (child) => visit(child, scope, inFunction));
+        hoistedCallDepth--;
+        return;
+      }
       const callee = unwrapExpression(node.callee);
       const args = node.arguments;
       const argument = unwrapExpression(args[0]);

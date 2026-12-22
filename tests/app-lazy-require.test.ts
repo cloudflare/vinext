@@ -128,9 +128,10 @@ describe("require() inside a function, in a production build", () => {
     );
   });
 
-  it("keeps generated file names when the transform deletes as many hidden calls as it generates", () => {
-    // The hoisted top-level require() takes three hidden calls with it, and
-    // the dynamic require() generates the placeholder three times.
-    expect(prerenderedHtml("require-forms")).toMatch(/<p id="dynamic-equal-count">dynamic<\/p>/);
+  it("evaluates the other arguments of a require() with more than one", () => {
+    // Bundled, the call would keep only its first argument.
+    expect(prerenderedHtml("require-forms")).toMatch(
+      /<p id="multi-argument">dynamic,evaluated<\/p>/,
+    );
   });
 });

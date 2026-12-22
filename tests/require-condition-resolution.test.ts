@@ -184,6 +184,28 @@ describe("vinext:require-condition-resolution", () => {
     );
   });
 
+  it("pre-resolves calls in a hoisted multi-argument require(), which stay hoisted", async () => {
+    const resolve = vi.fn(async (specifier: string, _importer: string, isRequire: boolean) =>
+      isRequire
+        ? `/app/node_modules/${specifier}/index.cjs`
+        : `/app/node_modules/${specifier}/index.mjs`,
+    );
+    const code = [
+      `function load() { return require("./outer", require("argument"), () => require("nested")); }`,
+      `function loadLazy() { return require("lazy"); }`,
+    ].join("\n");
+
+    const kept = await getTransform(createPlugin(resolve, undefined, undefined, () => true))(
+      code,
+      "/app/page.ts",
+    );
+    expect(kept?.code).toContain(
+      'require("/app/node_modules/argument/index.cjs.vinext-require.js")',
+    );
+    expect(kept?.code).toContain('require("/app/node_modules/nested/index.cjs.vinext-require.js")');
+    expect(kept?.code).toContain('require("lazy")');
+  });
+
   it("leaves relative, external, and unresolved requires unchanged", async () => {
     const resolve = vi.fn(async (specifier: string) => {
       if (specifier === "external") return specifier;
