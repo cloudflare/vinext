@@ -859,7 +859,16 @@ describe("App Router route graph builder", () => {
     ];
     // /tie/a/foo gets (g)/a/@team/[...slug], which sorts before the equally
     // deep tie/@team/(h)/a/[...slug], so tie/@team, with no default, is unmatched.
-    const omitted = ["/named-catchall/:slug+", "/split-matcher/:parts+", "/tie/a/foo"];
+    // deep-default/sub/default and the intercepted-children/(..)outside page
+    // each give their layout a children slot that has no page or default for
+    // the @slot catch-all's matcher.
+    const omitted = [
+      "/named-catchall/:slug+",
+      "/split-matcher/:parts+",
+      "/tie/a/foo",
+      "/deep-default/:slug+",
+      "/intercepted-children/:slug+",
+    ];
 
     it("omits only the matchers that can't construct every slot", async () => {
       const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
