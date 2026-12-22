@@ -1750,15 +1750,20 @@ describe("fetch cache shim", () => {
     expect(seen).toEqual(["POST init-body"]);
   });
 
-  // An App page regeneration memoizes its fetches (`runWithFetchDedupe`), so the
-  // refresh then gets a memoized clone of the origin response.
+  // Like Next.js's patch-fetch (`cloneResponse`, and `new Response(body, {headers,
+  // status, statusText})` for a reader that joins the refresh), readers of a
+  // foreground refresh get no `redirected` flag, while the cache write still
+  // stores the origin's URL. An App page regeneration memoizes its fetches
+  // (`runWithFetchDedupe`), so the refresh then gets a memoized clone.
   it.each([
     { name: "", memoized: false },
     { name: " with fetch memoization", memoized: true },
   ])(
-    "keeps a redirected origin response's redirected flag for every reader of a foreground refresh$name",
+    "gives readers of a foreground refresh of a redirected response Next.js's metadata$name",
     async ({ memoized }) => {
-      await fetch("https://api.example.com/foreground-redirected", { next: { revalidate: 1 } });
+      const url = "https://api.example.com/foreground-redirected";
+      const finalUrl = "https://api.example.com/foreground-redirected-final";
+      await fetch(url, { next: { revalidate: 1 } });
       expireAllFetchEntries();
       let releaseUpstream!: () => void;
       const upstreamGate = new Promise<void>((resolve) => {
@@ -1768,16 +1773,14 @@ describe("fetch cache shim", () => {
         await upstreamGate;
         const response = await defaultFetchMockImplementation(input, init);
         Object.defineProperty(response, "redirected", { value: true });
+        Object.defineProperty(response, "url", { value: finalUrl });
         return response;
       });
       const get = vi.spyOn(getCacheHandler() as InstanceType<typeof MemoryCacheHandler>, "get");
+      const set = vi.spyOn(getCacheHandler() as InstanceType<typeof MemoryCacheHandler>, "set");
 
       const readAll = () =>
-        Promise.all(
-          Array.from({ length: 2 }, () =>
-            fetch("https://api.example.com/foreground-redirected", { next: { revalidate: 1 } }),
-          ),
-        );
+        Promise.all(Array.from({ length: 2 }, () => fetch(url, { next: { revalidate: 1 } })));
       const reads = inRegeneration(() => (memoized ? runWithFetchDedupe(readAll) : readAll()));
       await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(2));
       await Promise.all(get.mock.results.map((result) => result.value));
@@ -1785,8 +1788,10 @@ describe("fetch cache shim", () => {
       releaseUpstream();
       const responses = await reads;
 
-      expect(responses.map((response) => response.redirected)).toEqual([true, true]);
+      expect(responses.map((response) => response.redirected)).toEqual([false, false]);
       expect(fetchMock).toHaveBeenCalledTimes(2);
+      await vi.waitFor(() => expect(set).toHaveBeenCalledTimes(1));
+      expect((set.mock.calls[0][1] as { data: { url: string } }).data.url).toBe(finalUrl);
     },
   );
 

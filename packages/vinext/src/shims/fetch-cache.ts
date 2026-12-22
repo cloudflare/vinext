@@ -1301,12 +1301,6 @@ function buildDedupeClone(body: ReadableStream<Uint8Array> | null, source: Respo
     enumerable: true,
     writable: false,
   });
-  Object.defineProperty(cloned, "redirected", {
-    value: source.redirected,
-    configurable: true,
-    enumerable: true,
-    writable: false,
-  });
   if (_responseBodyRegistry && cloned.body) {
     _responseBodyRegistry.register(cloned, new WeakRef(cloned.body));
   }
@@ -1358,31 +1352,29 @@ async function bufferFetchResponse(response: Response): Promise<BufferedFetchRes
   return {
     body: response.body === null ? null : await response.arrayBuffer(),
     headers: [...response.headers],
-    redirected: response.redirected,
     status: response.status,
     statusText: response.statusText,
     url: response.url,
   };
 }
 
-function responseFromBuffer(buffered: BufferedFetchResponse): Response {
+// Like Next.js's patch-fetch, a reader that joins a refresh gets a plain
+// Response of the buffered copy, with no `url` or `redirected`. The cache write
+// gets the origin's URL, which it stores.
+function responseFromBuffer(buffered: BufferedFetchResponse, withUrl = false): Response {
   const response = new Response(buffered.body === null ? null : buffered.body.slice(0), {
     headers: buffered.headers,
     status: buffered.status,
     statusText: buffered.statusText,
   });
-  Object.defineProperty(response, "url", {
-    value: buffered.url,
-    configurable: true,
-    enumerable: true,
-    writable: false,
-  });
-  Object.defineProperty(response, "redirected", {
-    value: buffered.redirected,
-    configurable: true,
-    enumerable: true,
-    writable: false,
-  });
+  if (withUrl) {
+    Object.defineProperty(response, "url", {
+      value: buffered.url,
+      configurable: true,
+      enumerable: true,
+      writable: false,
+    });
+  }
   return response;
 }
 
@@ -1394,8 +1386,9 @@ function responseFromBuffer(buffered: BufferedFetchResponse): Response {
  * `workStore.pendingRevalidates[cacheKey]` until its buffered copy is ready.
  * The refresh includes its retry: a refresh whose origin request fails tries
  * once more, and only then rejects every reader with the origin's error. The
- * reader that starts it gets the origin response itself, streamed, and a
- * buffered copy serves the other readers and the cache write.
+ * reader that starts it gets a streamed clone of the origin response (the
+ * origin response itself when it has no body), and a buffered copy serves the
+ * other readers and the cache write.
  */
 function refreshStaleFetchInForeground(
   pendingRefreshes: Map<string, Promise<BufferedFetchResponse>>,
@@ -1404,7 +1397,7 @@ function refreshStaleFetchInForeground(
   write: (fresh: Response) => Promise<void>,
 ): Promise<Response> {
   const pending = pendingRefreshes.get(cacheKey);
-  if (pending) return pending.then(responseFromBuffer);
+  if (pending) return pending.then((buffered) => responseFromBuffer(buffered));
 
   const fresh = fetchFresh()
     .catch((err: unknown) => {
@@ -1419,13 +1412,7 @@ function refreshStaleFetchInForeground(
       return { response, copy };
     });
   const buffered = fresh
-    .then(async ({ response, copy }): Promise<BufferedFetchResponse> => ({
-      ...(await bufferFetchResponse(copy)),
-      // The origin response's own metadata, which a clone (such as a
-      // memoized fetch's) may not carry.
-      redirected: response.redirected,
-      url: response.url,
-    }))
+    .then(({ copy }) => bufferFetchResponse(copy))
     .finally(() => {
       if (pendingRefreshes.get(cacheKey) === buffered) pendingRefreshes.delete(cacheKey);
     });
@@ -1437,7 +1424,7 @@ function refreshStaleFetchInForeground(
   // alive, as on a miss. A failed write keeps the fresh response.
   const written = buffered.then(
     (value) =>
-      write(responseFromBuffer(value)).catch((err) => {
+      write(responseFromBuffer(value, true)).catch((err) => {
         console.error("[vinext] fetch cache write error:", err);
       }),
     _noop,

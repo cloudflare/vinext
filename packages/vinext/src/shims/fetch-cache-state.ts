@@ -25,9 +25,9 @@ export type BufferedFetchResponse = {
   /** `null` for a response without a body, such as a HEAD response. */
   body: ArrayBuffer | null;
   headers: [string, string][];
-  redirected: boolean;
   status: number;
   statusText: string;
+  /** The origin's URL, for the cache write. Readers' copies don't carry it. */
   url: string;
 };
 
