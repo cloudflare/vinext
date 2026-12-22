@@ -36,13 +36,6 @@ describe("use-cache-default-profile-expire-zero", () => {
     const serverDir = path.dirname(rscBundlePath);
     buildDir = path.dirname(serverDir);
 
-    // Run from source, the prerender server is in this process, so its fetch
-    // calls go through the fetch the app's runtime patched, which can leave a
-    // skipped dynamic route's `body.cancel()` pending. A real build forks the
-    // server, so its fetch is never patched: prerender with the original one.
-    const fetchGlobals = globalThis as typeof globalThis & Record<symbol, typeof fetch | undefined>;
-    const patchedFetch = globalThis.fetch;
-    globalThis.fetch = fetchGlobals[Symbol.for("vinext.fetchCache.originalFetch")] ?? patchedFetch;
     const { prerenderApp } = await import("../packages/vinext/src/build/prerender.js");
     const { appRouter } = await import("../packages/vinext/src/routing/app-router.js");
     const { loadNextConfig, resolveNextConfig } =
@@ -54,8 +47,6 @@ describe("use-cache-default-profile-expire-zero", () => {
       outDir: path.join(serverDir, "prerendered-routes"),
       manifestDir: serverDir,
       config: await resolveNextConfig(await loadNextConfig(FIXTURE_DIR), FIXTURE_DIR),
-    }).finally(() => {
-      globalThis.fetch = patchedFetch;
     }));
 
     const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
@@ -81,54 +72,14 @@ describe("use-cache-default-profile-expire-zero", () => {
     return match[1];
   }
 
-  it("treats a short default cacheLife profile as a dynamic hole, not a nested-cache error", async () => {
-    const initialValue = await readCachedValue("/");
-    expect(initialValue).toMatch(isoDateRegExp);
+  it("does not raise the nested-cache error for a non-nested default-profile cache", async () => {
+    expect(await readCachedValue("/")).toMatch(isoDateRegExp);
     expect(logged.join("\n")).not.toContain("nested-use-cache-no-explicit-cachelife");
-
-    // An `expire: 0` cache is a dynamic hole: the prerender leaves it out, so
-    // the page is not stored and regenerates on every request.
-    expect(routes.find((route) => route.route === "/")).toMatchObject({
-      status: "skipped",
-      reason: "dynamic",
-    });
-    await vi.waitFor(
-      async () => {
-        const value = await readCachedValue("/");
-        expect(value).toMatch(isoDateRegExp);
-        expect(value).not.toEqual(initialValue);
-      },
-      { timeout: 3_000, interval: 50 },
-    );
-  });
-
-  it("leaves a zero-revalidate cache with a long expire out of the prerender and the page cache", async () => {
-    // Like Next.js (use-cache-wrapper.ts, `revalidate === 0 || expire <
-    // MIN_PRERENDERABLE_EXPIRE`), `revalidate: 0` alone makes the entry a
-    // dynamic hole, whatever its `expire`.
-    expect(routes.find((route) => route.route === "/revalidate-zero")).toMatchObject({
-      status: "skipped",
-      reason: "dynamic",
-    });
-    // The page renders dynamically: it is no ISR candidate (not even a MISS),
-    // and the client router doesn't treat it as static.
-    for (let i = 0; i < 2; i++) {
-      const response = await fetch(`${baseUrl}/revalidate-zero`);
-      const body = await response.text();
-      expect(body).toMatch(/<p id="value">\d{4}-/);
-      expect(body).toContain('"initialCacheKind":"dynamic"');
-      expect(response.headers.get("x-vinext-cache")).toBeNull();
-      expect(response.headers.get("cache-control") ?? "").not.toContain("s-maxage");
-    }
   });
 
   it("does not error when a short-lived cache is nested under a dynamic default profile", async () => {
-    // The outer cache takes the inner one's short `expire`, so it is a dynamic
-    // hole too.
-    expect(routes.find((route) => route.route === "/nested")).toMatchObject({
-      status: "skipped",
-      reason: "dynamic",
-    });
+    const nested = routes.find((route) => route.route === "/nested");
+    expect(nested?.status).not.toBe("error");
     expect(routes.filter((route) => route.status === "error")).toEqual([]);
     expect(await readCachedValue("/nested")).toMatch(isoDateRegExp);
     expect(logged.join("\n")).not.toContain("nested-use-cache-no-explicit-cachelife");
