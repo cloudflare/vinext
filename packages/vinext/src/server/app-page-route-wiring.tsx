@@ -2383,8 +2383,10 @@ export function buildAppPageElements<
       const layoutSegmentsOfBranch = hasSlotTreeOverride
         ? branchSegments
         : (slotRouteSegments ?? []);
+      // In a loading-shell prefetch, `slotElement` is the branch's loading
+      // fallback, which goes where the page would.
       const pageSlotName =
-        hasSlotTreeOverride && overrideOrPageComponent && !prefetchSlotLoadingEntry
+        hasSlotTreeOverride && overrideOrPageComponent
           ? slotOverride?.branchSlots?.pageSlots.find(
               (pageSlot) => pageSlot.ownerTreePosition === treePosition,
             )?.name

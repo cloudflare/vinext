@@ -4993,6 +4993,71 @@ describe("app page route wiring helpers", () => {
     );
   });
 
+  it("puts a loading-shell prefetch's branch fallback in the slot the intercepting page fills", () => {
+    // (.)target/layout renders only `sidebar`; the page is (.)target/@sidebar,
+    // and (.)target/loading.tsx wraps the layout's parallel routes.
+    function BranchLayout(props: Record<string, unknown>) {
+      return createElement("div", null, props.sidebar as ReactNode);
+    }
+    function BranchLoading() {
+      return createElement("p", null, "branch loading");
+    }
+    const elements = buildAppPageElements({
+      element: createElement(PageProbe),
+      makeThenableParams(params) {
+        return Promise.resolve(params);
+      },
+      matchedParams: {},
+      route: {
+        error: null,
+        errors: [null],
+        layoutTreePositions: [],
+        layouts: [],
+        loading: null,
+        notFound: null,
+        notFounds: [null],
+        routeSegments: [],
+        slots: {
+          modal: {
+            default: null,
+            error: null,
+            layout: null,
+            layoutIndex: -1,
+            loading: null,
+            name: "modal",
+            page: null,
+            routeSegments: [],
+          },
+        },
+        templateTreePositions: [],
+        templates: [],
+      },
+      routePath: "/target",
+      rootNotFoundModule: null,
+      renderMode: APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+      slotOverrides: {
+        modal: {
+          branchSegments: ["(.)target", "@sidebar"],
+          branchSlots: { pageSlots: [{ name: "sidebar", ownerTreePosition: 1 }], nestedSlots: [] },
+          layoutModules: [{ default: BranchLayout }],
+          layoutSegments: [["(.)target"]],
+          loadingModules: [{ default: BranchLoading }],
+          loadingTreePositions: [1],
+          pageModule: { default: SlotPage },
+        },
+      },
+    });
+
+    const slot = elements[AppElementsWire.encodeSlotId("modal", "/")];
+    const layout = findElement(slot, (element) => element.type === BranchLayout);
+    if (!layout) throw new Error("expected the intercepting layout");
+    expect(
+      findElement(layout.props.sidebar, (element) => element.type === BranchLoading),
+    ).not.toBeNull();
+    expect(layout.props.children).toBeNull();
+    expect(findElement(slot, (element) => element.type === SlotPage)).toBeNull();
+  });
+
   it("names an intercepting branch's @children folder as its (__SLOT__) segment", () => {
     // (.)target/layout owns @aux; the page is (.)target/@children/deeper.
     function BranchLayout(props: Record<string, unknown>) {
