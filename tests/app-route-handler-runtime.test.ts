@@ -581,6 +581,19 @@ describe("app route handler runtime helpers", () => {
       }).toThrow(TypeError);
       expect(request.cf).toEqual({ country: "AU" });
     }
+    // A transparent Proxy around the request replaces the request's value, and
+    // a frozen request rejects an assignment through an inheriting object.
+    for (const request of [plain(writable), track(writable)]) {
+      expect(Reflect.set(new Proxy(request, {}), "cf", "proxied")).toBe(true);
+      expect(request.cf).toBe("proxied");
+      expect(Object.hasOwn(request, "cf")).toBe(true);
+      Object.freeze(request);
+      const child = Object.create(request) as CfRequest;
+      expect(() => {
+        child.cf = "child";
+      }).toThrow(TypeError);
+      expect(Object.hasOwn(child, "cf")).toBe(false);
+    }
     const sealed = Object.seal(track(writable));
     sealed.cf = "replaced";
     expect(sealed.cf).toBe("replaced");
@@ -596,6 +609,23 @@ describe("app route handler runtime helpers", () => {
     const assigned = track(writable);
     assigned.cf = { country: "NZ" };
     expect(Reflect.get(assigned.clone(), "cf")).toEqual({ country: "NZ" });
+
+    // A cf the handler defines on a request that had none is its own data, so
+    // neither the request nor its clone applies the policy to it.
+    for (const requestMode of ["auto", "force-static", "error"] as const) {
+      const accesses: string[] = [];
+      const request: CfRequest = createTrackedAppRouteRequest(new Request(url), {
+        requestMode,
+        staticGenerationErrorMessage: (expression) => `dynamic access: ${expression}`,
+        onDynamicAccess(access) {
+          accesses.push(access);
+        },
+      }).request;
+      request.cf = { country: "NZ" };
+      expect(request.cf, requestMode).toEqual({ country: "NZ" });
+      expect(Reflect.get(request.clone(), "cf"), requestMode).toEqual({ country: "NZ" });
+      expect(accesses, requestMode).toEqual([]);
+    }
   });
 
   it("keeps a non-configurable request.cf for force-dynamic route handlers", () => {

@@ -687,19 +687,27 @@ export function createTrackedAppRouteRequest(
         }
       : originalCfDescriptor?.writable
         ? function (this: unknown, value: unknown): void {
-            if (this !== nextRequest) {
-              // A data property on the prototype chain: the receiver gets an
-              // own property, as an ordinary assignment gives it.
-              if (!Reflect.set(writableCfHolder, "cf", value, this)) {
-                throw new TypeError("Cannot assign to read only property 'cf'");
-              }
-              return;
-            }
-            // Freezing a plain request makes its cf read-only.
+            // Freezing a plain request makes its cf read-only, for the
+            // request and for objects inheriting from it.
             if (Object.isFrozen(nextRequest)) {
               throw new TypeError("Cannot assign to read only property 'cf'");
             }
-            rawCfMetadata = value;
+            // The request itself, or a Proxy that resolves to it, replaces
+            // the value.
+            const isRequest =
+              this === nextRequest ||
+              (typeof this === "object" &&
+                this !== null &&
+                Reflect.getOwnPropertyDescriptor(this, TRACKED_REQUEST)?.value === nextRequest);
+            if (isRequest) {
+              rawCfMetadata = value;
+              return;
+            }
+            // A data property on the prototype chain: the receiver gets an
+            // own property, as an ordinary assignment gives it.
+            if (!Reflect.set(writableCfHolder, "cf", value, this)) {
+              throw new TypeError("Cannot assign to read only property 'cf'");
+            }
           }
         : undefined;
     // An own cf without metadata (`cf: undefined`) would still shadow the
@@ -763,10 +771,14 @@ export function createTrackedAppRouteRequest(
                 configurable: sourceCfDescriptor?.configurable ?? true,
               },
         );
-      } else if (currentCfDescriptor !== undefined) {
-        Object.defineProperty(cloned, "cf", currentCfDescriptor);
       }
-      return wrapRequest(cloned);
+      const wrapped = wrapRequest(cloned);
+      // A cf the handler defined itself is its own data, not request
+      // metadata, so the clone keeps it untracked, as the request does.
+      if (currentCfDescriptor !== undefined && currentCfDescriptor.get !== controlledCfGetter) {
+        Object.defineProperty(wrapped, "cf", currentCfDescriptor);
+      }
+      return wrapped;
     };
 
     let proxiedNextUrl: NextURL | null = null;
