@@ -12,10 +12,12 @@
  * Like Next.js's prerender, the build's page render suspends at each such
  * access (a "hole") instead of reading request data. Once the render has gone
  * quiet (no tracked `"use cache"` or `fetch` work in flight, and no new Flight
- * output for a short window), the page's Flight render is aborted. Holes inside
- * a `<Suspense>` boundary then leave the HTML shell intact: the route is
- * dynamic, as before. A hole outside one rejects the shell, which the SSR
- * render reports here, and the build fails the route.
+ * output for a short window), each hole rejects, as Next.js's hanging promises
+ * do when their prerender is aborted, and after another quiet window the
+ * page's Flight render is aborted. Holes inside a `<Suspense>` boundary leave
+ * the HTML shell intact: the route is dynamic, as before. A hole outside one
+ * rejects the shell with its kind, which the SSR render reports here, and the
+ * build fails the route.
  *
  * Only the page's own Flight render suspends: middleware, route handlers and
  * everything a request runs before the render read request data as before.
@@ -30,12 +32,16 @@ import { getOrCreateAls } from "./internal/als-registry.js";
 
 export type PrerenderStaticShellHoleKind = "dynamic" | "runtime";
 
-/** The digest the aborted Flight render gives each hole, which SSR recognizes. */
-export const PRERENDER_STATIC_SHELL_HOLE_DIGEST = "VINEXT_PRERENDER_STATIC_SHELL_HOLE";
+/**
+ * The digest prefix of a hole's error as it crosses from Flight to SSR. The
+ * kind follows it, so SSR reports the hole that rejected the shell.
+ */
+const HOLE_DIGEST_PREFIX = "VINEXT_PRERENDER_STATIC_SHELL_HOLE:";
 
 /**
- * How long the render must make no progress, with a hole open, before it is
- * aborted. Flight renders a resolved child in a later macrotask, so a fixed
+ * How long the render must make no progress, with a hole open, before its
+ * holes are rejected (and, after another quiet window, the Flight render is
+ * aborted). Flight renders a resolved child in a later macrotask, so a fixed
  * number of tasks isn't enough for a deep tree.
  */
 const QUIET_WINDOW_MS = 50;
@@ -43,7 +49,10 @@ const QUIET_WINDOW_MS = 50;
 export type PrerenderStaticShellRender = {
   readonly route: string;
   readonly abortController: AbortController;
-  readonly holeKinds: Set<PrerenderStaticShellHoleKind>;
+  /** Rejects each open hole with its kind's error. */
+  readonly holeRejections: Array<() => void>;
+  hasHole: boolean;
+  holesRejected: boolean;
   activity: number;
   pendingTasks: number;
   abortTimer: ReturnType<typeof setTimeout> | null;
@@ -67,12 +76,23 @@ const taskStackAls = getOrCreateAls<readonly PrerenderStaticShellTask[]>(
 
 type PrerenderStaticShellTask = { settle: () => void };
 
-class PrerenderStaticShellAbort extends Error {
-  readonly digest = PRERENDER_STATIC_SHELL_HOLE_DIGEST;
-  constructor() {
-    super("The prerender was aborted to validate its static shell.");
-    this.name = "PrerenderStaticShellAbort";
+/**
+ * What a hole rejects with once the render has gone quiet, like the rejection
+ * of Next.js's hanging promise when its prerender is aborted. A hole inside
+ * `<Suspense>` leaves the shell intact; one outside it rejects the shell with
+ * this kind.
+ */
+class PrerenderStaticShellHole extends Error {
+  readonly digest: string;
+  constructor(kind: PrerenderStaticShellHoleKind) {
+    super("The prerender stopped at request data to validate its static shell.");
+    this.name = "PrerenderStaticShellHole";
+    this.digest = HOLE_DIGEST_PREFIX + kind;
   }
+}
+
+function ignoreRejection(): void {
+  // A hole nothing awaits rejects unobserved, as Next.js's hanging promise does.
 }
 
 /** Runs a build prerender request whose page render validates its static shell. */
@@ -103,7 +123,9 @@ export function beginPrerenderStaticShellRender(route: string): PrerenderStaticS
   const render: PrerenderStaticShellRender = {
     route,
     abortController: new AbortController(),
-    holeKinds: new Set(),
+    holeRejections: [],
+    hasHole: false,
+    holesRejected: false,
     activity: 0,
     pendingTasks: 0,
     abortTimer: null,
@@ -127,7 +149,7 @@ export function notePrerenderStaticShellActivity(render: PrerenderStaticShellRen
 
 function scheduleAbortCheck(render: PrerenderStaticShellRender): void {
   if (
-    render.holeKinds.size === 0 ||
+    !render.hasHole ||
     render.pendingTasks > 0 ||
     render.abortTimer !== null ||
     render.abortController.signal.aborted
@@ -143,7 +165,17 @@ function scheduleAbortCheck(render: PrerenderStaticShellRender): void {
       scheduleAbortCheck(render);
       return;
     }
-    render.abortController.abort(new PrerenderStaticShellAbort());
+    if (!render.holesRejected) {
+      // Each hole fails where it was read, so the shell fails, if it does, on
+      // the kind of the hole outside <Suspense>.
+      render.holesRejected = true;
+      for (const reject of render.holeRejections.splice(0)) reject();
+      render.activity++;
+      scheduleAbortCheck(render);
+      return;
+    }
+    // Whatever still waits, such as I/O vinext doesn't track, is uncached data.
+    render.abortController.abort(new PrerenderStaticShellHole("dynamic"));
   }, QUIET_WINDOW_MS);
 }
 
@@ -163,12 +195,18 @@ export function suspendForPrerenderStaticShell<T>(
 ): Promise<T> | null {
   const render = renderAls.getStore();
   if (!render || render.abortController.signal.aborted) return null;
-  render.holeKinds.add(kind);
+  render.hasHole = true;
   for (const task of taskStackAls.getStore() ?? []) task.settle();
+  // The code after the access must not run in the prerender: the hole only
+  // ever rejects, once the render has gone quiet.
+  const hole = render.holesRejected
+    ? Promise.reject<T>(new PrerenderStaticShellHole(kind))
+    : new Promise<T>((_, reject) => {
+        render.holeRejections.push(() => reject(new PrerenderStaticShellHole(kind)));
+      });
+  hole.catch(ignoreRejection);
   scheduleAbortCheck(render);
-  // Never settles: the code after the access must not run in the prerender,
-  // and the abandoned continuation is collected with the request.
-  return new Promise<T>(() => {});
+  return hole;
 }
 
 /**
@@ -214,32 +252,38 @@ export function runOutsidePrerenderStaticShellRender<T>(fn: () => Promise<T>): P
   return trackPrerenderStaticShellTask(() => renderAls.exit(fn));
 }
 
-/** Whether an error is the abort that ends a validating Flight render. */
-export function isPrerenderStaticShellAbort(error: unknown): boolean {
-  return error instanceof PrerenderStaticShellAbort;
+/**
+ * The digest the Flight render gives a hole's error (or its abort), which SSR
+ * recognizes, or null for any other error.
+ */
+export function getPrerenderStaticShellDigest(error: unknown): string | null {
+  return error instanceof PrerenderStaticShellHole ? error.digest : null;
 }
 
-/** Whether an error, as SSR sees it, is a hole the aborted Flight render left. */
+function readHoleDigest(error: unknown): string | null {
+  if (typeof error !== "object" || error === null) return null;
+  const digest = (error as { digest?: unknown }).digest;
+  return typeof digest === "string" && digest.startsWith(HOLE_DIGEST_PREFIX) ? digest : null;
+}
+
+/** Whether an error, as SSR sees it, is a hole the validating Flight render left. */
 export function isPrerenderStaticShellHoleError(error: unknown): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    (error as { digest?: unknown }).digest === PRERENDER_STATIC_SHELL_HOLE_DIGEST
-  );
+  return readHoleDigest(error) !== null;
 }
 
 /**
  * Called when the page's HTML shell failed on a hole: no static shell exists,
- * so the owning prerender fails with Next.js's blocking-route error.
+ * so the owning prerender fails with Next.js's blocking-route error for the
+ * kind of that hole.
  */
-export function reportPrerenderStaticShellMissing(): void {
+export function reportPrerenderStaticShellMissing(error: unknown): void {
   const owner = ownerAls.getStore();
   const render = owner?.render;
   if (!owner || !render) return;
   owner.fail(
-    render.holeKinds.has("dynamic") || render.holeKinds.size === 0
-      ? createDynamicBodyError(render.route)
-      : createRuntimeBodyError(render.route),
+    readHoleDigest(error) === HOLE_DIGEST_PREFIX + "runtime"
+      ? createRuntimeBodyError(render.route)
+      : createDynamicBodyError(render.route),
   );
 }
 

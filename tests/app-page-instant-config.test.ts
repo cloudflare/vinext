@@ -52,6 +52,37 @@ describe("isAppPageAllowedToBlock", () => {
         slots: { modal: { layoutIndex: 1, page: segment(false) } },
       }),
     ).toBe(false);
+    // A matched slot's own layout decides before its page.
+    expect(
+      isAppPageAllowedToBlock({
+        layouts: [segment()],
+        page: segment(),
+        slots: { modal: { layoutIndex: 0, layout: segment(true), page: segment(false) } },
+      }),
+    ).toBe(false);
+    // An unmatched slot renders its default without the slot's layouts, so
+    // only the default decides.
+    expect(
+      isAppPageAllowedToBlock({
+        layouts: [segment()],
+        page: segment(),
+        slots: { modal: { layoutIndex: 0, layout: segment(false), default: segment() } },
+      }),
+    ).toBe(false);
+    expect(
+      isAppPageAllowedToBlock({
+        layouts: [segment()],
+        page: segment(),
+        slots: {
+          modal: {
+            layoutIndex: 0,
+            layout: segment(true),
+            configLayouts: [segment(true)],
+            default: segment(false),
+          },
+        },
+      }),
+    ).toBe(true);
     // A slot's default stands in for its page.
     expect(
       isAppPageAllowedToBlock({

@@ -22,8 +22,13 @@ function readInstantDecision(mod: InstantConfigModule): boolean | undefined {
 }
 
 function isSlotAllowedToBlock(slot: InstantConfigSlot): boolean {
+  // An unmatched slot renders its default as Next.js's bare `__DEFAULT__`
+  // segment, without the slot's layouts (as app-page-route-wiring.tsx does).
+  const branch = slot.page
+    ? [slot.layout, ...(slot.configLayouts ?? []), slot.page]
+    : [slot.default];
   const seen = new Set<InstantConfigModule>();
-  for (const mod of [slot.layout, ...(slot.configLayouts ?? []), slot.page ?? slot.default]) {
+  for (const mod of branch) {
     if (!mod || seen.has(mod)) continue;
     seen.add(mod);
     const decision = readInstantDecision(mod);

@@ -87,6 +87,22 @@ describe("instant validation", () => {
     expect(output).toContain(
       'Route "/runtime-cookies": Next.js encountered runtime data during prerendering.',
     );
-    expect(output).toContain("Prerender failed: 4 routes errored during static generation.");
+    expect(output).toContain(
+      'Route "/unanswered-fetch": Next.js encountered uncached data during prerendering.',
+    );
+    // A route with both kinds reports the one outside Suspense.
+    expect(output).toContain(
+      'Route "/mixed-runtime-outside": Next.js encountered runtime data during prerendering.',
+    );
+    expect(output).toContain(
+      'Route "/mixed-dynamic-outside": Next.js encountered uncached data during prerendering.',
+    );
+    expect(output).not.toContain(
+      'Route "/mixed-runtime-outside": Next.js encountered uncached data during prerendering.',
+    );
+    expect(output).not.toContain(
+      'Route "/mixed-dynamic-outside": Next.js encountered runtime data during prerendering.',
+    );
+    expect(output).toContain("Prerender failed: 7 routes errored during static generation.");
   }, 240_000);
 });

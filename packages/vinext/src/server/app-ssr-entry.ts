@@ -102,7 +102,6 @@ import { ssrServerConsumerManifest } from "./app-client-reference-manifest.js";
 import { isPprFallbackShellAbortError } from "vinext/shims/ppr-fallback-shell";
 import {
   isPrerenderStaticShellHoleError,
-  PRERENDER_STATIC_SHELL_HOLE_DIGEST,
   reportPrerenderStaticShellMissing,
 } from "vinext/shims/prerender-static-shell";
 import DefaultGlobalError from "vinext/shims/default-global-error";
@@ -894,7 +893,7 @@ export async function handleSsr(
             // A hole the build's static shell validation aborted inside a
             // <Suspense> boundary: the shell stands, so it's not an error.
             if (isPrerenderStaticShellHoleError(error)) {
-              return PRERENDER_STATIC_SHELL_HOLE_DIGEST;
+              return getNextErrorDigest(error) ?? undefined;
             }
 
             errorMetaRenderer.capture(error);
@@ -1115,7 +1114,7 @@ export async function handleSsr(
             // A hole outside <Suspense> left the route without a static shell,
             // which fails its build prerender.
             if (isPrerenderStaticShellHoleError(error)) {
-              reportPrerenderStaticShellMissing();
+              reportPrerenderStaticShellMissing(error);
               throw error;
             }
             let caughtRoot = prepareCaughtNotFoundRoot(error);

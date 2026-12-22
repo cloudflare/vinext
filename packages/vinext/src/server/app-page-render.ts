@@ -78,9 +78,8 @@ import {
 } from "./app-page-render-observation.js";
 import { isRenderDynamicLatched, peekDynamicUsage } from "vinext/shims/headers";
 import {
-  isPrerenderStaticShellAbort,
+  getPrerenderStaticShellDigest,
   notePrerenderStaticShellActivity,
-  PRERENDER_STATIC_SHELL_HOLE_DIGEST,
   runInPrerenderStaticShellRender,
   type PrerenderStaticShellRender,
 } from "vinext/shims/prerender-static-shell";
@@ -810,9 +809,8 @@ async function renderAppPageLifecycleImpl(
       const stream = runInPrerenderStaticShellRender(staticShell, () =>
         options.renderToReadableStream(outgoingElement, {
           onError: (error, requestInfo, errorContext) =>
-            isPrerenderStaticShellAbort(error)
-              ? PRERENDER_STATIC_SHELL_HOLE_DIGEST
-              : rscErrorTracker.onRenderError(error, requestInfo, errorContext),
+            getPrerenderStaticShellDigest(error) ??
+            rscErrorTracker.onRenderError(error, requestInfo, errorContext),
           signal: staticShell.abortController.signal,
         }),
       );

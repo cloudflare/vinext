@@ -18,7 +18,10 @@ import { encodeMiddlewareRequestHeaders } from "../utils/middleware-request-head
 import { validateCookieAttributeValue, validateCookieName } from "./internal/cookie-serialize.js";
 import { parseEdgeRequestCookieHeader } from "../utils/parse-cookie.js";
 import { getRequestExecutionContext } from "./request-context.js";
-import { suspendForPrerenderStaticShell } from "./prerender-static-shell.js";
+import {
+  isInPrerenderStaticShellRender,
+  suspendForPrerenderStaticShell,
+} from "./prerender-static-shell.js";
 import { userAgent, userAgentFromString } from "./user-agent.js";
 import {
   bindRequestContextSnapshot,
@@ -1481,7 +1484,16 @@ export function connection(): Promise<void> {
   // Thrown before returning, as Next.js does.
   const afterPhaseError = getAfterPhaseRequestApiError("connection");
   if (afterPhaseError) throw afterPhaseError;
-  return connectionImpl();
+  const promise = connectionImpl();
+  // In the build's static shell validation, connection() is a hole that only
+  // rejects once the render goes quiet. Like Next.js's hanging promise, a call
+  // nothing awaits rejects unobserved; an awaited one still rejects.
+  if (isInPrerenderStaticShellRender()) promise.catch(ignoreStaticShellRejection);
+  return promise;
+}
+
+function ignoreStaticShellRejection(): void {
+  // See connection(): the caller that awaits the call still sees the rejection.
 }
 
 async function connectionImpl(): Promise<void> {
