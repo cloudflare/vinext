@@ -63,6 +63,8 @@ import {
 import type { CachedRouteValue } from "vinext/shims/cache-handler";
 import { buildPageCacheTags } from "./implicit-tags.js";
 import { interceptionMarkerPatternParam, patternToNextRoute } from "../routing/route-pattern.js";
+import { logPrerenderPageError, PrerenderPageDataError } from "./prerender-error-log.js";
+import { isStaticGenerationAccessError } from "vinext/shims/internal/headers-state";
 import { resolveClientStaleTimeSeconds } from "../utils/cache-control-metadata.js";
 import { VINEXT_METADATA_ROUTE_CACHE_HEADER } from "./headers.js";
 import {
@@ -352,7 +354,21 @@ export async function getPrerenderableMetadataRoutePaths(
 
   for (const route of metadataRoutes) {
     if (!route.isDynamic) continue;
-    const generated = await getGeneratedMetadataRoutePaths(route, { enumerateDynamicPaths: true });
+    let generated: GeneratedMetadataRoutePaths | null;
+    try {
+      generated = await getGeneratedMetadataRoutePaths(route, { enumerateDynamicPaths: true });
+    } catch (error) {
+      // Name the page whose data failed, as `next build` reports it
+      // (build/utils.ts isPageStatic).
+      const functions = getMetadataRouteFunctions(route);
+      const generatesIds = Boolean(
+        (route.type === "sitemap" && functions.generateSitemaps) || functions.generateImageMetadata,
+      );
+      throw new PrerenderPageDataError(
+        patternToNextRoute(metadataRouteGeneratorPattern(route, generatesIds)),
+        error,
+      );
+    }
     if (!generated) continue;
     const base = {
       routePattern: metadataRouteCacheabilityPattern(route),
@@ -383,21 +399,22 @@ function runMetadataRouteGenerator<T>(
     metadataRouteCacheabilityPattern(route),
     route.routeSegments ?? [],
     fn,
-    metadataRouteWorkStorePattern(route, generatesIds),
+    metadataRouteGeneratorPattern(route, generatesIds),
   );
 }
 
 /**
- * The route Next.js's work store names for a metadata route. Next.js serves a
- * route whose generateSitemaps or generateImageMetadata makes ids as a route
- * handler below the metadata route's page: /sitemap.xml as
+ * The route a metadata route's generators run as. Next.js serves a route whose
+ * generateSitemaps or generateImageMetadata makes ids as a route handler below
+ * the metadata route's page, which its errors name: /sitemap.xml as
  * /sitemap/[__metadata_id__]
  * (lib/metadata/get-metadata-route.ts normalizeMetadataPageToRoute).
  */
-function metadataRouteWorkStorePattern(route: MetadataRuntimeRoute, generatesIds: boolean): string {
+function metadataRouteGeneratorPattern(route: MetadataRuntimeRoute, generatesIds: boolean): string {
   const pattern = metadataRouteCacheabilityPattern(route);
-  if (!generatesIds) return pattern;
-  return `${route.type === "sitemap" ? pattern.replace(/\.xml$/, "") : pattern}/[__metadata_id__]`;
+  return generatesIds
+    ? `${route.type === "sitemap" ? pattern.replace(/\.xml$/, "") : pattern}/[__metadata_id__]`
+    : pattern;
 }
 
 /**
@@ -1229,7 +1246,20 @@ export async function handleMetadataRouteRequest(
   // Like a Route Handler response, a metadata route response carries the
   // adapter's build identity, which deploy warm-up checks against the staged
   // version.
-  const response = await renderMetadataRouteRequest(requestOptions);
+  let response: Response | null;
+  try {
+    response = await renderMetadataRouteRequest(requestOptions);
+  } catch (error) {
+    // A metadata route that throws while it prerenders fails the build. Next.js
+    // exports it as an App Route (export/routes/app-route.ts), and exportPage
+    // logs the failure with its prerender-error line, then the error.
+    if (process.env.VINEXT_PRERENDER === "1") {
+      logPrerenderPageError(requestOptions.cleanPathname, error, {
+        staticGenBailout: isStaticGenerationAccessError(error),
+      });
+    }
+    throw error;
+  }
   return response ? applyCdnResponseBuildIdentityHeaders(response) : null;
 }
 
@@ -1278,7 +1308,7 @@ async function renderMetadataRouteRequest(
           beginMetadataRouteCacheability(route);
           const render = async (): Promise<RenderedMetadataRoute | null> => {
             setCurrentFetchSoftTags(buildMetadataRouteTags(route, options.cleanPathname, []));
-            setCurrentFetchRoute(patternToNextRoute(metadataRouteWorkStorePattern(route, true)));
+            setCurrentFetchRoute(patternToNextRoute(metadataRouteGeneratorPattern(route, true)));
             const response = await handleGeneratedSitemap(route, options.cleanPathname, functions);
             return response
               ? captureRenderedMetadataRoute(response, route, options.cleanPathname)
@@ -1323,7 +1353,7 @@ async function renderMetadataRouteRequest(
     }
 
     const workStoreRoute = patternToNextRoute(
-      metadataRouteWorkStorePattern(route, functions.generateImageMetadata !== null),
+      metadataRouteGeneratorPattern(route, functions.generateImageMetadata !== null),
     );
     const render = async (): Promise<RenderedMetadataRoute> => {
       setCurrentFetchSoftTags(buildMetadataRouteTags(route, options.cleanPathname, []));

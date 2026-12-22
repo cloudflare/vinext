@@ -4,6 +4,8 @@ import vinext from "../packages/vinext/src/index.js";
 import { toSlash } from "pathslash";
 import localFont, { getSSRFontStyles } from "../packages/vinext/src/shims/font-local.js";
 import type { Plugin } from "vite-plus";
+import { createLocalFontsPlugin } from "../packages/vinext/src/plugins/fonts.js";
+import { createFontCssStore } from "../packages/vinext/src/plugins/font-css.js";
 
 // ── Helpers ───────────────────────────────────────────────────
 
@@ -19,6 +21,16 @@ const FONT_LOCAL_SHIM_PATH = toSlash(
 /** Unwrap a Vite plugin hook that may use the object-with-filter format */
 function unwrapHook(hook: any): Function {
   return typeof hook === "function" ? hook : hook?.handler;
+}
+
+/**
+ * Assert the runtime font payload of a statically read call: its binding name
+ * and the class identity the transform derives from its source.
+ */
+function expectFamilyPayload(code: string, family: string) {
+  expect(code).toMatch(
+    new RegExp(`_vinext: \\{ font: \\{ family: "${family}", id: "[0-9a-f]+" \\} \\}`),
+  );
 }
 
 /** Extract the vinext:local-fonts plugin from the plugin array */
@@ -67,7 +79,7 @@ describe("vinext:local-fonts plugin", () => {
     const result = transform.call(plugin, code, "/proj/node_modules/geist/dist/mono.js");
     expect(result).not.toBeNull();
     expectImported(result.code, "./fonts/geist-mono/GeistMono-Variable.woff2");
-    expect(result.code).toContain(`_vinext: { font: { family: "GeistMono" } }`);
+    expectFamilyPayload(result.code, "GeistMono");
   });
 
   it("skips vinext's own font-local shim (it has example paths in comments)", () => {
@@ -183,7 +195,7 @@ describe("vinext:local-fonts plugin", () => {
 
     expect(result).not.toBeNull();
     expectImported(result.code, "../fonts/font1_roboto.woff2");
-    expect(result.code).toContain(`_vinext: { font: { family: "myFont" } }`);
+    expectFamilyPayload(result.code, "myFont");
   });
 
   it("passes the local binding name through for same-line block declarations", () => {
@@ -198,7 +210,7 @@ describe("vinext:local-fonts plugin", () => {
 
     expect(result).not.toBeNull();
     expectImported(result.code, "./font.woff2");
-    expect(result.code).toContain(`_vinext: { font: { family: "myFont" } }`);
+    expectFamilyPayload(result.code, "myFont");
   });
 
   it("does not produce double-comma when a trailing comma is hidden behind a block comment", () => {
@@ -217,7 +229,7 @@ describe("vinext:local-fonts plugin", () => {
     const result = transform.call(plugin, code, "/app/layout.tsx");
 
     expect(result).not.toBeNull();
-    expect(result.code).toContain(`_vinext: { font: { family: "myFont" } }`);
+    expectFamilyPayload(result.code, "myFont");
     expect(result.code).not.toMatch(/\*\/\s*,/);
   });
 
@@ -235,7 +247,7 @@ describe("vinext:local-fonts plugin", () => {
     const result = transform.call(plugin, code, "/app/layout.tsx");
 
     expect(result).not.toBeNull();
-    expect(result.code).toContain(`_vinext: { font: { family: "myFont" } }`);
+    expectFamilyPayload(result.code, "myFont");
     expect(result.code).not.toMatch(/\/\/ c\n\s*,/);
   });
 
@@ -256,7 +268,7 @@ describe("vinext:local-fonts plugin", () => {
     const result = transform.call(plugin, code, "/app/layout.tsx");
 
     expect(result).not.toBeNull();
-    expect(result.code).toContain(`_vinext: { font: { family: "myFont" } }`);
+    expectFamilyPayload(result.code, "myFont");
     // The real trailing comma must be detected → no double comma injected.
     expect(result.code).not.toMatch(/,\s*,/);
   });
@@ -276,7 +288,7 @@ describe("vinext:local-fonts plugin", () => {
 
       expect(result).not.toBeNull();
       expect(result.code).toMatch(
-        /display: "swap"\s*, _vinext: \{ font: \{ family: "myFont" \} \}/,
+        /display: "swap"\s*, _vinext: \{ font: \{ family: "myFont", id: "[0-9a-f]+" \} \}/,
       );
     },
   );
@@ -297,7 +309,7 @@ describe("vinext:local-fonts plugin", () => {
     const result = transform.call(plugin, code, "/app/layout.tsx");
 
     expect(result).not.toBeNull();
-    expect(result.code).toContain(`_vinext: { font: { family: "myFont" } }`);
+    expectFamilyPayload(result.code, "myFont");
   });
 
   // ── Object src with path property ────────────────────────────
@@ -854,11 +866,11 @@ describe("vinext:local-fonts plugin", () => {
     expect(result).not.toBeNull();
     expectImported(result.code, "./a.woff2");
     expectImported(result.code, "./b.woff2");
-    expect(result.code).toContain(
-      `localFont({ src: __vinext_local_font_0 , _vinext: { font: { family: "a" } }} satisfies Parameters<typeof localFont>[0])`,
+    expect(result.code).toMatch(
+      /localFont\(\{ src: __vinext_local_font_0 , _vinext: \{ font: \{ family: "a", id: "[0-9a-f]+" \} \}\} satisfies Parameters<typeof localFont>\[0\]\)/,
     );
-    expect(result.code).toContain(
-      `localFont({ src: [{ path: __vinext_local_font_1 }] , _vinext: { font: { family: "b" } }} as Parameters<typeof localFont>[0])`,
+    expect(result.code).toMatch(
+      /localFont\(\{ src: \[\{ path: __vinext_local_font_1 \}\] , _vinext: \{ font: \{ family: "b", id: "[0-9a-f]+" \} \}\} as Parameters<typeof localFont>\[0\]\)/,
     );
   });
 
@@ -874,11 +886,11 @@ describe("vinext:local-fonts plugin", () => {
     expect(result).not.toBeNull();
     expectImported(result.code, "./brand.woff2");
     expectImported(result.code, "./body.woff2");
-    expect(result.code).toContain(
-      `localFont!({ src: __vinext_local_font_0 , _vinext: { font: { family: "brand" } }})`,
+    expect(result.code).toMatch(
+      /localFont!\(\{ src: __vinext_local_font_0 , _vinext: \{ font: \{ family: "brand", id: "[0-9a-f]+" \} \}\}\)/,
     );
-    expect(result.code).toContain(
-      `(localFont as typeof localFont)({ src: [{ path: __vinext_local_font_1 }] , _vinext: { font: { family: "body" } }})`,
+    expect(result.code).toMatch(
+      /\(localFont as typeof localFont\)\(\{ src: \[\{ path: __vinext_local_font_1 \}\] , _vinext: \{ font: \{ family: "body", id: "[0-9a-f]+" \} \}\}\)/,
     );
   });
 
@@ -910,6 +922,97 @@ describe("vinext:local-fonts plugin", () => {
     const result = transform.call(plugin, code, "/app/layout.tsx");
     expect(result).not.toBeNull();
     expect(result.code.match(/_vinext:/g)?.length).toBe(1);
+  });
+});
+
+// ── Local font CSS modules ───────────────────────────────────
+
+describe("local font CSS modules", () => {
+  const root = "/project";
+  const ownerFile = `${root}/app/layout.tsx`;
+  const owner = JSON.stringify("app/layout.tsx");
+
+  function transformServerModule(code: string) {
+    const store = createFontCssStore();
+    const plugin = createLocalFontsPlugin("/shims/", { store });
+    const transform = unwrapHook(plugin.transform);
+    const result = transform.call(
+      { environment: { name: "rsc", config: { root } } },
+      code,
+      ownerFile,
+    );
+    return { code: result?.code as string, css: store.get(ownerFile)?.get("local") ?? "" };
+  }
+
+  function expectCssModuleCall(code: string, binding: string) {
+    expect(code).toMatch(
+      new RegExp(`_vinext: \\{ font: \\{ family: "${binding}", id: "[^"]+", cssModule: true`),
+    );
+  }
+
+  it("records the module's calls in source order", () => {
+    // The runtime registered each call's rules in source order, so the last
+    // call to set a shared variable won the cascade; the CSS module keeps it.
+    const { code, css } = transformServerModule(
+      [
+        `import localFont from 'next/font/local';`,
+        `const b = localFont({ src: './b.woff2', variable: '--font-shared', _vinextOwner: ${owner} });`,
+        `const a = localFont({ src: './a.woff2', variable: '--font-shared', _vinextOwner: ${owner} });`,
+      ].join("\n"),
+    );
+
+    expectCssModuleCall(code, "a");
+    expectCssModuleCall(code, "b");
+    const b = css.indexOf("./b.woff2");
+    expect(b).toBeGreaterThan(-1);
+    expect(css.indexOf("./a.woff2")).toBeGreaterThan(b);
+  });
+
+  it("gives a module's calls the same classes in the RSC, SSR and browser graphs", () => {
+    // A fonts module that both a Server Component and a Client Component
+    // import runs in every graph. Only the RSC one links its CSS module, but
+    // each must export the classes it names, as the runtime's identity did.
+    const source = [
+      `import localFont from 'next/font/local';`,
+      `export const font = localFont({ src: './a.woff2', variable: '--font-a' });`,
+    ].join("\n");
+    const owned = source.replace(
+      "variable: '--font-a'",
+      `variable: '--font-a', _vinextOwner: ${owner}`,
+    );
+    const transformIn = (environment: string, code: string) => {
+      const plugin = createLocalFontsPlugin("/shims/", { store: createFontCssStore() });
+      const result = unwrapHook(plugin.transform).call(
+        { environment: { name: environment, config: { root } } },
+        code,
+        ownerFile,
+      );
+      return result?.code as string;
+    };
+    // vinext:font-owner gives server graphs' calls an owner key, not the browser's.
+    const rsc = transformIn("rsc", owned);
+    const ssr = transformIn("ssr", owned);
+    const client = transformIn("client", source);
+
+    const idOf = (code: string) => /family: "font", id: "([0-9a-f]+)"/.exec(code)?.[1];
+    expectCssModuleCall(rsc, "font");
+    expect(idOf(rsc)).toBeDefined();
+    expect(idOf(ssr)).toBe(idOf(rsc));
+    expect(idOf(client)).toBe(idOf(rsc));
+    expect(ssr).not.toContain("cssModule");
+    expect(client).not.toContain("cssModule");
+
+    // The runtime names the same classes from each graph's payload.
+    const optionsOf = (code: string) =>
+      ({
+        src: "/assets/a.woff2",
+        variable: "--font-a",
+        _vinext: { font: { family: "font", id: idOf(code) } },
+      }) as Parameters<typeof localFont>[0];
+    const fromRsc = localFont(optionsOf(rsc));
+    const fromClient = localFont(optionsOf(client));
+    expect(fromClient.className).toBe(fromRsc.className);
+    expect(fromClient.variable).toBe(fromRsc.variable);
   });
 });
 

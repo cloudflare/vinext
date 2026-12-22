@@ -23,6 +23,10 @@ import type { AppPageInterceptOptions } from "./app-page-element-builder.js";
 import { shouldServeStreamingMetadata } from "./streaming-metadata.js";
 import { runOutsideRequestScopes } from "vinext/shims/internal/als-registry";
 import { setCurrentFetchRoute } from "vinext/shims/fetch-cache-state";
+import {
+  NOT_FOUND_PAGE_ROUTE,
+  runInPageRenderScope,
+} from "vinext/shims/internal/request-api-phase";
 import type { AppRenderErrorContextOverrides } from "./app-rsc-error-handler.js";
 import type { FontOwners } from "vinext/shims/font-utils";
 
@@ -57,6 +61,10 @@ type AppFallbackRendererFontProviders = {
   getFontLinks: (owners?: FontOwners) => string[];
   getFontPreloads: (owners?: FontOwners) => AppPageFontPreload[];
   getFontStyles: (owners?: FontOwners) => string[];
+  /** The stylesheets of the owners' server font CSS modules. */
+  getFontStylesheets?: (owners: FontOwners) => Promise<string[]>;
+  /** next.config's `crossOrigin` for those stylesheets. */
+  fontCrossOrigin?: "anonymous" | "use-credentials";
 };
 
 type AppFallbackRendererOptions<TModule extends AppPageModule = AppPageModule> = {
@@ -166,6 +174,8 @@ type AppFallbackRenderer<TModule extends AppPageModule = AppPageModule> = {
       matchedParams?: AppPageParams;
       /** The route's render threw the signal, so the document keeps the route's head. */
       routeHead?: AppPageFallbackRouteHead | null;
+      /** Told when the document's own RSC render fails. */
+      onRenderFailure?: (error: unknown) => void;
     },
     scriptNonce: string | undefined,
     middlewareContext: AppPageMiddlewareContext,
@@ -267,6 +277,8 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
       getFontLinks: () => fontProviders.getFontLinks(owners),
       getFontPreloads: () => fontProviders.getFontPreloads(owners),
       getFontStyles: () => fontProviders.getFontStyles(owners),
+      getFontStylesheets: () => fontProviders.getFontStylesheets?.(owners) ?? Promise.resolve([]),
+      fontCrossOrigin: fontProviders.fontCrossOrigin,
     };
   }
 
@@ -290,7 +302,7 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
       );
       // Next.js renders a route miss's 404 as its own /_not-found/page entry,
       // whose work store route is /_not-found.
-      if (!route && statusCode === 404) setCurrentFetchRoute("/_not-found");
+      if (!route && statusCode === 404) setCurrentFetchRoute(NOT_FOUND_PAGE_ROUTE);
 
       // global-not-found.tsx replaces the root layout for route-miss 404s.
       // Only applies when:
@@ -351,6 +363,7 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
             renderToReadableStream: rscRenderer,
             scriptNonce,
             serveStreamingMetadata,
+            onRenderFailure: opts?.onRenderFailure,
             skipLayoutWrapping: true,
             statusCode,
           });
@@ -412,6 +425,7 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
         scriptNonce,
         serveStreamingMetadata,
         skipLayoutWrapping: useGlobalNotFound,
+        onRenderFailure: opts?.onRenderFailure,
         sourcePageSegments: callContext?.sourcePageSegments,
         statusCode,
       });
@@ -426,15 +440,19 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
       middlewareContext,
       callContext,
     ) {
-      return this.renderHttpAccessFallback(
-        route,
-        404,
-        isRscRequest,
-        request,
-        { matchedParams },
-        scriptNonce,
-        middlewareContext,
-        callContext,
+      // A standalone not-found response renders Next.js's /_not-found page:
+      // its after() work can't call request APIs either.
+      return runInPageRenderScope(NOT_FOUND_PAGE_ROUTE, () =>
+        this.renderHttpAccessFallback(
+          route,
+          404,
+          isRscRequest,
+          request,
+          { matchedParams },
+          scriptNonce,
+          middlewareContext,
+          callContext,
+        ),
       );
     },
 

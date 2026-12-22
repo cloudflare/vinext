@@ -133,7 +133,7 @@ type DispatchAppRouteHandlerOptions = {
    * Called on a dynamicParams = false miss. When it returns true, routing
    * resumes with the fallback rewrites, so the miss renders no 404.
    */
-  resumeRoutingAfterMiss?: () => boolean;
+  resumeRoutingAfterMiss?: () => boolean | Promise<boolean>;
   request: Request;
   route: AppRouteHandlerDispatchRoute;
   scheduleBackgroundRegeneration: RouteHandlerBackgroundRegenerator;
@@ -351,7 +351,7 @@ async function dispatchAppRouteHandlerImpl(
     setCurrentFetchCacheMode(null);
     setCurrentFetchRevalidate(null);
     setCurrentForceDynamicFetchDefault(false);
-    if (options.resumeRoutingAfterMiss?.()) {
+    if (await options.resumeRoutingAfterMiss?.()) {
       // The fallback rewrite's response carries the draft-mode transition.
       if (initialDraftModeCookie) restoreDraftModeCookieHeader(initialDraftModeCookie);
       // Routing discards this response, so it marks nothing for the request.

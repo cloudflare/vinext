@@ -15,6 +15,7 @@ import {
   pagesIsrCacheKey,
   isrGet,
 } from "../packages/vinext/src/server/isr-cache.js";
+import { resumedRouteCachePathname } from "../packages/vinext/src/server/pregenerated-concrete-paths.js";
 import { getCdnCacheAdapter, setCdnCacheAdapter } from "../packages/vinext/src/shims/cdn-cache.js";
 import { staticAssetsAdapter } from "../packages/cloudflare/src/cache/static-assets-adapter.js";
 import createStaticAssetsCacheAdapter, {
@@ -252,6 +253,51 @@ describe("staticAssetsAdapter", () => {
       const shell = await adapter.get(appIsrFallbackShellKey("/en/[slug]", kind, "build-a"));
       expect(shell?.value).toMatchObject({ kind: "APP_PAGE" });
       await expect(adapter.get(appIsrCacheKey("/en/[slug]", kind, "build-a"))).resolves.toBeNull();
+    }
+  });
+
+  it("packages a page rendered past a rejecting dynamicParams = false route under its own entry", async () => {
+    const root = createRoot();
+    write(
+      root,
+      "dist/server/vinext-prerender.json",
+      JSON.stringify({
+        buildId: "build-a",
+        routes: [
+          {
+            route: "/blog/:rest+",
+            status: "rendered",
+            revalidate: 60,
+            router: "app",
+            path: "/blog/hello",
+            resumed: true,
+          },
+        ],
+      }),
+    );
+    write(root, "dist/server/prerendered-routes/blog/hello.html", "<h1>catch-all</h1>");
+    write(root, "dist/server/prerendered-routes/blog/hello.rsc", "catch-all payload");
+
+    await finalizeCacheAdapterPrerenderOutput({ cdn: staticAssetsAdapter() }, root);
+    const adapter = createStaticAssetsCacheAdapter({
+      env: {
+        ASSETS: {
+          async fetch(input: string) {
+            const file = path.join(root, "dist/client", new URL(input).pathname);
+            return fs.existsSync(file)
+              ? new Response(fs.readFileSync(file))
+              : new Response(null, { status: 404 });
+          },
+        },
+      },
+    });
+
+    // The rejecting route reads the path's own entry, which stays empty.
+    const ownPathname = resumedRouteCachePathname("/blog/hello", "/blog/:rest+");
+    for (const kind of ["html", "rsc"] as const) {
+      const entry = await adapter.get(appIsrCacheKey(ownPathname, kind, "build-a"));
+      expect(entry?.value).toMatchObject({ kind: "APP_PAGE" });
+      await expect(adapter.get(appIsrCacheKey("/blog/hello", kind, "build-a"))).resolves.toBeNull();
     }
   });
 

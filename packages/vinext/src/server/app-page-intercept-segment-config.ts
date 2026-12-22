@@ -84,18 +84,21 @@ export type AppPageInterceptSegmentConfig = {
 };
 
 /**
- * The route Next.js's work store gives an interception, which it renders as
- * its own page: `normalizeAppPath` of the intercepting page's directory, which
- * drops groups and `@slot` segments and keeps the marker
- * (`/feed/(..)photos/[id]`). Null without the page's segments.
- * Ported from Next.js: packages/next/src/shared/lib/router/utils/app-paths.ts
+ * The interception's route as Next.js names it in errors, or null without its
+ * page's directories. Next.js renders an interception as its own page, named
+ * by normalizeAppPath from that page's path: without groups and slots, with
+ * the marker (`app/feed/@modal/(.)photos/[id]/page` is `/feed/(.)photos/[id]`).
+ * The route graph's branch segments drop the marker, so this reads the page's
+ * own directories, with escaped underscores restored as Next.js's
+ * normalizeAppPageEntryPathname restores them (`%5Fsites` is `_sites`), and
+ * nothing else decoded.
  */
-export function interceptionWorkStoreRoute(
-  interceptOpts: Pick<AppPageInterceptSegmentConfigOptions, "interceptSourcePageSegments">,
+export function appPageInterceptRouteName(
+  sourcePageSegments: readonly string[] | null | undefined,
 ): string | null {
-  const segments = interceptOpts.interceptSourcePageSegments;
-  if (!segments) return null;
-  return `/${segments.filter((segment) => segment && !isInvisibleSegment(segment)).join("/")}`;
+  if (!sourcePageSegments) return null;
+  const visible = sourcePageSegments.filter((segment) => !isInvisibleSegment(segment));
+  return `/${visible.join("/")}`.replace(/%5F/g, "_");
 }
 
 /**

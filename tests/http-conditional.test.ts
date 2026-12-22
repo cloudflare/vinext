@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
   evaluateStaticPreconditions,
+  isFreshForEtag,
   isPageNotModified,
   matchesIfMatch,
   matchesIfNoneMatch,
@@ -94,6 +95,22 @@ describe("isPageNotModified", () => {
     const ifModifiedSince = "Sat, 10 Oct 2026 00:00:00 GMT";
     expect(isPageNotModified({ ifModifiedSince, ifNoneMatch: '"page"' }, '"page"')).toBe(false);
     expect(isPageNotModified({ ifModifiedSince }, '"page"')).toBe(false);
+  });
+});
+
+describe("isFreshForEtag", () => {
+  it("matches an unquoted ETag within a space-padded If-None-Match list", () => {
+    expect(isFreshForEtag({ ifNoneMatch: "other ,  abc123  , last" }, "abc123")).toBe(true);
+    expect(isFreshForEtag({ ifNoneMatch: "  W/abc123" }, "abc123")).toBe(true);
+    expect(isFreshForEtag({ ifNoneMatch: "other" }, "abc123")).toBe(false);
+  });
+
+  it("trims a long run of spaces in linear time", () => {
+    const padding = " ".repeat(200_000);
+    const started = performance.now();
+    expect(isFreshForEtag({ ifNoneMatch: `${padding}abc123${padding}x` }, "abc123")).toBe(false);
+    expect(isFreshForEtag({ ifNoneMatch: `${padding}abc123${padding}` }, "abc123")).toBe(true);
+    expect(performance.now() - started).toBeLessThan(1_000);
   });
 });
 
