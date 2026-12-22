@@ -264,8 +264,9 @@ function createNestedSlotLayoutProps<TModule extends AppPageModule>(input: {
   ) => ReactNode;
   searchParams: unknown;
   /**
-   * In a loading-shell prefetch whose loading boundary is the owner's
-   * segment, each slot's prop is that fallback, without its page or layouts.
+   * In a loading-shell prefetch, each slot's prop holds what this returns
+   * (the loading fallback when the boundary is the owner's segment, nothing
+   * above it), without its page or layouts.
    */
   renderLoadingShell?: () => ReactNode;
 }): NestedSlotLayoutProps | null {
@@ -2350,16 +2351,21 @@ export function buildAppPageElements<
       const layoutEntriesAtPosition = branchLayouts.get(treePosition) ?? [];
       // A layout inside the slot's own branch gets its own `@slot`s as props.
       // In a loading-shell prefetch, Next.js's createComponentTree still gives
-      // the layout at the loading boundary a prop for each parallel route,
-      // each showing that segment's loading fallback.
+      // a layout in the shell a prop for each parallel route: at the loading
+      // boundary, each shows that segment's loading fallback; above it, a
+      // nested slot's subtree isn't sent, and renders nothing, as a slot of
+      // the route's without loading of its own isn't sent in the shell.
       const PrefetchShellLoadingComponent =
         prefetchSlotLoadingEntry && treePosition === prefetchSlotLoadingEntry.treePosition
           ? getDefaultExport(prefetchSlotLoadingEntry.loadingModule)
           : null;
+      const renderNestedSlotLoadingShell = prefetchSlotLoadingEntry
+        ? PrefetchShellLoadingComponent
+          ? () => <PrefetchShellLoadingComponent />
+          : () => null
+        : undefined;
       const nestedSlotLayoutProps =
-        hasSlotTreeOverride ||
-        (prefetchSlotLoadingEntry && !PrefetchShellLoadingComponent) ||
-        !(overrideOrPageComponent || rendersDefaultInLayout)
+        hasSlotTreeOverride || !(overrideOrPageComponent || rendersDefaultInLayout)
           ? null
           : createNestedSlotLayoutProps({
               nestedSlots: slot.nestedSlots,
@@ -2391,8 +2397,8 @@ export function buildAppPageElements<
                   resolveSlotNotFoundBoundary(treePosition),
                 ),
               searchParams: options.searchParams,
-              ...(PrefetchShellLoadingComponent
-                ? { renderLoadingShell: () => <PrefetchShellLoadingComponent /> }
+              ...(renderNestedSlotLoadingShell
+                ? { renderLoadingShell: renderNestedSlotLoadingShell }
                 : null),
             });
       if (nestedSlotLayoutProps) {
