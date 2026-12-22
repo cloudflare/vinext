@@ -1092,16 +1092,19 @@ async function collectAppPaths(options: {
           const dynamic = extractExportConstString(fs.readFileSync(filePath, "utf8"), "dynamic");
           return dynamic === null ? {} : { dynamic };
         };
-        // Each nested slot's chain reduces on its own, as its page's value
-        // overrides its layouts'.
+        // Each nested slot's subtree reduces on its own, as a deeper segment's
+        // value overrides its ancestors'.
         const readNestedSlots = (
           nestedSlots: readonly NestedParallelSlot[],
         ): NestedSlotSegmentModules[] =>
           nestedSlots.map((nestedSlot) => ({
             default: readDynamicConfig(nestedSlot.defaultPath),
             layouts: nestedSlot.layoutPaths.map(readDynamicConfig),
+            layoutTreePositions: nestedSlot.layoutTreePositions,
             nestedSlots: readNestedSlots(nestedSlot.nestedSlots),
+            ownerTreePosition: nestedSlot.ownerTreePosition,
             page: nestedSlot.pagePath ? readDynamicConfig(nestedSlot.pagePath) : null,
+            routeSegments: nestedSlot.routeSegments,
           }));
         const dynamicConfig = resolveAppPageDynamicConfig({
           layouts: route.layouts.map(readDynamicConfig),

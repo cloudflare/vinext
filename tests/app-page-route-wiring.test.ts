@@ -3534,10 +3534,12 @@ describe("app page route wiring helpers", () => {
     ]);
   });
 
-  it("wraps a slot layout's nested slot prop in its segment's boundaries, as its children", () => {
-    // Next.js's createComponentTree hands a segment's error, loading and
-    // not-found files to the LayoutRouter of each of its parallel routes, so
-    // `@outer/error.tsx` catches `@outer/@inner/page` as it catches `children`.
+  it("wraps a slot layout's nested slot prop in its segment's error and loading boundaries", () => {
+    // Next.js's createComponentTree hands a segment's error and loading files
+    // to the LayoutRouter of each of its parallel routes, so
+    // `@outer/error.tsx` catches `@outer/@inner/page` as it catches
+    // `children`. Its not-found, forbidden and unauthorized files go only to
+    // `children`'s.
     function OuterLayout(props: Record<string, unknown>) {
       return createElement("div", null, props.children as ReactNode, props.inner as ReactNode);
     }
@@ -3614,6 +3616,8 @@ describe("app page route wiring helpers", () => {
           spine.push(`error ${getElementTypeName(element.props.fallback)}`);
         } else if (typeName === "NotFoundBoundary") {
           spine.push(`not-found ${String(element.props.caughtId)}`);
+        } else if (typeName === "RedirectBoundary") {
+          spine.push("redirect");
         } else if (
           typeName === "Symbol(react.suspense)" &&
           isValidElement(element.props.fallback)
@@ -3629,19 +3633,21 @@ describe("app page route wiring helpers", () => {
       "error OuterError",
       `not-found ${outerSlotId}:0`,
       "loading OuterLoading",
+      "redirect",
     ]);
-    // Its own copy, whose not-found boundary the document can render caught
-    // without catching `children`.
+    // A named parallel route gets the segment's error and loading boundaries,
+    // and a redirect boundary of its own, but not its not-found boundary.
     expect(boundaries(layout.props.inner)).toEqual([
       "error OuterError",
-      `not-found ${outerSlotId}:0@inner`,
       "loading OuterLoading",
+      "redirect",
     ]);
     expect(findElement(layout.props.inner, (element) => element.type === InnerPage)).not.toBeNull();
-    // The nested page's notFound() is tagged with that copy's id.
+    // So the nested page's notFound() reaches the boundary above @outer's
+    // layout: here none of the slot's.
     expect(pageElements.find(({ component }) => component === InnerPage)).toEqual({
       component: InnerPage,
-      slotNotFoundBoundary: `${outerSlotId}:0@inner`,
+      slotNotFoundBoundary: undefined,
     });
   });
 

@@ -257,20 +257,10 @@ function createNestedSlotLayoutProps<TModule extends AppPageModule>(input: {
   rootParams: AppPageParams;
   providerId: string;
   makeThenableParams: MakeThenableParams;
-  /**
-   * Renders a page or default, or a layout, inside the owning layout's prop
-   * `slotName` (the outermost one, for a slot nested deeper), whose copy of
-   * the owner's boundaries catches what it throws.
-   */
-  renderPage: (
-    component: AppPageComponent,
-    props: Readonly<Record<string, unknown>>,
-    slotName: string,
-  ) => ReactNode;
+  renderPage: (component: AppPageComponent, props: Readonly<Record<string, unknown>>) => ReactNode;
   renderLayout: (
     component: AppPageComponent,
     props: Readonly<Record<string, unknown>>,
-    slotName: string,
   ) => ReactNode;
   searchParams: unknown;
 }): NestedSlotLayoutProps | null {
@@ -306,7 +296,7 @@ function createNestedSlotLayoutProps<TModule extends AppPageModule>(input: {
     // Next.js's router caches each segment under its own key.
     let element: ReactNode = (
       <Fragment key={resolveAppPageRouteStateKey(nestedSegments, params)}>
-        {input.renderPage(component, pageProps, nestedSlot.name)}
+        {input.renderPage(component, pageProps)}
       </Fragment>
     );
     // A default renders inside the slot's root layout only when one of that
@@ -330,24 +320,18 @@ function createNestedSlotLayoutProps<TModule extends AppPageModule>(input: {
         ownerSegments: [...input.ownerSegments, ...nestedSegments.slice(0, treePosition)],
         branchParams: pageComponent ? params : input.branchParams,
         providerId: layoutProviderId,
-        renderPage: (component, props) => input.renderPage(component, props, nestedSlot.name),
-        renderLayout: (component, props) => input.renderLayout(component, props, nestedSlot.name),
       });
-      element = input.renderLayout(
-        LayoutComponent,
-        {
-          ...nestedLayoutProps?.props,
-          params: input.makeThenableParams(
-            resolveSlotLayoutParams(
-              branchSegments,
-              input.ownerSegments.length + treePosition,
-              params,
-            ),
+      element = input.renderLayout(LayoutComponent, {
+        ...nestedLayoutProps?.props,
+        params: input.makeThenableParams(
+          resolveSlotLayoutParams(
+            branchSegments,
+            input.ownerSegments.length + treePosition,
+            params,
           ),
-          children: element,
-        },
-        nestedSlot.name,
-      );
+        ),
+        children: element,
+      });
       // Each layout reads the segments below its own folder, and its own
       // slots' segments, with useSelectedLayoutSegment(s).
       element = (
@@ -368,9 +352,16 @@ function createNestedSlotLayoutProps<TModule extends AppPageModule>(input: {
       );
     }
     const segments = resolveAppPageLayoutSegmentProviderSegments(nestedSegments, 0, params);
+    // Next.js's LayoutRouter gives every parallel route its own
+    // RedirectBoundary, so a nested slot's redirect() keeps the layouts
+    // around it mounted, as a slot's does.
     result.props[nestedSlot.name] = (
       <LayoutSegmentProvider providerId={providerId} segmentMap={{ children: segments }}>
-        {element}
+        <RedirectBoundary
+          resetKey={`${providerId}:${resolveAppPageRouteStateKey(nestedSegments, params)}`}
+        >
+          {element}
+        </RedirectBoundary>
       </LayoutSegmentProvider>
     );
     result.segmentMap[nestedSlot.name] = segments;
@@ -2247,15 +2238,16 @@ export function buildAppPageElements<
           (!isOwnedAtRoutePrefetchCutoff && treePosition <= prefetchSlotLoadingEntry.treePosition),
       )
       .sort((left, right) => left - right);
-    // The loading, not-found, access and error boundaries of the segment at
-    // `treePosition`, around one of its layout's parallel routes. Next.js's
-    // createComponentTree hands them to the LayoutRouter of every parallel
-    // route of the segment, so they wrap a nested slot prop as they wrap
-    // `children`. Each copy has its own caught id (`caughtIdSuffix`).
+    // The boundaries of the segment at `treePosition`, around one of its
+    // layout's parallel routes. Next.js's createComponentTree hands the
+    // segment's loading and error files to the LayoutRouter of every parallel
+    // route, but its not-found, forbidden and unauthorized files only to
+    // `children`'s, so a named nested slot gets the first two alone.
+    // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/server/app-render/create-component-tree.tsx
     const wrapInSegmentBoundaries = (
       element: ReactNode,
       treePosition: number,
-      caughtIdSuffix = "",
+      isChildren = true,
     ): ReactNode => {
       let wrapped = element;
       const loadingComponents = prefetchSlotLoadingEntry
@@ -2275,22 +2267,22 @@ export function buildAppPageElements<
         );
       }
 
-      const SlotNotFoundComponent = branchNotFounds.get(treePosition);
+      const SlotNotFoundComponent = isChildren ? branchNotFounds.get(treePosition) : undefined;
       if (SlotNotFoundComponent) {
         wrapped = (
           <NotFoundBoundary
             resetKey={resolveAppPageTemplateStateKey(branchSegments, treePosition, slotParams)}
             fallback={<SlotNotFoundComponent />}
-            caughtId={`${slotId}:${treePosition}${caughtIdSuffix}`}
+            caughtId={`${slotId}:${treePosition}`}
           >
             {wrapped}
           </NotFoundBoundary>
         );
       }
       // Next.js nesting per segment (outer to inner): Unauthorized > Forbidden > NotFound.
-      for (const { component: AccessComponent, Boundary } of branchAccessBoundaries.get(
-        treePosition,
-      ) ?? []) {
+      for (const { component: AccessComponent, Boundary } of isChildren
+        ? (branchAccessBoundaries.get(treePosition) ?? [])
+        : []) {
         wrapped = (
           <Boundary
             resetKey={resolveAppPageTemplateStateKey(branchSegments, treePosition, slotParams)}
@@ -2342,14 +2334,6 @@ export function buildAppPageElements<
       }
 
       const layoutEntriesAtPosition = branchLayouts.get(treePosition) ?? [];
-      // A nested slot sits inside its own copy of this segment's boundaries,
-      // so the innermost not-found boundary above what it renders is that
-      // copy, when the segment has one.
-      const nestedSlotCaughtIdSuffix = (slotName: string) => `@${slotName}`;
-      const resolveNestedSlotNotFoundBoundary = (slotName: string) =>
-        branchNotFounds.has(treePosition)
-          ? `${slotId}:${treePosition}${nestedSlotCaughtIdSuffix(slotName)}`
-          : resolveSlotNotFoundBoundary(treePosition);
       // A layout inside the slot's own branch gets its own `@slot`s as props.
       const nestedSlotLayoutProps =
         hasSlotTreeOverride ||
@@ -2364,24 +2348,26 @@ export function buildAppPageElements<
               rootParams: slotOwnerParams,
               providerId: slotSegmentElementKey(slotId, treePosition),
               makeThenableParams: options.makeThenableParams,
-              renderPage: (component, props, slotName) =>
+              // A named slot's notFound() isn't caught at its owner's
+              // segment, so it reaches the boundary above the owner's layout.
+              renderPage: (component, props) =>
                 options.createPageElement
                   ? options.createPageElement(
                       component,
                       props,
                       targetIndex >= 0 ? targetIndex : undefined,
-                      resolveNestedSlotNotFoundBoundary(slotName),
+                      resolveSlotNotFoundBoundary(treePosition),
                     )
                   : (() => {
                       const NestedSlotComponent = component;
                       return <NestedSlotComponent {...props} />;
                     })(),
-              renderLayout: (component, props, slotName) =>
+              renderLayout: (component, props) =>
                 createSlotLayoutElement(
                   component,
                   withUseCacheLayoutMarker(component, props),
                   targetIndex >= 0 ? targetIndex : undefined,
-                  resolveNestedSlotNotFoundBoundary(slotName),
+                  resolveSlotNotFoundBoundary(treePosition),
                 ),
               searchParams: options.searchParams,
             });
@@ -2390,7 +2376,7 @@ export function buildAppPageElements<
           nestedSlotLayoutProps.props[slotName] = wrapInSegmentBoundaries(
             element,
             treePosition,
-            nestedSlotCaughtIdSuffix(slotName),
+            false,
           );
         }
       }

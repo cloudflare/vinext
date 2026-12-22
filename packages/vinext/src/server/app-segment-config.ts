@@ -200,26 +200,59 @@ function resolveChainDynamicConfig(
 type ParallelOverrideConfig = Pick<AppRouteSegmentConfigModule, "dynamic" | "runtime">;
 
 /**
- * The `dynamic` and `runtime` of each nested slot (recursively), reduced along
- * its chain (its layouts, then its page or default) as on the main chain:
- * Next.js's reduceAppConfig overwrites both as it visits a branch's deeper
- * segments, so a nested page's value overrides its layouts'. Each nested slot
- * then counts as one parallel value.
+ * The `dynamic` and `runtime` of each of a branch's nested slots, each one
+ * value reduced over the slot's whole subtree: its layouts, its page or
+ * default, and its own nested slots, recursively. Next.js's
+ * collectAppPageSegments visits the loader tree breadth-first and
+ * reduceAppConfig overwrites both as it goes, so a deeper segment's value
+ * overrides its ancestors' (a nested page's over its layouts', a slot's inside
+ * a nested layout over that layout's). `force-dynamic` sticks, as on the main
+ * chain. Each nested slot then counts as one parallel value.
+ * https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/build/segment-config/app/app-segments.ts
  * https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/build/utils.ts
  */
 function reduceNestedSlotOverrideConfigs(
   nestedSlots: readonly NestedSlotSegmentModules[] | null | undefined,
 ): ParallelOverrideConfig[] {
-  return (nestedSlots ?? []).flatMap((nestedSlot) => {
-    const chain = [...(nestedSlot.layouts ?? []), nestedSlot.page ?? nestedSlot.default];
-    return [
-      {
-        dynamic: resolveChainDynamicConfig(chain),
-        runtime: resolveAppPageStaticGenerationRuntime(chain.map((segment) => segment?.runtime)),
-      },
-      ...reduceNestedSlotOverrideConfigs(nestedSlot.nestedSlots),
-    ];
+  return (nestedSlots ?? []).map((nestedSlot) => {
+    const chain = collectNestedSlotModulesByDepth(nestedSlot, 0)
+      .sort((left, right) => left.depth - right.depth)
+      .map(({ segment }) => segment);
+    return {
+      dynamic: resolveChainDynamicConfig(chain),
+      runtime: resolveAppPageStaticGenerationRuntime(chain.map((segment) => segment?.runtime)),
+    };
   });
+}
+
+/**
+ * A nested slot's modules with their loader-tree depths, from `depth`, the
+ * slot's root: each layout at its folder, the page below its deepest folder
+ * (a default below the root layout around it, or at the root), and each of
+ * its own nested slots one level below the folder that owns it, as its
+ * `children` is (see collectNestedSlotSegments).
+ */
+function collectNestedSlotModulesByDepth(
+  nestedSlot: NestedSlotSegmentModules,
+  depth: number,
+): { depth: number; segment: AppRouteSegmentConfigModule | null | undefined }[] {
+  const layouts = nestedSlot.layouts ?? [];
+  const layoutTreePositions = nestedSlot.layoutTreePositions ?? [];
+  const leafDepth = nestedSlot.page
+    ? depth + Math.max((nestedSlot.routeSegments ?? []).length, ...layoutTreePositions) + 1
+    : layouts.length > 0
+      ? depth + 1
+      : depth;
+  return [
+    ...layouts.map((segment, index) => ({
+      depth: depth + (layoutTreePositions[index] ?? 0),
+      segment,
+    })),
+    { depth: leafDepth, segment: nestedSlot.page ?? nestedSlot.default },
+    ...(nestedSlot.nestedSlots ?? []).flatMap((child) =>
+      collectNestedSlotModulesByDepth(child, depth + (child.ownerTreePosition ?? 0) + 1),
+    ),
+  ];
 }
 
 /**
