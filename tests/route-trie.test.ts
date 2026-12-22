@@ -3,6 +3,7 @@ import {
   buildRouteTrie,
   buildRouteTrieExcluding,
   trieMatch,
+  trieMatchRaw,
 } from "../packages/vinext/src/routing/route-trie.js";
 
 type TestRoute = {
@@ -556,5 +557,45 @@ describe("buildRouteTrieExcluding", () => {
     expect(buildRouteTrieExcluding(routes, new Set(["/:path*", "/:slug"]))).toBe(first);
     expect(buildRouteTrieExcluding([...routes], new Set(["/:slug", "/:path*"]))).not.toBe(first);
     expect(trieMatch(first, ["unlisted"])).toBeNull();
+  });
+});
+
+describe("trieMatchRaw with excluded routes", () => {
+  const routes = [
+    r("/overlap/:slug"),
+    r("/overlap/:slug/edit"),
+    r("/overlap/:rest+"),
+    r("/:path*"),
+  ];
+  const trie = buildRouteTrie(routes);
+  const excluding =
+    (...patterns: string[]) =>
+    (route: TestRoute) =>
+      patterns.includes(route.pattern);
+
+  it("backtracks to the next matching route, as a trie built without them would", () => {
+    expect(trieMatchRaw(trie, ["overlap", "unlisted"])?.route.pattern).toBe("/overlap/:slug");
+    const next = trieMatchRaw(trie, ["overlap", "unlisted"], excluding("/overlap/:slug"));
+    expect(next?.route.pattern).toBe("/overlap/:rest+");
+    expect(next?.params).toEqual({ rest: ["unlisted"] });
+    expect(
+      trieMatchRaw(trie, ["overlap", "unlisted"], excluding("/overlap/:slug", "/overlap/:rest+"))
+        ?.route.pattern,
+    ).toBe("/:path*");
+    expect(
+      trieMatchRaw(
+        trie,
+        ["overlap", "unlisted"],
+        excluding("/overlap/:slug", "/overlap/:rest+", "/:path*"),
+      ),
+    ).toBeNull();
+  });
+
+  it("keeps the routes it does not exclude, with their own params", () => {
+    expect(trieMatchRaw(trie, ["overlap", "a", "edit"], excluding("/overlap/:slug"))).toEqual({
+      route: routes[1],
+      params: { slug: "a" },
+    });
+    expect(trieMatchRaw(trie, [], excluding("/overlap/:slug"))?.route.pattern).toBe("/:path*");
   });
 });
