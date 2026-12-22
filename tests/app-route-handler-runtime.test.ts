@@ -1477,6 +1477,32 @@ describe("app route handler runtime helpers", () => {
     }
   });
 
+  it("rejects assignments to a non-writable Request method or a setter-less accessor", () => {
+    const nativeText = Object.getOwnPropertyDescriptor(Request.prototype, "text")!;
+    const nativeJson = Object.getOwnPropertyDescriptor(Request.prototype, "json")!;
+    const replacement = async () => "replaced";
+    try {
+      Object.defineProperty(Request.prototype, "text", { ...nativeText, writable: false });
+      Object.defineProperty(Request.prototype, "json", {
+        configurable: true,
+        enumerable: nativeJson.enumerable,
+        get: undefined,
+        set: undefined,
+      });
+      const plain = new NextRequest("https://example.com");
+      const tracked = createTrackedAppRouteRequest(new Request("https://example.com")).request;
+      for (const request of [plain, tracked]) {
+        expect(Reflect.set(request, "text", replacement)).toBe(false);
+        expect(Reflect.set(request, "json", replacement)).toBe(false);
+        expect(Object.hasOwn(request, "text")).toBe(false);
+        expect(Object.hasOwn(request, "json")).toBe(false);
+      }
+    } finally {
+      Object.defineProperty(Request.prototype, "text", nativeText);
+      Object.defineProperty(Request.prototype, "json", nativeJson);
+    }
+  });
+
   it("keeps the integrity level of a NextRequest input it rebuilds", () => {
     const url = "https://example.com/demo";
     const levels: [string, (request: NextRequest) => unknown][] = [

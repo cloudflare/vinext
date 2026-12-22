@@ -203,13 +203,18 @@ function getTrackedRequest(receiver: object): object | undefined {
 }
 
 // What an assignment to an intercepted key does on a plain request: there is
-// no such key, it is a getter without a setter (the assignment fails), or it
-// can be assigned (a setter runs, or an own data property is added).
+// no such key, it is an accessor without a setter or a non-writable value
+// (the assignment fails), or it can be assigned (a setter runs, or an own data
+// property is added).
 type InterceptedKeyShape = "absent" | "read-only" | "assignable";
 
 function getInterceptedKeyShape(descriptor: PropertyDescriptor | undefined): InterceptedKeyShape {
   if (descriptor === undefined) return "absent";
-  return descriptor.get && descriptor.set === undefined ? "read-only" : "assignable";
+  const isReadOnly =
+    "value" in descriptor || "writable" in descriptor
+      ? descriptor.writable !== true
+      : descriptor.set === undefined;
+  return isReadOnly ? "read-only" : "assignable";
 }
 
 type InterceptingPrototype = {
