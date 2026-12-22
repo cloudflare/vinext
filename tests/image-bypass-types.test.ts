@@ -1035,6 +1035,27 @@ describe("handleImageOptimization source without an image Content-Type", () => {
     expect(await response.text()).toBe('"url" parameter is valid but internal response is invalid');
   });
 
+  // Like a source bound for the optimizer, a refused source that fails while
+  // it is read is an invalid upstream response, not typed by a partial head.
+  it("answers 500 when a refused source fails while it is read", async () => {
+    const response = await handleImageOptimization(imageRequest("/page"), {
+      fetchAsset: async () => {
+        let sent = false;
+        const body = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (sent) return controller.error(new Error("source failed"));
+            sent = true;
+            // Past the 12 signature bytes, so the source fails in the probe.
+            controller.enqueue(new TextEncoder().encode("<!doctype html><html>"));
+          },
+        });
+        return new Response(body, { headers: { "Content-Type": "text/html" } });
+      },
+    });
+    expect(response.status).toBe(500);
+    expect(await response.text()).toBe('"url" parameter is valid but upstream response is invalid');
+  });
+
   it("cancels a refused source that stalls when the image request is aborted", async () => {
     const controller = new AbortController();
     let cancelReason: unknown;

@@ -744,6 +744,7 @@ async function refusedImageSourceResponse(
   let total = 0;
   let needed = head.byteLength;
   let done = !source.body;
+  let failed: unknown;
   if (source.body) {
     const reader = source.body.getReader();
     const cancel = (reason?: unknown) => {
@@ -771,14 +772,20 @@ async function refusedImageSourceResponse(
         }
         total += read.value.byteLength;
       }
-    } catch {
-      // A source that fails to stream is typed by the bytes it sent.
+    } catch (error) {
+      // Like a source bound for the optimizer, one that fails while it is
+      // read is an invalid upstream response.
+      failed = error;
     } finally {
       signal.removeEventListener("abort", onAbort);
     }
     if (!done) cancel();
   }
   if (signal.aborted) return upstreamImageSourceFailedResponse();
+  if (failed !== undefined) {
+    console.error("[vinext] Image source response failed:", failed);
+    return upstreamImageSourceFailedResponse();
+  }
   // Next.js reads a source within `limit` before typing it, so one that
   // crosses it is too large, whatever its type.
   if (total > limit) return sourceTooLargeResponse();
