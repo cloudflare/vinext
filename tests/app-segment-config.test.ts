@@ -63,6 +63,7 @@ describe("resolveAppPageSegmentConfig", () => {
       }),
     ).toEqual({
       dynamicConfig: "force-dynamic",
+      prerenderDynamicBailout: true,
       revalidateSeconds: 0,
     });
   });
@@ -78,6 +79,7 @@ describe("resolveAppPageSegmentConfig", () => {
         }),
       ).toEqual({
         dynamicConfig: "force-dynamic",
+        prerenderDynamicBailout: true,
         revalidateSeconds: 0,
       });
     }
@@ -264,6 +266,7 @@ describe("resolveAppPageSegmentConfig", () => {
     ).toEqual({
       dynamicConfig: "force-dynamic",
       dynamicParamsConfig: false,
+      prerenderDynamicBailout: true,
       revalidateSeconds: 0,
     });
   });
@@ -342,6 +345,7 @@ describe("resolveAppPageSegmentConfig", () => {
     ).toEqual({
       dynamicConfig: "force-dynamic",
       fetchCache: "only-cache",
+      prerenderDynamicBailout: true,
       revalidateSeconds: 0,
       runtime: "nodejs",
     });
