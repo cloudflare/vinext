@@ -1096,6 +1096,22 @@ describe("App Router route graph builder", () => {
       expect(slot("tie/@team")?.pagePath).toBeNull();
     });
 
+    it("breaks a tie between equally deep catch-alls of one slot by app path order", async () => {
+      // @right/(g)/[...slug] and @right/@children/[...slug] are equally deep.
+      // Next.js tries them in its sorted scan's order (recursiveReadDir's
+      // `pathnames.sort()`), where "(" comes before "@", so (g) fills @right.
+      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+
+      const route = findRoute(graph.routes, "/catchall-order/foo");
+      expect(route.parallelSlots.find((slot) => slot.name === "left")?.pagePath).toBe(
+        canonical(appDir, "catchall-order/@left/foo/page.tsx"),
+      );
+      expect(route.parallelSlots.find((slot) => slot.name === "right")).toMatchObject({
+        pagePath: canonical(appDir, "catchall-order/@right/(g)/[...slug]/page.tsx"),
+        routeSegments: ["(g)", "[...slug]"],
+      });
+    });
+
     it("fills a sibling slot with its catch-all at the deepest file path, route groups included", async () => {
       // Next.js's normalizeCatchAllRoutes sorts catch-alls by
       // `appPath.split("/").length` before normalizing them, and the first one

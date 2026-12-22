@@ -130,6 +130,17 @@ describe("explicit parallel-route children detection", () => {
     expect(html).not.toContain('id="grouped-catchall-narrow"');
   });
 
+  it("breaks a tie between equally deep catch-alls of one slot by app path order", async () => {
+    // Next.js's sorted scan puts @right/(g)/[...slug] before
+    // @right/@children/[...slug], so (g) fills @right at /catchall-order/foo.
+    const res = await fetch(`${baseUrl}/catchall-order/foo`);
+    const html = await res.text();
+    expect(res.status).toBe(200);
+    expect(html).toContain('id="catchall-order-left"');
+    expect(html).toContain('id="catchall-order-right-group"');
+    expect(html).not.toContain('id="catchall-order-right-children"');
+  });
+
   it("renders the same slots for a soft navigation to the nested route", async () => {
     const res = await fetchRsc(baseUrl, "/nested/content/anything");
     const payload = await res.text();
