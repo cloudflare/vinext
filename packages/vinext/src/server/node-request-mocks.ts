@@ -354,6 +354,9 @@ class MockedResponse extends Writable {
 
   #commit(): void {
     if (this.headersSent) return;
+    // As Node's writeHead, an invalid status message throws to the caller
+    // before the head is sent, so the caller may repair it.
+    validateHeaderValue("statusMessage", this.statusMessage);
     this.headersSent = true;
     if (this.#inStaticFileMiddleware) {
       // Like Next.js' router (router-server.ts), a static file answers GET and
@@ -381,13 +384,18 @@ class MockedResponse extends Writable {
       this.#fail();
       return;
     }
-    this.#onHead(
-      new Response(isNullBodyStatus(status) ? null : this.#body, {
+    let response: Response;
+    try {
+      response = new Response(isNullBodyStatus(status) ? null : this.#body, {
         status,
         statusText: this.statusMessage,
         headers,
-      }),
-    );
+      });
+    } catch {
+      this.#fail();
+      return;
+    }
+    this.#onHead(response);
   }
 }
 

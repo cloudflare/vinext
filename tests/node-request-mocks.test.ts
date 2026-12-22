@@ -280,6 +280,25 @@ describe("createNodeImageSourceHost", () => {
     expect(response?.headers.has("x-invalid")).toBe(false);
   });
 
+  // As Node's writeHead, an invalid status message throws before the head is
+  // sent, so the caller may repair it and send the response.
+  it("throws an invalid status message to the caller before sending the head", async () => {
+    let thrown: string | undefined;
+    const response = await fetchSource((_req, res) => {
+      try {
+        res.writeHead(200, "bad\nstatus");
+      } catch (error) {
+        thrown = (error as NodeJS.ErrnoException).code;
+        res.statusMessage = "OK";
+      }
+      res.end(PNG);
+    });
+    expect(thrown).toBe("ERR_INVALID_CHAR");
+    expect(response?.status).toBe(200);
+    expect(response?.statusText).toBe("OK");
+    expect(new Uint8Array(await response!.arrayBuffer())).toEqual(new Uint8Array(PNG));
+  });
+
   // As Node's end(), its callback runs on an error, here a final chunk past
   // maximumResponseBody, which destroys the response.
   it("calls end's callback when its chunk passes maximumResponseBody", async () => {
