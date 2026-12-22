@@ -16,6 +16,7 @@ import {
 import type { InitialNavigationCacheMetadata } from "./app-ssr-stream.js";
 import { createAppPageStaticGenerationStatusCapture } from "./app-page-static-generation-status.js";
 import { readStreamAsText } from "../utils/text-stream.js";
+import { resolveAppSsrWorkUnit } from "./prerender-work-unit-setup.js";
 
 /**
  * The status of a finished RSC render, as Next.js's static generation decides
@@ -194,6 +195,7 @@ async function renderAppPageRscRenderStatus(
         isForceStatic: options.isForceStatic,
         preloadRoutePattern: options.routePattern,
         rootParams: options.rootParams,
+        workUnit: resolveAppSsrWorkUnit(),
         ...(documentOptions
           ? {
               // The SSR options of an HTML request whose render may be stored.

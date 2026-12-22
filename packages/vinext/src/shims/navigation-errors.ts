@@ -124,7 +124,7 @@ export function isNextRouterError(error: unknown): boolean {
   return isRedirectError(error) || isHTTPAccessFallbackError(error);
 }
 
-const BAILOUT_TO_CSR_DIGEST = "BAILOUT_TO_CLIENT_SIDE_RENDERING";
+export const BAILOUT_TO_CSR_DIGEST = "BAILOUT_TO_CLIENT_SIDE_RENDERING";
 
 export class BailoutToCSRError extends Error {
   readonly digest = BAILOUT_TO_CSR_DIGEST;

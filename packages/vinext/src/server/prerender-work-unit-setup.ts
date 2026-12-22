@@ -14,6 +14,7 @@ import { workUnitAsyncStorage } from "vinext/shims/internal/work-unit-async-stor
 import { runInWorkStoreScope } from "vinext/shims/internal/work-store-scope";
 import { isRouteCacheabilityProbe } from "vinext/shims/cacheability-classification";
 import { NO_STORE_CACHE_CONTROL } from "./cache-control.js";
+import type { AppSsrWorkUnit } from "./app-ssr-work-unit.js";
 
 export function runWithPrerenderWorkUnit(
   fn: () => Promise<Response>,
@@ -79,4 +80,20 @@ async function runWithPrerenderWorkUnitOwner(
   } finally {
     controller.abort();
   }
+}
+
+/**
+ * The work unit the HTML render of this render runs under, from the one its
+ * server render runs under: a Cache Components prerender's SSR runs under
+ * `prerender-client`, and a request's under `request`, as in Next.js
+ * (packages/next/src/server/app-render/app-render.tsx). The SSR environment
+ * has its own `workUnitAsyncStorage`, so `handleSsr` takes it as an option.
+ */
+export function resolveAppSsrWorkUnit(): AppSsrWorkUnit | undefined {
+  const workUnitStore = workUnitAsyncStorage.getStore();
+  if (workUnitStore?.type === "prerender") {
+    return { type: "prerender-client", route: workUnitStore.route };
+  }
+  if (workUnitStore?.type === "request") return { type: "request" };
+  return undefined;
 }
