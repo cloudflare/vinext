@@ -1503,10 +1503,11 @@ export async function importConfigValueThroughRunner(
             `import * as configModule from ${configPathLiteral};\n` +
             `const cjsModule = configModule[${JSON.stringify(VINEXT_CJS_EXPORTS_KEY)}];\n` +
             `const cjsInitial = configModule[${JSON.stringify(VINEXT_CJS_INITIAL_KEY)}];\n` +
-            // The config's CommonJS export, even a nullish one, when it
-            // replaced module.exports or added a property to it.
+            // The config's CommonJS export when it replaced module.exports or
+            // added a property to it, else its default export: either one
+            // even when it is nullish.
             `const cjsTouched = cjsModule != null && (cjsModule.exports !== cjsInitial || Reflect.ownKeys(cjsInitial).length > 0);\n` +
-            `const value = cjsTouched ? cjsModule.exports : configModule.default ?? configModule;\n` +
+            `const value = cjsTouched ? cjsModule.exports : "default" in configModule ? configModule.default : configModule;\n` +
             `export default typeof value === "function" ? await value(${options.callArgs}) : value;\n`
           );
         },

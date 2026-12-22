@@ -193,6 +193,28 @@ describe("experimental.turbopackLocalPostcssConfig: true", () => {
     ).rejects.toThrow(/PostCSS config is null/);
   });
 
+  it("rejects a null default export, as Turbopack's loader does", async () => {
+    // styles/null-default's `.mts` config is `export default null`.
+    await expect(
+      preprocessCSS(
+        ".x { color: red; }",
+        path.join(dir, "styles/null-default/x.css"),
+        server.config,
+      ),
+    ).rejects.toThrow(/PostCSS config is null/);
+  });
+
+  it("runs an .mjs config as an ES module, without CommonJS globals", async () => {
+    // styles/mjs-esm's plugin turns `color: red` wheat when `require`,
+    // `module` and `exports` are all undefined in its config, crimson if not.
+    const { code } = await preprocessCSS(
+      ".x { color: red; }",
+      path.join(dir, "styles/mjs-esm/x.css"),
+      server.config,
+    );
+    expect(code).toMatch(/color\s*:\s*wheat/);
+  });
+
   it("applies the root config to a virtual stylesheet", async () => {
     // A `data:text/css` import compiles as a virtual module with no
     // directory of its own; Turbopack gives such a source the project config.
