@@ -387,9 +387,13 @@ export function resolveAppPageSegmentConfig(
   if (config.dynamicConfig === "force-dynamic") {
     config.revalidateSeconds = 0;
   }
+  // Next.js bails out only on the segments its loader tree renders, so an
+  // unmatched slot's layouts count for neither `force-dynamic` nor
+  // `revalidate = 0` here, unlike the route-wide `dynamicConfig` above.
+  const renderedSegments = [...segments, ...getRenderedParallelSegments(options)];
   if (
-    config.dynamicConfig === "force-dynamic" ||
-    bailsOutOfPrerenderOnSegmentConfig([...segments, ...getRenderedParallelSegments(options)])
+    renderedSegments.some((segment) => segment?.dynamic === "force-dynamic") ||
+    bailsOutOfPrerenderOnSegmentConfig(renderedSegments)
   ) {
     config.prerenderDynamicBailout = true;
   }

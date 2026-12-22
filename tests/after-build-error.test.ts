@@ -164,6 +164,9 @@ describe("after() errors at build time fail the build", () => {
     "/large-render-error-metadata/icon",
     "/no-store-metadata/icon",
     "/not-found-status-metadata/icon",
+    // An unmatched slot's layout isn't in the rendered tree, so its
+    // force-dynamic doesn't leave the page dynamic.
+    "/default-slot-force-dynamic",
   ]) {
     it(`fails ${route} as fatal when an after() task throws`, () => {
       const entry = result.routes.find((r) => r.route === route);
