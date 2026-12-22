@@ -516,6 +516,7 @@ const POSTCSS_CONFIG_CONTEXT = { env: "development" };
  */
 async function importPostcssConfigValue(
   configPath: string,
+  generation: number,
   onRunnerKeptOpen: (close: () => Promise<void>) => void,
 ): Promise<unknown> {
   if (configPath.endsWith(".cjs")) {
@@ -536,10 +537,10 @@ async function importPostcssConfigValue(
     });
   }
   // Node caches a native import by its URL, and a CommonJS file also in its
-  // require cache, which `close()` clears: a new URL after it reloads it.
+  // require cache, which the caller clears: a new generation's URL reloads it.
   let config: unknown;
   try {
-    const mod = await import(`${pathToFileURL(configPath).href}?t=${configGeneration}`);
+    const mod = await import(`${pathToFileURL(configPath).href}?t=${generation}`);
     config = mod.default ?? mod;
   } catch (error) {
     if (!shouldRetryAsCommonJs(error, configPath)) throw error;
@@ -548,7 +549,10 @@ async function importPostcssConfigValue(
   return typeof config === "function" ? config({ ...POSTCSS_CONFIG_CONTEXT }) : config;
 }
 
-/** Bumped when per-file configs are closed, so `.js` configs load anew. */
+/**
+ * Bumped for each set of per-file configs and when one is closed, so `.js`
+ * configs load anew.
+ */
 let configGeneration = 0;
 
 /**
@@ -566,11 +570,12 @@ let configGeneration = 0;
  */
 async function loadPostcssConfigPlugins(
   configPath: string,
+  generation: number,
   onRunnerKeptOpen: (close: () => Promise<void>) => void,
 ): Promise<unknown[] | null> {
   const config: unknown = isDataPostcssConfig(configPath)
     ? readDataPostcssConfig(configPath)
-    : await importPostcssConfigValue(configPath, onRunnerKeptOpen);
+    : await importPostcssConfigValue(configPath, generation, onRunnerKeptOpen);
   if (config === UNSUPPORTED_CONFIG) return null;
   if (config === undefined) {
     throw new Error(
@@ -659,17 +664,21 @@ export function resolvePerFilePostcssConfig(
 
   const loaded = new Map<string, Promise<unknown[] | null>>();
   const runnerClosers: Array<() => Promise<void>> = [];
+  // Each server or build reads configs from their files as they are when it
+  // first loads them, even when an earlier one in the same process failed
+  // before it could close.
+  let generation = ++configGeneration;
   const close = async () => {
     // Configs load again after this, from their files as they are then.
-    for (const configPath of loaded.keys()) evictCommonJsModule(configPath);
-    configGeneration++;
+    generation = ++configGeneration;
     loaded.clear();
     await Promise.all(runnerClosers.splice(0).map((closeRunner) => closeRunner()));
   };
   const load = (configPath: string) => {
     let plugins = loaded.get(configPath);
     if (!plugins) {
-      plugins = loadPostcssConfigPlugins(configPath, (closeRunner) => {
+      evictCommonJsModule(configPath);
+      plugins = loadPostcssConfigPlugins(configPath, generation, (closeRunner) => {
         runnerClosers.push(closeRunner);
       }).then((result) => {
         if (!result) {
