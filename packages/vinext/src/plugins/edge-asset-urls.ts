@@ -244,12 +244,17 @@ export function createEdgeAssetUrlsPlugin(options: {
             throw error;
           }
           if (resolved && !resolved.external) {
+            // The resolver's module is the asset: one that is no file on disk
+            // (a virtual module) names no file to bundle, so the URL stays as
+            // written rather than reading another file at the request's path.
             const resolvedPath = stripViteModuleQuery(resolved.id);
-            if (path.isAbsolute(resolvedPath) && isFile(resolvedPath)) return resolvedPath;
+            return path.isAbsolute(resolvedPath) && isFile(resolvedPath) ? resolvedPath : null;
           }
           if (isRelative) return null;
           // A file of a package without a manifest, which the resolver
-          // doesn't find, as Node.js resolves it.
+          // doesn't find, as Node.js resolves it; or one the resolver leaves
+          // external (on Workers, the Cloudflare plugin's `.txt` modules),
+          // whose bytes are the same file's.
           const packageFile = findInNodeModules(path.dirname(modulePath), request);
           return packageFile !== null && isFile(packageFile) ? packageFile : null;
         };

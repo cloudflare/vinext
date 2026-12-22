@@ -42,6 +42,9 @@ const IMAGE = fs.readFileSync(path.join(FIXTURE_DIR, "src/vercel.png"));
 // resolver plugin rejects.
 const RESOLVER_ERROR_REQUEST = "resolver-error-pkg/data.txt";
 const RESOLVER_ERROR_MESSAGE = "test resolver rejects resolver-error-pkg";
+// The request pages/api/edge-virtual-resolution.ts makes, which the dev test's
+// resolver plugin resolves to a virtual module.
+const VIRTUAL_RESOLUTION_REQUEST = "my-pkg/hello/world.json";
 
 /**
  * Copy the fixture with its own `node_modules`: the shared one's entries,
@@ -250,7 +253,7 @@ describe("new URL(asset, import.meta.url) in edge routes", () => {
     }, 120_000);
   });
 
-  describe("dev, with a resolver plugin that throws", () => {
+  describe("dev, with resolver plugins that throw or resolve to virtual modules", () => {
     let root = "";
     let server: ViteDevServer | undefined;
     let baseUrl = "";
@@ -261,9 +264,17 @@ describe("new URL(asset, import.meta.url) in edge routes", () => {
         appDir: root,
         prependPlugins: [
           {
-            name: "test:throwing-resolver",
-            resolveId(source) {
+            name: "test:resolver",
+            // Ahead of Vite's resolver, which would find the package's file.
+            enforce: "pre",
+            resolveId(source, importer) {
               if (source === RESOLVER_ERROR_REQUEST) throw new Error(RESOLVER_ERROR_MESSAGE);
+              if (
+                source === VIRTUAL_RESOLUTION_REQUEST &&
+                importer?.endsWith("edge-virtual-resolution.ts")
+              ) {
+                return "\0virtual:test-my-pkg-world";
+              }
             },
           },
         ],
@@ -283,6 +294,15 @@ describe("new URL(asset, import.meta.url) in edge routes", () => {
           path.join(root, "pages/api/edge-resolver-error.ts"),
         ),
       ).rejects.toThrow(RESOLVER_ERROR_MESSAGE);
+    });
+
+    it("leaves a request the resolver resolves to a virtual module as written", async () => {
+      // The package has a file at the request's path, but the resolver's
+      // module is no file: its bytes aren't the file's to bundle.
+      const res = await fetch(`${baseUrl}/api/edge-virtual-resolution`);
+      const body = await res.text();
+      expect(res.status, body.slice(0, 500)).toBe(200);
+      expect(body).toBe("file:");
     });
   });
 
