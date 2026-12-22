@@ -51,17 +51,22 @@ function nextTask(): Promise<void> {
  */
 async function afterFirstTaskWithPayload(flightComplete: Promise<void>): Promise<void> {
   await flightComplete;
-  for (;;) {
-    // A task for React to render what the payload's last chunks and the loads
-    // that settled gave it, which may start more loads.
+  // The first idle task is React's, to render what the payload's last chunks
+  // and the loads that settled gave it, which may start more loads; the
+  // second is the next task. A load started in either is waited for first.
+  let idleTasks = 0;
+  while (idleTasks < 2) {
     await nextTask();
     const pending = (globalThis as { [PENDING_SERVER_LOADS_KEY]?: Set<Promise<unknown>> })[
       PENDING_SERVER_LOADS_KEY
     ];
-    if (!pending || pending.size === 0) break;
-    await Promise.allSettled(pending);
+    if (pending && pending.size > 0) {
+      idleTasks = 0;
+      await Promise.allSettled(pending);
+    } else {
+      idleTasks++;
+    }
   }
-  await nextTask();
 }
 
 /**

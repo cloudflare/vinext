@@ -126,11 +126,14 @@ const SHARE_ISOLATE_PROMISE_KEY = Symbol.for("vinext.shareIsolatePromise");
  * alive until the load settles, without this shim importing request state.
  */
 const shareServerLoad: ShareLoad = (load) => {
-  trackPendingServerLoad(load);
   const share = (globalThis as { [SHARE_ISOLATE_PROMISE_KEY]?: ShareLoad })[
     SHARE_ISOLATE_PROMISE_KEY
   ];
-  return share ? share(load) : load;
+  // Tracks the shared promise, which every request may await, never the raw
+  // load (see server/isolate-shared-promise.ts).
+  const shared = share ? share(load) : load;
+  trackPendingServerLoad(shared);
+  return shared;
 };
 
 // Read by server/app-ssr-client-prerender.ts; keep the key in sync.
