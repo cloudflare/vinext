@@ -186,8 +186,10 @@ export function createRscOnErrorHandler(
     loggedErrors.add(error);
     return false;
   };
-  // A Cache Components prerender renders a page again when its first RSC
-  // render errors, so it records the RSC render's errors, not SSR's.
+  // A Cache Components prerender renders a page again when its first render
+  // errors, in RSC or SSR, as Next.js ignores both prospective renders' errors.
+  // A failing RSC render reaches SSR too, so only RSC notes its malformed
+  // navigation signals, which print once in debug builds.
   const isRscRender = options.errorContext?.renderSource !== "server-rendering";
   // Prerender uses production bundles, but failures must reach the build
   // terminal even when speculative rendering skips the route. Instrumentation
@@ -234,7 +236,7 @@ export function createRscOnErrorHandler(
     // Ported from Next.js: packages/next/src/server/app-render/create-error-handler.tsx
     // A thrown string is only hashed: not reported and not logged.
     if (typeof reportableError === "string") {
-      if (isRscRender) notePrerenderAttemptRenderError();
+      notePrerenderAttemptRenderError();
       if (isPrerender) logPrerenderError(reportableError, getProperError(reportableError));
       return hasDigest(error) ? String(error.digest) : errorDigest(reportableError);
     }
@@ -261,9 +263,7 @@ export function createRscOnErrorHandler(
       return wellKnownDigest;
     }
     // React's large-document diagnostic is a warning, not a render failure.
-    if (isRscRender && !isReactLargeShellError(reportableError)) {
-      notePrerenderAttemptRenderError();
-    }
+    if (!isReactLargeShellError(reportableError)) notePrerenderAttemptRenderError();
 
     if (error instanceof Error && isClientSerializationError(error, nodeEnv)) {
       console.error(

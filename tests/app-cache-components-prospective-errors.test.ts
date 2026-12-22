@@ -77,7 +77,7 @@ describe("cacheComponents prospective render errors (standard build)", () => {
     expect(html).toMatch(/renders: (<!-- -->)?1</);
   });
 
-  it.each(["/error", "/string", "/null", "/object"])(
+  it.each(["/error", "/string", "/null", "/object", "/client-error"])(
     "prerenders the page %s whose first render throws",
     (route) => {
       expect(routes.find((r) => r.route === route)).toMatchObject({ status: "rendered" });
@@ -91,10 +91,19 @@ describe("cacheComponents prospective render errors (standard build)", () => {
     expect(logged).not.toContain("BOOM (Error)");
     expect(logged).not.toContain("BOOM (string)");
     expect(logged).not.toContain("{ boom: '(Object)' }");
+    expect(logged).not.toContain("BOOM (client Error)");
     expect(logged).not.toContain("BOOM (Error route)");
     expect(logged).not.toContain("BOOM (string route)");
     expect(logged).not.toContain("{ boom: '(Object route)' }");
-    for (const route of ["/ok", "/count", "/error", "/string", "/null", "/object"]) {
+    for (const route of [
+      "/ok",
+      "/count",
+      "/error",
+      "/string",
+      "/null",
+      "/object",
+      "/client-error",
+    ]) {
       expect(logged).not.toContain(`Error occurred prerendering page "${route}"`);
     }
   });
