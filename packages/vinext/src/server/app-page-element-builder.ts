@@ -515,7 +515,7 @@ export async function buildPageElements<
   const prefetchLoadingEntryForCheck =
     renderMode === APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL &&
     (process.env.NODE_ENV === "development" || process.env.VINEXT_PRERENDER === "1")
-      ? getPrefetchLoadingEntry(route)
+      ? getPrefetchLoadingEntry(route, (module) => module != null)
       : null;
   if (prefetchLoadingEntryForCheck) {
     // Like Next.js's pre-PPR prefetch, the loading shell renders the route's

@@ -4806,12 +4806,15 @@ describe("buildPageElements", () => {
     // holding its loading boundary, and checks those segments' files.
     it("checks a loading-shell prefetch's segments down to its loading boundary", async () => {
       vi.stubEnv("NODE_ENV", "development");
-      const buildPrefetch = (layouts: AppPageModule[]) => {
+      const buildPrefetch = (
+        layouts: AppPageModule[],
+        loading: AppPageModule = createSyntheticPageModule(() => null),
+      ) => {
         const options = createBaseOptions({
           route: createSyntheticRoute({
             layouts,
             layoutTreePositions: [0, 1, 2],
-            loadings: [createSyntheticPageModule(() => null)],
+            loadings: [loading],
             loadingTreePositions: [1],
             page: valid,
             pattern: "/a/b",
@@ -4833,6 +4836,11 @@ describe("buildPageElements", () => {
         'The default export is not a React Component in "/a/b/layout"',
       );
       await expect(buildPrefetch([valid, valid, invalid])).resolves.toBeDefined();
+      // An invalid loading file is still the boundary the prefetch reaches,
+      // which is where Next.js checks it.
+      await expect(buildPrefetch([valid, valid, valid], invalid)).rejects.toThrow(
+        'The default export is not a React Component in "/a/b/loading"',
+      );
     });
 
     it("leaves out an unmatched slot's default that a soft navigation keeps mounted", async () => {

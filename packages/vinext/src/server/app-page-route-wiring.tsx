@@ -672,11 +672,17 @@ export function getPrefetchLoadingEntry<TModule extends AppPageModule>(
     AppPageRouteWiringRoute<TModule>,
     "loading" | "loadings" | "loadingTreePositions" | "routeSegments"
   >,
+  /**
+   * Which loading files count. The render uses those with a component; the
+   * default-export check, like Next.js, every file it finds, to check it.
+   */
+  isLoadingModule: (module: TModule | null | undefined) => boolean = (module) =>
+    Boolean(getDefaultExport(module)),
 ): AppPageLoadingEntry<TModule> | null {
   let rootEntry: AppPageLoadingEntry<TModule> | null = null;
   let firstNestedEntry: AppPageLoadingEntry<TModule> | null = null;
   for (const [index, loadingModule] of (route.loadings ?? []).entries()) {
-    if (!getDefaultExport(loadingModule)) continue;
+    if (!isLoadingModule(loadingModule)) continue;
     const treePosition = route.loadingTreePositions?.[index];
     if (treePosition === undefined) continue;
     if (treePosition === 0) {
@@ -692,7 +698,7 @@ export function getPrefetchLoadingEntry<TModule extends AppPageModule>(
   if (rootEntry) return rootEntry;
 
   // Legacy/eager route fixtures may only expose the leaf loading field.
-  return getDefaultExport(route.loading)
+  return isLoadingModule(route.loading)
     ? { loadingModule: route.loading, treePosition: route.routeSegments?.length ?? 0 }
     : null;
 }

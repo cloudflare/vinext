@@ -1718,8 +1718,9 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
         );
       } catch (buildError) {
         // Like the page's own tree below, the error renders as the page's
-        // error, not as a rejected request.
-        if (checksSegmentDefaultExports) {
+        // error, not as a rejected request. A loading-shell prefetch checks
+        // its segments too (see buildPageElements).
+        if (process.env.NODE_ENV === "development" || isPrerender) {
           const { isMissingDefaultExportError } = await import("./app-segment-default-export.js");
           if (isMissingDefaultExportError(buildError)) {
             interceptMissingDefaultExport = {
