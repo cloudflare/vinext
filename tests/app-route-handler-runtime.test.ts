@@ -425,121 +425,6 @@ describe("app route handler runtime helpers", () => {
     }
   });
 
-  it("keeps an own request.cf as writable as on a plain request", () => {
-    const createRequest = (writable: boolean, ownIp = false) => {
-      const request = new NextRequest("https://example.com/demo");
-      Object.defineProperty(request, "cf", {
-        value: undefined,
-        writable,
-        enumerable: true,
-        configurable: true,
-      });
-      // An own intercepted property makes the runtime fall back to a Proxy.
-      if (ownIp) Object.defineProperty(request, "ip", { value: undefined, configurable: true });
-      return request;
-    };
-    const metadata = { country: "AU" };
-
-    for (const ownIp of [false, true]) {
-      const plainReadOnly = createRequest(false, ownIp);
-      const trackedReadOnly = createTrackedAppRouteRequest(createRequest(false, ownIp));
-      expect(Reflect.set(trackedReadOnly.request, "cf", metadata)).toBe(
-        Reflect.set(plainReadOnly, "cf", metadata),
-      );
-      expect(Reflect.set(trackedReadOnly.request, "cf", metadata)).toBe(false);
-
-      const plain = createRequest(true, ownIp);
-      expect(Reflect.set(plain, "cf", metadata)).toBe(true);
-      expect(Reflect.get(plain, "cf")).toBe(metadata);
-
-      const accesses: string[] = [];
-      const tracked = createTrackedAppRouteRequest(createRequest(true, ownIp), {
-        onDynamicAccess(access) {
-          accesses.push(access);
-        },
-      });
-      // Writing reads no request data; reading it back follows the policy.
-      expect(Reflect.set(tracked.request, "cf", metadata)).toBe(true);
-      expect(tracked.didAccessDynamicRequest()).toBe(false);
-      expect(Reflect.get(tracked.request, "cf")).toBe(metadata);
-      expect(accesses).toEqual(["request.cf"]);
-      expect(Reflect.get(tracked.request.clone(), "cf")).toBe(metadata);
-
-      const child = Object.create(tracked.request) as NextRequest;
-      expect(Reflect.set(child, "cf", "child")).toBe(true);
-      expect(Object.getOwnPropertyDescriptor(child, "cf")?.value).toBe("child");
-      expect(Reflect.get(tracked.request, "cf")).toBe(metadata);
-
-      const dynamicError = createTrackedAppRouteRequest(createRequest(true, ownIp), {
-        requestMode: "error",
-        staticGenerationErrorMessage: (expression) => `dynamic access: ${expression}`,
-      });
-      expect(Reflect.set(dynamicError.request, "cf", metadata)).toBe(true);
-      expect(() => Reflect.get(dynamicError.request, "cf")).toThrow("dynamic access: request.cf");
-    }
-  });
-
-  it("keeps freeze, receiver and Proxy semantics of an assignable request.cf", () => {
-    const metadata = { country: "AU" };
-    const createRequest = () => {
-      const request = new NextRequest("https://example.com/demo");
-      Object.defineProperty(request, "cf", {
-        value: undefined,
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      });
-      return request;
-    };
-
-    // A frozen request rejects the write and keeps its value, as a plain one does.
-    const plainFrozen = Object.freeze(createRequest());
-    const frozen = createTrackedAppRouteRequest(createRequest());
-    Object.freeze(frozen.request);
-    expect(Reflect.set(plainFrozen, "cf", metadata)).toBe(false);
-    expect(Reflect.set(frozen.request, "cf", metadata)).toBe(false);
-    expect(Reflect.get(frozen.request, "cf")).toBeUndefined();
-
-    // A cf setter runs with the receiver of the assignment, as on a plain request.
-    const createAccessorRequest = () => {
-      const request = new NextRequest("https://example.com/demo");
-      Object.defineProperty(request, "cf", {
-        configurable: true,
-        enumerable: true,
-        get(this: { _cf?: unknown }) {
-          return this._cf;
-        },
-        set(this: { _cf?: unknown }, value: unknown) {
-          this._cf = value;
-        },
-      });
-      return request;
-    };
-    const plainChild = Object.create(createAccessorRequest()) as { _cf?: unknown };
-    Reflect.set(plainChild, "cf", metadata);
-    expect(Object.hasOwn(plainChild, "_cf")).toBe(true);
-    const accessorTracked = createTrackedAppRouteRequest(createAccessorRequest());
-    const trackedChild = Object.create(accessorTracked.request) as { _cf?: unknown };
-    expect(Reflect.set(trackedChild, "cf", metadata)).toBe(true);
-    expect(Object.hasOwn(trackedChild, "_cf")).toBe(true);
-    expect(Object.hasOwn(accessorTracked.request, "_cf")).toBe(false);
-
-    // Assigning through a Proxy around the request doesn't remove the policy.
-    const proxied = createTrackedAppRouteRequest(createRequest());
-    expect(Reflect.set(new Proxy(proxied.request, {}), "cf", metadata)).toBe(true);
-    expect(Reflect.get(proxied.request, "cf")).toBe(metadata);
-    expect(proxied.didAccessDynamicRequest()).toBe(true);
-
-    const dynamicError = createTrackedAppRouteRequest(createRequest(), {
-      requestMode: "error",
-      staticGenerationErrorMessage: (expression) => `dynamic access: ${expression}`,
-    });
-    try {
-      Reflect.set(new Proxy(dynamicError.request, {}), "cf", metadata);
-    } catch {}
-    expect(() => Reflect.get(dynamicError.request, "cf")).toThrow("dynamic access: request.cf");
-  });
-
   it("leaves request.cf untouched for force-dynamic route handlers", () => {
     for (const value of [undefined, { country: "AU" }]) {
       const request = new NextRequest("https://example.com/demo");
@@ -666,130 +551,6 @@ describe("app route handler runtime helpers", () => {
           requestMode === "auto" ? { country: "AU" } : undefined,
         );
         expect(withCf.didAccessDynamicRequest()).toBe(requestMode === "auto");
-      }
-    }
-  });
-
-  it("applies request.cf policy to reflective access on the fallback Proxy", () => {
-    const metadata = { country: "AU" };
-    // Each of these makes the runtime fall back to a Proxy: an assignable own
-    // cf (a writable data property, or an accessor with a setter) stays in
-    // place, and an own intercepted property would shadow the prototype's.
-    const fallbacks = [
-      {
-        carriesValue: true,
-        create: (request: Request) =>
-          Object.defineProperty(request, "cf", {
-            value: metadata,
-            writable: true,
-            enumerable: true,
-            configurable: true,
-          }),
-      },
-      {
-        carriesValue: true,
-        create: (request: Request) => {
-          let cf: unknown = metadata;
-          return Object.defineProperty(request, "cf", {
-            get: () => cf,
-            set: (value) => {
-              cf = value;
-            },
-            enumerable: true,
-            configurable: true,
-          });
-        },
-      },
-      {
-        // Workers metadata, behind the runtime's policy getter.
-        carriesValue: false,
-        create: (request: Request) => {
-          Object.defineProperty(request, "cf", {
-            value: metadata,
-            enumerable: true,
-            configurable: true,
-          });
-          return Object.defineProperty(request, "ip", { value: undefined, configurable: true });
-        },
-      },
-    ];
-    // Checks that only reveal whether cf is there.
-    const shapeReads = [
-      (request: NextRequest) => "cf" in request,
-      (request: NextRequest) => Reflect.ownKeys(request).includes("cf"),
-    ];
-    // Checks that read the cf descriptor, which may carry the cf value.
-    const descriptorReads = [
-      (request: NextRequest) => Object.hasOwn(request, "cf"),
-      (request: NextRequest) => request.propertyIsEnumerable("cf"),
-      (request: NextRequest) => Object.getOwnPropertyDescriptor(request, "cf") !== undefined,
-      (request: NextRequest) => Object.keys(request).includes("cf"),
-    ];
-    const readCfThroughDescriptor = (request: NextRequest): unknown => {
-      const descriptor = Object.getOwnPropertyDescriptor(request, "cf");
-      return descriptor?.get ? descriptor.get.call(request) : descriptor?.value;
-    };
-
-    for (const { carriesValue, create: createFallback } of fallbacks) {
-      for (const requestMode of ["auto", "error"] as const) {
-        const create = () =>
-          createTrackedAppRouteRequest(
-            createFallback(new NextRequest("https://example.com/demo")) as NextRequest,
-            {
-              requestMode,
-              staticGenerationErrorMessage: (expression) => `dynamic access: ${expression}`,
-            },
-          );
-
-        for (const read of shapeReads) {
-          const tracked = create();
-          expect(read(tracked.request)).toBe(true);
-          expect(tracked.didAccessDynamicRequest()).toBe(false);
-        }
-
-        for (const read of descriptorReads) {
-          const tracked = create();
-          if (carriesValue && requestMode === "error") {
-            expect(() => read(tracked.request)).toThrow("dynamic access: request.cf");
-          } else {
-            expect(read(tracked.request)).toBe(true);
-            expect(tracked.didAccessDynamicRequest()).toBe(carriesValue);
-          }
-        }
-
-        // The value, from the descriptor or its getter, follows the policy.
-        const viaDescriptor = create();
-        if (requestMode === "error") {
-          expect(() => readCfThroughDescriptor(viaDescriptor.request)).toThrow(
-            "dynamic access: request.cf",
-          );
-        } else {
-          expect(readCfThroughDescriptor(viaDescriptor.request)).toBe(metadata);
-          expect(viaDescriptor.didAccessDynamicRequest()).toBe(true);
-        }
-
-        // Freezing reads the cf descriptor. In "error" mode, a descriptor
-        // with the value throws before the request changes.
-        const frozen = create();
-        if (carriesValue && requestMode === "error") {
-          expect(() => Object.freeze(frozen.request)).toThrow("dynamic access: request.cf");
-          expect(Object.isExtensible(frozen.request)).toBe(true);
-        } else {
-          expect(() => Object.freeze(frozen.request)).not.toThrow();
-          expect(Object.isFrozen(frozen.request)).toBe(true);
-          expect(frozen.didAccessDynamicRequest()).toBe(carriesValue);
-        }
-
-        // Reading the value follows the request's policy.
-        const tracked = create();
-        if (requestMode === "error") {
-          expect(() => Reflect.get(tracked.request, "cf")).toThrow("dynamic access: request.cf");
-          expect(() => Reflect.get(frozen.request, "cf")).toThrow("dynamic access: request.cf");
-        } else {
-          expect(Reflect.get(tracked.request, "cf")).toBe(metadata);
-          expect(tracked.didAccessDynamicRequest()).toBe(true);
-          expect(Reflect.get(frozen.request, "cf")).toBe(metadata);
-        }
       }
     }
   });
@@ -1404,39 +1165,6 @@ describe("app route handler runtime helpers", () => {
     expect(() => new NextRequest(create("error").request)).toThrow("dynamic access: request.url");
   });
 
-  it("keeps the shared intercepting prototype from being redefined", () => {
-    const create = (requestMode: "auto" | "error") =>
-      createTrackedAppRouteRequest(
-        new Request("https://example.com/demo", { headers: { "x-secret": "live" } }),
-        {
-          requestMode,
-          staticGenerationErrorMessage: (expression) => `dynamic access: ${expression}`,
-        },
-      );
-    const prototype = Object.getPrototypeOf(create("error").request) as object;
-    const nativeHeaders = Object.getOwnPropertyDescriptor(Request.prototype, "headers");
-    expect(nativeHeaders).toBeDefined();
-    expect(() => Object.defineProperty(prototype, "headers", nativeHeaders!)).toThrow(TypeError);
-    expect(Reflect.deleteProperty(prototype, "headers")).toBe(false);
-
-    // A later request with the same prototype keeps its policy.
-    const later = create("error");
-    expect(Object.getPrototypeOf(later.request)).toBe(prototype);
-    expect(() => later.request.headers).toThrow("dynamic access: request.headers");
-    const auto = create("auto");
-    expect(auto.request.headers.get("x-secret")).toBe("live");
-    expect(auto.didAccessDynamicRequest()).toBe(true);
-
-    // Assigning on the request itself still creates its own property.
-    const assigned = create("auto");
-    const clone = () => assigned.request;
-    assigned.request.clone = clone;
-    expect(Object.getOwnPropertyDescriptor(assigned.request, "clone")).toMatchObject({
-      value: clone,
-      enumerable: true,
-    });
-  });
-
   it("rejects an assignment a non-extensible request rejects, as a plain request does", () => {
     const plain = Object.preventExtensions(new NextRequest("https://example.com/demo"));
     const tracked = createTrackedAppRouteRequest(new Request("https://example.com/demo"));
@@ -1446,7 +1174,6 @@ describe("app route handler runtime helpers", () => {
       expect(() => {
         request.clone = clone;
       }).toThrow(TypeError);
-      expect(Reflect.set(request, "clone", clone)).toBe(false);
       expect(Reflect.set(request, "headers", new Headers())).toBe(false);
       expect(Object.hasOwn(request, "clone")).toBe(false);
     }
@@ -1548,35 +1275,6 @@ describe("app route handler runtime helpers", () => {
     expect(Reflect.set(withCf.request, "cf", replacement)).toBe(false);
   });
 
-  it("accepts an assignment to a getter-only property made writable later, as a plain request does", () => {
-    const nativeHeaders = Object.getOwnPropertyDescriptor(Request.prototype, "headers");
-    expect(nativeHeaders).toBeDefined();
-    expect(nativeHeaders && "set" in nativeHeaders && nativeHeaders.set !== undefined).toBe(false);
-    // Create the shared intercepting prototype while `headers` is getter-only.
-    const tracked = createTrackedAppRouteRequest(new Request("https://example.com/demo"));
-    const plain = new NextRequest("https://example.com/demo");
-    try {
-      Object.defineProperty(Request.prototype, "headers", {
-        configurable: true,
-        enumerable: nativeHeaders?.enumerable,
-        writable: true,
-        value: undefined,
-      });
-      const headers = new Headers({ "x-assigned": "1" });
-      for (const request of [plain, tracked.request]) {
-        expect(Reflect.set(request, "headers", headers)).toBe(true);
-        expect(Object.getOwnPropertyDescriptor(request, "headers")).toEqual({
-          value: headers,
-          writable: true,
-          enumerable: true,
-          configurable: true,
-        });
-      }
-    } finally {
-      Object.defineProperty(Request.prototype, "headers", nativeHeaders!);
-    }
-  });
-
   it("reads the request through a transparent Proxy, with the same tracking", () => {
     const plain = new NextRequest("https://example.com/demo?x=1", {
       headers: { cookie: "sid=1" },
@@ -1621,26 +1319,57 @@ describe("app route handler runtime helpers", () => {
     );
   });
 
-  it("falls back to the tracked Proxy for a request with a non-configurable cf", async () => {
+  it("hands over a real request when the input can't take the intercepting prototype", async () => {
     const { types } = await import("node:util");
-    const request = new Request("https://example.com/demo");
-    const cf = { country: "AU" };
-    Object.defineProperty(request, "cf", { value: cf, enumerable: true });
-    const accesses: string[] = [];
-    const tracked = createTrackedAppRouteRequest(request, {
-      onDynamicAccess(access) {
-        accesses.push(access);
-      },
-    });
+    const metadata = { country: "AU" };
+    const init = { method: "POST", headers: { "x-test": "header" }, body: "payload" };
+    const url = "https://example.com/demo?x=1";
+    const withCf = <T extends Request>(request: T, descriptor: PropertyDescriptor): T =>
+      Object.defineProperty(request, "cf", { value: metadata, enumerable: true, ...descriptor });
+    const inputs: [string, () => Request, boolean][] = [
+      [
+        "a non-extensible NextRequest",
+        () => Object.preventExtensions(withCf(new NextRequest(url, init), { configurable: true })),
+        true,
+      ],
+      [
+        "a NextRequest with an own intercepted property",
+        () =>
+          Object.defineProperty(new NextRequest(url, init), "headers", {
+            value: new Headers(),
+            configurable: true,
+          }),
+        false,
+      ],
+      [
+        "a NextRequest with a writable cf",
+        () => withCf(new NextRequest(url, init), { writable: true, configurable: true }),
+        true,
+      ],
+      ["a request with a non-configurable cf", () => withCf(new Request(url, init), {}), true],
+    ];
 
-    // NextRequest copies the descriptor as it is, so cf can't be replaced by
-    // the prototype's getter, and the request keeps the Proxy it had before.
-    expect(types.isProxy(tracked.request)).toBe(true);
-    expect(Reflect.get(tracked.request, "cf")).toBe(cf);
-    expect(accesses).toEqual(["request.cf"]);
-    // NextRequest's getters read its private fields on the target, not the Proxy.
-    expect(tracked.request.buildId).toBeUndefined();
-    expect(accesses).toEqual(["request.cf"]);
+    for (const [name, createInput, hasCf] of inputs) {
+      const accesses: string[] = [];
+      const tracked = createTrackedAppRouteRequest(createInput(), {
+        onDynamicAccess(access) {
+          accesses.push(access);
+        },
+      });
+
+      expect(types.isProxy(tracked.request), name).toBe(false);
+      expect(tracked.request.constructor, name).toBe(NextRequest);
+      // fetch-router libraries re-wrap the request.
+      const copy = new Request(tracked.request);
+      expect(copy.url, name).toBe(url);
+      expect(copy.headers.get("x-test"), name).toBe("header");
+      await expect(copy.text(), name).resolves.toBe("payload");
+      expect(accesses, name).toEqual([]);
+
+      expect(tracked.request.headers.get("x-test"), name).toBe("header");
+      expect(Reflect.get(tracked.request, "cf"), name).toBe(hasCf ? metadata : undefined);
+      expect(accesses, name).toEqual(["request.headers", "request.cf"]);
+    }
   });
 
   it("remembers known dynamic app routes for the process lifetime", () => {

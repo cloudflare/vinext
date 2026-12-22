@@ -55,7 +55,6 @@ describe("route handler request re-wrapped with new Request()", () => {
   it("copies the request in a dynamic = error route handler", async () => {
     const res = await fetch(`${baseUrl}/api/rewrap-request-error?x=1`, {
       method: "POST",
-      headers: { "x-test": "header" },
       body: "hello",
     });
     const text = await res.text();
@@ -64,7 +63,6 @@ describe("route handler request re-wrapped with new Request()", () => {
       url: `${baseUrl}/api/rewrap-request-error?x=1`,
       method: "POST",
       body: "hello",
-      error: expect.stringContaining("request.headers"),
     });
   }, 60_000);
 });

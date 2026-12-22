@@ -261,49 +261,26 @@ function createInterceptingRequestPrototype(base: object): InterceptingPrototype
         const intercept = request && requestReadInterceptors.get(request);
         return intercept ? intercept(key, readOriginal) : readOriginal();
       },
-      // Every accessor has a setter, even where `base` has none today: the
-      // prototype is frozen, and a Proxy whose target has a non-configurable
-      // accessor without a setter must not report a set as successful, so
-      // `base` redefining a getter-only property as writable later would
-      // make the trap below throw. Assignments reach the trap, not this.
-      set(this: object, value: unknown): void {
-        if (!Reflect.set(base, key, value, this)) {
-          throw new TypeError(`Cannot assign to read only property '${String(key)}'`);
-        }
-      },
+      // An assignment does what it does on a plain request: it fails for a
+      // getter without a setter, runs a setter with the request as receiver,
+      // and adds an own property for a method (or a cf the base doesn't
+      // have). Ported from vercel/next.js#101334.
+      set:
+        descriptor?.get && descriptor.set === undefined
+          ? undefined
+          : function (this: object, value: unknown): void {
+              if (!Reflect.set(base, key, value, this)) {
+                throw new TypeError(`Cannot assign to read only property '${String(key)}'`);
+              }
+            },
     });
   }
-  // Every tracked request with this base shares the prototype, so code that
-  // redefined one of its getters would bypass the policy of every later
-  // request.
-  Object.freeze(prototype);
-  // An accessor's setter can't report a rejected assignment, so assignments
-  // go to `base` as they would on a plain request: a method assigned on the
-  // request becomes its own data property, a getter-only property rejects it,
-  // and a non-extensible request rejects a new property. Strict assignment
-  // then throws, and `Reflect.set` returns false. Reads are not trapped.
-  const settingPrototype = new Proxy(prototype, {
-    set(_target, key, value, receiver) {
-      return Reflect.set(base, key, value, receiver);
-    },
-  });
-  interceptingPrototypeBases.set(settingPrototype, base);
-  return { prototype: settingPrototype, presentKeys };
+  interceptingPrototypeBases.set(prototype, base);
+  return { prototype, presentKeys };
 }
 
 function bindMethodIfNeeded<T>(value: T, target: object): T {
   return typeof value === "function" ? (value.bind(target) as T) : value;
-}
-
-function hasSamePropertyImplementation(
-  current: PropertyDescriptor,
-  original: PropertyDescriptor,
-): boolean {
-  return (
-    Object.is(current.value, original.value) &&
-    current.get === original.get &&
-    current.set === original.set
-  );
 }
 
 function getResolvedPropertyDescriptor(
@@ -317,23 +294,6 @@ function getResolvedPropertyDescriptor(
     current = Reflect.getPrototypeOf(current);
   }
   return undefined;
-}
-
-function getRequestProperty(
-  target: NextRequest,
-  prop: PropertyKey,
-  receiver: object,
-  builtInProperties: ReadonlyMap<PropertyKey, PropertyDescriptor>,
-): unknown {
-  const originalProperty = builtInProperties.get(prop);
-  const currentProperty =
-    originalProperty === undefined ? undefined : getResolvedPropertyDescriptor(target, prop);
-  const isBuiltIn =
-    currentProperty !== undefined &&
-    originalProperty !== undefined &&
-    hasSamePropertyImplementation(currentProperty, originalProperty);
-  const bindingTarget = isBuiltIn ? target : receiver;
-  return bindMethodIfNeeded(Reflect.get(target, prop, bindingTarget), bindingTarget);
 }
 
 function buildNextConfig(options: TrackedAppRouteRequestOptions): {
@@ -453,6 +413,20 @@ function readEmptyBodyAsJson(): Promise<unknown> {
 
 function readEmptyBodyAsText(): Promise<string> {
   return new Response(null).text();
+}
+
+/**
+ * Whether a request can take the intercepting prototype: it is extensible,
+ * none of the intercepted properties is its own (which would shadow the
+ * prototype's getters), and its own cf, if any, is configurable, so the policy
+ * getter can replace it.
+ */
+function canInterceptRequestReads(request: Request): boolean {
+  return (
+    Reflect.isExtensible(request) &&
+    Reflect.getOwnPropertyDescriptor(request, "cf")?.configurable !== false &&
+    !INTERCEPTED_REQUEST_KEYS.some((key) => key !== "cf" && Object.hasOwn(request, key))
+  );
 }
 
 export function createTrackedAppRouteRequest(
@@ -602,10 +576,7 @@ export function createTrackedAppRouteRequest(
    * the request doesn't have (any longer) is read by `readCf` from the
    * request's prototype chain, as on a plain request, and reads made while a
    * getter or method of the request itself runs get the original value.
-   * Returns false, changing nothing, when the request can't take it: it is
-   * not extensible, an intercepted property is its own and would shadow the
-   * prototype's getter, or its own cf is non-configurable or assignable, so
-   * the runtime left it in place instead of its policy accessor.
+   * The request must be able to take it (see canInterceptRequestReads).
    */
   const interceptRequestReads = (
     request: NextRequest,
@@ -617,22 +588,7 @@ export function createTrackedAppRouteRequest(
       readOriginal: () => unknown,
       bindOwn: (value: unknown) => unknown,
     ) => unknown,
-  ): boolean => {
-    const prototype = Reflect.getPrototypeOf(request);
-    const ownCf = Reflect.getOwnPropertyDescriptor(request, "cf");
-    if (
-      prototype === null ||
-      !Reflect.isExtensible(request) ||
-      // An own cf other than the runtime's getter-only policy accessor (a
-      // non-configurable or assignable cf left in place) would shadow the
-      // prototype's cf getter.
-      (ownCf !== undefined &&
-        (ownCf.configurable === false || "value" in ownCf || ownCf.set !== undefined)) ||
-      INTERCEPTED_REQUEST_KEYS.some((key) => key !== "cf" && Object.hasOwn(request, key))
-    ) {
-      return false;
-    }
-
+  ): void => {
     const bindOwn = (value: unknown): unknown => {
       if (typeof value !== "function") return value;
       return (...args: unknown[]) => runOwn(() => Reflect.apply(value, request, args));
@@ -647,8 +603,10 @@ export function createTrackedAppRouteRequest(
       return readIntercepted(key, readOriginal, bindOwn);
     });
     Object.defineProperty(request, TRACKED_REQUEST, { value: request });
-    Object.setPrototypeOf(request, getInterceptingRequestPrototype(prototype));
-    return true;
+    Object.setPrototypeOf(
+      request,
+      getInterceptingRequestPrototype(Reflect.getPrototypeOf(request)!),
+    );
   };
 
   const wrapRequest = (rawInput: Request): NextRequest => {
@@ -682,17 +640,24 @@ export function createTrackedAppRouteRequest(
       ? undefined
       : Reflect.get(requestWithOverrides, "cf", requestWithOverrides);
     const signal = options.signal ? followHostSignal(options.signal) : undefined;
+    // The handler's request must take the intercepting prototype: be
+    // extensible, have none of the intercepted properties as its own, and
+    // have an own cf the policy getter can replace. A NextRequest input that
+    // can't is rebuilt. NextRequest copies an own cf descriptor as it is, so a
+    // non-configurable one is left behind through a plain Request copy.
     const nextRequest =
       requestMode === "force-static"
         ? createForceStaticNextRequest(requestWithOverrides, nextConfig, signal)
         : requestWithOverrides instanceof NextRequest &&
-            sourceCfDescriptor?.configurable !== false &&
-            !signal
+            !signal &&
+            canInterceptRequestReads(requestWithOverrides)
           ? requestWithOverrides
-          : new NextRequest(requestWithOverrides, {
-              nextConfig: nextConfig ?? undefined,
-              signal,
-            });
+          : new NextRequest(
+              sourceCfDescriptor?.configurable === false
+                ? new Request(requestWithOverrides)
+                : requestWithOverrides,
+              { nextConfig: nextConfig ?? undefined, signal },
+            );
     if (options.signal) retainWhileSignalLives(options.signal, nextRequest);
     // Next.js hands `force-dynamic` handlers the request unchanged, and the
     // route is never cached, so there is nothing to track, cf included.
@@ -707,7 +672,8 @@ export function createTrackedAppRouteRequest(
       sourceCfDescriptor ?? Reflect.getOwnPropertyDescriptor(nextRequest, "cf");
     // An own cf without metadata (`cf: undefined`) would still shadow the
     // intercepting prototype's cf getter, so it gets the policy getter too.
-    const controlsOwnCf = hasCfMetadata || originalCfDescriptor !== undefined;
+    const controlsOwnCf =
+      hasCfMetadata || Reflect.getOwnPropertyDescriptor(nextRequest, "cf") !== undefined;
     const accessCf = <T>(read: () => T, forceStaticValue: T): T => {
       if (requestMode === "force-static") return forceStaticValue;
       if (requestMode === "error") return throwStaticGenerationError("request.cf");
@@ -721,36 +687,15 @@ export function createTrackedAppRouteRequest(
           : () => rawCfMetadata,
         undefined,
       );
-    // An own cf that can be assigned (a writable data property, or an
-    // accessor with a setter) is left as it is: an accessor can't keep a data
-    // property's assignment and freeze semantics, so such a request falls back
-    // to the Proxy, which intercepts reads of it (see interceptRequestReads).
-    // Workers metadata is copied as a read-only data property, so it never
-    // takes this path. force-static rejects cf writes, so it always hides cf.
-    const ownCfDescriptor = Reflect.getOwnPropertyDescriptor(nextRequest, "cf");
-    const leavesAssignableCf =
-      requestMode !== "force-static" &&
-      ownCfDescriptor !== undefined &&
-      (ownCfDescriptor.writable === true || ownCfDescriptor.set !== undefined);
     // Keep request-specific Workers metadata behind one target-owned policy
     // boundary. Request methods stay bound to this branded target, so indirect
     // reads from branded Web APIs still reach the controlled accessor.
     if (controlsOwnCf) {
-      if (requestMode === "force-static") {
-        // Keep target-bound branded wrappers from reaching the underlying
-        // Workers value.
-        Object.defineProperty(nextRequest, "cf", {
-          configurable: true,
-          enumerable: originalCfDescriptor?.enumerable ?? false,
-          get: controlledCfGetter,
-        });
-      } else if (!leavesAssignableCf && ownCfDescriptor?.configurable !== false) {
-        Object.defineProperty(nextRequest, "cf", {
-          configurable: true,
-          enumerable: originalCfDescriptor?.enumerable ?? false,
-          get: controlledCfGetter,
-        });
-      }
+      Object.defineProperty(nextRequest, "cf", {
+        configurable: true,
+        enumerable: originalCfDescriptor?.enumerable ?? false,
+        get: controlledCfGetter,
+      });
     }
     // While a getter or method of the request itself runs (NextRequest's `ip`
     // reads `this.headers`), its own reads of tracked properties are not
@@ -767,18 +712,17 @@ export function createTrackedAppRouteRequest(
     };
     const cloneTrackedRequest = (): NextRequest => {
       const cloned = runOwn(() => nextRequest.clone());
-      // An assignable cf the runtime left in place carries its current value
-      // (or its deletion) over to the clone.
-      const clonedCfDescriptor = leavesAssignableCf
-        ? Reflect.getOwnPropertyDescriptor(nextRequest, "cf")
-        : controlsOwnCf
-          ? (sourceCfDescriptor ?? {
-              value: rawCfMetadata,
-              enumerable: originalCfDescriptor?.enumerable ?? false,
-              configurable: true,
-            })
-          : undefined;
-      if (clonedCfDescriptor) Object.defineProperty(cloned, "cf", clonedCfDescriptor);
+      if (controlsOwnCf) {
+        Object.defineProperty(
+          cloned,
+          "cf",
+          sourceCfDescriptor ?? {
+            value: rawCfMetadata,
+            enumerable: originalCfDescriptor?.enumerable ?? false,
+            configurable: true,
+          },
+        );
+      }
       return wrapRequest(cloned);
     };
 
@@ -853,244 +797,16 @@ export function createTrackedAppRouteRequest(
       markDynamicAccess(`request.${read}`, TRACKED_REQUEST_READS.get(read) ?? false);
       return bindOwn(runOwn(readOriginal));
     };
-    if (
-      interceptRequestReads(
-        nextRequest,
-        () => ownReadDepth > 0,
-        runOwn,
-        // A request without its own cf, also one whose own cf was deleted,
-        // reads cf as a plain request does, through the request's policy.
-        (readOriginal) => accessCf(readOriginal, undefined),
-        readIntercepted,
-      )
-    ) {
-      return nextRequest;
-    }
-
-    let proxiedRequest: NextRequest;
-    const builtInProperties = new Map<PropertyKey, PropertyDescriptor>();
-    const shadowedBuiltInProperties = new Set<PropertyKey>();
-    for (const property of BUILT_IN_REQUEST_PROPERTIES) {
-      const descriptor = getResolvedPropertyDescriptor(nextRequest, property.key);
-      const isBuiltIn = property.instanceOnly
-        ? Reflect.getOwnPropertyDescriptor(nextRequest, property.key) !== undefined
-        : descriptor !== undefined &&
-          hasSamePropertyImplementation(descriptor, property.descriptor);
-      if (descriptor !== undefined && isBuiltIn) {
-        builtInProperties.set(property.key, descriptor);
-      } else if (descriptor !== undefined) {
-        shadowedBuiltInProperties.add(property.key);
-      }
-    }
-
-    const getTrackedRequestProperty = (
-      target: NextRequest,
-      prop: PropertyKey,
-      receiver: object,
-    ): unknown => {
-      const originalProperty = builtInProperties.get(prop);
-      const currentProperty = getResolvedPropertyDescriptor(target, prop);
-      const isShadowedBuiltIn =
-        shadowedBuiltInProperties.has(prop) ||
-        (originalProperty !== undefined &&
-          currentProperty !== undefined &&
-          !hasSamePropertyImplementation(currentProperty, originalProperty));
-      if (!isShadowedBuiltIn) {
-        return getRequestProperty(target, prop, receiver, builtInProperties);
-      }
-
-      // User wrappers around branded Request APIs still need the real target,
-      // but accessing a wrapper is conservatively request-specific because its
-      // implementation can inspect cf without crossing the outer proxy again.
-      accessCf(() => undefined, undefined);
-      const value = Reflect.get(target, prop, target);
-      if (typeof value !== "function") return Object.is(value, target) ? receiver : value;
-      return (...args: unknown[]) => {
-        const result = Reflect.apply(value, target, args);
-        return Object.is(result, target) ? receiver : result;
-      };
-    };
-
-    // A cf descriptor carries the cf value when it is a data property or an
-    // accessor with a getter other than the policy accessor's.
-    const carriesCfValue = (descriptor: PropertyDescriptor | undefined): boolean =>
-      descriptor !== undefined &&
-      ("value" in descriptor ||
-        (descriptor.get !== undefined && descriptor.get !== controlledCfGetter));
-
-    const requestHandler: ProxyHandler<NextRequest> = {
-      get(target, prop, receiver): unknown {
-        if (prop === "cf") {
-          const descriptor = Reflect.getOwnPropertyDescriptor(target, prop);
-          return descriptor?.get === controlledCfGetter
-            ? Reflect.get(target, prop, target)
-            : accessCf(() => Reflect.get(target, prop, receiver), undefined);
-        }
-        if (requestMode === "force-static") {
-          switch (prop) {
-            case "nextUrl":
-              forceStaticNextUrl ??= wrapForceStaticNextUrl(target.nextUrl);
-              return forceStaticNextUrl;
-            case "headers":
-              forceStaticHeaders ??= sealRequestHeaders(new Headers());
-              return forceStaticHeaders;
-            case "cookies":
-              forceStaticCookies ??= sealRequestCookies(new RequestCookies(new Headers()));
-              return forceStaticCookies;
-            case "url":
-              return cleanStaticUrl(target.nextUrl.href);
-            case "ip":
-            case "geo":
-              return undefined;
-            case "body":
-              return null;
-            case "arrayBuffer":
-              return readEmptyBodyAsArrayBuffer;
-            case "blob":
-              return readEmptyBodyAsBlob;
-            case "bytes":
-              return readEmptyBodyAsBytes;
-            case "formData":
-              return readEmptyBodyAsFormData;
-            case "json":
-              return readEmptyBodyAsJson;
-            case "text":
-              return readEmptyBodyAsText;
-            case "clone":
-              return cloneTrackedRequest;
-            default:
-              return getTrackedRequestProperty(target, prop, receiver);
-          }
-        }
-
-        if (requestMode === "error") {
-          switch (prop) {
-            case "nextUrl":
-              requireStaticNextUrl ??= wrapRequireStaticNextUrl(target.nextUrl);
-              return requireStaticNextUrl;
-            case "headers":
-            case "cookies":
-            case "url":
-            // Deliberate vinext divergence from Next.js: ip/geo are exposed
-            // on NextRequest for Cloudflare compatibility, so require-static
-            // treats them as dynamic request APIs instead of falling through.
-            case "ip":
-            case "geo":
-            case "body":
-            case "blob":
-            case "bytes":
-            case "json":
-            case "text":
-            case "arrayBuffer":
-            case "formData":
-              return throwStaticGenerationError(`request.${String(prop)}`);
-            case "clone":
-              return cloneTrackedRequest;
-            default:
-              return getTrackedRequestProperty(target, prop, receiver);
-          }
-        }
-
-        switch (prop) {
-          case "nextUrl":
-            proxiedNextUrl ??= wrapNextUrl(target.nextUrl);
-            return proxiedNextUrl;
-          case "headers":
-          case "cookies":
-          case "url":
-          case "body":
-          case "blob":
-          case "json":
-          case "text":
-          case "arrayBuffer":
-          case "formData":
-            markDynamicAccess(`request.${String(prop)}` as RequestDynamicAccess, true);
-            return bindMethodIfNeeded(Reflect.get(target, prop, target), target);
-          // Next.js's proxyNextRequest() does not track these (ip/geo are
-          // vinext-only), so reading them inside a cached function stays allowed.
-          case "ip":
-          case "geo":
-          case "bytes":
-            markDynamicAccess(`request.${String(prop)}` as RequestDynamicAccess, false);
-            return bindMethodIfNeeded(Reflect.get(target, prop, target), target);
-          case "clone":
-            return cloneTrackedRequest;
-          default:
-            return getTrackedRequestProperty(target, prop, receiver);
-        }
-      },
-      set(target, prop, value, receiver) {
-        // Assigning an own data cf on the request itself updates it as on a
-        // plain request (rejected once frozen), without the cf descriptor
-        // read that OrdinarySet would make through this Proxy's traps.
-        // Accessors and other receivers keep ordinary semantics.
-        if (
-          prop === "cf" &&
-          requestMode !== "force-static" &&
-          receiver === proxiedRequest &&
-          "value" in (Reflect.getOwnPropertyDescriptor(target, "cf") ?? {})
-        ) {
-          return Reflect.set(target, prop, value, target);
-        }
-        return Reflect.set(target, prop, value, receiver);
-      },
-      defineProperty(target, prop, descriptor) {
-        if (prop === "cf" && requestMode === "force-static") return false;
-        return Reflect.defineProperty(target, prop, descriptor);
-      },
-      // `in` and the request's keys read no cf. A cf descriptor is reported
-      // as it is only when it carries no cf value: the policy accessor, whose
-      // getter applies the policy itself, or an accessor without a getter. A
-      // descriptor with the value (an own data cf) or with the cf's own getter
-      // is a cf read, under the policy, because the engine reads a trap
-      // result's `value` at once (Object.keys and Object.hasOwn included).
-      // force-static hides cf instead.
-      getOwnPropertyDescriptor(target, prop) {
-        const descriptor = Reflect.getOwnPropertyDescriptor(target, prop);
-        if (prop !== "cf") return descriptor;
-        if (requestMode === "force-static") {
-          return descriptor?.configurable === false ? descriptor : undefined;
-        }
-        return carriesCfValue(descriptor) ? accessCf(() => descriptor, undefined) : descriptor;
-      },
-      has(target, prop) {
-        if (prop !== "cf" || requestMode !== "force-static") return Reflect.has(target, prop);
-        const ownDescriptor = Reflect.getOwnPropertyDescriptor(target, prop);
-        return (
-          ownDescriptor !== undefined &&
-          (ownDescriptor.configurable === false || !Reflect.isExtensible(target))
-        );
-      },
-      ownKeys(target) {
-        const keys = Reflect.ownKeys(target);
-        if (
-          requestMode !== "force-static" ||
-          !Reflect.isExtensible(target) ||
-          Reflect.getOwnPropertyDescriptor(target, "cf")?.configurable === false
-        ) {
-          return keys;
-        }
-        return keys.filter((key) => key !== "cf");
-      },
-      preventExtensions(target) {
-        const descriptor = Reflect.getOwnPropertyDescriptor(target, "cf");
-        if (requestMode === "force-static") {
-          // A locked request can't hide an own configurable cf, so
-          // force-static removes its getter first.
-          if (descriptor?.get === controlledCfGetter && !Reflect.deleteProperty(target, "cf")) {
-            return false;
-          }
-        } else if (carriesCfValue(descriptor)) {
-          // Object.freeze reads the cf descriptor right after this, so apply
-          // the policy first: "error" then throws before the request changes.
-          accessCf(() => undefined, undefined);
-        }
-        return Reflect.preventExtensions(target);
-      },
-    };
-
-    proxiedRequest = new Proxy(nextRequest, requestHandler);
-    return proxiedRequest;
+    interceptRequestReads(
+      nextRequest,
+      () => ownReadDepth > 0,
+      runOwn,
+      // A request without its own cf, also one whose own cf was deleted,
+      // reads cf as a plain request does, through the request's policy.
+      (readOriginal) => accessCf(readOriginal, undefined),
+      readIntercepted,
+    );
+    return nextRequest;
   };
 
   return {

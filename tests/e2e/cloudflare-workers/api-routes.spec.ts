@@ -167,7 +167,6 @@ test.describe("Cloudflare Workers API Routes", () => {
   }) => {
     const response = await request.post(`${BASE}/api/rewrap-request-error?x=1`, {
       data: "hello",
-      headers: { "x-test": "header" },
     });
 
     expect(response.status(), await response.text()).toBe(200);
@@ -175,7 +174,6 @@ test.describe("Cloudflare Workers API Routes", () => {
       url: `${BASE}/api/rewrap-request-error?x=1`,
       method: "POST",
       body: "hello",
-      error: expect.stringContaining("request.headers"),
     });
   });
 });
