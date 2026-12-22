@@ -1431,6 +1431,12 @@ export async function importConfigValueThroughRunner(
     tsconfigPaths?: boolean;
     injectCjsGlobals: boolean;
     /**
+     * Return a replaced `module.exports`, or a present `default` export, even
+     * when it is `null` or `undefined`. Otherwise a nullish one falls back to
+     * the module namespace, as Next.js's `interopDefault` does.
+     */
+    keepNullishValue?: boolean;
+    /**
      * Keep the runner open after the import, for modules imported later, and
      * hand over the function that closes it.
      */
@@ -1503,11 +1509,15 @@ export async function importConfigValueThroughRunner(
             `import * as configModule from ${configPathLiteral};\n` +
             `const cjsModule = configModule[${JSON.stringify(VINEXT_CJS_EXPORTS_KEY)}];\n` +
             `const cjsInitial = configModule[${JSON.stringify(VINEXT_CJS_INITIAL_KEY)}];\n` +
-            // The config's CommonJS export when it replaced module.exports or
-            // added a property to it, else its default export: either one
-            // even when it is nullish.
-            `const cjsTouched = cjsModule != null && (cjsModule.exports !== cjsInitial || Reflect.ownKeys(cjsInitial).length > 0);\n` +
-            `const value = cjsTouched ? cjsModule.exports : "default" in configModule ? configModule.default : configModule;\n` +
+            (options.keepNullishValue
+              ? // The config's CommonJS export when it replaced module.exports
+                // or added a property to it, else its default export: either
+                // one even when it is nullish.
+                `const cjsTouched = cjsModule != null && (cjsModule.exports !== cjsInitial || Reflect.ownKeys(cjsInitial).length > 0);\n` +
+                `const value = cjsTouched ? cjsModule.exports : "default" in configModule ? configModule.default : configModule;\n`
+              : `const cjsExports = cjsModule && cjsModule.exports;\n` +
+                `const cjsValue = cjsExports != null && (cjsExports !== cjsInitial || Reflect.ownKeys(cjsExports).length > 0) ? cjsExports : undefined;\n` +
+                `const value = cjsValue ?? configModule.default ?? configModule;\n`) +
             `export default typeof value === "function" ? await value(${options.callArgs}) : value;\n`
           );
         },

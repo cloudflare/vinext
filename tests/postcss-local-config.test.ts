@@ -204,16 +204,20 @@ describe("experimental.turbopackLocalPostcssConfig: true", () => {
     ).rejects.toThrow(/PostCSS config is null/);
   });
 
-  it("runs an .mjs config as an ES module, without CommonJS globals", async () => {
-    // styles/mjs-esm's plugin turns `color: red` wheat when `require`,
-    // `module` and `exports` are all undefined in its config, crimson if not.
-    const { code } = await preprocessCSS(
-      ".x { color: red; }",
-      path.join(dir, "styles/mjs-esm/x.css"),
-      server.config,
-    );
-    expect(code).toMatch(/color\s*:\s*wheat/);
-  });
+  it.each(["mjs", "mts"])(
+    "runs an .%s config as an ES module, without CommonJS globals",
+    async (extension) => {
+      // styles/<extension>-esm's plugin turns `color: red` wheat when
+      // `require`, `module` and `exports` are all undefined in its config,
+      // crimson if not.
+      const { code } = await preprocessCSS(
+        ".x { color: red; }",
+        path.join(dir, `styles/${extension}-esm/x.css`),
+        server.config,
+      );
+      expect(code).toMatch(/color\s*:\s*wheat/);
+    },
+  );
 
   it("applies the root config to a virtual stylesheet", async () => {
     // A `data:text/css` import compiles as a virtual module with no
@@ -409,10 +413,10 @@ describe("TypeScript per-directory config, loaded by published vinext", () => {
     // styles/dir3's config imports `./color` without an extension, and an enum
     // through it. styles/dir5's `.cts` config uses `require` and
     // `module.exports`, and styles/dir6's sets `exports.plugins`. styles/dir7's
-    // `.mts` config has its own local binding named `exports`, and styles/dir9's
+    // `.ts` config has its own local binding named `exports`, and styles/dir9's
     // imports one. styles/dir10's `.cts` config sets `exports.plugins ??= []`.
     // styles/dir11's `.mjs` config imports a TypeScript module with an enum.
-    // styles/dir12's `.mts` config has its own `module` binding.
+    // styles/dir12's `.ts` config has its own `module` binding.
     // styles/dir13's `.cts` config fills `exports` with `Object.assign`, beside
     // a comment and nested scopes that bind `exports`; styles/dir14's defines
     // a non-enumerable property on `module.exports`.

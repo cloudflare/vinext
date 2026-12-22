@@ -1,4 +1,4 @@
-// An ES module TypeScript config with its own `module` binding, whose
+// A TypeScript config with its own `module` binding, whose
 // `module.exports` is not CommonJS's.
 const module: { exports: { color?: string } } = { exports: {} };
 module.exports.color = "gold";

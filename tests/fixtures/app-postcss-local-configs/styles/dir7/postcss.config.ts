@@ -1,4 +1,4 @@
-// An ES module TypeScript config with a local binding named `exports`, which
+// A TypeScript config with a local binding named `exports`, which
 // is not CommonJS's `exports` and must stay the config's own.
 const exports: { color?: string } = {};
 exports.color = "olive";

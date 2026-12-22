@@ -504,9 +504,9 @@ const POSTCSS_CONFIG_CONTEXT = { env: "development" };
  * rejects syntax such as enums, older Node 22 releases don't strip types by
  * default, and TypeScript imports need explicit extensions. So `.mjs` and
  * TypeScript configs are loaded through Vite's module runner, as vinext loads
- * `next.config.ts`; TypeScript configs get its CommonJS interop for
- * `module.exports`, `exports` and `require`, and `.mjs` configs stay ES
- * modules. The runner stays open, because the config's plugins may import
+ * `next.config.ts`; `.ts` and `.cts` configs get its CommonJS interop for
+ * `module.exports`, `exports` and `require`, and `.mjs` and `.mts` configs
+ * stay ES modules. The runner stays open, because the config's plugins may import
  * modules through it while PostCSS runs them; `onRunnerKeptOpen` gets the
  * function that closes it. A `.cjs` config only `require()`s, so it loads
  * through vinext's CommonJS loader, which also loads a local CommonJS `.js`
@@ -527,8 +527,11 @@ async function importPostcssConfigValue(
       root: path.dirname(configPath),
       virtualId: "virtual:vinext-resolved-postcss-config",
       callArgs: JSON.stringify(POSTCSS_CONFIG_CONTEXT),
-      // `.mjs` is an ES module: no CommonJS globals, as under Node.
-      injectCjsGlobals: !configPath.endsWith(".mjs"),
+      // `.mjs` and `.mts` are ES modules, as in Turbopack: no CommonJS
+      // globals.
+      injectCjsGlobals: !/\.m[jt]s$/.test(configPath),
+      // A nullish export is the config's value, which then fails validation.
+      keepNullishValue: true,
       onRunnerKeptOpen,
     });
   }

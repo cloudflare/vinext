@@ -875,13 +875,19 @@ describe("loadNextConfig CJS vs ESM unwrap", () => {
   });
 
   it("reads exports filled through Object.assign", async () => {
-    tmpDir = makeTempDir();
-    fs.writeFileSync(
-      path.join(tmpDir, "next.config.ts"),
-      `// const exports = {};\nObject.assign(exports, { env: { SHAPE: "assigned" } });\n`,
+    const config = await loadNextConfig(
+      path.resolve(import.meta.dirname, "fixtures/next-config-cjs-shapes/object-assign"),
     );
-    const config = await loadNextConfig(tmpDir);
     expect(config?.env?.SHAPE).toBe("assigned");
+  });
+
+  it("keeps the module namespace for a null default export", async () => {
+    // Next.js's interopDefault (`mod.default || mod`) keeps the namespace.
+    const config = await loadNextConfig(
+      path.resolve(import.meta.dirname, "fixtures/next-config-cjs-shapes/null-default"),
+    );
+    expect(config).not.toBeNull();
+    expect(config).toHaveProperty("default", null);
   });
 
   it("falls back to ESM default when module.exports reference is only a false positive", async () => {

@@ -1,4 +1,4 @@
-// An ES module TypeScript config that imports a binding named `exports`, which
+// A TypeScript config that imports a binding named `exports`, which
 // is not CommonJS's `exports`.
 import { exports } from "./values";
 
