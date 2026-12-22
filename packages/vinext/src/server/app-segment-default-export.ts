@@ -177,14 +177,18 @@ const CONVENTION_ORDER: Readonly<Record<SegmentConvention, number>> = {
  * exports `dynamic = "force-dynamic"`, or `revalidate = 0` without force-static
  * in effect, before it checks that segment's files, so neither they nor the
  * files below it are checked: the route renders at runtime instead
- * (createComponentTreeInternal). Each segment that sets `dynamic`, other than
+ * (createComponentTreeInternal). An export, which has no runtime, checks them. Each segment that sets `dynamic`, other than
  * to "error", decides whether force-static is in effect from there down.
  */
 export function assertAppPageSegmentDefaultExports(
   pagePath: string,
   files: readonly AppPageSegmentFile[],
 ): void {
-  const isPrerendering = process.env.VINEXT_PRERENDER === "1";
+  // With output: "export", Next.js turns both bailouts into export errors
+  // (a force-dynamic segment throws StaticGenBailoutError, a revalidate = 0
+  // one dynamic usage), so an export checks every file instead.
+  const bailsOutOfDynamicSegments =
+    process.env.VINEXT_PRERENDER === "1" && process.env.__NEXT_CONFIG_OUTPUT !== "export";
   const ordered = [...files].sort(
     (left, right) =>
       left.depth - right.depth ||
@@ -193,7 +197,7 @@ export function assertAppPageSegmentDefaultExports(
   const checked = new Set<object>();
   let forceStatic = false;
   for (const { module, convention } of ordered) {
-    if (isPrerendering && module && (convention === "layout" || convention === "page")) {
+    if (bailsOutOfDynamicSegments && module && (convention === "layout" || convention === "page")) {
       const dynamic = module.dynamic;
       if (dynamic === "force-dynamic") return;
       // `dynamic = "error"` keeps the force-static it inherits.

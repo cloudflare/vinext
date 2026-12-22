@@ -254,10 +254,11 @@ describe("App Router root forbidden file without a default export in a Route Han
   });
 });
 
-// Next.js's createComponentTreeInternal throws for force-dynamic with
-// output: "export", so a static export rejects such a route, generated paths
-// and all, instead of leaving it to a runtime it doesn't have.
-describe("App Router force-dynamic page without a default export (static export)", () => {
+// With output: "export", Next.js's createComponentTreeInternal turns a
+// force-dynamic or revalidate = 0 segment into an export error instead of
+// leaving it to a runtime the export doesn't have, so the check doesn't bail
+// out of them: their files without a component fail the export.
+describe("App Router segment file without a default export below a dynamic segment (static export)", () => {
   let outDir: string;
   let routes: PrerenderRouteResult[];
 
@@ -286,12 +287,18 @@ describe("App Router force-dynamic page without a default export (static export)
     if (outDir) fs.rmSync(outDir, { recursive: true, force: true });
   });
 
-  it("rejects the route for its force-dynamic config", () => {
-    expect(routes.find((result) => result.route === "/force-dynamic-page/:id")).toEqual({
-      route: "/force-dynamic-page/:id",
+  it.each([
+    ["/force-dynamic-page/:id", "/force-dynamic-page/1", "/force-dynamic-page/[id]/page"],
+    ["/force-dynamic/:id", "/force-dynamic/1", "/force-dynamic/[id]/layout"],
+    ["/revalidate-zero/:id", "/revalidate-zero/1", "/revalidate-zero/[id]/layout"],
+  ])("fails the export of %s, printing Next.js' message", (route, pathname, segment) => {
+    expect(routes.find((result) => result.route === route)).toEqual({
+      route,
       status: "error",
       error:
-        "Route uses dynamic rendering (force-dynamic or revalidate=0) which is not supported with output: 'export'",
+        `Error occurred prerendering page "${pathname}". Read more: https://nextjs.org/docs/messages/prerender-error\n` +
+        `Error: The default export is not a React Component in "${segment}"`,
+      fatal: true,
     });
   });
 });

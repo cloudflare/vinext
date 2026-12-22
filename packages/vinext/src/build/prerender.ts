@@ -1809,17 +1809,8 @@ export async function prerenderApp({
       // classifyAppRoute also returns 'ssr'. In that case we must still check
       // generateStaticParams before giving up.
       const isConfiguredDynamic = type === "ssr" && !route.isDynamic;
-      // A dynamic route's own force-dynamic or revalidate = 0, which the
-      // classification above can't tell apart from no config. Like Next.js's
-      // createComponentTreeInternal, which throws for force-dynamic with
-      // output: "export", an export rejects it before rendering its paths.
-      const isExportOfConfiguredDynamicRoute =
-        mode === "export" &&
-        route.isDynamic &&
-        type === "ssr" &&
-        classifyAppRoute(renderEntryPath, route.routePath, false).type === "ssr";
 
-      if (isConfiguredDynamic || isExportOfConfiguredDynamicRoute) {
+      if (isConfiguredDynamic) {
         if (mode === "export") {
           results.push({
             route: route.pattern,

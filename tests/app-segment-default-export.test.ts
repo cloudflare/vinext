@@ -171,6 +171,14 @@ describe("assertAppPageSegmentDefaultExports", () => {
       vi.unstubAllEnvs();
     }
     expect(assertThrows(files)).toContain('"/blog/layout"');
+    // An export, which has no runtime to leave them to, checks them all.
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    vi.stubEnv("__NEXT_CONFIG_OUTPUT", "export");
+    try {
+      expect(assertThrows(files)).toContain('"/blog/layout"');
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   // It bails out for `revalidate = 0` too, unless force-static is in effect:
