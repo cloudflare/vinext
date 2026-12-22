@@ -3,6 +3,10 @@ import type { ReactFormState } from "react-dom/client";
 import type { NavigationContext } from "vinext/shims/navigation";
 import { runInWorkStoreScope } from "vinext/shims/internal/work-store-scope";
 import {
+  NOT_FOUND_PAGE_ROUTE,
+  runInPageRenderScope,
+} from "vinext/shims/internal/request-api-phase";
+import {
   _captureRequestScopedCacheLifeAccessors,
   _isOnDemandRevalidate,
 } from "vinext/shims/cache-request-state";
@@ -52,7 +56,10 @@ import {
 } from "./app-page-boundary.js";
 import { getDefaultHttpAccessFallbackModule } from "./default-http-access-fallback-modules.js";
 import { isAppClientReference } from "./app-render-dependency.js";
-import { routePattern as filesystemRoutePattern } from "../routing/route-pattern.js";
+import {
+  patternToNextRoute,
+  routePattern as filesystemRoutePattern,
+} from "../routing/route-pattern.js";
 import { isInvisibleSegment } from "../routing/utils.js";
 import {
   resolveAppPageSpecialErrorStoredHeaders,
@@ -67,6 +74,7 @@ import { buildRscRedirectFlightStream } from "./app-rsc-redirect-flight.js";
 import { resolveAppPageMethodResponse } from "./app-page-method.js";
 import { isAppPageStaticEligible } from "./app-segment-config.js";
 import {
+  appPageInterceptRouteName,
   resolveAppPageInterceptSegmentConfig,
   type AppPageInterceptSegmentConfig,
 } from "./app-page-intercept-segment-config.js";
@@ -143,6 +151,7 @@ import { traceResponseStart } from "./response-start-tracing.js";
 import { getFrameworkLinkHeader } from "./app-response-header-provenance.js";
 import { SIBLING_PAGE_INTERCEPT_SLOT_KEY } from "./app-rsc-route-matching.js";
 import { isUnknownRecord } from "../utils/record.js";
+import { isRscErrorReported } from "./app-rsc-errors.js";
 import { toWholeInterceptingRouteRender } from "./app-page-whole-intercepting-route.js";
 
 type AppPageParams = Record<string, string | string[]>;
@@ -534,6 +543,8 @@ export type DispatchAppPageOptions<TRoute extends AppPageDispatchRoute> = {
       isEdgeRuntime?: boolean;
       layouts?: readonly AppPageModule[];
       matchedParams: AppPageParams;
+      /** Told when the document's own RSC render fails. */
+      onRenderFailure?: (error: unknown) => void;
       /** The route's render threw the signal, so the document keeps the route's head. */
       routeHead?: AppPageFallbackRouteHead;
       /** The route as the render showed it, which a whole intercepting route trims. */
@@ -637,6 +648,8 @@ async function runAppPageRevalidationContext<
     draftModeSecret: string;
     dynamicConfig?: string;
     params: AppPageParams;
+    /** The rendered page's route, as Next.js names it in errors. */
+    renderRoute: string;
     rootParams?: RootParams;
     routePattern: string;
     routeSegments: readonly string[];
@@ -663,16 +676,18 @@ async function runAppPageRevalidationContext<
   });
 
   const revalidation = runWithRequestContext(requestContext, () =>
-    runInWorkStoreScope(async () => {
-      ensureFetchPatch();
-      setCurrentFetchSoftTags(buildAppPageTags(options.cleanPathname, [], options.routeSegments));
-      options.setNavigationContext({
-        pathname: options.displayPathname ?? options.cleanPathname,
-        searchParams: new URLSearchParams(),
-        params: options.params,
-      });
-      return await runWithFetchDedupe(renderFn);
-    }),
+    runInPageRenderScope(options.renderRoute, () =>
+      runInWorkStoreScope(async () => {
+        ensureFetchPatch();
+        setCurrentFetchSoftTags(buildAppPageTags(options.cleanPathname, [], options.routeSegments));
+        options.setNavigationContext({
+          pathname: options.displayPathname ?? options.cleanPathname,
+          searchParams: new URLSearchParams(),
+          params: options.params,
+        });
+        return await runWithFetchDedupe(renderFn);
+      }),
+    ),
   );
   try {
     return await revalidation;
@@ -768,7 +783,16 @@ export async function dispatchAppPage<TRoute extends AppPageDispatchRoute>(
   options: DispatchAppPageOptions<TRoute>,
 ): Promise<Response> {
   const dispatch = () =>
-    runWithFetchDedupe(async () => dispatchAppPageInner(await withResolvedIntercept(options)));
+    runWithFetchDedupe(async () => {
+      const resolved = await withResolvedIntercept(options);
+      // Next.js names an interception as its own page in errors.
+      const route =
+        (resolved.interceptState?.kind === "none"
+          ? null
+          : appPageInterceptRouteName(resolved.interceptState?.intercept.sourcePageSegments)) ??
+        patternToNextRoute(resolved.route.pattern);
+      return runInPageRenderScope(route, () => dispatchAppPageInner(resolved));
+    });
   let response: Response;
   if (!options.pprFallbackShell || !options.pprRuntime) {
     response = await dispatch();
@@ -1127,7 +1151,8 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       isPrerender,
     });
     const { readAppPageCacheResponse } = await import("./app-page-cache.js");
-    const reportedSsrRevalidationErrors = new Set<unknown>();
+    // Errors a regeneration's SSR or fallback document render already reported.
+    const reportedRevalidationErrors = new Set<unknown>();
     let revalidationRscErrorTracker: ReturnType<typeof createAppPageRscErrorTracker> | null = null;
     // The route, params and intercept a render for this request's cache entry
     // uses. A hit sends the same navigation params a fresh render would.
@@ -1263,6 +1288,12 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
             draftModeSecret: options.draftModeSecret,
             dynamicConfig: revalidationDynamicConfig,
             params: revalidationTarget.navigationParams,
+            // A source-route interception renders the interception, not its
+            // backing source route.
+            renderRoute:
+              appPageInterceptRouteName(
+                revalidationTarget.interceptOpts?.interceptSourcePageSegments,
+              ) ?? patternToNextRoute(revalidationTarget.route.pattern),
             rootParams: revalidationRootParams,
             routePattern: revalidationTarget.route.pattern,
             routeSegments: revalidationTarget.route.routeSegments,
@@ -1302,6 +1333,8 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
               { renderSource: "server-rendering", revalidateReason: "stale" },
             );
             const rscErrorTracker = createAppPageRscErrorTracker(baseRevalidatedOnError);
+            // The stored special error's document renders on its own tracker.
+            let boundaryRenderError: { thrownValue: unknown } | null = null;
             revalidationRscErrorTracker = rscErrorTracker;
             // No inner runWithFetchDedupe here: this renderFn is already
             // wrapped in runWithFetchDedupe by runAppPageRevalidationContext.
@@ -1325,7 +1358,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
               isStaticGenerationRscError: rscErrorTracker.isStaticGenerationError,
               onError: rscErrorTracker.onRenderError,
               onSsrError(error) {
-                reportedSsrRevalidationErrors.add(error);
+                reportedRevalidationErrors.add(error);
                 return baseRevalidatedOnSsrError(error, undefined, undefined);
               },
               reactMaxHeadersLength: options.reactMaxHeadersLength,
@@ -1394,6 +1427,12 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
                   true,
                   undefined,
                   revalidationRouteHead,
+                  (error) => {
+                    boundaryRenderError ??= { thrownValue: error };
+                    // Unless the fallback's own RSC error handler skipped it,
+                    // it has reported this error.
+                    if (isRscErrorReported(error)) reportedRevalidationErrors.add(error);
+                  },
                 );
                 // As on a miss, only the special error's own document is stored.
                 if (document.status !== specialError.statusCode) return null;
@@ -1413,6 +1452,10 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
               isForceStatic: revalidationDynamicConfig === "force-static",
             });
             options.clearRequestContext();
+            // As in Next.js's static generation, a render that reported an
+            // error fails the regeneration, which keeps the previous entry.
+            const renderError = rscErrorTracker.getCapturedRenderError() ?? boundaryRenderError;
+            if (renderError !== null) throw renderError.thrownValue;
             return {
               headers: rendered.headers,
               html: rendered.html,
@@ -1435,7 +1478,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
           routePath: route.pattern,
           routeType: "render",
           shouldReport: (error) =>
-            !reportedSsrRevalidationErrors.has(error) &&
+            !reportedRevalidationErrors.has(error) &&
             !revalidationRscErrorTracker?.isCapturedError(error),
         });
       },
@@ -1518,10 +1561,13 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
         mergeMiddlewareResponseHeaders(headers, options.middlewareContext.headers);
         return markRouteMissResponse(notFoundStaticAssetResponse(headers, options.request.method));
       }
-      const renderedNotFound = await options.renderHttpAccessFallbackPage(
-        404,
-        { matchedParams: {}, routeMiss: true },
-        options.middlewareContext,
+      // The miss renders Next.js's standalone /_not-found page, not this route.
+      const renderedNotFound = await runInPageRenderScope(NOT_FOUND_PAGE_ROUTE, () =>
+        options.renderHttpAccessFallbackPage(
+          404,
+          { matchedParams: {}, routeMiss: true },
+          options.middlewareContext,
+        ),
       );
       const cachePolicy = {
         dynamicStaleTimeSeconds: options.dynamicStaleTimeSeconds,
@@ -1965,6 +2011,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
         renderOptions?.isCacheCandidate === true,
         renderOptions?.caughtDocument,
         renderedRouteHead,
+        renderOptions?.onRenderFailure,
       );
     },
     renderToReadableStream: options.renderToReadableStream,
@@ -2254,7 +2301,18 @@ async function renderPageSpecialError<TRoute extends AppPageDispatchRoute>(
   isCacheCandidate = false,
   caughtDocument?: Response,
   renderedRouteHead: RouteHeadRef | null = null,
+  onRenderFailure?: (error: unknown) => void,
 ): Promise<Response> {
+  // Every fallback document rendered here tells the caller of its own render
+  // failure, which the page's render tracker can't see.
+  if (onRenderFailure) {
+    const renderHttpAccessFallbackPage = options.renderHttpAccessFallbackPage;
+    options = {
+      ...options,
+      renderHttpAccessFallbackPage: (statusCode, opts, middlewareContext) =>
+        renderHttpAccessFallbackPage(statusCode, { ...opts, onRenderFailure }, middlewareContext),
+    };
+  }
   const routeHead = resolveFallbackRouteHead(options, renderedRouteHead);
   return buildAppPageSpecialErrorResponse({
     basePath: options.basePath,

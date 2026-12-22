@@ -232,6 +232,7 @@ export default defineConfig({
             // dirs and use per-worker optimizer caches in their own project.
             // When adding a test that calls startFixtureServer() or createServer(),
             // move it here.
+            "tests/app-after-request-apis.test.ts",
             "tests/app-cache-components-segment-config.test.ts",
             "tests/app-cancelled-document-cookies.test.ts",
             "tests/app-cjs-next-default-import.test.ts",
@@ -299,6 +300,7 @@ export default defineConfig({
             "tests/interception-source-authz-integration.test.ts",
             "tests/skip-trailing-slash-redirect.test.ts",
             "tests/image-optimization-parity.test.ts",
+            "tests/image-route-source-worker.test.ts",
             "tests/instrumentation-dev.test.ts",
             "tests/invalid-static-asset-404.test.ts",
             "tests/metadata-empty-social-images.test.ts",
@@ -321,8 +323,10 @@ export default defineConfig({
             "tests/pages-basepath-repeated-segment.test.ts",
             "tests/pages-cjs-dependency.test.ts",
             "tests/pages-document-style-sheet.test.ts",
+            "tests/pages-get-static-paths-not-function.test.ts",
             "tests/pages-i18n-prod.test.ts",
             "tests/pages-isr-query-context.test.ts",
+            "tests/pages-missing-get-static-props.test.ts",
             "tests/pages-prerender-middleware-redirect.test.ts",
             "tests/pages-prerender-node-serve.test.ts",
             "tests/pages-router-concurrency.test.ts",
@@ -378,6 +382,7 @@ export default defineConfig({
           // test needs to mock an external fetch, wire MSW per-file with
           // `setupServer` rather than reverting this exclusion.
           include: [
+            "tests/app-after-request-apis.test.ts",
             "tests/app-cache-components-segment-config.test.ts",
             "tests/app-cancelled-document-cookies.test.ts",
             "tests/app-cjs-next-default-import.test.ts",
@@ -445,6 +450,7 @@ export default defineConfig({
             "tests/interception-source-authz-integration.test.ts",
             "tests/skip-trailing-slash-redirect.test.ts",
             "tests/image-optimization-parity.test.ts",
+            "tests/image-route-source-worker.test.ts",
             "tests/instrumentation-dev.test.ts",
             "tests/invalid-static-asset-404.test.ts",
             "tests/metadata-empty-social-images.test.ts",
@@ -468,8 +474,10 @@ export default defineConfig({
             "tests/pages-basepath-repeated-segment.test.ts",
             "tests/pages-cjs-dependency.test.ts",
             "tests/pages-document-style-sheet.test.ts",
+            "tests/pages-get-static-paths-not-function.test.ts",
             "tests/pages-i18n-prod.test.ts",
             "tests/pages-isr-query-context.test.ts",
+            "tests/pages-missing-get-static-props.test.ts",
             "tests/pages-prerender-middleware-redirect.test.ts",
             "tests/pages-prerender-node-serve.test.ts",
             "tests/pages-router-concurrency.test.ts",

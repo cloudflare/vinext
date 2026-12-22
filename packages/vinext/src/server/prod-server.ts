@@ -39,16 +39,21 @@ import {
 import { signalFromNodeResponse } from "./node-response-signal.js";
 import { toFetchRequestMethod } from "./fetch-forbidden-method.js";
 import {
+  handleImageOptimization,
   isImageOptimizationPath,
   IMAGE_CONTENT_SECURITY_POLICY,
+  IMAGE_OPTIMIZATION_PATH,
+  imageSourceMethod,
   IMAGE_RESPONSE_CACHE_STATE,
   INVALID_IMAGE_SOURCE_MESSAGE,
   parseImageParams,
   isImageSourceBodyStatus,
+  isRouteImageSourceStatus,
   IMAGE_TYPE_NOT_ALLOWED_MESSAGE,
   isSafeImageContentType,
   sourceImageCacheControl,
   readImageOptimizationSignal,
+  routeResponseImageSource,
   DEFAULT_DEVICE_SIZES,
   DEFAULT_IMAGE_SIZES,
   type ImageConfig,
@@ -91,6 +96,11 @@ import {
 import { computeClientRuntimeMetadata } from "../utils/client-runtime-metadata.js";
 import { setPagesClientAssets, type AssetCrossOrigin } from "./pages-client-assets.js";
 import { normalizePathnameForRouteMatchStrict } from "../routing/utils.js";
+import { patternToNextFormat } from "../routing/route-validation.js";
+import {
+  callPagesStaticPaths,
+  shouldCallPagesStaticPathsForBuild,
+} from "./pages-static-paths-usage.js";
 import { isUnknownRecord } from "../utils/record.js";
 import type {
   ExecutionContextLike,
@@ -885,6 +895,61 @@ function withImageSourceCacheControl(
       config,
     ),
   };
+}
+
+/**
+ * Serve the 2xx response a Route Handler, API route or page sent for a local
+ * image source, as Next.js' optimizer serves the body its internal request
+ * receives. The Node server has no optimizer, so handleImageOptimization
+ * reads the body once, within `images.maximumResponseBody`, and passes it
+ * through, typed by its bytes, with the checks and headers a Worker without an
+ * optimizer applies. Like Next.js' sendEtagResponse, a request whose
+ * If-None-Match holds the image's ETag gets a 304. `requestHeaders` are the
+ * image request's headers after middleware's overrides, which Next.js' image
+ * handler reads. Anything else it answers goes to `sendError`.
+ */
+async function serveRouteImageSource(
+  req: IncomingMessage,
+  res: ServerResponse,
+  sourceResponse: Response,
+  imageRequestUrl: URL,
+  requestHeaders: Headers,
+  allowedWidths: number[],
+  imageConfig: ImageConfig | undefined,
+  signal: AbortSignal,
+  sendError: (status: number, body: string) => void,
+): Promise<void> {
+  const source = routeResponseImageSource(sourceResponse);
+  // Only the headers Next.js' ETag check reads, so the response is the one a
+  // Worker without an optimizer sends.
+  const conditionalHeaders = new Headers();
+  for (const name of ["cache-control", "if-modified-since", "if-none-match"]) {
+    const value = requestHeaders.get(name);
+    if (value !== null) conditionalHeaders.set(name, value);
+  }
+  // The client's disconnect cancels the source while it is read.
+  const response = await handleImageOptimization(
+    new Request(imageRequestUrl, { headers: conditionalHeaders, signal }),
+    { fetchAsset: async () => source },
+    allowedWidths,
+    imageConfig,
+  );
+  // handleImageOptimization reads the source unless it rejects the query.
+  cancelResponseBody(source, signal.reason);
+  if (signal.aborted) {
+    cancelResponseBody(response);
+    return;
+  }
+  if (response.status === 304) {
+    res.writeHead(304, Object.fromEntries(response.headers));
+    res.end();
+    return;
+  }
+  if (response.status !== 200) {
+    sendError(response.status, await response.text());
+    return;
+  }
+  await sendWebResponse(response, req, res, false);
 }
 
 /**
@@ -2168,14 +2233,15 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
     }
     // Next.js sets config and middleware headers before the image handler, so
     // only an image replaces their Content-Type and Content-Encoding.
-    const sendBadRequest = (body: string) => {
+    const sendImageError = (status: number, body: string) => {
       for (const name of IMAGE_ERROR_SIGNAL_HEADERS) {
         const value = signalHeaders[name];
         if (value !== undefined) res.setHeader(name, value);
       }
-      res.writeHead(400);
+      res.writeHead(status);
       res.end(body);
     };
+    const sendBadRequest = (body: string) => sendImageError(400, body);
     // The query middleware and rewrites selected, which the handler validated.
     const parsedUrl = new URL(`/${signal.search}`, "http://localhost");
     const params = parseImageParams(parsedUrl, appImageAllowedWidths, imageConfig?.qualities, {
@@ -2229,32 +2295,56 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
     } catch {
       // A malformed source is never served.
     }
-    if (!isSafeSourcePath(sourcePathname ?? params.imageUrl)) {
-      sendUnsafeContentType();
-      return;
-    }
     const assetLookupPath =
       sourcePathname !== null
         ? resolveAppRouterAssetPath(sourcePathname, appAssetPathPrefix, appRouterAssetPrefix)
         : null;
+    // A build asset is a file, typed by its extension. Any other source is
+    // typed by what the application serves for it, below.
+    if (
+      (sourcePathname === null || assetLookupPath !== null) &&
+      !isSafeSourcePath(sourcePathname ?? params.imageUrl)
+    ) {
+      sendUnsafeContentType();
+      return;
+    }
     if (assetLookupPath && (await serveSource(assetLookupPath))) return;
 
     // Any other source goes through the application pipeline as a GET without
     // the caller's headers, like Next.js' fetchInternalImage, so middleware
-    // admits it. Only a public file that pipeline selects is served.
+    // admits it. A public file the pipeline selects is served from disk, and
+    // anything else it serves with a 2xx outcome (a Route Handler or a page)
+    // is the image source.
     if (sourcePathname !== null) {
       const sourceResponse = await rscHandler(
-        new Request(sourceUrl, { signal: request.signal }),
+        // Next.js keeps the image request's method, but runs HEAD as GET.
+        new Request(sourceUrl, { method: imageSourceMethod(request), signal: request.signal }),
         createNodeExecutionContext(resolveTrustedNodeRevalidateOrigin(req, host, port), {
           middlewareOrigin: resolveNodeMiddlewareOrigin(req, request.url, host, port),
         }),
       );
-      const sourceSignal = isImageSourceBodyStatus(sourceResponse.status)
-        ? readStaticFileSignal(sourceResponse)
-        : null;
+      const isSourceSuccess = isRouteImageSourceStatus(sourceResponse.status);
+      const sourceSignal = isSourceSuccess ? readStaticFileSignal(sourceResponse) : null;
+      // A route's 2xx response is the source, and an empty one is refused as
+      // an invalid internal response, as Next.js does.
+      if (isSourceSuccess && sourceSignal === null && !request.signal.aborted) {
+        await serveRouteImageSource(
+          req,
+          res,
+          sourceResponse,
+          new URL(`${IMAGE_OPTIMIZATION_PATH}${signal.search}`, request.url),
+          // Middleware's request header overrides, as the Worker host applies them.
+          signal.requestHeaders ?? request.headers,
+          appImageAllowedWidths,
+          imageConfig,
+          request.signal,
+          sendImageError,
+        );
+        return;
+      }
       cancelResponseBody(sourceResponse, request.signal.reason);
       if (request.signal.aborted) return;
-      if (sourceSignal !== null) {
+      if (sourceSignal !== null && isImageSourceBodyStatus(sourceResponse.status)) {
         // Middleware can rewrite the source to a file of another type.
         if (!isSafeSourcePath(staticCacheLookupPath(sourceSignal) ?? sourceSignal)) {
           sendUnsafeContentType();
@@ -2519,8 +2609,12 @@ type PagesRouterServerOptions = {
 
 type PagesServerEntryPageRoute = {
   pattern: string;
+  isDynamic?: boolean;
   module?: {
-    getStaticPaths?: (opts: { locales: string[]; defaultLocale: string }) => Promise<unknown>;
+    default?: { getInitialProps?: unknown };
+    getServerSideProps?: unknown;
+    getStaticPaths?: unknown;
+    getStaticProps?: unknown;
   };
 };
 
@@ -2531,9 +2625,10 @@ function isPagesServerEntryPageRoute(value: unknown): value is PagesServerEntryP
   if (!("module" in value) || value.module === undefined) return true;
   const pageModule = value.module;
   if (pageModule === null) return true;
-  if (typeof pageModule !== "object") return false;
-
-  return !("getStaticPaths" in pageModule) || typeof pageModule.getStaticPaths === "function";
+  // Keep the module whatever its exports are: the prerender endpoint validates
+  // them as `next build` does, and fails the route for an invalid
+  // `getStaticPaths`.
+  return typeof pageModule === "object";
 }
 
 function readPagesServerEntryPageRoutes(value: unknown): PagesServerEntryPageRoute[] | undefined {
@@ -2842,14 +2937,32 @@ async function createPagesRouterRequestHandler(
       const locales: string[] = localesRaw ? JSON.parse(localesRaw) : [];
       const defaultLocale = parsedUrl.searchParams.get("defaultLocale") ?? "";
       const route = pageRoutes?.find((r) => r.pattern === pattern);
-      const fn = route?.module?.getStaticPaths;
-      if (typeof fn !== "function") {
-        res.writeHead(204);
-        res.end();
-        return;
-      }
       try {
-        const result = await fn({ locales, defaultLocale });
+        // Next.js never calls getStaticPaths for a page it refuses to render.
+        // When `next build` fails for the page, fail the route's prerender;
+        // otherwise the page has no static paths.
+        const callsStaticPaths =
+          !route?.module ||
+          shouldCallPagesStaticPathsForBuild(
+            route.module,
+            typeof serverEntry.getPagesAppComponent === "function"
+              ? serverEntry.getPagesAppComponent()
+              : null,
+            patternToNextFormat(route.pattern),
+            route.isDynamic !== false,
+          );
+        // Without the export the page has no static paths. Any other value is
+        // called, as `next build` does, so one that isn't a function fails.
+        const getStaticPaths = route?.module?.getStaticPaths;
+        if (!callsStaticPaths || !getStaticPaths) {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        const result = await callPagesStaticPaths(getStaticPaths, {
+          locales,
+          defaultLocale,
+        });
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify(staticPathsToJson(result)));
       } catch (e) {
@@ -3024,12 +3137,42 @@ async function createPagesRouterRequestHandler(
           ? (request, _ctx, opts) => runMiddleware(request, middlewareCtx, opts)
           : null;
 
-      // The public file the pipeline serves for an anonymous GET of an image
-      // source, or null when middleware, a redirect, or a route answers it.
-      /** The public file a source resolves to, with the Cache-Control staged for it. */
-      const resolvePublicImageSource = async (
+      // Render a page for the request whose URL, before routing, was `originalUrl`.
+      const createNodeRenderPage = (originalUrl: string): PagesPipelineDeps["renderPage"] =>
+        typeof renderPage === "function"
+          ? (
+              request: Request,
+              resolvedUrl: string,
+              options?: PagesRenderOptions,
+              stagedHeaders?: Headers,
+            ) =>
+              renderPage(
+                request,
+                resolvedUrl,
+                ssrManifest,
+                // Background ISR work goes to its waitUntil, which a
+                // graceful shutdown waits for.
+                createNodeExecutionContext(),
+                stagedHeaders,
+                {
+                  ...options,
+                  originalUrl,
+                },
+                initialPageResponseHeaders(stagedHeaders),
+              )
+          : null;
+
+      // What the pipeline serves with a 2xx outcome for an anonymous GET of an
+      // image source: the public file it selects, with the Cache-Control staged
+      // for it, or what an API route or page sends. Null when middleware, a
+      // redirect, or a non-2xx outcome answers it.
+      const resolvePipelineImageSource = async (
         sourceUrl: URL,
-      ): Promise<{ path: string; cacheControl: string | null } | null> => {
+      ): Promise<
+        | { kind: "file"; path: string; cacheControl: string | null }
+        | { kind: "route"; response: Response }
+        | null
+      > => {
         const rawSourcePathname = sourceUrl.pathname;
         if (
           getRepeatedSlashRedirect(rawSourcePathname) ||
@@ -3043,9 +3186,11 @@ async function createPagesRouterRequestHandler(
         const sourceHadBasePath = !basePath || hasBasePath(sourceRequestPathname, basePath);
         const strippedSourcePathname = stripBasePath(sourceRequestPathname, basePath);
         if (isNextDataPathname(strippedSourcePathname)) return null;
-        let source: { path: string; cacheControl: string | null } | null = null;
+        let source: { kind: "file"; path: string; cacheControl: string | null } | null = null;
         const result = await runPagesRequest(
+          // Next.js keeps the image request's method, but runs HEAD as GET.
           new Request(new URL(strippedSourcePathname + sourceUrl.search, sourceUrl), {
+            method: imageSourceMethod(webRequest),
             signal: webRequest.signal,
           }),
           {
@@ -3065,8 +3210,10 @@ async function createPagesRouterRequestHandler(
             runMiddleware: runNodeMiddleware
               ? wrapMiddlewareWithBasePath(runNodeMiddleware, basePath, sourceHadBasePath)
               : null,
-            renderPage: null,
-            handleApi: null,
+            // An API route or page renders the source as it would a direct
+            // request for it, as Next.js' fetchInternalImage runs it.
+            renderPage: createNodeRenderPage(strippedSourcePathname + sourceUrl.search),
+            handleApi: deps.handleApi,
             serveFilesystemRoute: async (
               candidate,
               stagedHeaders,
@@ -3094,6 +3241,7 @@ async function createPagesRouterRequestHandler(
                 return false;
               }
               source = {
+                kind: "file",
                 path: candidate,
                 cacheControl: readHeaderCaseInsensitive(stagedHeaders, "cache-control") ?? null,
               };
@@ -3103,6 +3251,11 @@ async function createPagesRouterRequestHandler(
           },
         );
         if (result.type !== "response") return null;
+        // What an API route or page sends with any 2xx is the source, and an
+        // empty one is refused as an invalid internal response, as Next.js does.
+        if (isRouteImageSourceStatus(result.response.status) && source === null) {
+          return { kind: "route", response: result.response };
+        }
         cancelResponseBody(result.response);
         return isImageSourceBodyStatus(result.response.status) ? source : null;
       };
@@ -3146,29 +3299,7 @@ async function createPagesRouterRequestHandler(
         runMiddleware: runNodeMiddleware
           ? wrapMiddlewareWithBasePath(runNodeMiddleware, basePath, hadBasePath)
           : null,
-        renderPage:
-          typeof renderPage === "function"
-            ? (
-                request: Request,
-                resolvedUrl: string,
-                options?: PagesRenderOptions,
-                stagedHeaders?: Headers,
-              ) =>
-                renderPage(
-                  request,
-                  resolvedUrl,
-                  ssrManifest,
-                  // Background ISR work goes to its waitUntil, which a
-                  // graceful shutdown waits for.
-                  createNodeExecutionContext(),
-                  stagedHeaders,
-                  {
-                    ...options,
-                    originalUrl: originalRenderUrl,
-                  },
-                  initialPageResponseHeaders(stagedHeaders),
-                )
-            : null,
+        renderPage: createNodeRenderPage(originalRenderUrl),
         handleApi:
           typeof handleApi === "function"
             ? (request: Request, apiUrl: string, _ctx: unknown, stagedHeaders: Headers) => {
@@ -3272,23 +3403,52 @@ async function createPagesRouterRequestHandler(
             } catch {
               // A malformed source is never served.
             }
-            if (!isSafeSourcePath(sourcePathname ?? params.imageUrl)) {
-              sendUnsafeContentType();
-              return true;
-            }
             const assetLookupPath =
               sourcePathname !== null
                 ? (resolveAppRouterAssetPath(sourcePathname, pagesAssetPathPrefix, assetPrefix) ??
                   resolveClientBuildFile(sourceUrl.pathname, basePath, clientBuildFiles))
                 : null;
+            // Build output is a file, typed by its extension. Any other source
+            // is typed by what the pipeline serves for it, below.
+            if (
+              (sourcePathname === null || assetLookupPath !== null) &&
+              !isSafeSourcePath(sourcePathname ?? params.imageUrl)
+            ) {
+              sendUnsafeContentType();
+              return true;
+            }
             if (assetLookupPath && (await serveSource(assetLookupPath))) return true;
 
             // Any other source goes through the pipeline as a GET without the
             // caller's headers, like Next.js' fetchInternalImage, so middleware
-            // admits it. Only a public file that pipeline selects is served.
+            // admits it. A public file the pipeline selects is served from
+            // disk, and what an API route or page sends is the image source.
             const source =
-              sourcePathname !== null ? await resolvePublicImageSource(sourceUrl) : null;
-            if (webRequest.signal.aborted) return true;
+              sourcePathname !== null ? await resolvePipelineImageSource(sourceUrl) : null;
+            if (webRequest.signal.aborted) {
+              if (source?.kind === "route") {
+                cancelResponseBody(source.response, webRequest.signal.reason);
+              }
+              return true;
+            }
+            if (source?.kind === "route") {
+              await serveRouteImageSource(
+                req,
+                res,
+                source.response,
+                parsedUrl,
+                // The request headers after middleware's overrides.
+                filesystemRequest.headers,
+                allowedImageWidths,
+                pagesImageConfig,
+                webRequest.signal,
+                (status, body) => {
+                  res.writeHead(status);
+                  res.end(body);
+                },
+              );
+              return true;
+            }
             if (source !== null) {
               // Middleware can rewrite the source to a file of another type.
               if (!isSafeSourcePath(staticCacheLookupPath(source.path) ?? source.path)) {

@@ -36,6 +36,7 @@ ${
     ? `
 export {
   __ensureInstrumentation,
+  getPagesAppComponent,
   getRuntimePageDataKind,
   handleApiRoute,
   matchApiRoute,

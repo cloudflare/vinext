@@ -615,6 +615,22 @@ describe("generic HTTP multi-stage transport", () => {
     await expect(post.text()).resolves.toBe("Method Not Allowed");
   });
 
+  // Ported from Next.js: test/e2e/og-api/index.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/og-api/index.test.ts
+  // ("should work in app route in node runtime after image optimization").
+  // The Route Handler that serves the source renders in the response stage.
+  it("serves a /_next/image source a response-stage Route Handler sends", async () => {
+    const response = await fetch(
+      `${requestServer.origin}/_next/image?url=%2Fpixel%2Fstage-image&w=640&q=75`,
+    );
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("image/png");
+    expect(response.headers.get("x-nextjs-cache")).toBe("MISS");
+    const body = Buffer.from(await response.arrayBuffer());
+    expect(body.subarray(0, 4)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  });
+
   it("does not trust a user response carrying the stage signal header", async () => {
     const response = await fetch(`${requestServer.origin}/api/forged-stage-signal`, {
       headers: { "content-security-policy": "script-src 'nonce-http-stage'" },

@@ -22,6 +22,10 @@ import type { AppPageFallbackRouteHead, ApplyAppPageFileBasedMetadata } from "./
 import type { AppPageInterceptOptions } from "./app-page-element-builder.js";
 import { shouldServeStreamingMetadata } from "./streaming-metadata.js";
 import { runOutsideRequestScopes } from "vinext/shims/internal/als-registry";
+import {
+  NOT_FOUND_PAGE_ROUTE,
+  runInPageRenderScope,
+} from "vinext/shims/internal/request-api-phase";
 import type { AppRenderErrorContextOverrides } from "./app-rsc-error-handler.js";
 import type { FontOwners } from "vinext/shims/font-utils";
 
@@ -165,6 +169,8 @@ type AppFallbackRenderer<TModule extends AppPageModule = AppPageModule> = {
       matchedParams?: AppPageParams;
       /** The route's render threw the signal, so the document keeps the route's head. */
       routeHead?: AppPageFallbackRouteHead | null;
+      /** Told when the document's own RSC render fails. */
+      onRenderFailure?: (error: unknown) => void;
     },
     scriptNonce: string | undefined,
     middlewareContext: AppPageMiddlewareContext,
@@ -347,6 +353,7 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
             renderToReadableStream: rscRenderer,
             scriptNonce,
             serveStreamingMetadata,
+            onRenderFailure: opts?.onRenderFailure,
             skipLayoutWrapping: true,
             statusCode,
           });
@@ -408,6 +415,7 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
         scriptNonce,
         serveStreamingMetadata,
         skipLayoutWrapping: useGlobalNotFound,
+        onRenderFailure: opts?.onRenderFailure,
         sourcePageSegments: callContext?.sourcePageSegments,
         statusCode,
       });
@@ -422,15 +430,19 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
       middlewareContext,
       callContext,
     ) {
-      return this.renderHttpAccessFallback(
-        route,
-        404,
-        isRscRequest,
-        request,
-        { matchedParams },
-        scriptNonce,
-        middlewareContext,
-        callContext,
+      // A standalone not-found response renders Next.js's /_not-found page:
+      // its after() work can't call request APIs either.
+      return runInPageRenderScope(NOT_FOUND_PAGE_ROUTE, () =>
+        this.renderHttpAccessFallback(
+          route,
+          404,
+          isRscRequest,
+          request,
+          { matchedParams },
+          scriptNonce,
+          middlewareContext,
+          callContext,
+        ),
       );
     },
 

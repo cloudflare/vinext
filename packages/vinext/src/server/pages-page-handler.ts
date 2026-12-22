@@ -34,6 +34,11 @@ import {
   setPagesResponseHeader,
 } from "./pages-page-data.js";
 import type { PagesPageModule } from "./pages-page-data.js";
+import {
+  assertPagesStaticPathsUsage,
+  PagesStaticPathsUsageError,
+  pagesStaticPathsUsageFailsBuild,
+} from "./pages-static-paths-usage.js";
 import { resolvePagesPageMethodResponse } from "./pages-page-method.js";
 import { pagesNoFallbackHeaderValue, withoutPagesNoFallbackHeader } from "./pages-no-fallback.js";
 import {
@@ -103,6 +108,8 @@ import {
   NEXTJS_DEPLOYMENT_ID_HEADER,
   VINEXT_CACHE_HEADER,
   VINEXT_PAGES_NO_FALLBACK_HEADER,
+  VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_REVALIDATED_CACHE_TAG_HEADER,
 } from "./headers.js";
 import { buildMissIsrCacheControl, ISR_NEVER_CACHE_CONTROL } from "./isr-decision.js";
@@ -315,6 +322,23 @@ function renderErrorResponse(body: string): Response {
   const headers = new Headers();
   markPagesPrerenderRenderError(headers);
   return new Response(body, { headers, status: 500 });
+}
+
+/**
+ * Marks the error page rendered for a page whose data methods `next build`
+ * rejects, so the prerender fails the build for it.
+ */
+function markPagesPrerenderDataMethodsError(response: Response): Response {
+  if (typeof process === "undefined" || !process.env || process.env.VINEXT_PRERENDER !== "1") {
+    return response;
+  }
+  const headers = new Headers(response.headers);
+  headers.set(VINEXT_PRERENDER_RENDER_ERROR_HEADER, VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR);
+  return new Response(response.body, {
+    headers,
+    status: response.status,
+    statusText: response.statusText,
+  });
 }
 
 export function shouldEmitPagesClientTraceMetadata(
@@ -1004,6 +1028,14 @@ export function createPagesPageHandler(
           return renderErrorResponse("Page has no default export");
         }
 
+        // Next.js answers 405 only for a getStaticProps page (base-server.ts
+        // `isSSG`), so a page without one throws its usage error first, for
+        // any method (render.tsx). An edge page without getStaticProps never
+        // throws it (`rendersPagesStaticPathsUsageCheck`).
+        if (!pageModule.getStaticProps && !isEdgeRuntime) {
+          assertPagesStaticPathsUsage(pageModule, routePattern, route.isDynamic);
+        }
+
         // Reject non-GET/HEAD on static (no getServerSideProps) routes with
         // 405 + Allow: GET, HEAD. Skip for error/status pages, data requests,
         // and override renders. Mirrors Next.js base-server.ts L2277 carve-outs.
@@ -1273,6 +1305,7 @@ export function createPagesPageHandler(
           expireSeconds: vinextConfig.expireTime,
           isBuildTimePrerendering:
             typeof process !== "undefined" && process.env && process.env.VINEXT_PRERENDER === "1",
+          isEdgeRuntime,
           validatePropsSerialization:
             process.env.NODE_ENV !== "production" || process.env.VINEXT_PRERENDER === "1",
           // `res.revalidate()` issues an internal request carrying the
@@ -1617,6 +1650,14 @@ export function createPagesPageHandler(
         // getStaticProps page and only reports the error.
         if (sendsEarly && pageResponseSent()) return sentResponse;
 
+        // A data-method error that fails `next build` for this page marks
+        // whatever answers it, so the prerender fails the build for it.
+        const markDataMethodsError =
+          e instanceof PagesStaticPathsUsageError &&
+          pagesStaticPathsUsageFailsBuild(pageModule, AppComponent, isEdgeRuntime)
+            ? markPagesPrerenderDataMethodsError
+            : (response: Response) => response;
+
         // Data requests can't render HTML, except `/500`, which renders its
         // HTML document; avoid recursion if already rendering the error page.
         // Mirrors Next.js base-server.ts: render /500 or _error when SSR
@@ -1635,7 +1676,7 @@ export function createPagesPageHandler(
           }
           if (errorRoute) {
             try {
-              return await renderPage(
+              const errorResponse = await renderPage(
                 request,
                 url,
                 manifest,
@@ -1651,12 +1692,13 @@ export function createPagesPageHandler(
                 },
                 initialResponseHeaders,
               );
+              return markDataMethodsError(errorResponse);
             } catch (errorPageErr) {
               console.error("[vinext] Error page render failed:", errorPageErr);
             }
           }
         }
-        return renderErrorResponse("Internal Server Error");
+        return markDataMethodsError(renderErrorResponse("Internal Server Error"));
       }
     });
     if (!sendsEarly) return closeAfterResponseWithBody(await rendering, uCtx);
