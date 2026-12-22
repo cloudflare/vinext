@@ -59,6 +59,15 @@ type AppFallbackRendererFontProviders = {
   getFontStyles: (owners?: FontOwners) => string[];
 };
 
+type AppRootSegmentLoader<TModule> = (() => Promise<TModule>) | null;
+
+type AppRootSegmentLoaders<TModule> = {
+  error: AppRootSegmentLoader<TModule>;
+  loading: AppRootSegmentLoader<TModule>;
+  forbidden: AppRootSegmentLoader<TModule>;
+  unauthorized: AppRootSegmentLoader<TModule>;
+};
+
 type AppFallbackRendererOptions<TModule extends AppPageModule = AppPageModule> = {
   applyFileBasedMetadata?: ApplyAppPageFileBasedMetadata;
   clearRequestContext: () => void;
@@ -82,6 +91,12 @@ type AppFallbackRendererOptions<TModule extends AppPageModule = AppPageModule> =
   authInterrupts?: boolean;
   /** Whether the app has a root `app/layout`, rather than only route-group root layouts. */
   hasAppRootLayout?: boolean;
+  /**
+   * Lazy loaders of the app directory's own error, loading, forbidden and
+   * unauthorized files. Next.js's /_not-found root segment holds them, so dev
+   * and the build's prerender check them on a route miss.
+   */
+  appRootSegmentLoaders?: AppRootSegmentLoaders<TModule>;
   /** `app/not-found` in an app without `app/layout`, which renders in a default layout. */
   appNotFoundModule?: TModule | null;
   /**
@@ -207,6 +222,7 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
     globalErrorModule,
     globalNotFoundEnabled = false,
     authInterrupts = false,
+    appRootSegmentLoaders,
     appNotFoundModule = null,
     hasAppRootLayout = true,
     loadGlobalNotFoundModule,
@@ -335,25 +351,41 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
         }
         const segmentFiles = await import("./app-segment-default-export.js");
         try {
-          // The root segment holds the root layout (or global-not-found) and
-          // the root boundaries, and the not-found page renders below it.
+          // The root segment is the app directory's: the root layout (or
+          // global-not-found) and the app directory's own boundary files. The
+          // not-found page renders below it.
+          const load = (loader: AppRootSegmentLoader<TModule> | undefined) =>
+            loader ? loader() : null;
+          const [rootError, rootLoading, appForbidden, appUnauthorized] = await Promise.all([
+            load(appRootSegmentLoaders?.error),
+            load(appRootSegmentLoaders?.loading),
+            authInterrupts ? load(appRootSegmentLoaders?.forbidden) : null,
+            authInterrupts ? load(appRootSegmentLoaders?.unauthorized) : null,
+          ]);
           const rootSegment = (
             modules: readonly (TModule | null | undefined)[],
-            convention: "layout" | "not-found" | "forbidden" | "unauthorized",
+            convention: "layout" | "error" | "loading" | "not-found" | "forbidden" | "unauthorized",
           ) => modules.map((module) => ({ module, convention, depth: 0 }));
           segmentFiles.assertAppPageSegmentDefaultExports(segmentFiles.APP_NOT_FOUND_PAGE_PATH, [
             ...rootSegment(layouts, "layout"),
-            ...(hasAppRootLayout
+            ...rootSegment([rootError], "error"),
+            ...rootSegment([rootLoading], "loading"),
+            ...rootSegment(
+              [hasAppRootLayout ? rootNotFoundModule : appNotFoundModule],
+              "not-found",
+            ),
+            ...(authInterrupts
               ? [
-                  ...rootSegment([rootNotFoundModule], "not-found"),
-                  ...(authInterrupts
-                    ? [
-                        ...rootSegment([rootForbiddenModule], "forbidden"),
-                        ...rootSegment([rootUnauthorizedModule], "unauthorized"),
-                      ]
-                    : []),
+                  ...rootSegment(
+                    [hasAppRootLayout ? rootForbiddenModule : appForbidden],
+                    "forbidden",
+                  ),
+                  ...rootSegment(
+                    [hasAppRootLayout ? rootUnauthorizedModule : appUnauthorized],
+                    "unauthorized",
+                  ),
                 ]
-              : rootSegment([appNotFoundModule], "not-found")),
+              : []),
           ]);
           return null;
         } catch (error) {

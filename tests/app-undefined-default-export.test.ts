@@ -30,16 +30,25 @@ const FAILING_PATHS = [
   ["/will-not-found", "/will-not-found/not-found"],
 ] as const;
 
-// An invalid root not-found fails every render: a route's, whose root segment
-// holds it, and a route miss's, which renders Next.js's /_not-found page.
-const NOT_FOUND_FIXTURE_DIR = path.resolve(
-  import.meta.dirname,
-  "./fixtures/app-undefined-default-export-not-found",
-);
-
-const NOT_FOUND_FAILING_PATHS = [
-  ["/", "/not-found"],
-  ["/does-not-exist", "/_not-found/not-found"],
+// An invalid root segment file fails every render: a route's, whose root
+// segment holds it, and a route miss's, which renders Next.js's /_not-found
+// page, whose root segment is the app directory's. Each fixture has one: the
+// root not-found, or the app directory's loading file.
+const ROOT_FILE_FIXTURES = [
+  {
+    convention: "not-found",
+    fixtureDir: path.resolve(
+      import.meta.dirname,
+      "./fixtures/app-undefined-default-export-not-found",
+    ),
+  },
+  {
+    convention: "loading",
+    fixtureDir: path.resolve(
+      import.meta.dirname,
+      "./fixtures/app-undefined-default-export-root-loading",
+    ),
+  },
 ] as const;
 
 describe("App Router segment file without a default export (dev)", () => {
@@ -108,86 +117,94 @@ describe("App Router segment file without a default export (dev)", () => {
   });
 });
 
-describe("App Router root not-found file without a default export (dev)", () => {
-  let root: string;
-  let server: ViteDevServer;
-  let baseUrl: string;
+describe.each(ROOT_FILE_FIXTURES)(
+  "App Router root $convention file without a default export",
+  ({ convention, fixtureDir }) => {
+    describe("dev", () => {
+      let root: string;
+      let server: ViteDevServer;
+      let baseUrl: string;
 
-  beforeAll(async () => {
-    root = await createIsolatedFixture(NOT_FOUND_FIXTURE_DIR, "vinext-undefined-not-found-");
-    ({ server, baseUrl } = await startFixtureServer(root));
-  }, 120_000);
+      beforeAll(async () => {
+        root = await createIsolatedFixture(fixtureDir, `vinext-undefined-root-${convention}-`);
+        ({ server, baseUrl } = await startFixtureServer(root));
+      }, 120_000);
 
-  afterAll(async () => {
-    await server?.close();
-    if (root) removeIsolatedFixtureSync(root);
-  });
-
-  it.each(NOT_FOUND_FAILING_PATHS)(
-    "errors for %s with Next.js' message",
-    async (pathname, segment) => {
-      const res = await fetch(`${baseUrl}${pathname}`);
-      const body = await res.text();
-      expect(res.status, body.slice(0, 300)).toBe(500);
-      expect(body.replace(/&quot;|&#34;|\\"/g, '"')).toContain(
-        `The default export is not a React Component in "${segment}"`,
-      );
-    },
-    60_000,
-  );
-});
-
-describe("App Router root not-found file without a default export (prerender)", () => {
-  let outDir: string;
-  let routes: PrerenderRouteResult[];
-  let loggedErrors: string[];
-
-  beforeAll(async () => {
-    const rscBundlePath = await buildAppFixture(NOT_FOUND_FIXTURE_DIR);
-    outDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-undefined-not-found-out-"));
-    const { prerenderApp } = await import("../packages/vinext/src/build/prerender.js");
-    const { appRouter } = await import("../packages/vinext/src/routing/app-router.js");
-    const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
-    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
-    try {
-      const result = await prerenderApp({
-        mode: "default",
-        rscBundlePath,
-        routes: await appRouter(path.join(NOT_FOUND_FIXTURE_DIR, "app")),
-        outDir,
-        config: await resolveNextConfig({}),
+      afterAll(async () => {
+        await server?.close();
+        if (root) removeIsolatedFixtureSync(root);
       });
-      routes = result.routes;
-      loggedErrors = consoleError.mock.calls.map((args) => args.map(String).join(" "));
-    } finally {
-      consoleError.mockRestore();
-    }
-  }, 180_000);
 
-  afterAll(() => {
-    if (outDir) fs.rmSync(outDir, { recursive: true, force: true });
-  });
-
-  it.each([
-    ["/", "/", "/not-found"],
-    ["/404", "/_not-found", "/_not-found/not-found"],
-  ])("fails the prerender of %s, printing Next.js' message", (route, pathname, segment) => {
-    const error =
-      `Error occurred prerendering page "${pathname}". Read more: https://nextjs.org/docs/messages/prerender-error\n` +
-      `Error: The default export is not a React Component in "${segment}"`;
-    expect(routes.find((result) => result.route === route)).toEqual({
-      route,
-      status: "error",
-      error,
-      fatal: true,
+      it.each([
+        ["/", `/${convention}`],
+        ["/does-not-exist", `/_not-found/${convention}`],
+      ])(
+        "errors for %s with Next.js' message",
+        async (pathname, segment) => {
+          const res = await fetch(`${baseUrl}${pathname}`);
+          const body = await res.text();
+          expect(res.status, body.slice(0, 300)).toBe(500);
+          expect(body.replace(/&quot;|&#34;|\\"/g, '"')).toContain(
+            `The default export is not a React Component in "${segment}"`,
+          );
+        },
+        60_000,
+      );
     });
-    expect(loggedErrors).toContain(error);
-  });
 
-  it("writes no 404 page", () => {
-    expect(fs.existsSync(path.join(outDir, "404.html"))).toBe(false);
-  });
-});
+    describe("prerender", () => {
+      let outDir: string;
+      let routes: PrerenderRouteResult[];
+      let loggedErrors: string[];
+
+      beforeAll(async () => {
+        const rscBundlePath = await buildAppFixture(fixtureDir);
+        outDir = fs.mkdtempSync(path.join(os.tmpdir(), `vinext-undefined-root-${convention}-out-`));
+        const { prerenderApp } = await import("../packages/vinext/src/build/prerender.js");
+        const { appRouter } = await import("../packages/vinext/src/routing/app-router.js");
+        const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
+        const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+        try {
+          const result = await prerenderApp({
+            mode: "default",
+            rscBundlePath,
+            routes: await appRouter(path.join(fixtureDir, "app")),
+            outDir,
+            config: await resolveNextConfig({}),
+          });
+          routes = result.routes;
+          loggedErrors = consoleError.mock.calls.map((args) => args.map(String).join(" "));
+        } finally {
+          consoleError.mockRestore();
+        }
+      }, 180_000);
+
+      afterAll(() => {
+        if (outDir) fs.rmSync(outDir, { recursive: true, force: true });
+      });
+
+      it.each([
+        ["/", "/", `/${convention}`],
+        ["/404", "/_not-found", `/_not-found/${convention}`],
+      ])("fails the prerender of %s, printing Next.js' message", (route, pathname, segment) => {
+        const error =
+          `Error occurred prerendering page "${pathname}". Read more: https://nextjs.org/docs/messages/prerender-error\n` +
+          `Error: The default export is not a React Component in "${segment}"`;
+        expect(routes.find((result) => result.route === route)).toEqual({
+          route,
+          status: "error",
+          error,
+          fatal: true,
+        });
+        expect(loggedErrors).toContain(error);
+      });
+
+      it("writes no 404 page", () => {
+        expect(fs.existsSync(path.join(outDir, "404.html"))).toBe(false);
+      });
+    });
+  },
+);
 
 // A next.config header can't pose as the not-found page's render error marker:
 // this app's valid 404 is still written.

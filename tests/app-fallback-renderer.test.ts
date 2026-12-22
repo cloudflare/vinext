@@ -9,6 +9,7 @@ import {
   runWithRequestContext,
 } from "../packages/vinext/src/shims/unified-request-context.js";
 import { runWithExecutionContext } from "../packages/vinext/src/shims/request-context.js";
+import { VINEXT_PRERENDER_RENDER_ERROR_HEADER } from "../packages/vinext/src/server/headers.js";
 
 function createStreamFromMarkup(markup: string): ReadableStream<Uint8Array> {
   return new ReadableStream({
@@ -46,6 +47,9 @@ function createRenderer(overrides?: {
   globalNotFoundLoader?: () => Promise<{ default: React.ComponentType<any> } | null>;
   rootLayoutModules?: readonly ({ default: React.ComponentType<any> } | null | undefined)[];
   rootNotFoundModule?: { default: React.ComponentType<any> } | null;
+  appRootSegmentLoaders?: Parameters<typeof createAppFallbackRenderer>[0]["appRootSegmentLoaders"];
+  authInterrupts?: boolean;
+  hasAppRootLayout?: boolean;
   rscRenderer?: (
     element: React.ReactNode | AppElements,
     options: { onError: (error: unknown, requestInfo: unknown, errorContext: unknown) => unknown },
@@ -88,6 +92,9 @@ function createRenderer(overrides?: {
         return { pathname: "/posts/missing", searchParams: new URLSearchParams(), params: {} };
       },
       globalErrorModule: null,
+      appRootSegmentLoaders: overrides?.appRootSegmentLoaders,
+      authInterrupts: overrides?.authInterrupts,
+      hasAppRootLayout: overrides?.hasAppRootLayout,
       globalNotFoundEnabled:
         overrides?.globalNotFoundEnabled ?? overrides?.globalNotFoundModule != null,
       loadGlobalNotFoundModule:
@@ -960,5 +967,71 @@ describe("app fallback renderer with globalNotFoundModule", () => {
     // 403 wraps in the root layout (not global-not-found).
     expect(html).toContain('lang="en"');
     expect(html).not.toContain('data-global-not-found="true"');
+  });
+});
+
+// Ported from Next.js: packages/next/src/build/webpack/loaders/next-app-loader/index.ts
+// (the /_not-found root segment holds every file of the app directory) and
+// packages/next/src/server/app-render/create-component-tree.tsx (its checks).
+describe("app fallback renderer route miss without a component default export", () => {
+  const missingDefault = { a: 1 } as unknown as TestModule;
+  const loaders = (overrides: { error?: TestModule; forbidden?: TestModule }) => ({
+    error: overrides.error ? async () => overrides.error! : null,
+    loading: null,
+    forbidden: overrides.forbidden ? async () => overrides.forbidden! : null,
+    unauthorized: null,
+  });
+  const renderRouteMiss = async (options: Parameters<typeof createRenderer>[0]) => {
+    const { renderer } = createRenderer(options);
+    const response = await renderer.renderNotFound(
+      null,
+      false,
+      new Request("https://example.com/missing"),
+      undefined,
+      undefined,
+      { headers: null, status: null },
+    );
+    return {
+      status: response?.status,
+      marker: response?.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER),
+      body: (await response?.text()) ?? "",
+    };
+  };
+
+  // The build's prerender answers the not-found page's own error with a 500
+  // marked `not-found`, its body the error.
+  it("checks the app directory's error file", async () => {
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    try {
+      expect(
+        await renderRouteMiss({ appRootSegmentLoaders: loaders({ error: missingDefault }) }),
+      ).toEqual({
+        status: 500,
+        marker: "not-found",
+        body: 'Error: The default export is not a React Component in "/_not-found/error"',
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  // Without app/layout, the root forbidden file is the app directory's own,
+  // checked only with authInterrupts.
+  it("checks the app directory's forbidden file without app/layout, with authInterrupts", async () => {
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    try {
+      const options = {
+        appRootSegmentLoaders: loaders({ forbidden: missingDefault }),
+        hasAppRootLayout: false,
+      };
+      expect(await renderRouteMiss({ ...options, authInterrupts: true })).toEqual({
+        status: 500,
+        marker: "not-found",
+        body: 'Error: The default export is not a React Component in "/_not-found/forbidden"',
+      });
+      expect((await renderRouteMiss(options)).status).toBe(404);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });

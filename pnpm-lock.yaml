@@ -1656,6 +1656,8 @@ importers:
 
   tests/fixtures/app-undefined-default-export-not-found: {}
 
+  tests/fixtures/app-undefined-default-export-root-loading: {}
+
   tests/fixtures/app-use-cache-private-route-handler: {}
 
   tests/fixtures/app-with-src:

@@ -919,6 +919,7 @@ export function generateRscEntry(
     rootLayoutVars,
     hasAppRootLayout,
     appNotFoundVar,
+    appRootSegmentLoaderVars,
     globalErrorVar,
     globalNotFoundImportSpecifier,
   } = manifestCode;
@@ -1466,6 +1467,12 @@ function __createFallbackRenderer() {
   authInterrupts: ${config?.authInterrupts === true},
   hasAppRootLayout: ${hasAppRootLayout},
   appNotFoundModule: ${appNotFoundVar ?? "null"},
+  appRootSegmentLoaders: {
+    error: ${appRootSegmentLoaderVars.error ?? "null"},
+    loading: ${appRootSegmentLoaderVars.loading ?? "null"},
+    forbidden: ${appRootSegmentLoaderVars.forbidden ?? "null"},
+    unauthorized: ${appRootSegmentLoaderVars.unauthorized ?? "null"},
+  },
   metadataRoutes,
   ssrLoader() {
     return import.meta.viteRsc.loadModule("ssr", "index");
