@@ -1828,6 +1828,14 @@ export default defineConfig({
       warnings: ['Warning: wrangler.jsonc doesn\'t set "assets.not_found_handling" to "404-page"'],
     },
     {
+      name: "no directory",
+      assets: '{ "not_found_handling": "404-page" }',
+      warnings: [
+        'Warning: wrangler.jsonc doesn\'t set "assets.directory", so `wrangler dev` has no files to serve.',
+        '   Set "assets.directory" to "dist/client", where the static export is written.',
+      ],
+    },
+    {
       name: "the export's settings",
       assets: '{ "directory": "dist/client", "not_found_handling": "404-page" }',
       warnings: [],

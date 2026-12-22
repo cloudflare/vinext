@@ -154,6 +154,10 @@
       "types": "./dist/build/prerender-paths.d.ts",
       "import": "./dist/build/prerender-paths.js"
     },
+    "./internal/build/assets-ignore": {
+      "types": "./dist/build/assets-ignore.d.ts",
+      "import": "./dist/build/assets-ignore.js"
+    },
     "./internal/build/clean-output": {
       "types": "./dist/build/clean-output.d.ts",
       "import": "./dist/build/clean-output.js"

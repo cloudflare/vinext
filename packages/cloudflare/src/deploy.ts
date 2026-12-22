@@ -27,6 +27,7 @@ import {
 } from "vinext/internal/build/lifecycle";
 import { runPrerender } from "vinext/internal/build/run-prerender";
 import { assertOutputDirIsSafe } from "vinext/internal/build/clean-output";
+import { ensureAssetsIgnore } from "vinext/internal/build/assets-ignore";
 import { printBuildReport } from "vinext/internal/build/report";
 import { loadDotenv } from "vinext/internal/config/dotenv";
 import {
@@ -251,6 +252,10 @@ type DeployViteConfigMetadata = {
    * file says. A static export is exported into it and uploaded from it.
    */
   clientOutDir: string;
+  /** The absolute Vite root, which vinext's `appDir` and Vite's `publicDir` are relative to. */
+  viteRoot: string;
+  /** The absolute public directory, or false when the config disables it. */
+  publicDir: string | false;
   /** Whether the loaded config's plugins include cloudflare(), however composed. */
   hasCloudflarePlugin: boolean;
 };
@@ -714,6 +719,8 @@ async function loadDeployViteConfigMetadata(
   // Vite, resolve a relative outDir, or the default dist, against the
   // config's root.
   const configRoot = loaded?.config.root;
+  const viteRoot = path.resolve(root, configRoot ?? ".");
+  const configPublicDir = loaded?.config.publicDir;
   const configOutDir = loaded?.config.build?.outDir;
   const outDir =
     configOutDir === undefined && configRoot === undefined
@@ -727,6 +734,9 @@ async function loadDeployViteConfigMetadata(
     prerenderConfig: await findVinextPrerenderConfigInPlugins(plugins),
     routeRootConfig: outDir === undefined ? routeRootConfig : { ...routeRootConfig, outDir },
     clientOutDir: resolveViteConfigClientOutDir(root, loaded?.config, routeRootConfig),
+    viteRoot,
+    publicDir:
+      configPublicDir === false ? false : path.resolve(viteRoot, configPublicDir ?? "public"),
     hasCloudflarePlugin: await hasCloudflarePluginInPlugins(plugins),
   };
 }
@@ -736,7 +746,12 @@ async function runBuild(
   env: string | undefined,
   mode: string,
   configFile: string | undefined,
-): Promise<{ outDir: string; clientOutDir: string | undefined }> {
+): Promise<{
+  outDir: string;
+  clientOutDir: string | undefined;
+  viteRoot: string;
+  publicDir: string | false;
+}> {
   console.log("\n  Building for Cloudflare Workers...\n");
 
   const { createBuilder } = await loadProjectViteApi(info.root);
@@ -771,6 +786,9 @@ async function runBuild(
       outDir: path.resolve(builder.config.root, builder.config.build.outDir),
       clientOutDir:
         clientOutDir === undefined ? undefined : path.resolve(builder.config.root, clientOutDir),
+      viteRoot: builder.config.root,
+      // Vite resolves a disabled publicDir to "".
+      publicDir: builder.config.publicDir ? builder.config.publicDir : (false as const),
     };
   });
   if (!completed) throw new Error("[vinext] The Cloudflare build lifecycle did not complete.");
@@ -2521,15 +2539,19 @@ async function assertStaticExportCloudflareConfig(
 function assertStaticExportDirectoryIsSafe(
   root: string,
   assetsDirectory: string,
-  appDirOption: string | undefined,
+  source: { viteRoot: string; appDir: string | undefined; publicDir: string | false },
 ): void {
-  const bases = appDirOption ? [path.resolve(root, appDirOption)] : [root, path.join(root, "src")];
+  // As vinext resolves them: `appDir` against the Vite root, else app/ and
+  // pages/ in the Vite root or its src/.
+  const bases = source.appDir
+    ? [path.resolve(source.viteRoot, source.appDir)]
+    : [source.viteRoot, path.join(source.viteRoot, "src")];
   const protectedDirs: Record<string, string> = {};
   for (const name of ["app", "pages"]) {
     const dir = bases.map((base) => path.join(base, name)).find((dir) => fs.existsSync(dir));
     if (dir) protectedDirs[name] = dir;
   }
-  if (fs.existsSync(path.join(root, "public"))) protectedDirs.public = path.join(root, "public");
+  if (source.publicDir && fs.existsSync(source.publicDir)) protectedDirs.public = source.publicDir;
   assertOutputDirIsSafe("client output directory", assetsDirectory, { root, protectedDirs });
 }
 
@@ -2566,17 +2588,23 @@ async function deployStaticExport(context: {
   // it against the resolved root; without a build, the Vite config file does.
   let routeRootConfig = viteConfigMetadata.routeRootConfig;
   let assetsDirectory = viteConfigMetadata.clientOutDir;
+  let { viteRoot, publicDir } = viteConfigMetadata;
   if (!options.skipBuild) {
     const output = await context.withBuildContext(() =>
       runBuild(info, context.cloudflareEnv, context.viteMode, context.viteConfigFile),
     );
     assetsDirectory = output.clientOutDir ?? assetsDirectory;
+    ({ viteRoot, publicDir } = output);
     routeRootConfig = { ...routeRootConfig, outDir: output.outDir };
   } else {
     console.log("\n  Skipping build (--skip-build)");
   }
   routeRootConfig = { ...routeRootConfig, clientOutDir: assetsDirectory };
-  assertStaticExportDirectoryIsSafe(root, assetsDirectory, routeRootConfig.appDir);
+  assertStaticExportDirectoryIsSafe(root, assetsDirectory, {
+    viteRoot,
+    appDir: routeRootConfig.appDir,
+    publicDir,
+  });
 
   const prerenderDecision = resolveVinextPrerenderDecision({
     prerenderAllFlag: options.prerenderAll,
@@ -2602,6 +2630,11 @@ async function deployStaticExport(context: {
     });
     console.log("\n  Build complete.\n");
   }
+
+  // Without cloudflare(), vinext's build doesn't write the .assetsignore that
+  // keeps Vite's build manifests (`.vite/`) out of the upload. Both Wrangler
+  // and `cf deploy <dir>` read it from the uploaded directory.
+  ensureAssetsIgnore(assetsDirectory);
 
   let url: string;
   if (deploymentTool === "cf") {

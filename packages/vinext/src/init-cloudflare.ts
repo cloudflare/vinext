@@ -1701,8 +1701,8 @@ function wranglerAssetsNeedWorker(code: string): boolean {
 
 /**
  * Warnings for an existing Wrangler `assets` block that init keeps for a
- * static export but that doesn't serve it as deployed: a `directory` other
- * than the one the export is written to, which plain `wrangler dev` serves
+ * static export but that doesn't serve it as deployed: no `directory`, or one
+ * other than the one the export is written to, which plain `wrangler dev` serves
  * (deploy uploads the export with `--assets`), or a `not_found_handling`
  * other than `"404-page"`, so unmatched URLs don't get the exported 404.html.
  * An `assets` block that can't be parsed is left to deploy.
@@ -1723,10 +1723,12 @@ function staticExportWranglerAssetsWarnings(
   }
   if (!isUnknownRecord(assets)) return [];
   const warnings: string[] = [];
-  if (
-    typeof assets.directory === "string" &&
-    path.resolve(root, assets.directory) !== path.resolve(root, assetsDirectory)
-  ) {
+  if (typeof assets.directory !== "string" || assets.directory.length === 0) {
+    warnings.push(
+      `Warning: ${fileName} doesn't set "assets.directory", so \`wrangler dev\` has no files to serve.`,
+      `   Set "assets.directory" to "${assetsDirectory}", where the static export is written.`,
+    );
+  } else if (path.resolve(root, assets.directory) !== path.resolve(root, assetsDirectory)) {
     warnings.push(
       `Warning: ${fileName} sets "assets.directory" to "${assets.directory}", but the static export is`,
       `   written to "${assetsDirectory}", so \`wrangler dev\` serves other files than deploy uploads.`,

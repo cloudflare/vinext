@@ -1327,6 +1327,41 @@ export function createBuilder(config) {
     },
   );
 
+  // vinext resolves appDir and clientOutDir against the Vite root, not the
+  // project root deploy runs in.
+  it("rejects a --skip-build static export whose client outDir is its app directory under a custom Vite root", async () => {
+    writeStaticExportProject("wrangler");
+    writeFile(
+      "vite.config.ts",
+      'import vinext from "../packages/vinext/src/index";\n\nexport default { root: "site", plugins: [vinext({ appDir: "..", clientOutDir: "../app" })] };\n',
+    );
+    const { deploy } = await import("../packages/cloudflare/src/deploy.js");
+
+    await expect(deploy({ root: tmpDir, skipBuild: true })).rejects.toThrow(
+      'The client output directory "app" overlaps the app directory "app"',
+    );
+    expect(runPrerenderMock).not.toHaveBeenCalled();
+    expect(spawn).not.toHaveBeenCalled();
+  });
+
+  // Without cloudflare(), vinext's build writes no .assetsignore, so deploy
+  // keeps Vite's manifests out of the upload itself.
+  it.each(["wrangler", "cf"] as const)(
+    "keeps .vite out of a static export's %s upload",
+    async (deploymentTool) => {
+      writeStaticExportProject(deploymentTool);
+      const { deploy } = await import("../packages/cloudflare/src/deploy.js");
+
+      await deploy({ root: tmpDir, skipBuild: true });
+
+      expect(spawn).toHaveBeenCalledTimes(1);
+      const ignored = fs
+        .readFileSync(path.join(tmpDir, "dist/client/.assetsignore"), "utf8")
+        .split("\n");
+      expect(ignored).toContain(".vite");
+    },
+  );
+
   it("exports a static export into and uploads the client outDir its build resolved", async () => {
     writeStaticExportProject("wrangler");
     const viteUrl = pathToFileURL(createRequire(import.meta.url).resolve("vite")).href;
