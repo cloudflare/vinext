@@ -489,7 +489,9 @@ ${interceptEntries.join(",\n")}
     const layoutErrorLoaders = lazyLoaderArray(layoutErrorPaths, imports);
     const errorLoaders = lazyLoaderArray(errorPaths, imports);
     // Page and route handler are always lazy-loaded; hydrated onto route.page /
-    // route.routeHandler by ensureAppRouteModulesLoaded before any read.
+    // route.routeHandler by ensureAppRouteModulesLoaded before any read. The
+    // built-in children default is a default, never a page: pageIsDefault
+    // below marks it so.
     const pageModulePath =
       route.pagePath ??
       (route.usesBuiltinChildrenDefault
@@ -532,7 +534,7 @@ ${interceptEntries.join(",\n")}
 ${slotEntries.join(",\n")}
     },
     childrenSlot: ${JSON.stringify(route.childrenSlot ?? null)},
-    pageIsDefault: ${route.pageIsDefault === true},
+    pageIsDefault: ${route.pageIsDefault === true || route.usesBuiltinChildrenDefault === true},
     siblingIntercepts: [
 ${siblingInterceptEntries.join(",\n")}
     ],

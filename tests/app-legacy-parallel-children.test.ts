@@ -16,6 +16,14 @@ import { fetchRsc, startFixtureServer } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-legacy-parallel-children");
 
+const HEAD_INLINED_INTO_SELF = 0b10000000;
+
+type TreePrefetch = {
+  name: string;
+  prefetchHints: number;
+  slots: null | Record<string, TreePrefetch>;
+};
+
 describe("legacy implicit parallel-route children", () => {
   let server: ViteDevServer;
   let baseUrl: string;
@@ -41,5 +49,26 @@ describe("legacy implicit parallel-route children", () => {
     // client's not-found boundary renders.
     const res = await fetchRsc(baseUrl, "/named-only/anything");
     expect(await res.text()).toContain("NEXT_HTTP_ERROR_FALLBACK;404");
+  });
+
+  // The built-in default fills the children slot of a layout-only route. It
+  // is a `__DEFAULT__` node in Next.js's loader tree, never a page, so it
+  // takes no head and no page hints.
+  it("prefetches a layout-only route's children as a default", async () => {
+    const res = await fetch(`${baseUrl}/layout-only`, {
+      headers: {
+        RSC: "1",
+        "Next-Router-Prefetch": "1",
+        "Next-Router-Segment-Prefetch": "/_tree",
+      },
+    });
+    expect(res.status).toBe(200);
+    const text = await res.text();
+    const { tree } = JSON.parse(text.slice(text.indexOf(":") + 1)) as { tree: TreePrefetch };
+
+    const layout = tree.slots?.children;
+    const children = layout?.slots?.children;
+    expect([layout?.name, children?.name]).toEqual(["layout-only", "__PAGE__"]);
+    expect(children!.prefetchHints & HEAD_INLINED_INTO_SELF).toBe(0);
   });
 });

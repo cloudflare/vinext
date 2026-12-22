@@ -2648,6 +2648,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   const getAppSegmentConfigFiles = async (): Promise<ReadonlyMap<string, AppSegmentConfigFile>> => {
     const routes = await appRouter(appDir, nextConfig?.pageExtensions, fileMatcher, {
       strictRouteMatching: nextConfig?.strictRouteMatching,
+      explicitParallelRouteChildren: nextConfig?.explicitParallelRouteChildren,
     });
     const metadataRoutes = scanMetadataFiles(appDir, fileMatcher.extensions);
     if (
