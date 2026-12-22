@@ -273,33 +273,37 @@ describe("addModuleExportsObjectKeys", () => {
     expect(added).toBeUndefined();
   });
 
-  it("doesn't export a __proto__ setter or call a getter it inherits", async () => {
-    const source = [
-      `module.exports = {`,
-      `  foo: 1,`,
-      `  __proto__: { get __proto__() { throw new Error("getter ran"); } },`,
-      `};`,
-    ].join("\n");
-    const { added } = await transformAndAdd(source);
+  it.each([
+    [
+      "a __proto__ setter",
+      [
+        `module.exports = {`,
+        `  foo: 1,`,
+        `  __proto__: { get __proto__() { throw new Error("getter ran"); } },`,
+        `};`,
+      ],
+    ],
+    [
+      "a key a later literal may inherit",
+      [
+        `module.exports = { foo: 1 };`,
+        `module.exports = {`,
+        `  bar: 2,`,
+        `  __proto__: { get foo() { throw new Error("inherited getter ran"); } },`,
+        `};`,
+      ],
+    ],
+    [
+      "a deleted key the prototype defines",
+      [
+        `module.exports = { foo: 1, __proto__: { get foo() { throw new Error("eager"); } } };`,
+        `delete module.exports.foo;`,
+      ],
+    ],
+  ])("leaves every key alone when a literal sets its prototype: %s", async (_name, lines) => {
+    const { added } = await transformAndAdd(lines.join("\n"));
 
-    expect(added).toBeDefined();
-    expect(added).not.toMatch(/ as __proto__\b/);
-    expect(await exportedValues(added!)).toMatchObject({ foo: 1 });
-  });
-
-  it("doesn't call a getter a later literal inherits for a key it doesn't define", async () => {
-    const source = [
-      `module.exports = { foo: 1 };`,
-      `module.exports = {`,
-      `  bar: 2,`,
-      `  __proto__: { get foo() { throw new Error("inherited getter ran"); } },`,
-      `};`,
-    ].join("\n");
-    const { added } = await transformAndAdd(source);
-
-    expect(added).toBeDefined();
-    expect(added).not.toMatch(/ as foo\b/);
-    expect(await exportedValues(added!)).toMatchObject({ bar: 2 });
+    expect(added).toBeUndefined();
   });
 
   it.each([
