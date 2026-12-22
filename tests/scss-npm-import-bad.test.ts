@@ -7,8 +7,9 @@
  * (Turbopack: turbopack-core/src/issue/resolve.rs; webpack: css-loader). In
  * dev, Next.js shows the same message in its error overlay.
  */
+import { readFileSync } from "node:fs";
 import path from "node:path";
-import { createBuilder, type ViteDevServer } from "vite";
+import { createBuilder, type Plugin, type ViteDevServer } from "vite";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
 import { createIsolatedFixture, removeIsolatedFixture, startFixtureServer } from "./helpers.js";
@@ -155,6 +156,20 @@ describe("CSS Import from node_modules", () => {
       expect(overlay?.err.message).not.toContain("Module not found");
     }, 60_000);
 
+    // postcss-import is loading styles/partial.scss when the callback's read
+    // fails, but the failed read is the callback's, not the import.
+    it("keeps a Sass additionalData callback's ENOENT in an imported .scss as it is", async () => {
+      const root = await isolatedFixture();
+      const { server, baseUrl } = await startFixtureServer(root, {
+        nextConfig: sassAdditionalDataReadingMissingFile,
+      });
+      servers.push(server);
+
+      const message = await overlayMessageFor(server, baseUrl, "styles/sass-import.css");
+      expect(message).toContain("ENOENT: no such file or directory, open 'additional-data.scss'");
+      expect(message).not.toContain("Module not found");
+    }, 60_000);
+
     it("logs Next's message when the page's stylesheet fails to load", async () => {
       const { baseUrl } = await startDevServer();
       const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -252,6 +267,50 @@ describe("CSS Import from node_modules (experimental.useLightningcss)", () => {
     expect(overlay?.err.message).not.toContain("Module not found");
   }, 60_000);
 
+  // Lightning CSS's read hook is loading styles/partial.scss when the
+  // callback's read fails, but the failed read is the callback's.
+  it("keeps a Sass additionalData callback's ENOENT in an imported .scss as it is", async () => {
+    const root = await isolatedFixture();
+    const { server, baseUrl } = await startFixtureServer(root, {
+      nextConfig: { ...nextConfig, ...sassAdditionalDataReadingMissingFile },
+    });
+    servers.push(server);
+
+    const message = await overlayMessageFor(server, baseUrl, "styles/sass-import.css");
+    expect(message).toContain("ENOENT: no such file or directory, open 'additional-data.scss'");
+    expect(message).not.toContain("Module not found");
+  }, 60_000);
+
+  // Vite passes `css.lightningcss` to Lightning CSS's bundler and prefixes
+  // whatever it throws with `[lightningcss]`, a visitor's own error included.
+  // styles/plugin-input.css has no `@import`.
+  it("keeps a Lightning CSS visitor's ENOENT as it is", async () => {
+    const root = await isolatedFixture();
+    const visitorReadingMissingFile: Plugin = {
+      name: "test:lightningcss-visitor-reads-missing-file",
+      config: () => ({
+        css: {
+          lightningcss: {
+            visitor: {
+              StyleSheet() {
+                readFileSync("visitor-input.css", "utf-8");
+              },
+            },
+          },
+        },
+      }),
+    };
+    const { server, baseUrl } = await startFixtureServer(root, {
+      nextConfig,
+      prependPlugins: [visitorReadingMissingFile],
+    });
+    servers.push(server);
+
+    const message = await overlayMessageFor(server, baseUrl, "styles/plugin-input.css");
+    expect(message).toContain("ENOENT: no such file or directory, open 'visitor-input.css'");
+    expect(message).not.toContain("Module not found");
+  }, 60_000);
+
   it("logs Next's message when the page's stylesheet fails to load", async () => {
     const root = await isolatedFixture();
     const { server, baseUrl } = await startFixtureServer(root, { nextConfig });
@@ -313,6 +372,27 @@ describe("CSS Import from node_modules (App Router, nested @import)", () => {
     );
   }, 60_000);
 });
+
+// next.config `sassOptions.additionalData`, which Vite calls when it
+// preprocesses an imported .scss file, reading a file that doesn't exist in the
+// working directory.
+const sassAdditionalDataReadingMissingFile = {
+  sassOptions: {
+    additionalData: (source: string) => `${readFileSync("additional-data.scss", "utf-8")}${source}`,
+  },
+};
+
+async function overlayMessageFor(
+  server: ViteDevServer,
+  baseUrl: string,
+  file: string,
+): Promise<string | undefined> {
+  const send = vi.spyOn(server.environments.client.hot, "send");
+  const res = await fetch(`${baseUrl}/${file}`);
+  expect(res.status).toBe(500);
+  const payloads: unknown[] = send.mock.calls.map((call) => call[0]);
+  return payloads.find(isErrorPayload)?.err.message;
+}
 
 function isErrorPayload(
   payload: unknown,
