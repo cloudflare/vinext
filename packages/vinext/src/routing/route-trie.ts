@@ -179,11 +179,16 @@ export function trieMatch<R>(
   return result;
 }
 
+/**
+ * @param isExcluded Routes to treat as absent, so matching backtracks to the
+ *   next route that matches, as a trie built without them would.
+ */
 export function trieMatchRaw<R>(
   root: TrieNode<R>,
   urlParts: string[],
+  isExcluded?: (route: R) => boolean,
 ): { route: R; params: Record<string, string | string[]> } | null {
-  return match(root, urlParts, 0, []);
+  return match(root, urlParts, 0, [], isExcluded);
 }
 
 function match<R>(
@@ -191,16 +196,17 @@ function match<R>(
   urlParts: string[],
   index: number,
   entries: Array<[string, string | string[]]>,
+  isExcluded: ((route: R) => boolean) | undefined,
 ): { route: R; params: Record<string, string | string[]> } | null {
   // All URL segments consumed
   if (index === urlParts.length) {
     // Exact match at this node
-    if (node.route !== null) {
+    if (node.route !== null && !isExcluded?.(node.route)) {
       return { route: node.route, params: buildParams(entries) };
     }
 
     // Optional catch-all with 0 segments — param is not materialized
-    if (node.optionalCatchAllChild !== null) {
+    if (node.optionalCatchAllChild !== null && !isExcluded?.(node.optionalCatchAllChild.route)) {
       return {
         route: node.optionalCatchAllChild.route,
         params: buildParams(entries),
@@ -215,7 +221,7 @@ function match<R>(
   // 1. Try static child (highest priority)
   const staticChild = node.staticChildren.get(segment);
   if (staticChild) {
-    const result = match(staticChild, urlParts, index + 1, entries);
+    const result = match(staticChild, urlParts, index + 1, entries, isExcluded);
     if (result !== null) {
       return result;
     }
@@ -224,7 +230,7 @@ function match<R>(
   // 2. Try dynamic child (single segment)
   if (node.dynamicChild !== null) {
     entries.push([node.dynamicChild.paramName, segment]);
-    const result = match(node.dynamicChild.node, urlParts, index + 1, entries);
+    const result = match(node.dynamicChild.node, urlParts, index + 1, entries, isExcluded);
     if (result !== null) {
       return result;
     }
@@ -232,7 +238,7 @@ function match<R>(
   }
 
   // 3. Try catch-all (1+ remaining segments)
-  if (node.catchAllChild !== null) {
+  if (node.catchAllChild !== null && !isExcluded?.(node.catchAllChild.route)) {
     const remaining = urlParts.slice(index);
     const params = buildParams(entries);
     params[node.catchAllChild.paramName] = remaining;
@@ -241,7 +247,7 @@ function match<R>(
 
   // 4. Try optional catch-all (0+ remaining segments).
   // At this point index < urlParts.length, so remaining always has ≥1 segment.
-  if (node.optionalCatchAllChild !== null) {
+  if (node.optionalCatchAllChild !== null && !isExcluded?.(node.optionalCatchAllChild.route)) {
     const params = buildParams(entries);
     params[node.optionalCatchAllChild.paramName] = urlParts.slice(index);
     return { route: node.optionalCatchAllChild.route, params };

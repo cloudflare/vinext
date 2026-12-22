@@ -58,6 +58,42 @@ export function isPageNotModified(
   );
 }
 
+/**
+ * Next.js's `fresh(req.headers, { etag })` (next/dist/compiled/fresh), as its
+ * `sendEtagResponse` runs it for a response without Last-Modified. It compares
+ * If-None-Match members as strings, so it matches the unquoted ETag Next.js's
+ * image optimizer sends, which is not an RFC 9110 entity-tag.
+ */
+export function isFreshForEtag(
+  request: { cacheControl?: string; ifModifiedSince?: string; ifNoneMatch?: string },
+  etag: string,
+): boolean {
+  const { ifModifiedSince, ifNoneMatch } = request;
+  if (!ifModifiedSince && !ifNoneMatch) return false;
+  if (request.cacheControl && /(?:^|,)\s*?no-cache\s*?(?:,|$)/.test(request.cacheControl)) {
+    return false;
+  }
+  if (ifNoneMatch && ifNoneMatch !== "*") {
+    const matched = ifNoneMatch
+      .split(",")
+      // fresh's token list trims spaces only.
+      .map(trimSpaces)
+      .some((tag) => tag === etag || tag === `W/${etag}` || `W/${tag}` === etag);
+    if (!matched) return false;
+  }
+  // Without Last-Modified, If-Modified-Since never matches.
+  return !ifModifiedSince;
+}
+
+/** Trim leading and trailing U+0020 only, in linear time, without a backtracking regex. */
+function trimSpaces(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && value.charCodeAt(start) === 0x20) start++;
+  while (end > start && value.charCodeAt(end - 1) === 0x20) end--;
+  return value.slice(start, end);
+}
+
 /** Test an If-Match field using Next.js's weak/strong-equivalent comparison. */
 export function matchesIfMatch(ifMatch: string | undefined, etag: string | undefined): boolean {
   if (!ifMatch) return false;

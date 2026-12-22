@@ -9,7 +9,9 @@ import {
 
 // Ported from Next.js: packages/next/src/server/image-optimizer.ts
 // https://github.com/vercel/next.js/blob/v16.2.6/packages/next/src/server/image-optimizer.ts
-// `imageOptimizer` serves `BYPASS_TYPES` (SVG, ICO, ICNS, BMP, JPEG XL, HEIC)
+// `imageOptimizer` serves `BYPASS_TYPES` (SVG, ICO, ICNS, BMP, JPEG XL, HEIC,
+// and in canary TIFF: image-optimizer/transform.ts, "should maintain tiff" in
+// test/e2e/image-optimizer/util.ts)
 // and animated GIF, PNG and WebP sources as-is, and rejects SVG unless
 // `images.dangerouslyAllowSVG` is set.
 
@@ -163,6 +165,7 @@ describe("handleImageOptimization formats Next.js does not optimize", () => {
     ["/image.bmp", "image/bmp", "image/bmp"],
     ["/image.jxl", "image/jxl", "image/jxl"],
     ["/image.heic", "image/heic", "image/heic"],
+    ["/image.tiff", "image/tiff", "image/tiff"],
   ] as const) {
     it(`serves ${contentType} as-is without transforming it`, async () => {
       const { handlers: imageHandlers, transformed } = handlers("source-bytes", contentType);
@@ -653,9 +656,25 @@ describe("handleImageOptimization source without an image Content-Type", () => {
     expect(sniffImageContentType(bytes(0, 0, 1, 0))).toBe("image/x-icon");
     expect(sniffImageContentType(bytes(0x42, 0x4d))).toBe("image/bmp");
     expect(sniffImageContentType(bytes(0xff, 0x0a))).toBe("image/jxl");
+    const heic = bytes(0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70, 0x68, 0x65, 0x69, 0x63);
+    expect(sniffImageContentType(heic, 0x18)).toBe("image/heic");
+    // Like Next.js's hasFtypBox, the box must fit in the source.
+    expect(sniffImageContentType(heic)).toBeNull();
+    const avif = bytes(0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70, 0x61, 0x76, 0x69, 0x66);
+    expect(sniffImageContentType(avif, 0x18)).toBe("image/avif");
+    expect(sniffImageContentType(new TextEncoder().encode("<!--ftypavif--><svg/>"))).toBe(null);
+    for (const tiff of [
+      bytes(0x49, 0x49, 0x2a, 0x00),
+      bytes(0x4d, 0x4d, 0x00, 0x2a),
+      bytes(0x49, 0x49, 0x2b, 0x00),
+      bytes(0x4d, 0x4d, 0x00, 0x2b),
+    ]) {
+      expect(sniffImageContentType(tiff), String(tiff)).toBe("image/tiff");
+    }
     expect(
-      sniffImageContentType(bytes(0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70, 0x68, 0x65, 0x69, 0x63)),
-    ).toBe("image/heic");
+      sniffImageContentType(bytes(0, 0, 0, 0x0c, 0x6a, 0x50, 0x20, 0x20, 0x0d, 0x0a, 0x87, 0x0a)),
+    ).toBe("image/jp2");
+    expect(sniffImageContentType(new TextEncoder().encode("%PDF-1.7"))).toBe("application/pdf");
     expect(sniffImageContentType(new TextEncoder().encode("<svg xmlns"))).toBe("image/svg+xml");
     expect(sniffImageContentType(new TextEncoder().encode("<!DOCTYPE html>"))).toBeNull();
     expect(sniffImageContentType(new Uint8Array())).toBeNull();

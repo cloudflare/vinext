@@ -873,6 +873,40 @@ describe("app server action execution helpers", () => {
       ],
       status: 409,
     },
+    // Next.js' mightBeServerReferenceId() accepts any 42-character id, so an
+    // unknown one is unavailable (409), and the first rejected field decides.
+    {
+      name: "a Next.js-format id before an owned one",
+      fields: [
+        [`$ACTION_ID_${"0".repeat(42)}`, ""],
+        ["$ACTION_ID_0123456789ab#test", ""],
+      ],
+      status: 409,
+    },
+    {
+      name: "a bound Next.js-format id",
+      fields: [
+        ["$ACTION_REF_1", ""],
+        ["$ACTION_1:0", JSON.stringify({ id: "0".repeat(42), bound: null })],
+      ],
+      status: 409,
+    },
+    {
+      name: "a Next.js-format id before a malformed one",
+      fields: [
+        [`$ACTION_ID_${"0".repeat(42)}`, ""],
+        ["$ACTION_ID_123", ""],
+      ],
+      status: 409,
+    },
+    {
+      name: "a malformed id before a Next.js-format one",
+      fields: [
+        ["$ACTION_ID_123", ""],
+        [`$ACTION_ID_${"0".repeat(42)}`, ""],
+      ],
+      status: 400,
+    },
   ])("rejects a progressive request with $name before decoding", async ({ fields, status }) => {
     const body = new FormData();
     for (const [key, value] of fields) body.append(key, value);
@@ -3336,6 +3370,32 @@ describe("app server action execution helpers", () => {
     },
   );
 
+  // Next.js treats any 42-character id as plausible (mightBeServerReferenceId),
+  // so it is a 409. plugin-rsc never produces such an id unless it also has its
+  // own shape, so it can't be in this deployment and is never loaded: plugin-rsc
+  // would load `<key>#<export>#junk` as `<key>#<export>`.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/shared/lib/server-reference-info.ts
+  it.each(["0".repeat(42), "0123456789ab#submit#".padEnd(42, "x")])(
+    "rejects the Next.js-format fetch action id %j with 409 before loading it",
+    async (actionId) => {
+      const loadServerAction = vi.fn();
+      const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+      try {
+        const response = await handleServerActionRscRequest(
+          createRscOptions({ actionId, loadServerAction }),
+        );
+
+        expect(response?.status).toBe(409);
+        expect(response?.headers.get("x-nextjs-action-not-found")).toBe("1");
+        expect(await response?.text()).toBe("Server Action unavailable.");
+        expect(loadServerAction).not.toHaveBeenCalled();
+      } finally {
+        warning.mockRestore();
+      }
+    },
+  );
+
   // Ported from Next.js: test/e2e/app-dir/no-server-actions/no-server-actions.test.ts
   // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/no-server-actions/no-server-actions.test.ts
   it("returns the Next.js action-not-found response for stale fetch action ids", async () => {
@@ -4443,7 +4503,9 @@ describe("client recognition of unrecognized server actions", () => {
 // from the deployment with 409 (getUnrecognizedActionStatusCode in
 // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/action-handler.ts).
 // plugin-rsc ids are `<12-hex hash>#<export>` in builds and
-// `<Vite module URL>#<export>` in dev.
+// `<Vite module URL>#<export>` in dev. Any 42-character id is plausible too, as
+// in Next.js' mightBeServerReferenceId (`id.length === 42`):
+// https://github.com/vercel/next.js/blob/canary/packages/next/src/shared/lib/server-reference-info.ts
 describe("unrecognized server action classification", () => {
   it.each([
     ["0123456789ab#submit", 409],
@@ -4452,11 +4514,14 @@ describe("unrecognized server action classification", () => {
     ["/app/actions.ts$$cache=1#submit", 409],
     ["/@fs/home/app/actions.ts#default", 409],
     ["/@id/__x00__virtual:actions#submit", 409],
+    ["0".repeat(42), 409],
+    ["x#y#z".padEnd(42, "!"), 409],
     [null, 409],
     ["", 400],
     ["123", 400],
     ["toString", 400],
-    ["0".repeat(42), 400],
+    ["0".repeat(41), 400],
+    ["0".repeat(43), 400],
     ["action-key#submit", 400],
     ["0123456789AB#submit", 400],
     ["0123456789ab#", 400],
