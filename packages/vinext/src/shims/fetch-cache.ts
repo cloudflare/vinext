@@ -31,7 +31,6 @@ import { encodeCacheTags } from "../utils/encode-cache-tag.js";
 import { sha256Hex } from "../utils/hash.js";
 import { traceAppFetch } from "../server/app-fetch-tracing.js";
 import type { FrameworkSpan } from "../server/framework-tracer.js";
-import { shareIsolatePromise, tagPromiseWithRequest } from "../server/isolate-shared-promise.js";
 import {
   fallbackFetchCacheState as _fallbackState,
   fetchCacheAls as _als,
@@ -40,7 +39,6 @@ import {
   type FetchCacheMode,
   type BufferedFetchResponse,
   type FetchDedupeEntry,
-  type ForegroundFetchRefresh,
 } from "./fetch-cache-state.js";
 import {
   getHeadersContext,
@@ -757,7 +755,6 @@ const DEDUP_TIMEOUT_MS = 60_000;
 /** @internal Reset dedup state — exposed for test isolation only. */
 export function _resetPendingRefetches(): void {
   pendingRefetches.clear();
-  noScopeForegroundRefreshes.clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -1019,7 +1016,6 @@ async function buildFetchCacheValue(
   };
 }
 
-/** Stores a fetch response; resolves `false` when the response isn't cacheable. */
 async function writeFetchCacheResponse(
   handler: CacheHandler,
   cacheKey: string,
@@ -1027,9 +1023,9 @@ async function writeFetchCacheResponse(
   tags: string[],
   revalidateSeconds: number,
   options?: { cloneForReturn?: boolean; staleEntry?: CacheHandlerValue },
-): Promise<boolean> {
+): Promise<void> {
   const cacheValue = await buildFetchCacheValue(response, tags, revalidateSeconds, options);
-  if (!cacheValue) return false;
+  if (!cacheValue) return;
 
   await handler.set(cacheKey, cacheValue, {
     fetchCache: true,
@@ -1038,7 +1034,6 @@ async function writeFetchCacheResponse(
     // The stale entry this write refreshes, so a handler can tell a refresh from a write.
     ...(options?.staleEntry ? { staleEntry: options.staleEntry } : {}),
   });
-  return true;
 }
 
 async function lowerFetchCacheRevalidateIfNeeded(
@@ -1342,21 +1337,6 @@ function cloneDedupeResponse(response: Response): [Response, Response] {
   return [buildDedupeClone(body1, response), buildDedupeClone(body2, response)];
 }
 
-const _NO_SCOPE_REFRESHES_KEY = Symbol.for("vinext.fetchCache.noScopeForegroundRefreshes");
-const noScopeForegroundRefreshes = (_gPending[_NO_SCOPE_REFRESHES_KEY] ??= new Map<
-  string,
-  ForegroundFetchRefresh
->()) as Map<string, ForegroundFetchRefresh>;
-
-// The request's in-flight foreground refreshes. Work with no request scope (a
-// Pages API route, middleware) gets a throwaway fetch state, so it shares an
-// isolate-wide map instead, as the background path's `pendingRefetches` does.
-function getPendingForegroundFetchRefreshes(): Map<string, ForegroundFetchRefresh> {
-  const hasRequestScope =
-    isInsideUnifiedScope() || _als.getStore() !== undefined || _fallbackState.isFetchDedupeActive;
-  return hasRequestScope ? _getState().pendingForegroundFetchRefreshes : noScopeForegroundRefreshes;
-}
-
 /** Carries a shared foreground refresh's origin error past the cache-read fallback. */
 class SharedFetchRefreshError extends Error {
   constructor(cause: unknown) {
@@ -1416,52 +1396,24 @@ function responseFromBuffer(buffered: BufferedFetchResponse): Response {
 
 /**
  * Refresh a stale fetch entry in the foreground, sharing the refresh with
- * concurrent reads of the key through `pendingRefreshes`.
+ * concurrent reads of the key in the same request through `pendingRefreshes`.
  *
- * Like Next.js's `workStore.pendingRevalidates`, the refresh includes its
- * retry: a refresh whose origin request fails tries once more, and only then
- * rejects every reader with the origin's error. As in Next.js, the reader that
- * starts it gets the origin response itself, streamed, and a buffered copy
- * serves the other readers and the cache write.
- *
- * @internal Exported for tests/fixtures/workerd-promise-context only.
+ * Ported from Next.js's patch-fetch, which keeps the refresh in
+ * `workStore.pendingRevalidates[cacheKey]` until its buffered copy is ready.
+ * The refresh includes its retry: a refresh whose origin request fails tries
+ * once more, and only then rejects every reader with the origin's error. The
+ * reader that starts it gets the origin response itself, streamed, and a
+ * buffered copy serves the other readers and the cache write.
  */
-export function refreshStaleFetchInForeground(
-  pendingRefreshes: Map<string, ForegroundFetchRefresh>,
+function refreshStaleFetchInForeground(
+  pendingRefreshes: Map<string, Promise<BufferedFetchResponse>>,
   cacheKey: string,
   fetchFresh: () => Promise<Response>,
-  write: (fresh: Response) => Promise<boolean>,
+  write: (fresh: Response) => Promise<void>,
 ): Promise<Response> {
-  // Buffering waits for the whole body, so a streaming or hung origin response
-  // would hold the slot forever. Like `pendingRefetches`, later reads start
-  // their own refresh after DEDUP_TIMEOUT_MS; the readers already holding the
-  // old one keep it. Readers check the deadline themselves: a timer can be
-  // canceled on Workers along with the request that set it.
-  const now = Date.now();
-  const replaced = pendingRefreshes.get(cacheKey);
-  if (replaced && !replaced.settled && now < replaced.deadline) {
-    return replaced.promise.then(responseFromBuffer);
-  }
-  // The replaced refresh starts no write after this, so it can't overwrite this
-  // one's newer value. A write it, or a refresh it replaced, already started can
-  // still land after this one's (CacheHandler.set is asynchronous), so this one
-  // stores its value again once those settle. Their own pending rewrites stay
-  // until this one has stored a value: if it fails or isn't cacheable, they
-  // still put their newer value back over an older write.
-  const previousWrites = replaced ? (replaced.writes ?? replaced.previousWrites) : undefined;
-  if (replaced) replaced.superseded = true;
+  const pending = pendingRefreshes.get(cacheKey);
+  if (pending) return pending.then(responseFromBuffer);
 
-  const ctx = getRequestExecutionContext();
-  const release = () => {
-    if (pendingRefreshes.get(cacheKey) === entry) pendingRefreshes.delete(cacheKey);
-  };
-  // Once this one's value is stored, the refreshes it replaced drop their
-  // rewrites, which would put an older value back.
-  const dropReplacedRewrites = () => {
-    for (let older = entry.replaced; older; older = older.replaced) older.rewrite = undefined;
-    entry.replaced = undefined;
-  };
-  let rewriting = false;
   const fresh = fetchFresh()
     .catch((err: unknown) => {
       console.error("[vinext] fetch cache foreground refresh failed, retrying:", err);
@@ -1471,88 +1423,32 @@ export function refreshStaleFetchInForeground(
       const [response, copy] = cloneDedupeResponse(origin);
       return { response, copy };
     });
-  // Joining readers get the buffered copy as soon as it has the whole body;
-  // none of them waits for the cache write.
-  const buffered = fresh.then(async ({ response, copy }): Promise<BufferedFetchResponse> => ({
-    ...(await bufferFetchResponse(copy)),
-    // The origin response's own metadata, which a clone (such as a
-    // memoized fetch's) may not carry.
-    redirected: response.redirected,
-    url: response.url,
-  }));
-  const stored = buffered
-    .then(async (value) => {
-      // A refresh that replaced this one stores the newer value.
-      if (entry.superseded) return;
-      // A failed write keeps the fresh response rather than fetching again.
-      const store = () =>
-        write(responseFromBuffer(value)).then(
-          (cached) => {
-            if (cached) dropReplacedRewrites();
-          },
-          (err) => {
-            console.error("[vinext] fetch cache write error:", err);
-          },
-        );
-      const written = store();
-      if (previousWrites) {
-        // The rewrite, unless a newer refresh that replaced this one has
-        // stored its value by then.
-        rewriting = true;
-        entry.rewrite = store;
-        entry.writes = shareIsolatePromise(
-          written
-            .then(() => previousWrites)
-            .then(() => entry.rewrite?.())
-            .finally(() => {
-              rewriting = false;
-              entry.rewrite = undefined;
-              if (entry.settled) release();
-            }),
-          ctx,
-        );
-      } else {
-        entry.writes = tagPromiseWithRequest(written);
-      }
-      await written;
-    })
-    // Its readers handle a failed refresh. With writes of the refreshes it
-    // replaced still pending, it stays in the map until they settle, so a later
-    // refresh still stores its value after them and drops their rewrites.
-    .catch(() => {
-      if (!previousWrites || entry.superseded) return;
-      rewriting = true;
-      entry.writes = shareIsolatePromise(
-        previousWrites.finally(() => {
-          rewriting = false;
-          if (entry.settled) release();
-        }),
-        ctx,
-      );
-    })
+  const buffered = fresh
+    .then(async ({ response, copy }): Promise<BufferedFetchResponse> => ({
+      ...(await bufferFetchResponse(copy)),
+      // The origin response's own metadata, which a clone (such as a
+      // memoized fetch's) may not carry.
+      redirected: response.redirected,
+      url: response.url,
+    }))
     .finally(() => {
-      // Later reads stop joining it. With a rewrite pending it stays in the
-      // map until that settles, so a later refresh still finds and replaces it.
-      entry.settled = true;
-      if (!rewriting) release();
+      if (pendingRefreshes.get(cacheKey) === buffered) pendingRefreshes.delete(cacheKey);
     });
-  // The request's waitUntil keeps the cache write, which no reader waits for,
-  // alive.
-  void shareIsolatePromise(stored, ctx);
-  // With no request scope the map is the isolate's, and other requests await
-  // the refresh, so it carries this request's tag (see isolate-shared-promise.ts).
-  const shared = tagPromiseWithRequest(buffered);
   // Its readers handle a rejection.
-  shared.catch(_noop);
-  const entry: ForegroundFetchRefresh = {
-    promise: shared,
-    deadline: now + DEDUP_TIMEOUT_MS,
-    superseded: false,
-    settled: false,
-    previousWrites,
-    replaced,
-  };
-  pendingRefreshes.set(cacheKey, entry);
+  buffered.catch(_noop);
+  pendingRefreshes.set(cacheKey, buffered);
+
+  // No reader waits for the cache write; the request's waitUntil keeps it
+  // alive, as on a miss. A failed write keeps the fresh response.
+  const written = buffered.then(
+    (value) =>
+      write(responseFromBuffer(value)).catch((err) => {
+        console.error("[vinext] fetch cache write error:", err);
+      }),
+    _noop,
+  );
+  getRequestExecutionContext()?.waitUntil(written);
+
   return fresh.then(({ response }) => response);
 }
 
@@ -1984,7 +1880,7 @@ function createPatchedFetch(): typeof globalThis.fetch {
           // refresh.
           const staleForWrite = cached;
           const response = await refreshStaleFetchInForeground(
-            getPendingForegroundFetchRefreshes(),
+            _getState().pendingForegroundFetchRefreshes,
             cacheKey,
             createUnsignaledFetch(input, fetchInit),
             (fresh) =>
