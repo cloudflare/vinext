@@ -75,13 +75,16 @@ async function prepareFixture(prefix: string, options: { workers: boolean }): Pr
 }
 
 /**
- * A relative alias the edge API route's `./missing-alias.png` request reaches
- * only through the project's resolver: no file of that name exists. It names
- * an image: on Workers, the Cloudflare plugin resolves a `.txt` request to an
- * external Text module, which names no file to bundle.
+ * Relative aliases of the edge API route's requests. `./missing-alias.png`
+ * names no file, so only the project's resolver reaches it;
+ * `./shadowed.png` names the route's sibling `pages/api/shadowed.png`, which
+ * the alias overrides. They name an image: on Workers, the Cloudflare plugin
+ * resolves a `.txt` module request to an external Text module, which names no
+ * file to bundle.
  */
 function resolveOptions(root: string): { alias: Record<string, string> } {
-  return { alias: { "./missing-alias.png": path.join(root, "src/vercel.png") } };
+  const image = path.join(root, "src/vercel.png");
+  return { alias: { "./missing-alias.png": image, "./shadowed.png": image } };
 }
 
 function defineCases(getBaseUrl: () => string, options: { workers?: boolean } = {}): void {
@@ -166,6 +169,15 @@ function defineCases(getBaseUrl: () => string, options: { workers?: boolean } = 
 
   it("resolves a relative request no file answers through the project's resolver", async () => {
     const res = await fetch(`${getBaseUrl()}/api/edge?handler=aliased`);
+    const buffer = Buffer.from(await res.arrayBuffer());
+    expect(res.status, buffer.toString("utf8").slice(0, 500)).toBe(200);
+    expect(buffer.equals(IMAGE)).toBe(true);
+  });
+
+  it("resolves a relative request through the project's alias over the file it names", async () => {
+    // pages/api/shadowed.png exists, but the exact alias for ./shadowed.png
+    // names src/vercel.png.
+    const res = await fetch(`${getBaseUrl()}/api/edge?handler=aliased-sibling`);
     const buffer = Buffer.from(await res.arrayBuffer());
     expect(res.status, buffer.toString("utf8").slice(0, 500)).toBe(200);
     expect(buffer.equals(IMAGE)).toBe(true);

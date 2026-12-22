@@ -69,6 +69,13 @@ const handlers = new Map<string, () => Promise<Response>>([
     async () => fetch(new URL("./missing-alias.png", import.meta.url)),
   ],
   [
+    // A relative request a file next to this route answers, which the
+    // project's resolver maps elsewhere (an exact alias): the alias target
+    // wins, as webpack and Vite resolve it.
+    "aliased-sibling",
+    async () => fetch(new URL("./shadowed.png", import.meta.url)),
+  ],
+  [
     // A relative request that names no file and that the resolver doesn't
     // map either: it stays as written.
     "missing",
