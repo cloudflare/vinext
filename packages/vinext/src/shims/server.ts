@@ -18,6 +18,7 @@ import { encodeMiddlewareRequestHeaders } from "../utils/middleware-request-head
 import { validateCookieAttributeValue, validateCookieName } from "./internal/cookie-serialize.js";
 import { parseEdgeRequestCookieHeader } from "../utils/parse-cookie.js";
 import { getRequestExecutionContext } from "./request-context.js";
+import { suspendForPrerenderStaticShell } from "./prerender-static-shell.js";
 import { userAgent, userAgentFromString } from "./user-agent.js";
 import {
   bindRequestContextSnapshot,
@@ -1489,6 +1490,10 @@ export async function connection(): Promise<void> {
   const pendingProbe = suspendConnectionProbe();
   if (pendingProbe) {
     await pendingProbe;
+  }
+  const staticShellHole = suspendForPrerenderStaticShell<void>("dynamic");
+  if (staticShellHole) {
+    await staticShellHole;
   }
 }
 

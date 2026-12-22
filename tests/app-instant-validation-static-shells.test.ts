@@ -1,0 +1,92 @@
+/**
+ * With `cacheComponents`, `next build` fails a route that must produce a static
+ * shell but blocks on uncached data (`connection()`, a fetch with no cache
+ * config) or runtime data (`cookies()`, `headers()`) outside <Suspense>. Walking
+ * from the root down, the first segment that exports `instant` decides whether
+ * the route may block: `instant = false` allows it, and an `instant = true`
+ * layout keeps the requirement for a page below it that sets `instant = false`.
+ *
+ * Ported from Next.js: test/e2e/app-dir/instant-validation-static-shells/instant-validation-static-shells.test.ts
+ * https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/instant-validation-static-shells/instant-validation-static-shells.test.ts
+ * Next.js source: packages/next/src/server/app-render/blocking-route-messages.ts,
+ * packages/next/src/server/app-render/instant-validation/instant-config.tsx (isPageAllowedToBlock)
+ */
+import { execFile } from "node:child_process";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { describe, expect, it } from "vite-plus/test";
+import { createIsolatedFixture, removeIsolatedFixtureSync } from "./helpers.js";
+
+const execFileAsync = promisify(execFile);
+const viteCli = path.join(path.dirname(fileURLToPath(import.meta.resolve("vite"))), "cli.js");
+// Resolves `vinext` (the workspace package) and React for the copied fixture.
+const NODE_MODULES = path.resolve(import.meta.dirname, "fixtures/app-basic/node_modules");
+
+/** Builds a copy of the fixture with the real Vite CLI, prerendering every route. */
+async function buildFixture(name: string): Promise<{ exitCode: number; output: string }> {
+  const root = await createIsolatedFixture(
+    path.resolve(import.meta.dirname, "fixtures", name),
+    "vinext-instant-shells-",
+    undefined,
+    NODE_MODULES,
+  );
+  try {
+    const { stdout, stderr } = await execFileAsync(process.execPath, [viteCli, "build"], {
+      cwd: root,
+      env: { ...process.env, NODE_ENV: "production", NO_COLOR: "1" },
+      timeout: 180_000,
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    return { exitCode: 0, output: stderr + stdout };
+  } catch (error) {
+    const e = error as { code?: number; stdout?: string; stderr?: string };
+    return {
+      exitCode: typeof e.code === "number" ? e.code : 1,
+      output: `${e.stderr ?? ""}${e.stdout ?? ""}`,
+    };
+  } finally {
+    removeIsolatedFixtureSync(root);
+  }
+}
+
+describe("instant validation - opting out of static shells", () => {
+  it("builds routes configured as blocking, and routes that read request data inside Suspense", async () => {
+    const { exitCode, output } = await buildFixture("app-instant-validation-valid");
+    expect(output, "the prerender must have run").toContain("Pre-rendering all routes");
+    expect(exitCode, `the build should succeed, but it printed:\n${output.slice(-3000)}`).toBe(0);
+    expect(output).not.toContain("during prerendering");
+    expect(output).toContain("Build complete.");
+  }, 240_000);
+});
+
+describe("instant validation", () => {
+  it("requires a static shell if a below a static layout page is configured as blocking", async () => {
+    const { exitCode, output } = await buildFixture("app-instant-validation-blocking-below-static");
+    expect(output, "the prerender must have run").toContain("Pre-rendering all routes");
+    expect(exitCode, `the build should fail, but it printed:\n${output.slice(-3000)}`).not.toBe(0);
+    expect(output).toContain("during prerendering");
+    expect(output).toContain(
+      'Route "/blocking-page-below-static": Next.js encountered uncached data during prerendering.',
+    );
+  }, 240_000);
+
+  it("fails each route that blocks on uncached or runtime data outside Suspense", async () => {
+    const { exitCode, output } = await buildFixture("app-instant-validation-blocking-data");
+    expect(output, "the prerender must have run").toContain("Pre-rendering all routes");
+    expect(exitCode, `the build should fail, but it printed:\n${output.slice(-3000)}`).not.toBe(0);
+    expect(output).toContain(
+      'Route "/uncached-connection": Next.js encountered uncached data during prerendering.',
+    );
+    expect(output).toContain(
+      'Route "/uncached-fetch": Next.js encountered uncached data during prerendering.',
+    );
+    expect(output).toContain(
+      'Route "/uncached-no-store": Next.js encountered uncached data during prerendering.',
+    );
+    expect(output).toContain(
+      'Route "/runtime-cookies": Next.js encountered runtime data during prerendering.',
+    );
+    expect(output).toContain("Prerender failed: 4 routes errored during static generation.");
+  }, 240_000);
+});

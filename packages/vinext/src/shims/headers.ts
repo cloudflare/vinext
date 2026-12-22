@@ -24,6 +24,7 @@ import {
   runWithUnifiedStateMutation,
 } from "./unified-request-context.js";
 import { createPprFallbackShellSuspensePromise } from "./ppr-fallback-shell.js";
+import { suspendForPrerenderStaticShell } from "./prerender-static-shell.js";
 import { getMiddlewareRequestHeaders } from "./internal/middleware-request-headers-scope.js";
 import type { RenderRequestApiKind } from "../server/cache-proof.js";
 import type { ReadonlyRequestCookies } from "@vinext/types/next/upstream/dist/server/web/spec-extension/adapters/request-cookies";
@@ -1058,6 +1059,10 @@ export function headers(): Promise<Headers> & Headers {
   if (fallbackShellPromise) {
     return _decorateSuspendingRequestApiPromise(fallbackShellPromise);
   }
+  const staticShellHole = suspendForPrerenderStaticShell<Headers>("runtime");
+  if (staticShellHole) {
+    return _decorateSuspendingRequestApiPromise(staticShellHole);
+  }
 
   const readonlyHeaders = readsPrivateScope
     ? _getPrivateScopeHeaders(headersContext, privateScope!)
@@ -1098,6 +1103,10 @@ function cookiesImpl(): Promise<RequestCookies> & RequestCookies {
   const fallbackShellPromise = createPprFallbackShellSuspensePromise<RequestCookies>("`cookies()`");
   if (fallbackShellPromise) {
     return _decorateSuspendingRequestApiPromise(fallbackShellPromise);
+  }
+  const staticShellHole = suspendForPrerenderStaticShell<RequestCookies>("runtime");
+  if (staticShellHole) {
+    return _decorateSuspendingRequestApiPromise(staticShellHole);
   }
 
   // Like Next.js, a "use cache: private" scope reads the request's cookies

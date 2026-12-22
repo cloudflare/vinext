@@ -100,6 +100,11 @@ import {
 import { RSC_FORM_STATE_GLOBAL } from "../client/browser-globals.js";
 import { ssrServerConsumerManifest } from "./app-client-reference-manifest.js";
 import { isPprFallbackShellAbortError } from "vinext/shims/ppr-fallback-shell";
+import {
+  isPrerenderStaticShellHoleError,
+  PRERENDER_STATIC_SHELL_HOLE_DIGEST,
+  reportPrerenderStaticShellMissing,
+} from "vinext/shims/prerender-static-shell";
 import DefaultGlobalError from "vinext/shims/default-global-error";
 import { appendAssetDeploymentIdQuery } from "../utils/deployment-id.js";
 import { ssrAppRouterInstance } from "./app-ssr-router-instance.js";
@@ -825,6 +830,11 @@ export async function handleSsr(
             if (isAppRenderAbortError(error) || htmlCancellation.isReason(error)) {
               return undefined;
             }
+            // A hole the build's static shell validation aborted inside a
+            // <Suspense> boundary: the shell stands, so it's not an error.
+            if (isPrerenderStaticShellHoleError(error)) {
+              return PRERENDER_STATIC_SHELL_HOLE_DIGEST;
+            }
 
             errorMetaRenderer.capture(error);
 
@@ -1041,6 +1051,12 @@ export async function handleSsr(
             htmlStream = streamingHtmlStream;
           } catch (error) {
             void streamingHtmlStream?.cancel().catch(() => {});
+            // A hole outside <Suspense> left the route without a static shell,
+            // which fails its build prerender.
+            if (isPrerenderStaticShellHoleError(error)) {
+              reportPrerenderStaticShellMissing();
+              throw error;
+            }
             let caughtRoot = prepareCaughtNotFoundRoot(error);
             if (caughtRoot) {
               for (;;) {

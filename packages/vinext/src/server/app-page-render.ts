@@ -78,6 +78,13 @@ import {
 } from "./app-page-render-observation.js";
 import { isRenderDynamicLatched, peekDynamicUsage } from "vinext/shims/headers";
 import {
+  isPrerenderStaticShellAbort,
+  notePrerenderStaticShellActivity,
+  PRERENDER_STATIC_SHELL_HOLE_DIGEST,
+  runInPrerenderStaticShellRender,
+  type PrerenderStaticShellRender,
+} from "vinext/shims/prerender-static-shell";
+import {
   bindRequestContext,
   preserveFullyBufferedBodyMetadata,
 } from "vinext/shims/unified-request-context";
@@ -227,6 +234,11 @@ type RenderAppPageLifecycleOptionsBase = {
   params: Record<string, unknown>;
   pprFallbackShellSignal?: AbortSignal;
   pprFallbackShellReactSignal?: AbortSignal;
+  /**
+   * The build prerender's static shell validation: request data accesses in
+   * the Flight render suspend, and the render is aborted once it goes quiet.
+   */
+  prerenderStaticShell?: PrerenderStaticShellRender | null;
   abortPprFallbackShell?: () => void;
   rootParams?: RootParams;
   peekRenderObservationState?: () => AppPageRenderObservationState;
@@ -782,6 +794,28 @@ async function renderAppPageLifecycleImpl(
         setTimeout(options.abortPprFallbackShell, 0);
       }
       return (await pendingResult).prelude;
+    }
+
+    const staticShell = options.prerenderStaticShell;
+    if (staticShell) {
+      const stream = runInPrerenderStaticShellRender(staticShell, () =>
+        options.renderToReadableStream(outgoingElement, {
+          onError: (error, requestInfo, errorContext) =>
+            isPrerenderStaticShellAbort(error)
+              ? PRERENDER_STATIC_SHELL_HOLE_DIGEST
+              : rscErrorTracker.onRenderError(error, requestInfo, errorContext),
+          signal: staticShell.abortController.signal,
+        }),
+      );
+      // Flight output is progress: the abort waits until the render goes quiet.
+      return stream.pipeThrough(
+        new TransformStream<Uint8Array, Uint8Array>({
+          transform(chunk, controller) {
+            notePrerenderStaticShellActivity(staticShell);
+            controller.enqueue(chunk);
+          },
+        }),
+      );
     }
 
     return options.renderToReadableStream(outgoingElement, {

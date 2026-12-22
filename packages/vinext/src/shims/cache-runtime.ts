@@ -83,6 +83,7 @@ import {
 } from "./cacheability-classification.js";
 import { workUnitAsyncStorage } from "./internal/work-unit-async-storage.js";
 import { suppressHangingPromiseAbortRejections } from "./internal/make-hanging-promise.js";
+import { trackPrerenderStaticShellTask } from "./prerender-static-shell.js";
 import type { VinextCacheFunctionInvocation } from "../server/multi-stage.js";
 import { shareIsolatePromise } from "../server/isolate-shared-promise.js";
 import { isInsideWorkStoreScope } from "./internal/work-store-scope.js";
@@ -1859,13 +1860,16 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       }
       return generation;
     };
-    return trackPprFallbackShellCacheTask(() => {
-      const lookup = lookupAndFill();
-      // A failed function has already failed the fill (only the first
-      // settlement counts); any other failure lets joiners run their own lookup.
-      lookup.catch(() => registeredFillLeader?.settle(null));
-      return lookup;
-    }, cacheVariant);
+    // The build's static shell validation waits for the fill too.
+    return trackPrerenderStaticShellTask(() =>
+      trackPprFallbackShellCacheTask(() => {
+        const lookup = lookupAndFill();
+        // A failed function has already failed the fill (only the first
+        // settlement counts); any other failure lets joiners run their own lookup.
+        lookup.catch(() => registeredFillLeader?.settle(null));
+        return lookup;
+      }, cacheVariant),
+    );
   };
 
   const cachedFn = memoizeInCacheScope((...args: TArgs) => invoke(args));

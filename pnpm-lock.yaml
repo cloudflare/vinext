@@ -1554,6 +1554,12 @@ importers:
 
   tests/fixtures/app-dynamic-root-404-path: {}
 
+  tests/fixtures/app-instant-validation-blocking-below-static: {}
+
+  tests/fixtures/app-instant-validation-blocking-data: {}
+
+  tests/fixtures/app-instant-validation-valid: {}
+
   tests/fixtures/app-layout-error: {}
 
   tests/fixtures/app-metadata-image-prerender: {}
