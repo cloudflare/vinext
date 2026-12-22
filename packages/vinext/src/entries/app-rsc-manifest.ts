@@ -642,9 +642,13 @@ function buildGenerateStaticParamsEntries(
   for (const route of routes) {
     if (!route.isDynamic) continue;
 
+    // A Route Handler's params come from its own module only: Next.js's
+    // collectAppRouteSegments attaches no layouts to an App Route.
+    // Ported from Next.js: packages/next/src/build/segment-config/app/app-segments.ts
+    const isRouteHandler = !route.pagePath && route.routePath !== null;
     const layoutGroups = appRouteLayoutStaticParamsGroups(route);
     for (const group of layoutGroups) {
-      if (group.pattern === route.pattern) {
+      if (group.pattern === route.pattern && !isRouteHandler) {
         appendStaticParamSource(sourcesByPattern, route.pattern, layoutSource(group.layoutPath));
       }
       if (layoutGroupsByKey.has(group.key)) continue;
@@ -664,7 +668,7 @@ function buildGenerateStaticParamsEntries(
         `{ load: ${imports.getLazyLoaderVar(route.pagePath)} }`,
       );
     }
-    if (!route.pagePath && route.routePath) {
+    if (isRouteHandler && route.routePath) {
       // Next.js permits dynamic Route Handlers to enumerate their concrete
       // cache identities with generateStaticParams.
       appendStaticParamSource(

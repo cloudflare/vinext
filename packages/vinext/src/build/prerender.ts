@@ -29,7 +29,16 @@ import {
   staticPathsFromJson,
 } from "../server/prerender-static-params-json.js";
 import { BLOCKED_PAGES } from "vinext/shims/constants";
-import { classifyPagesRoute, classifyAppRoute, getAppRouteRenderEntryPath } from "./report.js";
+import {
+  classifyPagesRoute,
+  classifyAppRoute,
+  classifyAppRouteHandler,
+  hasUnreadableRouteHandlerSegmentConfig,
+  extractExportConstString,
+  getAppRouteRenderEntryPath,
+  getStaticExportRouteHandlerConfigError,
+  readExportedBoolean,
+} from "./report.js";
 import {
   concatUint8Arrays,
   decodeRscEmbeddedChunk,
@@ -60,9 +69,12 @@ import {
   VINEXT_PRERENDER_REWRITTEN_HEADER,
   VINEXT_PRERENDER_METADATA_ROUTES_PATH,
   VINEXT_PRERENDER_NOT_FOUND_HEADER,
+  VINEXT_PRERENDER_ROUTE_HANDLER_REQUEST_HEADER,
   VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+  VINEXT_PRERENDER_ROUTE_HANDLER_HEADER,
   VINEXT_PRERENDER_SPECIAL_ERROR_HEADER,
+  encodePrerenderRouteHandlerMarker,
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
   VINEXT_PRERENDER_SECRET_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
@@ -84,6 +96,7 @@ import { readPrerenderSecret } from "./server-manifest.js";
 import {
   assertNormalizedPagePath,
   getAppRouteOutputPath,
+  getExportedRouteHandlerOutputPath,
   getOutputPath,
   getRscOutputPath,
   PagePathMismatchError,
@@ -98,6 +111,8 @@ import {
 import { enterPrerenderPhase } from "./prerender-phase.js";
 import { PRERENDER_NOT_FOUND_PATH } from "../server/prerender-not-found.js";
 import { buildAppRouteCacheValue } from "../server/app-route-handler-response.js";
+import { normalizeTrailingSlashPathname } from "../server/request-pipeline.js";
+import { patternToNextFormat } from "../routing/route-validation.js";
 export { readPrerenderSecret } from "./server-manifest.js";
 
 const EXPERIMENTAL_PPR_FALLBACK_SHELLS_ENV = "__VINEXT_EXPERIMENTAL_PPR_FALLBACK_SHELLS";
@@ -216,7 +231,7 @@ export type PrerenderRouteResult =
        */
       path?: string;
       /** Which router produced this route. Used by cache seeding. */
-      router: "app" | "pages" | "metadata";
+      router: "app" | "pages" | "metadata" | "route";
       /** Response headers that must be replayed with the prerendered artifact. */
       headers?: Record<string, string | string[]>;
       /** Original HTTP status for prerendered route responses. */
@@ -511,10 +526,13 @@ async function runWithConcurrency<T, R>(
  * undefined` if `params` itself is missing or required keys are absent — the
  * caller (prerenderPages / prerenderApp) catches this and surfaces it as a
  * per-route error result.
+ *
+ * `encodeSegment` encodes each param value; the default makes a URL.
  */
 export function buildUrlFromParams(
   pattern: string,
   params: Record<string, string | string[]> | undefined | null,
+  encodeSegment: (value: string) => string = encodeURIComponent,
 ): string {
   if (params === undefined || params === null) {
     throw new Error(
@@ -534,9 +552,9 @@ export function buildUrlFromParams(
       const paramName = part.slice(1, -1);
       const value = params[paramName];
       if (Array.isArray(value)) {
-        result.push(...value.map((s) => encodeURIComponent(s)));
+        result.push(...value.map((s) => encodeSegment(s)));
       } else if (value) {
-        result.push(encodeURIComponent(String(value)));
+        result.push(encodeSegment(String(value)));
       }
     } else if (markerParam || part.startsWith(":")) {
       const paramName = markerParam?.name ?? part.slice(1);
@@ -547,13 +565,22 @@ export function buildUrlFromParams(
             `Check that generateStaticParams (or getStaticPaths) returns an object with a "${paramName}" key.`,
         );
       }
-      result.push(`${markerParam?.marker ?? ""}${encodeURIComponent(String(value))}`);
+      result.push(`${markerParam?.marker ?? ""}${encodeSegment(String(value))}`);
     } else {
       result.push(part);
     }
   }
 
   return "/" + result.join("/");
+}
+
+/**
+ * Escape the path delimiters in a param value, and their encoded forms, so the
+ * value stays one path segment. Next.js names exported files with it.
+ * Ported from Next.js: packages/next/src/shared/lib/router/utils/escape-path-delimiters.ts
+ */
+function escapePathDelimiters(segment: string): string {
+  return segment.replace(/([/#?\\]|%(2f|23|3f|5c))/gi, (char) => encodeURIComponent(char));
 }
 
 function metadataOutputPath(servedUrl: string): string | null {
@@ -602,6 +629,54 @@ function emitStatic404Files(outDir: string, html: string, trailingSlash: boolean
   }
 
   return outputFiles;
+}
+
+/**
+ * A static export writes a Route Handler when it has GET and opts into static
+ * generation: `dynamic` is "force-static" or "error", `revalidate` is false or
+ * positive, or it has generateStaticParams. An Edge runtime handler never
+ * is: Next.js disables static generation for it ("Using edge runtime on a
+ * page currently disables static generation"), so it isn't in `out/`.
+ * Ported from Next.js: packages/next/src/export/routes/app-route.ts and
+ * packages/next/src/build/utils.ts (isPageStatic)
+ */
+function isExportableRouteHandler(routePath: string): boolean {
+  const { hasGet, staticGenerationEnabled } = classifyAppRouteHandler(routePath);
+  if (!hasGet || !staticGenerationEnabled) return false;
+  // A `dynamic` or `revalidate` the build can't read may be "force-dynamic"
+  // or 0, which Next.js checks before any other static signal, so the
+  // handler is left out, as before static export wrote Route Handlers.
+  if (hasUnreadableRouteHandlerSegmentConfig(routePath)) return false;
+  return !isEdgeRouteHandler(routePath);
+}
+
+/** Whether a Route Handler sets `export const runtime` to an Edge runtime, or can't be read. */
+function isEdgeRouteHandler(routePath: string): boolean {
+  let runtime: string | null = null;
+  try {
+    runtime = extractExportConstString(fs.readFileSync(routePath, "utf8"), "runtime");
+  } catch {
+    return true;
+  }
+  return runtime === "edge" || runtime === "experimental-edge";
+}
+
+/**
+ * A Route Handler's `dynamicParams`: Next.js fails a static export when a
+ * dynamic route sets it to true. For a Route Handler, only the route file's
+ * own exports count. "unknown" when it is exported in a form the build can't
+ * read (a re-export, a value that isn't a boolean literal, or a function or
+ * class declaration).
+ * Ported from Next.js: packages/next/src/build/static-paths/app.ts
+ * (buildAppStaticPaths) and build/segment-config/app/app-segments.ts
+ * (collectAppRouteSegments).
+ */
+function readRouteHandlerDynamicParams(routePath: string): boolean | null | "unknown" {
+  try {
+    return readExportedBoolean(fs.readFileSync(routePath, "utf8"), "dynamicParams");
+  } catch {
+    return "unknown";
+  }
 }
 
 /** Map of route patterns to generateStaticParams functions (or null/undefined). */
@@ -1756,9 +1831,15 @@ export async function prerenderApp({
 
     // ── Collect URLs to render ────────────────────────────────────────────────
     type UrlToRender = {
-      kind?: "page" | "metadata";
+      kind?: "page" | "metadata" | "route";
       metadataRouteSegments?: string[];
       urlPath: string;
+      /**
+       * A Route Handler's decoded path, which names its export file. Next.js
+       * keeps the encoded path for the request and the decoded one for the
+       * file (build/static-paths/app.ts and export/index.ts).
+       */
+      outputUrlPath?: string;
       /** The file-system route pattern this URL was expanded from (e.g. `/blog/:slug`). */
       routePattern: string;
       prerenderRouteParams: PrerenderRouteParamsPayload | null;
@@ -1770,23 +1851,73 @@ export async function prerenderApp({
 
     for (const route of routes) {
       const renderEntryPath = getAppRouteRenderEntryPath(route);
+      // A static export writes the body of each GET Route Handler that opts
+      // into static generation as a file, and each of its generated params.
+      // Ported from Next.js: packages/next/src/export/routes/app-route.ts
+      // (isStaticGenEnabled) and packages/next/src/export/index.ts.
+      // Next.js fails a static export for a force-dynamic handler, even one
+      // with a static signal, or one with GET that doesn't opt into static
+      // generation. An Edge handler is left out, as before.
+      // Ported from Next.js: packages/next/src/server/route-modules/app-route/module.ts
+      const routeHandlerConfigError =
+        mode === "export" &&
+        !renderEntryPath &&
+        route.routePath !== null &&
+        !isEdgeRouteHandler(route.routePath)
+          ? getStaticExportRouteHandlerConfigError(
+              route.routePath,
+              patternToNextFormat(route.pattern),
+            )
+          : null;
+      if (routeHandlerConfigError) {
+        results.push({ route: route.pattern, status: "error", error: routeHandlerConfigError });
+        continue;
+      }
+      const exportsRouteHandler =
+        mode === "export" &&
+        !renderEntryPath &&
+        route.routePath !== null &&
+        isExportableRouteHandler(route.routePath);
+      const kind = exportsRouteHandler ? ("route" as const) : undefined;
 
-      if (!renderEntryPath && route.routePath) {
+      if (!renderEntryPath && route.routePath && !exportsRouteHandler) {
         results.push({ route: route.pattern, status: "skipped", reason: "api" });
         continue;
       }
 
-      if (!renderEntryPath) continue;
+      if (!renderEntryPath && !exportsRouteHandler) continue;
+
+      const routeHandlerDynamicParams =
+        exportsRouteHandler && route.isDynamic && route.routePath !== null
+          ? readRouteHandlerDynamicParams(route.routePath)
+          : null;
+      if (routeHandlerDynamicParams === "unknown") {
+        // Next.js would fail the export if the value is true, so don't write
+        // a partial export from a guess: leave the handler out, as before
+        // Route Handlers exported.
+        console.warn(
+          `[vinext] Route Handler ${route.pattern} exports "dynamicParams" in a form the build can't read; it is left out of the static export. Use \`export const dynamicParams = false\` to export it.`,
+        );
+        results.push({ route: route.pattern, status: "skipped", reason: "api" });
+        continue;
+      }
+      if (routeHandlerDynamicParams === true) {
+        results.push({
+          route: route.pattern,
+          status: "error",
+          error:
+            '"dynamicParams: true" cannot be used with "output: export". See more info here: https://nextjs.org/docs/app/building-your-application/deploying/static-exports',
+        });
+        continue;
+      }
 
       // Use static analysis classification, but note its limitations for dynamic URLs:
       // classifyAppRoute() returns 'ssr' for dynamic URLs with no explicit config,
       // meaning "unknown — could have generateStaticParams". We must check
       // generateStaticParams first before applying the ssr skip/error logic.
-      const { type, revalidate: classifiedRevalidate } = classifyAppRoute(
-        renderEntryPath,
-        route.routePath,
-        route.isDynamic,
-      );
+      const { type, revalidate: classifiedRevalidate } = exportsRouteHandler
+        ? { type: "static" as const, revalidate: undefined }
+        : classifyAppRoute(renderEntryPath, route.routePath, route.isDynamic);
       if (type === "api") {
         results.push({ route: route.pattern, status: "skipped", reason: "api" });
         continue;
@@ -1929,6 +2060,7 @@ export async function prerenderApp({
           }
 
           const queuedRouteUrls = new Set<string>();
+          const queuedRouteHandlerOutputs = new Map<string, number>();
           for (const params of paramSets) {
             // Defensively guard against a generateStaticParams() that returns
             // entries with no params object. Next.js's app static-paths code
@@ -1942,6 +2074,32 @@ export async function prerenderApp({
               );
             }
             const urlPath = buildUrlFromParams(route.pattern, params);
+            if (exportsRouteHandler) {
+              // A handler's file is named by its decoded path, which distinct
+              // request URLs can share (`%2F` and `%252F` both name `%252F`).
+              // Next.js keys its prerendered routes by that pathname, the last
+              // params winning, so render each file once.
+              // Ported from Next.js: packages/next/src/build/static-paths/app.ts
+              // (prerenderedRoutesByPathname)
+              const outputUrlPath = buildUrlFromParams(route.pattern, params, escapePathDelimiters);
+              const entry: UrlToRender = {
+                kind,
+                urlPath,
+                outputUrlPath,
+                routePattern: route.pattern,
+                prerenderRouteParams: encodePrerenderRouteParams(route.pattern, params),
+                revalidate,
+                isSpeculative: false,
+              };
+              const queuedIndex = queuedRouteHandlerOutputs.get(outputUrlPath);
+              if (queuedIndex === undefined) {
+                queuedRouteHandlerOutputs.set(outputUrlPath, urlsToRender.length);
+                urlsToRender.push(entry);
+              } else {
+                urlsToRender[queuedIndex] = entry;
+              }
+              continue;
+            }
             // Dedup concrete URLs from duplicate generateStaticParams entries.
             // (see https://github.com/vercel/next.js/blob/canary/packages/next/src/build/static-paths/app.ts
             // filterUniqueParams + prerenderedRoutesByPathname).
@@ -2014,6 +2172,7 @@ export async function prerenderApp({
       } else {
         // Static or ISR
         urlsToRender.push({
+          kind,
           urlPath: route.pattern,
           routePattern: route.pattern,
           prerenderRouteParams: null,
@@ -2127,6 +2286,7 @@ export async function prerenderApp({
       kind,
       metadataRouteSegments,
       urlPath,
+      outputUrlPath,
       routePattern,
       prerenderRouteParams,
       revalidate,
@@ -2196,6 +2356,94 @@ export async function prerenderApp({
           };
         }
 
+        // Match Next.js's export worker: when trailingSlash is enabled, render
+        // the canonical slash form instead of letting the request pipeline
+        // return a 308 that the exporter would misclassify as a failed route.
+        // Keep urlPath unchanged for route and manifest identity. Exported
+        // artifacts are rooted under basePath alongside the client assets so
+        // an ordinary static host can serve the output tree verbatim.
+        // Ported from Next.js: packages/next/src/export/worker.ts
+        // https://github.com/vercel/next.js/blob/canary/packages/next/src/export/worker.ts
+        //
+        // A Route Handler at a file-looking path, such as `/api/data.json`,
+        // keeps its path: the router redirects its slashed form back to it,
+        // which Next.js's export never sees because it calls the handler
+        // directly.
+        const routeRequestPath =
+          config.trailingSlash &&
+          !urlPath.endsWith("/") &&
+          !(kind === "route" && normalizeTrailingSlashPathname(`${urlPath}/`, true) !== null)
+            ? `${urlPath}/`
+            : urlPath;
+        const requestPath =
+          config.basePath && routeRequestPath === "/" && !config.trailingSlash
+            ? config.basePath
+            : `${config.basePath ?? ""}${routeRequestPath}`;
+
+        if (kind === "route") {
+          // Next.js's export leaves a public file at the handler's path out
+          // of the export, so the handler answers, not the public file.
+          // Ported from Next.js: packages/next/src/export/index.ts
+          const request = new Request(`http://localhost${requestPath}`, {
+            headers: { [VINEXT_PRERENDER_ROUTE_HANDLER_REQUEST_HEADER]: "1" },
+          });
+          const response = await runWithHeadersContext(headersContextFromRequest(request), () =>
+            rscHandler(request),
+          );
+          // Next.js writes the body of a successful or 404 response as is. It
+          // writes nothing for another status, or when the handler used
+          // request data, and fails the build only on a thrown error.
+          // Ported from Next.js: packages/next/src/export/routes/app-route.ts
+          //
+          // Next.js's export calls the handler directly, past next.config
+          // redirects and rewrites. This render goes through the router, so
+          // write only what this route's handler answered; another answer,
+          // even another handler's error, leaves the handler unwritten, as
+          // before Route Handlers exported.
+          const handlerMarker = response.headers.get(VINEXT_PRERENDER_ROUTE_HANDLER_HEADER);
+          const answeredByHandler =
+            handlerMarker === encodePrerenderRouteHandlerMarker(routePattern);
+          // An error before any handler ran, such as the route module throwing
+          // while it loads, has no marker: it fails the build, as Next.js
+          // imports each route module during the build. Only an error that
+          // names another handler (a rewrite's target) isn't this route's.
+          if (
+            (handlerMarker === null || answeredByHandler) &&
+            response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1"
+          ) {
+            await response.body?.cancel();
+            return {
+              route: routePattern,
+              status: "error",
+              error: `Route handler returned ${response.status}`,
+              fatal: true,
+            };
+          }
+          if (
+            !answeredByHandler ||
+            (response.status >= 400 && response.status !== 404) ||
+            readPrerenderCacheLifeHeader(response.headers)?.revalidate === 0
+          ) {
+            await response.body?.cancel();
+            return { route: routePattern, status: "skipped", reason: "dynamic" };
+          }
+          const outputPath = getExportedRouteHandlerOutputPath(
+            outputUrlPath ?? urlPath,
+            config.basePath ?? "",
+          );
+          const fullPath = path.join(outDir, outputPath);
+          fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+          fs.writeFileSync(fullPath, new Uint8Array(await response.arrayBuffer()));
+          return {
+            route: routePattern,
+            ...(urlPath === routePattern ? {} : { path: urlPath }),
+            status: "rendered",
+            outputFiles: [outputPath],
+            revalidate: false,
+            router: "route",
+          };
+        }
+
         // Invoke RSC handler directly with a synthetic Request.
         // Each request is wrapped in its own ALS context via runWithHeadersContext
         // so per-request state (dynamicUsageDetected, headersContext, etc.) is
@@ -2214,20 +2462,6 @@ export async function prerenderApp({
         if (isSpeculative) {
           htmlHeaders.set(VINEXT_PRERENDER_SPECULATIVE_HEADER, "1");
         }
-        // Match Next.js's export worker: when trailingSlash is enabled, render
-        // the canonical slash form instead of letting the request pipeline
-        // return a 308 that the exporter would misclassify as a failed route.
-        // Keep urlPath unchanged for route and manifest identity. Exported
-        // artifacts are rooted under basePath alongside the client assets so
-        // an ordinary static host can serve the output tree verbatim.
-        // Ported from Next.js: packages/next/src/export/worker.ts
-        // https://github.com/vercel/next.js/blob/canary/packages/next/src/export/worker.ts
-        const routeRequestPath =
-          config.trailingSlash && !urlPath.endsWith("/") ? `${urlPath}/` : urlPath;
-        const requestPath =
-          config.basePath && routeRequestPath === "/" && !config.trailingSlash
-            ? config.basePath
-            : `${config.basePath ?? ""}${routeRequestPath}`;
         const htmlRequest = new Request(`http://localhost${requestPath}`, {
           headers: htmlHeaders,
         });

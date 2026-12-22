@@ -6,11 +6,18 @@ import {
   setHeadersContext,
   type HeadersAccessPhase,
 } from "vinext/shims/headers";
-import type { ExecutionContextLike } from "vinext/shims/request-context";
+import {
+  getRequestExecutionContext,
+  type ExecutionContextLike,
+} from "vinext/shims/request-context";
 import type { CachedRouteValue } from "vinext/shims/cache-handler";
 import type { NextRequest } from "vinext/shims/server";
-import { _drainPendingRevalidations } from "vinext/shims/cache-request-state";
+import {
+  _drainPendingRevalidations,
+  _peekRequestScopedCacheLife,
+} from "vinext/shims/cache-request-state";
 import { runWithRootParamsUsage } from "vinext/shims/root-params";
+import { DynamicServerError, isDynamicServerError } from "vinext/shims/navigation-errors";
 import {
   applyCdnResponseHeaders,
   hasCdnResponsePolicy,
@@ -32,6 +39,12 @@ import {
   type AppRouteHandlerModule,
 } from "./app-route-handler-policy.js";
 import { copyLinkHeaderProvenance } from "./app-response-header-provenance.js";
+import { applyPrerenderCacheLifeHeader } from "./prerender-cache-life-header.js";
+import {
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+  VINEXT_PRERENDER_ROUTE_HANDLER_HEADER,
+  encodePrerenderRouteHandlerMarker,
+} from "./headers.js";
 import { takeAppRouteHandlerOwnCachePolicyMarker } from "./route-handler-cache-policy-marker.js";
 import {
   applyRouteHandlerMiddlewareContext,
@@ -63,6 +76,18 @@ import { frameworkTracer } from "./tracer.js";
 import type { FrameworkSpan } from "./framework-tracer.js";
 import { logRequestError } from "./request-error-log.js";
 import { isWebSocketUpgradeResponse } from "./websocket-upgrade-response.js";
+
+/**
+ * A request the build's prerender sent itself, which no client waits on. The
+ * server marks it on the execution context once it carries the build's
+ * prerender secret, so another request the prerender server answers (a
+ * handler fetching another one) runs as at request time.
+ */
+export function isBuildPrerender(): boolean {
+  return (
+    process.env.VINEXT_PRERENDER === "1" && getRequestExecutionContext()?.isBuildPrerender === true
+  );
+}
 
 export type AppRouteParams = Record<string, string | string[]>;
 export type AppRouteDynamicUsageFn = () => boolean;
@@ -272,15 +297,34 @@ function configureAppRouteStaticGenerationContext(options: RunAppRouteHandlerOpt
       options.isDraftMode ??
       (options.draftModeSecret !== undefined &&
         isDraftModeRequest(options.request, options.draftModeSecret));
-    setHeadersContext(
-      createStaticGenerationHeadersContext({
-        draftModeEnabled: isDraftMode,
-        draftModeSecret: options.draftModeSecret,
-        dynamicConfig: options.dynamicConfig,
-        routeKind: "route",
-        routePattern: options.routePattern,
-      }),
-    );
+    const context = createStaticGenerationHeadersContext({
+      draftModeEnabled: isDraftMode,
+      draftModeSecret: options.draftModeSecret,
+      dynamicConfig: options.dynamicConfig,
+      routeKind: "route",
+      routePattern: options.routePattern,
+    });
+    // A static export's build runs the handler with `dynamic = "error"`, where
+    // Next.js's markCurrentScopeAsDynamic() throws at the API's call site.
+    // Ported from Next.js: packages/next/src/server/app-render/dynamic-rendering.ts
+    if (options.dynamicConfig === "error" && isBuildPrerender()) {
+      const route = options.routePattern ?? "unknown route";
+      // Ported from Next.js: packages/next/src/server/web/spec-extension/revalidate.ts
+      context.markDynamicServerUsage = (expression) =>
+        new DynamicServerError(
+          `Route ${route} couldn't be rendered statically because it used \`${expression}\`. See more info here: https://nextjs.org/docs/messages/dynamic-server-error`,
+        );
+      context.markDynamicError = (expression) =>
+        new Error(
+          getAppRouteStaticGenerationErrorMessage(
+            options.routePattern,
+            typeof expression === "function"
+              ? expression(options.routePattern ?? "unknown route")
+              : expression,
+          ),
+        );
+    }
+    setHeadersContext(context);
     options.setHeadersAccessPhase?.("route-handler");
   }
 }
@@ -356,6 +400,9 @@ async function executeAppRouteHandlerImpl(
 ): Promise<Response> {
   const previousHeadersPhase = options.setHeadersAccessPhase("route-handler");
   let cleanupDeferredToBody = false;
+  // Set once a build prerender starts reading the handler's body: redirect()
+  // or notFound() thrown from then on comes from the body stream.
+  let prerenderReadingBody = false;
   const middlewareMergeOptions = {
     appendResponseLink:
       options.handler.runtime === "edge" || options.handler.runtime === "experimental-edge",
@@ -377,7 +424,12 @@ async function executeAppRouteHandlerImpl(
               kind: "handler" as const,
               handlerResult: await runAppRouteHandler({
                 ...options,
-                dynamicConfig: options.handler.dynamic,
+                // Under `output: "export"`, Next.js runs every exported
+                // handler with `dynamic = "error"`, so request data, draft
+                // mode or connection() fails the build. Only a static
+                // export's build renders a Route Handler.
+                // Ported from Next.js: packages/next/src/server/route-modules/app-route/module.ts
+                dynamicConfig: isBuildPrerender() ? "error" : options.handler.dynamic,
               }),
             };
           } catch (error) {
@@ -425,11 +477,46 @@ async function executeAppRouteHandlerImpl(
       // The marker is reserved for routing; this rebuild keeps the webSocket.
       return stripAppRouteHandlerRouteMissMarker(response);
     }
+    // Response.error() has status 0, which no Response can be rebuilt with and
+    // no HTTP response can carry. Next.js's exportAppRoute writes its empty
+    // body, as for any status below 400, so a build prerender answers with an
+    // empty response the export can write.
+    // Ported from Next.js: packages/next/src/export/routes/app-route.ts
+    if (isBuildPrerender() && response.status === 0) {
+      response = new Response(null, { headers: response.headers });
+    }
     const draftModeBeforeCompletion =
       options.getActiveDraftModeState?.() ?? options.isDraftMode === true;
     const handlerDraftCookieBeforeCompletion =
       options.getDraftModeCookieHeader() ?? options.initialDraftModeCookie;
+    // Like Next.js's exportAppRoute, a build prerender writes only a status
+    // below 400 or a 404, and skips any other without reading its body.
+    // Ported from Next.js: packages/next/src/export/routes/app-route.ts
+    const prerenderReadsBody =
+      isBuildPrerender() && (response.status < 400 || response.status === 404);
+    // exportAppRoute's `response.blob()` rejects a body the handler already
+    // read from, so the build fails instead of writing what was left of it.
+    // Ported from Next.js: packages/next/src/export/routes/app-route.ts
+    if (prerenderReadsBody && response.bodyUsed) {
+      throw new TypeError(
+        `Route handler ${options.routePattern} returned a Response whose body was already read`,
+      );
+    }
+    // The build reaches this handler through an HTTP server, which would
+    // stream the body before the exporter sees the status, so drop it here.
+    if (isBuildPrerender() && !prerenderReadsBody && response.body !== null) {
+      void response.body.cancel().catch(() => {});
+      const bodiless = new Response(null, {
+        headers: response.headers,
+        status: response.status,
+        statusText: response.statusText,
+      });
+      copyLinkHeaderProvenance(response.headers, bodiless.headers);
+      response = bodiless;
+    }
+    prerenderReadingBody = prerenderReadsBody;
     if (
+      (!isBuildPrerender() || prerenderReadsBody) &&
       shouldCompleteAppRouteHandlerResponse({
         dynamicConfig: options.handler.dynamic,
         dynamicUsedInHandler,
@@ -466,6 +553,35 @@ async function executeAppRouteHandlerImpl(
         dynamicUsedInHandler;
     }
 
+    // A build prerender has no client waiting, so read the whole body before
+    // deciding whether the handler used request data: a stream can read it on
+    // a later pull. Next.js's exportAppRoute awaits `response.blob()` inside
+    // the try that catches dynamic usage. A body error reaches the catch below.
+    // Ported from Next.js: packages/next/src/export/routes/app-route.ts
+    if (
+      prerenderReadsBody &&
+      !options.isAutoHead &&
+      response.body !== null &&
+      !isFullyBufferedBody(response)
+    ) {
+      const body = await response.arrayBuffer().catch(async (error: unknown) => {
+        await _drainPendingRevalidations().catch(() => {});
+        throw error;
+      });
+      const buffered = new Response(body, {
+        headers: response.headers,
+        status: response.status,
+        statusText: response.statusText,
+      });
+      copyLinkHeaderProvenance(response.headers, buffered.headers);
+      response = buffered;
+      cleanupDeferredToBody = false;
+      await _drainPendingRevalidations();
+      const dynamicUsedDuringBody = options.consumeDynamicUsage();
+      dynamicUsedInHandler =
+        handlerResult.didAccessDynamicRequest() || dynamicUsedDuringBody || dynamicUsedInHandler;
+    }
+
     // Stream producers may add, replace, or remove headers while completing.
     // Snapshot user policy only after EOF and before framework ISR headers.
     response = stripAppRouteHandlerRouteMissMarker(response);
@@ -499,6 +615,14 @@ async function executeAppRouteHandlerImpl(
     // boundary so a pre-existing ISR entry cannot be replayed later.
     if (handlerDraftCookie != null) {
       markKnownDynamicAppRoute(options.routePattern);
+    }
+    // In a static export's build, unstable_noStore() and a no-store fetch
+    // throw at their call site (`markDynamicError`). Any other dynamic usage
+    // the handler recorded still fails the build under `dynamic = "error"`,
+    // as Next.js's markCurrentScopeAsDynamic() throws StaticGenBailoutError.
+    // Ported from Next.js: packages/next/src/server/app-render/dynamic-rendering.ts
+    if (isBuildPrerender() && dynamicUsedInHandler) {
+      throw new Error(getAppRouteStaticGenerationErrorMessage(options.routePattern));
     }
 
     // The route's cache tags, shared by the adapter's response policy (so edge
@@ -558,8 +682,13 @@ async function executeAppRouteHandlerImpl(
       );
     }
 
+    // A static export's build calls the handler without storing its
+    // response, as Next.js's exportAppRoute does, so a configured cache
+    // adapter isn't written during the export.
+    // Ported from Next.js: packages/next/src/export/routes/app-route.ts
     if (
       frameworkCacheable &&
+      !isBuildPrerender() &&
       shouldWriteAppRouteHandlerCache({
         dynamicConfig: options.handler.dynamic,
         dynamicUsedInHandler:
@@ -629,9 +758,37 @@ async function executeAppRouteHandlerImpl(
     // when the handler set none). During CDN probe/admission the adapter still
     // owns fail-closed policy until the completed response is authorized.
     const preserveHandlerPolicy = handlerSetCachePolicy;
-    if (responseMustStayPrivate && !preserveHandlerPolicy) {
+    const applyNeverCache = responseMustStayPrivate && !preserveHandlerPolicy;
+    // Tell a static export's build to write no file through its internal
+    // cache-life channel, which survives a handler's own Cache-Control: when
+    // request-specific config routing answered, or when an outermost "use
+    // cache" whose cacheLife has revalidate 0 lowered the route's collected
+    // revalidate to 0, which exportAppRoute reports as dynamic. Read after
+    // the body, which may have used it.
+    // Ported from Next.js: packages/next/src/export/routes/app-route.ts
+    const markPrerenderDynamic =
+      isBuildPrerender() &&
+      Boolean(
+        requestCacheabilityVeto ||
+        // A route-level `revalidate = 0` seeds the same collected revalidate,
+        // even beside `dynamic = "force-static"` or generateStaticParams.
+        // Ported from Next.js: packages/next/src/server/route-modules/app-route/module.ts
+        options.revalidateSeconds === 0 ||
+        _peekRequestScopedCacheLife()?.revalidate === 0,
+      );
+    if (applyNeverCache || isBuildPrerender()) {
       const headers = new Headers(finalized.headers);
-      applyCdnResponseHeaders(headers, { cacheControl: NEVER_CACHE_CONTROL });
+      if (applyNeverCache) applyCdnResponseHeaders(headers, { cacheControl: NEVER_CACHE_CONTROL });
+      if (markPrerenderDynamic) applyPrerenderCacheLifeHeader(headers, { revalidate: 0 });
+      // Next.js's export calls the handler directly, so next.config redirects
+      // and rewrites never replace its body. Name the handler that answered,
+      // so the build can tell its response from a custom route's.
+      if (isBuildPrerender()) {
+        headers.set(
+          VINEXT_PRERENDER_ROUTE_HANDLER_HEADER,
+          encodePrerenderRouteHandlerMarker(options.routePattern),
+        );
+      }
       finalized = new Response(finalized.body, {
         headers,
         status: finalized.status,
@@ -670,46 +827,102 @@ async function executeAppRouteHandlerImpl(
     });
     // A request read before redirect() or notFound() makes the response
     // depend on the request, so no provider policy may share it.
-    if (specialError && options.consumeDynamicUsage()) {
+    const dynamicUsedBeforeSpecialError = specialError !== null && options.consumeDynamicUsage();
+    if (dynamicUsedBeforeSpecialError) {
       recordRouteCacheability({ cacheable: false, dynamicUsage: true });
     }
+    // Read before the request context is cleared: a caught revalidateTag()
+    // or revalidatePath(), or an outermost "use cache" with revalidate 0,
+    // lowered the route's collected revalidate to 0 before the handler
+    // redirected or called notFound(), which exportAppRoute reports as dynamic.
+    // Ported from Next.js: packages/next/src/export/routes/app-route.ts
+    const collectedRevalidateZero =
+      specialError !== null &&
+      isBuildPrerender() &&
+      _peekRequestScopedCacheLife()?.revalidate === 0;
     options.clearRequestContext();
+    // As on the normal path, a static export's build fails when the handler
+    // marked itself dynamic before it redirected or called notFound().
+    // Ported from Next.js: packages/next/src/server/app-render/dynamic-rendering.ts
+    const buildDynamicUsageError =
+      dynamicUsedBeforeSpecialError && isBuildPrerender()
+        ? new Error(getAppRouteStaticGenerationErrorMessage(options.routePattern))
+        : null;
 
-    if (specialError) {
+    if (specialError && !buildDynamicUsageError) {
+      // A static export writes nothing when the body threw it while the build
+      // read it: Next.js's exportAppRoute treats a router error from
+      // `response.blob()` as dynamic usage.
+      // Ported from Next.js: packages/next/src/export/routes/app-route.ts
+      const markSpecialResponse = (specialResponse: Response): Response => {
+        if (!isBuildPrerender()) return specialResponse;
+        const headers = new Headers(specialResponse.headers);
+        headers.set(
+          VINEXT_PRERENDER_ROUTE_HANDLER_HEADER,
+          encodePrerenderRouteHandlerMarker(options.routePattern),
+        );
+        if (prerenderReadingBody || options.revalidateSeconds === 0 || collectedRevalidateZero) {
+          applyPrerenderCacheLifeHeader(headers, { revalidate: 0 });
+        }
+        return new Response(specialResponse.body, {
+          headers,
+          status: specialResponse.status,
+          statusText: specialResponse.statusText,
+        });
+      };
       if (specialError.kind === "redirect") {
-        return applyDraftModeCachePolicy(
-          applyRouteHandlerMiddlewareContext(
-            finalizeRouteHandlerResponse(
-              new Response(null, {
-                status: specialError.statusCode,
-                headers: { Location: specialError.location },
-              }),
-              {
-                pendingCookies,
-                draftCookie,
-                isHead: options.isAutoHead,
-              },
+        return markSpecialResponse(
+          applyDraftModeCachePolicy(
+            applyRouteHandlerMiddlewareContext(
+              finalizeRouteHandlerResponse(
+                new Response(null, {
+                  status: specialError.statusCode,
+                  headers: { Location: specialError.location },
+                }),
+                {
+                  pendingCookies,
+                  draftCookie,
+                  isHead: options.isAutoHead,
+                },
+              ),
+              options.middlewareContext,
+              middlewareMergeOptions,
             ),
+            shouldApplyDraftPolicy,
+          ),
+        );
+      }
+
+      return markSpecialResponse(
+        applyDraftModeCachePolicy(
+          applyRouteHandlerMiddlewareContext(
+            new Response(null, { status: specialError.statusCode }),
             options.middlewareContext,
             middlewareMergeOptions,
           ),
           shouldApplyDraftPolicy,
-        );
-      }
-
-      return applyDraftModeCachePolicy(
-        applyRouteHandlerMiddlewareContext(
-          new Response(null, { status: specialError.statusCode }),
-          options.middlewareContext,
-          middlewareMergeOptions,
         ),
-        shouldApplyDraftPolicy,
       );
     }
 
-    logRequestError("[vinext] Route handler error:", error);
+    // Next.js's exportAppRoute writes nothing for a handler that threw dynamic
+    // usage, such as the DynamicServerError revalidateTag() throws during the
+    // build, and doesn't fail the build for it.
+    // Ported from Next.js: packages/next/src/export/routes/app-route.ts
+    if (isBuildPrerender() && !buildDynamicUsageError && isDynamicServerError(error)) {
+      const headers = new Headers();
+      applyPrerenderCacheLifeHeader(headers, { revalidate: 0 });
+      headers.set(
+        VINEXT_PRERENDER_ROUTE_HANDLER_HEADER,
+        encodePrerenderRouteHandlerMarker(options.routePattern),
+      );
+      return new Response(null, { status: 500, headers });
+    }
+
+    const handlerError = buildDynamicUsageError ?? error;
+    logRequestError("[vinext] Route handler error:", handlerError);
     await options.reportRequestError(
-      error,
+      handlerError,
       {
         path: options.cleanPathname,
         method: options.request.method,
@@ -723,7 +936,7 @@ async function executeAppRouteHandlerImpl(
       },
     );
 
-    return applyDraftModeCachePolicy(
+    const errorResponse = applyDraftModeCachePolicy(
       applyRouteHandlerMiddlewareContext(
         new Response(null, { status: 500 }),
         options.middlewareContext,
@@ -731,6 +944,22 @@ async function executeAppRouteHandlerImpl(
       ),
       shouldApplyDraftPolicy,
     );
+    // Next.js's exportAppRoute rethrows an error that isn't dynamic usage, so
+    // the build fails. Tell the build this 500 is this handler's own error,
+    // so a rewrite to another handler that throws doesn't fail the export.
+    // Ported from Next.js: packages/next/src/export/routes/app-route.ts
+    if (!isBuildPrerender()) return errorResponse;
+    const headers = new Headers(errorResponse.headers);
+    headers.set(VINEXT_PRERENDER_RENDER_ERROR_HEADER, "1");
+    headers.set(
+      VINEXT_PRERENDER_ROUTE_HANDLER_HEADER,
+      encodePrerenderRouteHandlerMarker(options.routePattern),
+    );
+    return new Response(errorResponse.body, {
+      headers,
+      status: errorResponse.status,
+      statusText: errorResponse.statusText,
+    });
   } finally {
     if (!cleanupDeferredToBody) options.setHeadersAccessPhase(previousHeadersPhase);
   }

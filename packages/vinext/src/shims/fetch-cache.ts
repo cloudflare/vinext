@@ -44,6 +44,7 @@ import {
   isDraftModeEnabled,
   isInsideAnyCacheScope,
   markDynamicUsage,
+  throwIfMarkDynamicError,
 } from "./headers.js";
 import {
   _hasPendingRevalidatedTag,
@@ -953,6 +954,14 @@ function recordAutoNoCacheFetchObservation(
 
 function markUncachedFetchForPageOutput(input: string | URL | Request): void {
   if (isInsideAnyCacheScope()) return;
+  // Thrown before the request, so the caller can catch it, as from Next.js's
+  // markCurrentScopeAsDynamic() in patch-fetch, which names every uncached
+  // fetch (`no-store` too) by its resolved revalidate of 0.
+  // Ported from Next.js: packages/next/src/server/lib/patch-fetch.ts
+  // A Request stringifies as canary's template literal does it.
+  const fetchInput =
+    input instanceof Request ? Object.prototype.toString.call(input) : String(input);
+  throwIfMarkDynamicError((route) => `\`revalidate: 0 fetch ${fetchInput} ${route}\``);
   addDynamicFetchObservation(input);
   // Next.js lowers the active prerender store to zero when an uncached fetch
   // makes the render dynamic. `force-static` is the exception: dynamic usage

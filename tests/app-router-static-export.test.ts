@@ -56,6 +56,10 @@ describe("App Router Static export", () => {
 
     // Explicit appDir enables static metadata asset export for App Router apps.
     expect(result.files).toContain("metadata-dynamic-static/-/apple-icon.png");
+
+    // A static GET Route Handler's extensionless file is listed too.
+    expect(result.files).toContain("api/storage-policy/force-static");
+    expect(fs.existsSync(path.join(exportDir, "api/storage-policy/force-static"))).toBe(true);
   }, 60_000);
 
   it("pre-renders dynamic routes from generateStaticParams", async () => {
@@ -153,7 +157,9 @@ describe("App Router Static export", () => {
     }
   });
 
-  it("skips route handlers with warning", async () => {
+  // Next.js fails the export for a GET Route Handler with no static config.
+  // Ported from Next.js: test/e2e/app-dir-export/test/dynamicapiroute.test.ts
+  it("reports an error for a GET route handler with no static config", async () => {
     const { staticExportApp } = await import("../packages/vinext/src/build/static-export.js");
     const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
 
@@ -194,7 +200,12 @@ describe("App Router Static export", () => {
         config,
       });
 
-      expect(result.warnings.some((w) => w.includes("API route"))).toBe(true);
+      expect(result.errors).toContainEqual({
+        route: "/api/test",
+        error: expect.stringContaining(
+          'export const dynamic = "force-static"/export const revalidate not configured on route "/api/test" with "output: export".',
+        ),
+      });
       // Only the 404 page should be generated, no regular pages
       expect(result.files.filter((f) => f !== "404.html")).toHaveLength(0);
     } finally {

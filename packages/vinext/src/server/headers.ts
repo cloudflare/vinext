@@ -152,6 +152,29 @@ export const VINEXT_PAGES_NO_FALLBACK_HEADER = "x-vinext-pages-no-fallback";
 export const VINEXT_PRERENDER_RENDER_ERROR_HEADER = "x-vinext-prerender-render-error";
 
 /**
+ * Prerender-only marker naming the Route Handler pattern that produced the
+ * response, so a static export writes only the handler's own body.
+ */
+export const VINEXT_PRERENDER_ROUTE_HANDLER_HEADER = "x-vinext-prerender-route-handler";
+
+/**
+ * Set by a static export's build on its request for a Route Handler. Next.js's
+ * export calls the handler directly, so a `public/` file at the same path
+ * doesn't answer in its place. Honored only on the build's own requests.
+ */
+export const VINEXT_PRERENDER_ROUTE_HANDLER_REQUEST_HEADER =
+  "x-vinext-prerender-route-handler-request";
+
+/**
+ * The value of `VINEXT_PRERENDER_ROUTE_HANDLER_HEADER` for a route pattern.
+ * A pattern keeps decoded static segments (`/日本`), which a header value
+ * can't hold, so it is percent-encoded.
+ */
+export function encodePrerenderRouteHandlerMarker(routePattern: string): string {
+  return encodeURIComponent(routePattern);
+}
+
+/**
  * `VINEXT_PRERENDER_RENDER_ERROR_HEADER` value for a Pages render that threw a
  * data-method usage error (`getStaticPaths` without `getStaticProps`, ...),
  * which fails the build.

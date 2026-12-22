@@ -117,6 +117,31 @@ function bindingName(pattern: BindingPattern): string | null {
   return pattern.type === "Identifier" ? pattern.name : null;
 }
 
+/** Whether a destructuring pattern (`{ a }`, `[a]`, `{ b: a = 1 }`) binds `name`. */
+function patternBindsName(pattern: BindingPattern, name: string): boolean {
+  switch (pattern.type) {
+    case "Identifier":
+      return pattern.name === name;
+    case "AssignmentPattern":
+      return patternBindsName(pattern.left, name);
+    case "ArrayPattern":
+      return pattern.elements.some(
+        (element) =>
+          element !== null &&
+          patternBindsName(element.type === "RestElement" ? element.argument : element, name),
+      );
+    case "ObjectPattern":
+      return pattern.properties.some((property) =>
+        patternBindsName(
+          property.type === "RestElement" ? property.argument : property.value,
+          name,
+        ),
+      );
+    default:
+      return false;
+  }
+}
+
 function declarationHasBindingName(declaration: Statement | null, name: string): boolean {
   if (declaration === null) return false;
 
@@ -189,10 +214,92 @@ function hasRuntimeExportedNameInProgram(program: Program, name: string): boolea
   for (const node of program.body) {
     if (node.type !== "ExportNamedDeclaration" || node.exportKind === "type") continue;
     if (declarationHasBindingName(node.declaration, name)) return true;
+    // `export class POST {}` or an enum exports a truthy POST at runtime too.
+    if (declarationBindsRuntimeName(node.declaration, name)) return true;
+    // `export const { POST } = handlers` exports POST at runtime too.
+    if (
+      node.declaration?.type === "VariableDeclaration" &&
+      node.declaration.declarations.some((declarator) => patternBindsName(declarator.id, name))
+    ) {
+      return true;
+    }
 
     for (const specifier of node.specifiers) {
       if (specifier.exportKind === "type") continue;
       if (moduleExportNameValue(specifier.exported ?? specifier.local) === name) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Whether the module exports `name` with a value that may be a function: not
+ * `export const <name> =` a literal, a template, an object or array literal,
+ * or `undefined`. Next.js checks
+ * `typeof mod.generateStaticParams == "function"`.
+ */
+function exportsPossibleFunctionInProgram(program: Program, name: string): boolean {
+  if (!hasRuntimeExportedNameInProgram(program, name)) return false;
+  const initializer = findExportedConstInitializerInProgram(program, name);
+  if (initializer === null) return true;
+  const expression = unwrapStaticExpression(initializer);
+  return !(
+    expression.type === "Literal" ||
+    expression.type === "TemplateLiteral" ||
+    expression.type === "ObjectExpression" ||
+    expression.type === "ArrayExpression" ||
+    (expression.type === "Identifier" && expression.name === "undefined")
+  );
+}
+
+/**
+ * Whether `name` is exported as a variable whose value is a falsy literal,
+ * `undefined`, `void <expression>` or no initializer at all, directly
+ * (`export const`, `let` or `var`) or through a local alias
+ * (`export { local as GET }`). A variable bound by destructuring
+ * (`export const { GET } = handlers`) counts too: its value can't be read
+ * reliably, so the caller keeps vinext's previous behavior for it.
+ */
+function exportsFalsyOrUnreadableValue(program: Program, name: string): boolean {
+  const isFalsyOrUnreadable = (
+    declarator: ESTree.VariableDeclarator,
+    binding: string,
+  ): boolean | null => {
+    if (declarator.id.type !== "Identifier") {
+      return patternBindsName(declarator.id, binding) ? true : null;
+    }
+    if (declarator.id.name !== binding) return null;
+    if (!declarator.init) return true;
+    const expression = unwrapStaticExpression(declarator.init);
+    if (expression.type === "Identifier") return expression.name === "undefined";
+    if (expression.type === "UnaryExpression") return expression.operator === "void";
+    return expression.type === "Literal" && !expression.value;
+  };
+  const topLevelBindingIsFalsy = (local: string): boolean => {
+    for (const node of program.body) {
+      const declaration = node.type === "ExportNamedDeclaration" ? node.declaration : node;
+      if (declaration?.type !== "VariableDeclaration") continue;
+      for (const declarator of declaration.declarations) {
+        const result = isFalsyOrUnreadable(declarator, local);
+        if (result !== null) return result;
+      }
+    }
+    return false;
+  };
+  for (const node of program.body) {
+    if (node.type !== "ExportNamedDeclaration" || node.exportKind === "type") continue;
+    if (node.declaration?.type === "VariableDeclaration") {
+      for (const declarator of node.declaration.declarations) {
+        const result = isFalsyOrUnreadable(declarator, name);
+        if (result !== null) return result;
+      }
+    }
+    if (node.source) continue;
+    for (const specifier of node.specifiers) {
+      if (specifier.exportKind === "type") continue;
+      if (moduleExportNameValue(specifier.exported ?? specifier.local) !== name) continue;
+      const local = moduleExportNameValue(specifier.local);
+      return local !== null && topLevelBindingIsFalsy(local);
     }
   }
   return false;
@@ -398,6 +505,87 @@ export function extractExportConstBoolean(code: string, name: string): boolean |
   return expression.type === "Literal" && typeof expression.value === "boolean"
     ? expression.value
     : null;
+}
+
+/**
+ * Reads a boolean segment config export the way the module's namespace
+ * would: `export const <name> = true`, or a top-level binding exported as
+ * `<name>` (`export { local as <name> }`). Returns null when nothing is
+ * exported as `<name>`, and "unknown" for a form this can't read reliably:
+ * a re-export from another module, a value that isn't a boolean literal, or
+ * a declaration that isn't a variable (`export function <name>() {}`).
+ */
+export function readExportedBoolean(code: string, name: string): boolean | null | "unknown" {
+  const program = parseRouteModule(code);
+  if (!program) return "unknown";
+  const booleanOf = (initializer: Expression | null | undefined): boolean | "unknown" => {
+    if (!initializer) return "unknown";
+    const expression = unwrapStaticExpression(initializer);
+    return expression.type === "Literal" && typeof expression.value === "boolean"
+      ? expression.value
+      : "unknown";
+  };
+  const topLevelBinding = (local: string): boolean | "unknown" => {
+    for (const node of program.body) {
+      const declaration = node.type === "ExportNamedDeclaration" ? node.declaration : node;
+      if (declaration?.type !== "VariableDeclaration") continue;
+      for (const declarator of declaration.declarations) {
+        if (bindingName(declarator.id) === local) return booleanOf(declarator.init);
+      }
+    }
+    return "unknown";
+  };
+  for (const node of program.body) {
+    if (node.type !== "ExportNamedDeclaration" || node.exportKind === "type") continue;
+    if (node.declaration?.type === "VariableDeclaration") {
+      for (const declarator of node.declaration.declarations) {
+        if (bindingName(declarator.id) === name) return booleanOf(declarator.init);
+        // `export const { dynamicParams } = ...`: exported, but its value
+        // isn't a literal the build can read.
+        if (patternBindsName(declarator.id, name)) return "unknown";
+      }
+    } else if (declarationBindsRuntimeName(node.declaration, name)) {
+      // `export function dynamicParams() {}`, a class or an enum: exported,
+      // but not a boolean the build can read.
+      return "unknown";
+    }
+    for (const specifier of node.specifiers) {
+      if (specifier.exportKind === "type") continue;
+      if (moduleExportNameValue(specifier.exported ?? specifier.local) !== name) continue;
+      if (node.source) return "unknown";
+      const local = moduleExportNameValue(specifier.local);
+      return local === null ? "unknown" : topLevelBinding(local);
+    }
+  }
+  return null;
+}
+
+/**
+ * Whether a non-variable export declaration (a function, class, enum,
+ * namespace or `import =` alias) binds `name` as a runtime value. Type
+ * aliases, interfaces and `declare` forms bind no value.
+ */
+function declarationBindsRuntimeName(
+  declaration: ESTree.Declaration | null | undefined,
+  name: string,
+): boolean {
+  if (
+    !declaration ||
+    declaration.type === "VariableDeclaration" ||
+    declaration.type === "TSTypeAliasDeclaration" ||
+    declaration.type === "TSInterfaceDeclaration"
+  ) {
+    return false;
+  }
+  if (declaration.type === "TSImportEqualsDeclaration") {
+    return declaration.importKind !== "type" && declaration.id.name === name;
+  }
+  if (declaration.type === "TSModuleDeclaration") {
+    return (
+      !declaration.declare && declaration.id.type === "Identifier" && declaration.id.name === name
+    );
+  }
+  return !declaration.declare && declaration.id?.name === name;
 }
 
 /**
@@ -792,8 +980,103 @@ export function classifyAppRouteHandler(filePath: string): {
         dynamicValue === "error" ||
         revalidateValue === Infinity ||
         (revalidateValue !== null && revalidateValue > 0) ||
-        hasRuntimeExportedNameInProgram(program, "generateStaticParams")),
+        exportsPossibleFunctionInProgram(program, "generateStaticParams")),
   };
+}
+
+/**
+ * Whether a Route Handler exports `dynamic` or `revalidate` in a form the
+ * build can't read: under an alias, re-exported, not `const`, or not a
+ * literal. Next.js reads the loaded module, so either may be the value
+ * (`"force-dynamic"`, `0`) that fails the export or keeps the handler out of
+ * it, whatever other static signal it has. `undefined` is read as unset.
+ */
+export function hasUnreadableRouteHandlerSegmentConfig(filePath: string): boolean {
+  let code: string;
+  try {
+    code = fs.readFileSync(filePath, "utf8");
+  } catch {
+    return true;
+  }
+  const program = parseRouteModule(code);
+  if (!program) return true;
+  for (const name of ["dynamic", "revalidate"] as const) {
+    if (!hasRuntimeExportedNameInProgram(program, name)) continue;
+    const initializer = findExportedConstInitializerInProgram(program, name);
+    if (initializer === null) return true;
+    const expression = unwrapStaticExpression(initializer);
+    if (expression.type === "Identifier" && expression.name === "undefined") continue;
+    const readable =
+      name === "dynamic"
+        ? extractStringFromConstInitializer(initializer) !== null
+        : extractStaticNumberValue(initializer) !== null;
+    if (!readable) return true;
+  }
+  return false;
+}
+
+/**
+ * Why Next.js fails a static export for this Route Handler's config, or null.
+ * Under `output: "export"`, Next.js rejects `dynamic = "force-dynamic"`, and a
+ * handler with GET that doesn't opt into static generation. Only a config the
+ * build reads for certain fails: a `dynamic` or `revalidate` it can't read, or
+ * an `export *`, keeps the handler out of the export instead.
+ *
+ * Ported from Next.js: packages/next/src/server/route-modules/app-route/module.ts
+ * (_onUserlandLoaded) and helpers/is-static-gen-enabled.ts
+ */
+export function getStaticExportRouteHandlerConfigError(
+  filePath: string,
+  pathname: string,
+): string | null {
+  let code: string;
+  try {
+    code = fs.readFileSync(filePath, "utf8");
+  } catch {
+    return null;
+  }
+  const program = parseRouteModule(code);
+  if (!program) return null;
+
+  const dynamicInitializer = findExportedConstInitializerInProgram(program, "dynamic");
+  const dynamicValue = extractStringFromConstInitializer(dynamicInitializer);
+  if (dynamicValue === "force-dynamic") {
+    return `export const dynamic = "force-dynamic" on page "${pathname}" cannot be used with "output: export". See more info here: https://nextjs.org/docs/advanced-features/static-html-export`;
+  }
+
+  // Next.js checks `userland["GET"]`, so a GET exported as a falsy literal,
+  // `undefined` or `void`, directly or through a local alias, isn't one. A
+  // GET bound by destructuring can't be read, so it raises no error and is
+  // left out, as before static export handled Route Handlers.
+  if (
+    !hasRuntimeExportedNameInProgram(program, "GET") ||
+    exportsFalsyOrUnreadableValue(program, "GET")
+  ) {
+    return null;
+  }
+  if (hasRuntimeExportAllInProgram(program)) return null;
+  if (exportsPossibleFunctionInProgram(program, "generateStaticParams")) return null;
+  if (hasRuntimeExportedNameInProgram(program, "dynamic")) {
+    // A `dynamic` the build can't read may be "force-static" or "error".
+    const dynamicExpression =
+      dynamicInitializer === null ? null : unwrapStaticExpression(dynamicInitializer);
+    const isUndefined =
+      dynamicExpression?.type === "Identifier" && dynamicExpression.name === "undefined";
+    if (dynamicValue === null && !isUndefined) return null;
+    if (dynamicValue === "force-static" || dynamicValue === "error") return null;
+  }
+  if (hasRuntimeExportedNameInProgram(program, "revalidate")) {
+    const revalidateInitializer = findExportedConstInitializerInProgram(program, "revalidate");
+    const revalidateValue =
+      revalidateInitializer === null ? null : extractStaticNumberValue(revalidateInitializer);
+    const revalidateExpression =
+      revalidateInitializer === null ? null : unwrapStaticExpression(revalidateInitializer);
+    // `revalidate = undefined` is no static config, as for `dynamic` above.
+    const isUndefined =
+      revalidateExpression?.type === "Identifier" && revalidateExpression.name === "undefined";
+    if (!isUndefined && (typeof revalidateValue !== "number" || revalidateValue > 0)) return null;
+  }
+  return `export const dynamic = "force-static"/export const revalidate not configured on route "${pathname}" with "output: export". See more info here: https://nextjs.org/docs/advanced-features/static-html-export`;
 }
 
 // ─── Row building ─────────────────────────────────────────────────────────────
@@ -817,9 +1100,13 @@ export function buildReportRows(options: {
 
   // Build a set of routes that were confirmed rendered by speculative prerender.
   const renderedRoutes = new Set<string>();
+  // Route Handlers a static export wrote as files.
+  const renderedRouteHandlers = new Set<string>();
   if (options.prerenderResult) {
     for (const r of options.prerenderResult.routes) {
-      if (r.status === "rendered") renderedRoutes.add(r.route);
+      if (r.status !== "rendered") continue;
+      renderedRoutes.add(r.route);
+      if (r.router === "route") renderedRouteHandlers.add(r.route);
     }
   }
 
@@ -842,6 +1129,11 @@ export function buildReportRows(options: {
     if (type === "unknown" && renderedRoutes.has(route.pattern)) {
       // Speculative prerender confirmed this route is static.
       rows.push({ pattern: route.pattern, type: "static", prerendered: true });
+    } else if (type === "api" && renderedRouteHandlers.has(route.pattern)) {
+      // Next.js prints a statically generated Route Handler as static (○).
+      // The export wrote it as a Route Handler, not by a speculative render,
+      // so it doesn't get the speculative-prerender note.
+      rows.push({ pattern: route.pattern, type: "static" });
     } else {
       rows.push({ pattern: route.pattern, type, revalidate });
     }

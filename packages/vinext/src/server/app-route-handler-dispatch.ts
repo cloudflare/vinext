@@ -49,6 +49,7 @@ import { readAppRouteHandlerCacheResponse } from "./app-route-handler-cache.js";
 import {
   applyDraftModeCachePolicy,
   executeAppRouteHandler,
+  isBuildPrerender,
   type AppRouteDebugLogger,
   type AppRouteHandlerFunction,
   type AppRouteParams,
@@ -459,7 +460,10 @@ async function dispatchAppRouteHandlerImpl(
       method,
       revalidateSeconds,
     });
-  const shouldReadRouteCache = isStoredRoute && !isOnDemandRevalidate;
+  // A static export's build calls the handler directly, as Next.js's
+  // exportAppRoute does, never serving a stored response in its place.
+  // Ported from Next.js: packages/next/src/export/routes/app-route.ts
+  const shouldReadRouteCache = isStoredRoute && !isOnDemandRevalidate && !isBuildPrerender();
   const revalidateReason = isOnDemandRevalidate
     ? "on-demand"
     : shouldReadRouteCache && revalidateSeconds !== Infinity

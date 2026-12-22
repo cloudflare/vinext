@@ -38,6 +38,7 @@ import {
   VINEXT_PRERENDER_METADATA_ROUTES_PATH,
   VINEXT_PRERENDER_RESUMED_ROUTE_HEADER,
   VINEXT_PRERENDER_REWRITTEN_HEADER,
+  VINEXT_PRERENDER_ROUTE_HANDLER_REQUEST_HEADER,
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
   VINEXT_PRERENDER_SECRET_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
@@ -2060,10 +2061,16 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     return composeResponseStageResponse(metadataRouteResponse);
   }
 
+  // A static export's build calls a Route Handler directly, as Next.js's
+  // export does, so a public file at its path doesn't answer in its place.
+  // Ported from Next.js: packages/next/src/export/index.ts
+  const isBuildRouteHandlerExport =
+    getRequestExecutionContext()?.isBuildPrerender === true &&
+    request.headers.get(VINEXT_PRERENDER_ROUTE_HANDLER_REQUEST_HEADER) === "1";
   // Late rewrites can also reach a public file, so the afterFiles and fallback
   // loops repeat this check.
   const servePublicFileIfMatched = (): Response | null => {
-    if (!filesystemRouteEligible) return null;
+    if (!filesystemRouteEligible || isBuildRouteHandlerExport) return null;
     const publicFileResponse = resolvePublicFileRoute({
       // A rewrite destination is still URL-encoded, like the request pathname.
       pathname: cleanPathnameIsRequestPathname ? requestPathname : cleanPathname,
