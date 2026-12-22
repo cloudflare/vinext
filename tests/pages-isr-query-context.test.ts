@@ -274,6 +274,8 @@ describe("Pages ISR request query context in production", () => {
   // Next.js's stale regeneration runs pages-handler.ts `doRender` on the
   // triggering request, which passes it `err: getRequestMeta(req, "invokeError")`.
   it("regenerates a stale /500 document with the triggering render error", async () => {
+    // Seed the entry here too, so the test doesn't depend on the one above.
+    await fetchCacheHit(`${baseUrl}${BASE_PATH}/nl/500`);
     await new Promise((resolve) => setTimeout(resolve, 1_200));
     const trigger = await fetch(`${baseUrl}${BASE_PATH}/nl/throws/stale`);
     expect(trigger.status).toBe(500);

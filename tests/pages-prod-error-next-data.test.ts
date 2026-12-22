@@ -144,6 +144,16 @@ describe("Pages production error page __NEXT_DATA__.err through a notFound /500"
     expect(html).not.toContain("secret detail");
   });
 
+  // The 404 page is part of the forced /500 render, so when it throws as well
+  // the server answers the plain 500 rather than rendering /500 again.
+  it("ends the error render when the 404 page rendered for it throws", async () => {
+    const res = await fetch(`${baseUrl}/error-loop`, { signal: AbortSignal.timeout(10_000) });
+    expect(res.status).toBe(500);
+    const html = await res.text();
+    expect(html).not.toContain("error page");
+    expect(html).not.toContain("error page loop");
+  });
+
   it("leaves err out of a plain 404", async () => {
     const res = await fetch(`${baseUrl}/missing`);
     expect(res.status).toBe(404);

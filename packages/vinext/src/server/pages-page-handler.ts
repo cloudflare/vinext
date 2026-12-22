@@ -1499,6 +1499,10 @@ export function createPagesPageHandler(
                 // Next.js keeps a render error on the request it renders the
                 // 404 page with (base-server.ts `invokeError`).
                 err,
+                // Reached from the forced /500 render, the 404 page is still
+                // part of that error render: if it throws too, answer the
+                // plain 500 instead of rendering /500 again.
+                __isInternalErrorRender: isInternalErrorRender,
               },
               initialResponseHeaders,
             );
