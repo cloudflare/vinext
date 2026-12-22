@@ -1299,6 +1299,34 @@ export function createBuilder(config) {
     },
   );
 
+  // The whole client outDir is uploaded as public assets. A build rejects
+  // these as it resolves its config; --skip-build checks them before the
+  // export writes there or anything is uploaded.
+  it.each([
+    [".", "contains the project root"],
+    ["app", 'overlaps the app directory "app"'],
+    ["public/static", 'overlaps the public directory "public"'],
+  ])(
+    "rejects a --skip-build static export whose client outDir is %s",
+    async (clientOutDir, message) => {
+      writeStaticExportProject("wrangler");
+      writeFile("public/robots.txt", "User-agent: *\n");
+      // Left by an earlier build with a safe config.
+      writeFile("dist/client/index.html", "<html></html>\n");
+      writeFile(
+        "vite.config.ts",
+        `import vinext from "../packages/vinext/src/index";\n\nexport default { plugins: [vinext({ clientOutDir: ${JSON.stringify(clientOutDir)} })] };\n`,
+      );
+      const { deploy } = await import("../packages/cloudflare/src/deploy.js");
+
+      await expect(deploy({ root: tmpDir, skipBuild: true })).rejects.toThrow(
+        `The client output directory "${clientOutDir}" ${message}`,
+      );
+      expect(runPrerenderMock).not.toHaveBeenCalled();
+      expect(spawn).not.toHaveBeenCalled();
+    },
+  );
+
   it("exports a static export into and uploads the client outDir its build resolved", async () => {
     writeStaticExportProject("wrangler");
     const viteUrl = pathToFileURL(createRequire(import.meta.url).resolve("vite")).href;

@@ -154,6 +154,10 @@
       "types": "./dist/build/prerender-paths.d.ts",
       "import": "./dist/build/prerender-paths.js"
     },
+    "./internal/build/clean-output": {
+      "types": "./dist/build/clean-output.d.ts",
+      "import": "./dist/build/clean-output.js"
+    },
     "./internal/build/lifecycle": {
       "types": "./dist/build/lifecycle.d.ts",
       "import": "./dist/build/lifecycle.js"

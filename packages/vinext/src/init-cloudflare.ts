@@ -283,11 +283,21 @@ export function setupCloudflareStaticExportFiles(
           '   "assets.run_worker_first", and set "assets.not_found_handling" to "404-page" so',
           "   unmatched URLs get the exported 404.html.",
         );
-      } else if (wranglerAssetsNeedWorker(updated)) {
-        // Wrangler rejects both for an assets-only Worker, as deploy does.
+      } else {
+        if (wranglerAssetsNeedWorker(updated)) {
+          // Wrangler rejects both for an assets-only Worker, as deploy does.
+          nextSteps.push(
+            `Warning: ${path.basename(wranglerPath)} sets "assets.binding" or "assets.run_worker_first",`,
+            "   which need a Worker. A static export deploys as static assets only: remove them.",
+          );
+        }
         nextSteps.push(
-          `Warning: ${path.basename(wranglerPath)} sets "assets.binding" or "assets.run_worker_first",`,
-          "   which need a Worker. A static export deploys as static assets only: remove them.",
+          ...staticExportWranglerAssetsWarnings(
+            updated,
+            path.basename(wranglerPath),
+            context.root,
+            context.staticExportAssetsDirectory,
+          ),
         );
       }
     }
@@ -308,6 +318,15 @@ export function setupCloudflareStaticExportFiles(
           "Warning: cloudflare.config.ts may set a Worker entrypoint. A static export deploys as",
           "   static assets only: remove the entrypoint and the Worker bindings, and set",
           '   "assets.notFoundHandling" to "404-page" so unmatched URLs get the exported 404.html.',
+        );
+      }
+      if (
+        !existingConfig.includes("entrypoint") &&
+        !/notFoundHandling\s*:\s*["']404-page["']/.test(existingConfig)
+      ) {
+        nextSteps.push(
+          'Warning: cloudflare.config.ts may not set "assets.notFoundHandling" to "404-page". Set it,',
+          "   so unmatched URLs get the exported 404.html.",
         );
       }
       if (existingConfig.includes("containers")) {
@@ -1678,6 +1697,49 @@ function wranglerAssetsNeedWorker(code: string): boolean {
   if (!isUnknownRecord(assets)) return false;
   const runWorkerFirst = assets.run_worker_first;
   return assets.binding !== undefined || runWorkerFirst === true || Array.isArray(runWorkerFirst);
+}
+
+/**
+ * Warnings for an existing Wrangler `assets` block that init keeps for a
+ * static export but that doesn't serve it as deployed: a `directory` other
+ * than the one the export is written to, which plain `wrangler dev` serves
+ * (deploy uploads the export with `--assets`), or a `not_found_handling`
+ * other than `"404-page"`, so unmatched URLs don't get the exported 404.html.
+ * An `assets` block that can't be parsed is left to deploy.
+ */
+function staticExportWranglerAssetsWarnings(
+  code: string,
+  fileName: string,
+  root: string,
+  assetsDirectory = "dist/client",
+): string[] {
+  const property = findTopLevelJsonProperty(code, "assets");
+  if (!property) return [];
+  let assets: unknown;
+  try {
+    assets = JSON.parse(stripJsonComments(code.slice(property.valueStart, property.valueEnd)));
+  } catch {
+    return [];
+  }
+  if (!isUnknownRecord(assets)) return [];
+  const warnings: string[] = [];
+  if (
+    typeof assets.directory === "string" &&
+    path.resolve(root, assets.directory) !== path.resolve(root, assetsDirectory)
+  ) {
+    warnings.push(
+      `Warning: ${fileName} sets "assets.directory" to "${assets.directory}", but the static export is`,
+      `   written to "${assetsDirectory}", so \`wrangler dev\` serves other files than deploy uploads.`,
+      `   Set "assets.directory" to "${assetsDirectory}".`,
+    );
+  }
+  if (assets.not_found_handling !== "404-page") {
+    warnings.push(
+      `Warning: ${fileName} doesn't set "assets.not_found_handling" to "404-page", so unmatched`,
+      '   URLs don\'t get the exported 404.html. Set it to "404-page".',
+    );
+  }
+  return warnings;
 }
 
 /**

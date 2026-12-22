@@ -1809,6 +1809,65 @@ export default defineConfig({
     },
   );
 
+  // An assets-only block init keeps: plain `wrangler dev` serves its
+  // directory, and only "404-page" serves the exported 404.html.
+  it.each([
+    {
+      name: "another directory and no not-found handling",
+      assets: '{ "directory": "public" }',
+      warnings: [
+        'Warning: wrangler.jsonc sets "assets.directory" to "public", but the static export is',
+        'Warning: wrangler.jsonc doesn\'t set "assets.not_found_handling" to "404-page"',
+      ],
+    },
+    {
+      name: 'not_found_handling "none"',
+      assets: '{ "directory": "./dist/client", "not_found_handling": "none" }',
+      warnings: ['Warning: wrangler.jsonc doesn\'t set "assets.not_found_handling" to "404-page"'],
+    },
+    {
+      name: "the export's settings",
+      assets: '{ "directory": "dist/client", "not_found_handling": "404-page" }',
+      warnings: [],
+    },
+  ])(
+    "keeps an existing assets-only Wrangler block with $name for a static export",
+    async ({ assets, warnings }) => {
+      setupProject(tmpDir, { router: "app", typeModule: true });
+      writeFile(tmpDir, "next.config.mjs", 'export default { output: "export" };\n');
+      const wrangler = `{ "name": "existing", "assets": ${assets} }\n`;
+      writeFile(tmpDir, "wrangler.jsonc", wrangler);
+      const { output } = await runInit(tmpDir, {
+        install: false,
+        cloudflare: {
+          dataCache: "none",
+          cdnCache: "none",
+          imageOptimization: "none",
+          legacyWrangler: true,
+        },
+      });
+      expect(readFile(tmpDir, "wrangler.jsonc")).toBe(wrangler);
+      for (const warning of warnings) expect(output).toContain(warning);
+      if (warnings.length === 0) expect(output).not.toContain("Warning: wrangler.jsonc");
+    },
+  );
+
+  it("warns when an existing static export cloudflare.config.ts doesn't serve the 404 page", async () => {
+    setupProject(tmpDir, { router: "app", typeModule: true });
+    writeFile(tmpDir, "next.config.mjs", 'export default { output: "export" };\n');
+    const config =
+      'export default { worker: { name: "existing", compatibilityDate: "2026-01-01" } };\n';
+    writeFile(tmpDir, "cloudflare.config.ts", config);
+    const { output } = await runInit(tmpDir, {
+      install: false,
+      cloudflare: { dataCache: "none", cdnCache: "none", imageOptimization: "none" },
+    });
+    expect(readFile(tmpDir, "cloudflare.config.ts")).toBe(config);
+    expect(output).toContain(
+      'Warning: cloudflare.config.ts may not set "assets.notFoundHandling" to "404-page"',
+    );
+  });
+
   // The source match misses a cloudflare() the Vite config composes from
   // another module; the loaded config doesn't.
   it("warns about a cloudflare() a static export's Vite config composes", async () => {

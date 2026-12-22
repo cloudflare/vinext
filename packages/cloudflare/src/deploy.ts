@@ -26,6 +26,7 @@ import {
   type BuildLifecycleInvocation,
 } from "vinext/internal/build/lifecycle";
 import { runPrerender } from "vinext/internal/build/run-prerender";
+import { assertOutputDirIsSafe } from "vinext/internal/build/clean-output";
 import { printBuildReport } from "vinext/internal/build/report";
 import { loadDotenv } from "vinext/internal/config/dotenv";
 import {
@@ -2512,6 +2513,27 @@ async function assertStaticExportCloudflareConfig(
 }
 
 /**
+ * The export is written into the client output directory and that whole
+ * directory is uploaded as public assets, so it may not hold the project, a
+ * Git directory or the app's sources. A build rejects such a directory as it
+ * resolves its config; `--skip-build` doesn't run that check, so run it here.
+ */
+function assertStaticExportDirectoryIsSafe(
+  root: string,
+  assetsDirectory: string,
+  appDirOption: string | undefined,
+): void {
+  const bases = appDirOption ? [path.resolve(root, appDirOption)] : [root, path.join(root, "src")];
+  const protectedDirs: Record<string, string> = {};
+  for (const name of ["app", "pages"]) {
+    const dir = bases.map((base) => path.join(base, name)).find((dir) => fs.existsSync(dir));
+    if (dir) protectedDirs[name] = dir;
+  }
+  if (fs.existsSync(path.join(root, "public"))) protectedDirs.public = path.join(root, "public");
+  assertOutputDirIsSafe("client output directory", assetsDirectory, { root, protectedDirs });
+}
+
+/**
  * Next.js gives a static export no server, so it deploys as an assets-only
  * Worker: build, export into the client output directory, and upload that
  * directory with no Worker code. A URL with no exported file gets what the
@@ -2554,6 +2576,7 @@ async function deployStaticExport(context: {
     console.log("\n  Skipping build (--skip-build)");
   }
   routeRootConfig = { ...routeRootConfig, clientOutDir: assetsDirectory };
+  assertStaticExportDirectoryIsSafe(root, assetsDirectory, routeRootConfig.appDir);
 
   const prerenderDecision = resolveVinextPrerenderDecision({
     prerenderAllFlag: options.prerenderAll,
