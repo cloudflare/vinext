@@ -287,16 +287,46 @@ const explicitColorPlugin = {
   },
 };
 
+type LatePostcssHook = (config: { css?: { postcss?: unknown } }) => unknown;
+const returnPostcss =
+  (postcss: object): LatePostcssHook =>
+  () => ({ css: { postcss } });
+
 describe.each([
-  { label: "explicit plugins", postcss: { plugins: [explicitColorPlugin] }, color: "chocolate" },
+  {
+    label: "explicit plugins",
+    hook: returnPostcss({ plugins: [explicitColorPlugin] }),
+    color: "chocolate",
+  },
   // Any inline css.postcss object makes Vite load no config file, so no
   // config runs, as when the user's own config sets it.
-  { label: "only a non-plugin option", postcss: { map: false }, color: "red" },
-  { label: "an empty object", postcss: {}, color: "red" },
-  { label: "no plugins", postcss: { plugins: [] }, color: "red" },
+  { label: "only a non-plugin option", hook: returnPostcss({ map: false }), color: "red" },
+  { label: "an empty object", hook: returnPostcss({}), color: "red" },
+  { label: "no plugins", hook: returnPostcss({ plugins: [] }), color: "red" },
+  // Vite passes the merged config to each hook, and keeps changes a hook
+  // makes to it in place when it returns nothing.
+  {
+    label: "an option set in place",
+    hook: ((config) => {
+      config.css ??= {};
+      config.css.postcss ??= {};
+      (config.css.postcss as { map?: boolean }).map = false;
+    }) satisfies LatePostcssHook,
+    color: "red",
+  },
+  {
+    label: "a plugin added in place",
+    hook: ((config) => {
+      config.css ??= {};
+      config.css.postcss ??= {};
+      const postcss = config.css.postcss as { plugins?: unknown[] };
+      (postcss.plugins ??= []).push(explicitColorPlugin);
+    }) satisfies LatePostcssHook,
+    color: "chocolate",
+  },
 ])(
   "experimental.turbopackLocalPostcssConfig: true, css.postcss with $label set by a later plugin",
-  ({ postcss, color }) => {
+  ({ hook, color }) => {
     let dir: string;
     let server: ViteDevServer;
 
@@ -312,7 +342,7 @@ describe.each([
           {
             name: "explicit-postcss",
             enforce: "post",
-            config: { order: "post", handler: () => ({ css: { postcss } }) },
+            config: { order: "post", handler: hook },
           },
         ],
       }));
@@ -517,23 +547,25 @@ describe("experimental.turbopackLocalPostcssConfig: true, production build", () 
     expect(css).toMatch(/color\s*:\s*orange/);
   });
 
-  it("loads a config once for all of buildApp()'s environment builds", () => {
+  it("loads a config again in each environment build", () => {
     // @vitejs/plugin-rsc builds rsc, ssr, rsc, client and ssr one after
-    // another. The configs stay loaded until the last of them has built.
-    expect(firstBuildLoads).toBe(1);
+    // another. The configs are dropped once no environment is building.
+    expect(firstBuildLoads).toBeGreaterThan(1);
   });
 
   it("loads an edited config again in a later build in the same process", async () => {
     // Programmatic builds don't have to exit after buildApp(). The configs a
-    // build loaded are dropped once buildApp() has built every environment,
-    // so the next build reads styles/dir1's config from its file again.
+    // build loaded are dropped once no environment is building, so the next
+    // build reads styles/dir1's config from its file again.
     const configPath = path.join(dir, "styles/dir1/postcss.config.js");
     const source = await fs.readFile(configPath, "utf8");
     await fs.writeFile(configPath, source.replace('color: "blue"', 'color: "lime"'));
     const rebuilt = await buildCss();
     expect(rebuilt).toMatch(/color\s*:\s*(lime|#0f0)/);
     expect(rebuilt).not.toMatch(/color\s*:\s*(blue|#00f)/);
-    expect((globalThis as { __dir1PostcssConfigLoads?: number }).__dir1PostcssConfigLoads).toBe(1);
+    expect((globalThis as { __dir1PostcssConfigLoads?: number }).__dir1PostcssConfigLoads).toBe(
+      firstBuildLoads,
+    );
   }, 120_000);
 
   it("loads an edited config again after a failed build in the same process", async () => {
@@ -566,7 +598,7 @@ describe("experimental.turbopackLocalPostcssConfig: true, production build", () 
     counter.__dir1PostcssConfigLoads = 0;
     await builder.buildApp();
     expect(await readBuiltCss(outDir)).toMatch(/color\s*:\s*(fuchsia|#f0f|#ff00ff)/);
-    expect(counter.__dir1PostcssConfigLoads).toBe(1);
+    expect(counter.__dir1PostcssConfigLoads).toBe(firstBuildLoads);
 
     await fs.writeFile(
       configPath,
@@ -582,7 +614,7 @@ describe("experimental.turbopackLocalPostcssConfig: true, production build", () 
     );
     const rebuilt = await buildCss();
     expect(rebuilt).toMatch(/color\s*:\s*(teal|#008080)/);
-    expect(counter.__dir1PostcssConfigLoads).toBe(1);
+    expect(counter.__dir1PostcssConfigLoads).toBe(firstBuildLoads);
   }, 180_000);
 
   it("loads an edited config again when a failed environment build is retried", async () => {
@@ -608,6 +640,34 @@ describe("experimental.turbopackLocalPostcssConfig: true, production build", () 
     await fs.writeFile(
       configPath,
       source.replace(pluginCall, 'require("../postcss-plugin.js")({ color: "olive" })'),
+    );
+    counter.__dir1PostcssConfigLoads = 0;
+    await builder.build(builder.environments.rsc);
+    expect(counter.__dir1PostcssConfigLoads).toBe(1);
+  }, 120_000);
+
+  it("loads an edited config again when an environment is built after a failed buildApp()", async () => {
+    // Vite runs no hook when buildApp() rejects, and builder.build(environment)
+    // runs no buildApp hook either.
+    const configPath = path.join(dir, "styles/dir1/postcss.config.js");
+    const source = await fs.readFile(configPath, "utf8");
+    const pluginCall = /require\("\.\.\/postcss-plugin\.js"\)\(\{ color: "\w+" \}\)/;
+    await fs.writeFile(
+      configPath,
+      source.replace(
+        pluginCall,
+        '{ postcssPlugin: "fail", Once() { throw new Error("dir1 plugin failed"); } }',
+      ),
+    );
+    const { builder, outDir } = await createAppFixtureBuilder(dir);
+    outDirs.push(outDir);
+    const counter = globalThis as { __dir1PostcssConfigLoads?: number };
+    counter.__dir1PostcssConfigLoads = 0;
+    await expect(builder.buildApp()).rejects.toThrow(/dir1 plugin failed/);
+
+    await fs.writeFile(
+      configPath,
+      source.replace(pluginCall, 'require("../postcss-plugin.js")({ color: "navy" })'),
     );
     counter.__dir1PostcssConfigLoads = 0;
     await builder.build(builder.environments.rsc);

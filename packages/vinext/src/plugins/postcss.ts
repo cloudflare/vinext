@@ -653,14 +653,21 @@ type PostcssConfigSelection = { configPath: string; plugins: unknown[] };
  * `config`'s plugin runs the selected config's plugins on each stylesheet.
  * `close` closes the module runners TypeScript configs were loaded through,
  * once no more CSS is compiled with `config`; configs load again after it.
- * `deactivate` makes the plugin leave every stylesheet alone.
+ * `deactivate` makes the plugin leave every stylesheet alone. `isUnchanged`
+ * tells whether a value is still `config` as it was returned, with no option
+ * or plugin added, removed or replaced in place.
  */
 export function resolvePerFilePostcssConfig(
   projectRoot: string,
   localFirst: boolean,
   transpiledPackages: readonly string[],
 ):
-  | { config: { plugins: unknown[] }; close: () => Promise<void>; deactivate: () => void }
+  | {
+      config: { plugins: unknown[] };
+      close: () => Promise<void>;
+      deactivate: () => void;
+      isUnchanged: (value: unknown) => boolean;
+    }
   | undefined {
   const stopDir = toSlash(searchForWorkspaceRoot(projectRoot));
   // Search as widely as Vite does, so a config Vite would load is never dropped.
@@ -732,31 +739,35 @@ export function resolvePerFilePostcssConfig(
     return null;
   }
 
-  const config = {
-    plugins: [
-      {
-        postcssPlugin: "vinext:postcss-config",
-        // Vite's postcss-import has already inlined the stylesheet's
-        // `@import`s, so they go through the stylesheet's config with it.
-        async Once(root: unknown, { result, postcss }: PostcssHelpers) {
-          if (!active) return;
-          const { from, to, map } = result.opts;
-          const file = from?.replace(/[?#].*$/, "");
-          const selection = await select(file && path.isAbsolute(file) ? file : null);
-          if (!selection || selection.plugins.length === 0) return;
-          // The selected plugins see the source map option Vite's own pass
-          // has, as Turbopack passes its `sourceMap` flag.
-          const { messages } = await postcss(selection.plugins).process(root, { from, to, map });
-          result.messages.push(...messages);
-        },
-      },
-    ],
+  const plugin = {
+    postcssPlugin: "vinext:postcss-config",
+    // Vite's postcss-import has already inlined the stylesheet's
+    // `@import`s, so they go through the stylesheet's config with it.
+    async Once(root: unknown, { result, postcss }: PostcssHelpers) {
+      if (!active) return;
+      const { from, to, map } = result.opts;
+      const file = from?.replace(/[?#].*$/, "");
+      const selection = await select(file && path.isAbsolute(file) ? file : null);
+      if (!selection || selection.plugins.length === 0) return;
+      // The selected plugins see the source map option Vite's own pass
+      // has, as Turbopack passes its `sourceMap` flag.
+      const { messages } = await postcss(selection.plugins).process(root, { from, to, map });
+      result.messages.push(...messages);
+    },
   };
+  const plugins = [plugin];
+  const config = { plugins };
   return {
     config,
     close,
     deactivate: () => {
       active = false;
     },
+    isUnchanged: (value) =>
+      value === config &&
+      Object.keys(config).length === 1 &&
+      config.plugins === plugins &&
+      plugins.length === 1 &&
+      plugins[0] === plugin,
   };
 }

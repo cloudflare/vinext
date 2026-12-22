@@ -2487,22 +2487,18 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // server's environments concurrently, each after only its own transforms,
   // so it closes on the last environment's call: another environment may
   // still be running a config's plugins until then. A build environment uses
-  // the config from its buildStart, which calls `start`, to its closeBundle.
-  // Within createBuilder().buildApp(), environments build one after another,
-  // some more than once (@vitejs/plugin-rsc builds rsc, ssr, rsc, client and
-  // ssr), so `holdForBuildApp` keeps the configs loaded until `buildAppDone`.
-  // It first drops what an earlier, failed buildApp() call on the same
-  // builder loaded, as Vite runs no hook when buildApp() rejects.
+  // the config from its buildStart, which calls `start`, to its closeBundle,
+  // and the configs are dropped when no environment is building.
+  // createBuilder().buildApp() calls `reset` first, as Vite runs no hook when
+  // an earlier buildApp() call rejected.
   // The post-ordered `vinext:postcss-config` config hook leaves its
   // per-stylesheet config pending until configResolved.
   const closePostcssConfigRunners = new WeakMap<
     ResolvedConfig,
     {
-      start: (environment: object) => void;
+      start: (environment: object) => Promise<void>;
       end: (environment: object) => Promise<void>;
-      holdForBuildApp: () => Promise<void>;
-      /** `environmentsLeft`: builds Vite still runs after the buildApp hooks. */
-      buildAppDone: (environmentsLeft: number) => Promise<void>;
+      reset: () => Promise<void>;
     }
   >();
   let pendingPerFilePostcss: ReturnType<typeof resolvePerFilePostcssConfig>;
@@ -6042,54 +6038,42 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           // plugin went in. An explicit PostCSS config, even an empty one,
           // turns per-stylesheet selection off, as it does set before vinext's
           // hook. Vite's mergeConfig keeps vinext's object as it is unless a
-          // later hook merges into it, which makes a new one, or replaces it,
-          // and resolving the CSS options keeps it too.
-          if (config.css.postcss !== perFilePostcss.config) perFilePostcss.deactivate();
+          // later hook merges into it, which makes a new one, or replaces it;
+          // a hook may also change the object in place. Resolving the CSS
+          // options keeps it.
+          if (!perFilePostcss.isUnchanged(config.css.postcss)) perFilePostcss.deactivate();
           if (config.command === "serve") {
             let openEnvironments = Object.keys(config.environments).length;
             closePostcssConfigRunners.set(config, {
-              start: () => {},
+              start: async () => {},
               end: async () => {
                 openEnvironments -= 1;
                 if (openEnvironments === 0) await closeRunners();
               },
-              holdForBuildApp: async () => {},
-              buildAppDone: async () => {},
+              reset: async () => {},
             });
           } else {
+            // Environments may build concurrently, so the configs are dropped
+            // once none of them is building. Builds one after another, as in
+            // buildApp(), each load the configs again, as webpack's
+            // postcss-loader does in each compilation.
             const building = new Set<object>();
-            let held = false;
-            // Builds Vite runs itself after the buildApp hooks, when none
-            // of them built an environment.
-            let buildsLeft = 0;
             closePostcssConfigRunners.set(config, {
-              start: (environment) => {
+              start: async (environment) => {
+                // An environment never builds twice at once: its earlier
+                // build failed before its closeBundle.
+                if (building.delete(environment) && building.size === 0) await closeRunners();
                 building.add(environment);
               },
               end: async (environment) => {
-                if (!building.delete(environment)) return;
-                if (buildsLeft > 0) {
-                  buildsLeft -= 1;
-                  if (buildsLeft === 0) held = false;
-                }
-                if (!held && building.size === 0) await closeRunners();
+                if (building.delete(environment) && building.size === 0) await closeRunners();
               },
-              holdForBuildApp: async () => {
-                // A failed buildApp() call on the same builder skipped its
-                // cleanup: drop what it loaded, so this one reads the files.
-                // None of the builder's environments is building now.
+              reset: async () => {
+                // None of the builder's environments is building when
+                // buildApp() starts: drop what an earlier build that failed
+                // before its closeBundle loaded, so this one reads the files.
                 building.clear();
-                buildsLeft = 0;
-                held = true;
                 await closeRunners();
-              },
-              buildAppDone: async (environmentsLeft) => {
-                if (environmentsLeft > 0) {
-                  buildsLeft = environmentsLeft;
-                  return;
-                }
-                held = false;
-                if (building.size === 0) await closeRunners();
               },
             });
           }
@@ -9541,9 +9525,9 @@ export const loadServerActionClient = ${
         };
       },
 
-      buildStart() {
+      async buildStart() {
         if (this.environment?.mode !== "build") return;
-        closePostcssConfigRunners
+        await closePostcssConfigRunners
           .get(this.environment.getTopLevelConfig())
           ?.start(this.environment);
       },
@@ -9553,7 +9537,7 @@ export const loadServerActionClient = ${
         order: "pre",
         async handler(builder) {
           for (const config of builderConfigs(builder)) {
-            await closePostcssConfigRunners.get(config)?.holdForBuildApp();
+            await closePostcssConfigRunners.get(config)?.reset();
           }
         },
       },
@@ -9566,27 +9550,6 @@ export const loadServerActionClient = ${
         await closePostcssConfigRunners
           .get(this.environment.getTopLevelConfig())
           ?.end(this.environment);
-      },
-    },
-    {
-      name: "vinext:postcss-config-build-app",
-      apply: "build",
-      // Runs after the other buildApp hooks and the builder's own buildApp,
-      // which build the environments. When none of them built one, Vite
-      // builds each environment once after this hook.
-      buildApp: {
-        order: "post",
-        async handler(builder) {
-          const environments = Object.values(builder.environments);
-          const noneBuilt = environments.every((environment) => !environment.isBuilt);
-          for (const config of builderConfigs(builder)) {
-            const environmentsLeft = noneBuilt
-              ? environments.filter((environment) => environment.getTopLevelConfig() === config)
-                  .length
-              : 0;
-            await closePostcssConfigRunners.get(config)?.buildAppDone(environmentsLeft);
-          }
-        },
       },
     },
     createAppSegmentConfigPlugin("pre"),
