@@ -20,7 +20,10 @@
 // - `app/alias.css`: a stylesheet's `@import` of the aliased module, also with a
 //   hash;
 // - `lib/assignment.js`: assignments to the imported bindings;
-// - `overridden-lib`: a `false` alias a user Vite alias overrides.
+// - `overridden-lib`: a `false` alias a user Vite alias overrides;
+// - `/api/per-compiler` and `/client`: webpack aliases set to `false` for one
+//   compiler only (`isServer`);
+// - `#optional?query`: a package-internal specifier is aliased only exactly.
 
 import fs from "node:fs/promises";
 import type { Server } from "node:http";
@@ -58,6 +61,20 @@ const SUBPATH_VALUES = {
   internalNamedIsUndefined: true,
 };
 
+// The webpack hook aliases `per-compiler-lib/client` to `false` for the client
+// compiler, and `per-compiler-lib/server` for the server compiler. Route
+// handlers and SSR take the server compiler's aliases.
+const PER_COMPILER_ROUTE_VALUES = {
+  clientFalse: { value: "per-compiler-client-module" },
+  serverFalseIsUndefined: true,
+};
+const PER_COMPILER_SSR_VALUES = {
+  clientFalseValue: "per-compiler-client-module",
+  serverFalseIsUndefined: true,
+};
+
+const EMPTY_ALIAS_MODULE_ID = "\0vinext:empty-alias-module";
+
 const HOISTING_VALUES = {
   namedImportIsUndefined: true,
   defaultImportIsUndefined: true,
@@ -77,7 +94,7 @@ async function getJson(baseUrl: string, pathname: string): Promise<Record<string
  */
 async function getClientValues(
   baseUrl: string,
-  id: "client-values" | "dependency-values" = "client-values",
+  id: "client-values" | "dependency-values" | "per-compiler-values" = "client-values",
 ): Promise<unknown> {
   const { res, html } = await fetchHtml(baseUrl, "/client");
   expect(res.status, html.slice(0, 500)).toBe(200);
@@ -138,6 +155,50 @@ describe("resolve-alias-false (dev)", () => {
   describe("subpaths", () => {
     it("aliases the exact specifier with or without a query, and not a subpath", async () => {
       expect(await getJson(baseUrl, "/api/subpath")).toEqual(SUBPATH_VALUES);
+    });
+  });
+
+  describe("package-internal specifiers", () => {
+    it("aliases a package-internal specifier only exactly", async () => {
+      // Turbopack keeps a `#` request whole as its path
+      // (`Request::PackageInternal`, turbopack-core/src/resolve/parse.rs), so
+      // the exact `#optional` key doesn't match it with a query or fragment.
+      // The fixture has no `imports` field, so those stay unresolved.
+      const importer = path.join(FIXTURE_DIR, "app/api/subpath/route.js");
+      const resolve = async (id: string) =>
+        (await server.environments.rsc.pluginContainer.resolveId(id, importer))?.id ?? null;
+      expect(await resolve("#optional")).toBe(EMPTY_ALIAS_MODULE_ID);
+      expect(await resolve("#optional?query")).toBeNull();
+      expect(await resolve("#optional#fragment")).toBeNull();
+    });
+  });
+
+  describe("per-compiler webpack aliases", () => {
+    it("applies the server compiler's false aliases to route handlers", async () => {
+      expect(await getJson(baseUrl, "/api/per-compiler")).toEqual(PER_COMPILER_ROUTE_VALUES);
+    });
+
+    it("applies the server compiler's false aliases to SSR", async () => {
+      expect(await getClientValues(baseUrl, "per-compiler-values")).toEqual(
+        PER_COMPILER_SSR_VALUES,
+      );
+    });
+
+    it("applies the client compiler's false aliases to the browser", async () => {
+      const importer = path.join(FIXTURE_DIR, "app/client/per-compiler.tsx");
+      const resolve = async (env: "client" | "ssr" | "rsc", id: string) =>
+        (await server.environments[env].pluginContainer.resolveId(id, importer))?.id ?? null;
+      expect(await resolve("client", "per-compiler-lib/client")).toBe(EMPTY_ALIAS_MODULE_ID);
+      // The browser's copy may be pre-bundled (`deps/per-compiler-lib_server.js`).
+      expect(await resolve("client", "per-compiler-lib/server")).toMatch(
+        /\/per-compiler-lib[/_]server\.js(?:\?|$)/,
+      );
+      for (const env of ["ssr", "rsc"] as const) {
+        expect(await resolve(env, "per-compiler-lib/client")).toMatch(
+          /\/per-compiler-lib\/client\.js(?:\?|$)/,
+        );
+        expect(await resolve(env, "per-compiler-lib/server")).toBe(EMPTY_ALIAS_MODULE_ID);
+      }
     });
   });
 
@@ -357,6 +418,20 @@ describe("resolve-alias-false (production)", () => {
   it("server-renders the empty module's values in a client component", async () => {
     expect(await getClientValues(baseUrl)).toEqual(CLIENT_VALUES);
     expect(await getClientValues(baseUrl, "dependency-values")).toEqual(CLIENT_VALUES);
+  });
+
+  it("applies each compiler's false aliases to its environments", async () => {
+    expect(await getJson(baseUrl, "/api/per-compiler")).toEqual(PER_COMPILER_ROUTE_VALUES);
+    expect(await getClientValues(baseUrl, "per-compiler-values")).toEqual(PER_COMPILER_SSR_VALUES);
+    const clientDir = path.join(outDir ?? "", "client");
+    const scripts = (await fs.readdir(clientDir, { recursive: true })).filter((file) =>
+      file.endsWith(".js"),
+    );
+    const js = (
+      await Promise.all(scripts.map((file) => fs.readFile(path.join(clientDir, file), "utf8")))
+    ).join("\n");
+    expect(js).toContain("per-compiler-server-module");
+    expect(js).not.toContain("per-compiler-client-module");
   });
 
   it("bundles a stylesheet that imports the aliased module", async () => {

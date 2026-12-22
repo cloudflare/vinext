@@ -1956,10 +1956,11 @@ module.exports = function withManifest(config = {}) {
     fs.writeFileSync(
       path.join(tmpDir, "next.config.js"),
       `module.exports = {
-        webpack(config) {
+        webpack(config, { isServer }) {
           config.resolve = config.resolve || {};
           config.resolve.alias = config.resolve.alias || {};
           config.resolve.alias["some-lib"] = false;
+          config.resolve.alias[isServer ? "server-lib" : "client-lib"] = false;
           return config;
         }
       };`,
@@ -1969,6 +1970,13 @@ module.exports = function withManifest(config = {}) {
     const config = await resolveNextConfig(rawConfig, tmpDir);
 
     expect(config.aliases["some-lib"]).toBe(EMPTY_ALIAS_TARGET);
+    // A key set to `false` for one compiler only applies to its environments.
+    expect(config.aliases).not.toHaveProperty("client-lib");
+    expect(config.aliases).not.toHaveProperty("server-lib");
+    expect(config.environmentFalseAliases).toEqual({
+      client: ["client-lib"],
+      server: ["server-lib"],
+    });
   });
 
   it("does not attribute turbopack aliases to webpack support warnings", async () => {
@@ -3215,6 +3223,7 @@ describe("detectNextIntlConfig", () => {
       mdx: null,
       nextIntlCatalogLoader: null,
       aliases: {},
+      environmentFalseAliases: { client: [], server: [] },
       allowedDevOrigins: [],
       serverActionsAllowedOrigins: [],
       allowedRevalidateHeaderKeys: [],

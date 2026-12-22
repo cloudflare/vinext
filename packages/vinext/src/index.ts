@@ -292,6 +292,7 @@ import {
   createResolveAliasFalsePlugin,
   createResolveAliasFalseWorkerPlugins,
   EMPTY_ALIAS_TARGET,
+  falseAliasFind,
 } from "./plugins/resolve-alias-false.js";
 import { createNitroDevDepsOptimizerGatePlugin } from "./plugins/nitro-dev-deps-optimizer-gate.js";
 import { createClientCompileHintsPlugin } from "./plugins/client-compile-hints.js";
@@ -1827,12 +1828,9 @@ function buildResolveAliasEntries(
               ),
             }
           : replacement === EMPTY_ALIAS_TARGET
-            ? // A `false` alias matches only its exact key, as Turbopack's
-              // `AliasPattern::Exact` does, where a string find would also
-              // match `key/...`. Turbopack matches the request's path, so
-              // `key?query` and `key#hash` are aliased too. The find takes the
-              // suffix with it: a stylesheet reads the target from disk.
-              { find: new RegExp(`^${escapeRegExp(find)}(?:[?#].*)?$`, "s"), replacement }
+            ? // A `false` alias matches only its exact key (and a query or
+              // hash after it), where a string find would also match `key/...`.
+              { find: falseAliasFind(find), replacement }
             : { find, replacement },
     ),
   ];
@@ -5048,7 +5046,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             plugins: () => [
               createWorkerImageImportsPlugin({ deploymentId: nextConfig.deploymentId }),
               createWorkerServerOnlyImportsPlugin(),
-              ...createResolveAliasFalseWorkerPlugins(nextConfig.aliases),
+              ...createResolveAliasFalseWorkerPlugins(
+                nextConfig.aliases,
+                nextConfig.environmentFalseAliases,
+              ),
               ...(rscPluginModulePromise && resolvedRscPath
                 ? [
                     createWorkerUseServerPlugins({
@@ -7516,7 +7517,10 @@ export const loadServerActionClient = ${
       () => nextConfig.nextIntlCatalogLoader,
     ),
     // `false` entries of turbopack/webpack aliases resolve to an empty module.
-    createResolveAliasFalsePlugin(() => nextConfig.aliases),
+    createResolveAliasFalsePlugin(
+      () => nextConfig.aliases,
+      () => nextConfig.environmentFalseAliases,
+    ),
     {
       name: "vinext:instrumentation-client-inject",
       enforce: "pre",

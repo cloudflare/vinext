@@ -16,8 +16,10 @@ export default {
   turbopack: {
     resolveAlias: aliases,
   },
-  webpack(config) {
+  webpack(config, { isServer }) {
     Object.assign(config.resolve.alias, aliases);
+    // Webpack aliases are per compiler: each of these is `false` in one only.
+    config.resolve.alias[isServer ? "per-compiler-lib/server" : "per-compiler-lib/client"] = false;
     return config;
   },
 };

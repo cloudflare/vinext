@@ -91,3 +91,5 @@ tests/fixtures/app-resolve-alias-false/node_modules/*
 !tests/fixtures/app-resolve-alias-false/node_modules/override-dep-user/**
 !tests/fixtures/app-resolve-alias-false/node_modules/partly-aliased-lib/
 !tests/fixtures/app-resolve-alias-false/node_modules/partly-aliased-lib/**
+!tests/fixtures/app-resolve-alias-false/node_modules/per-compiler-lib/
+!tests/fixtures/app-resolve-alias-false/node_modules/per-compiler-lib/**
