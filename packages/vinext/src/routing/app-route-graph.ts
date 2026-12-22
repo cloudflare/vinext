@@ -1382,6 +1382,18 @@ function collectParallelRouteTopology(
         if (level && !isMatchableSlot(segment)) level.hasChildrenSlot = true;
       });
     }
+    // Next.js counts every page and default file outside the level's named
+    // slots, including a deeper default and pages in interception folders,
+    // which the scans above don't list. Walk only the levels still without a
+    // children slot, and stop at the first such file.
+    for (const level of levelsByParent.values()) {
+      if (
+        !level.hasChildrenSlot &&
+        hasChildrenBranchPageOrDefault(path.join(appDir, ...level.parentSegments), matcher, true)
+      ) {
+        level.hasChildrenSlot = true;
+      }
+    }
   }
 
   return { allAppPaths, pagesByPattern, catchAllPages, levelsByParent };
@@ -1443,6 +1455,44 @@ function hasIncompleteParallelRoute(
       ) {
         return true;
       }
+    }
+  }
+  return false;
+}
+
+/**
+ * Whether a page or default file sits below `dir` outside its named slots
+ * (`@children` and deeper slots count), skipping private `_` folders as
+ * Next.js's `collectAppFiles` does.
+ */
+function hasChildrenBranchPageOrDefault(
+  dir: string,
+  matcher: ValidFileMatcher,
+  isLevel: boolean,
+): boolean {
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return false;
+  }
+  for (const entry of entries) {
+    if (
+      entry.isFile() &&
+      (matcher.isAppDefaultFile(entry.name) ||
+        (matcher.isAppRouterPage(entry.name) && !matcher.isAppRouterRoute(entry.name)))
+    ) {
+      return true;
+    }
+  }
+  for (const entry of entries) {
+    if (
+      entry.isDirectory() &&
+      !entry.name.startsWith("_") &&
+      !(isLevel && isMatchableSlot(entry.name)) &&
+      hasChildrenBranchPageOrDefault(path.join(dir, entry.name), matcher, false)
+    ) {
+      return true;
     }
   }
   return false;

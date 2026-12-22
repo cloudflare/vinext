@@ -21,7 +21,14 @@ const prunedRoutes: Array<[pathname: string, layoutId: string]> = [
   ["/split-matcher/anything", "split-matcher-layout"],
   // specific/page and @slot/[id]/page are separate matchers in Next.js, each
   // missing its other slot, though @slot/[id] could render at /specific.
+  // Next.js canary fails the build for this app ("Parallel route slots cannot
+  // render the same URLs"); vinext doesn't report that error and only prunes
+  // both matchers.
   ["/literal-dynamic/specific", "literal-dynamic-layout"],
+  // A deeper default, or a page in an interception folder, in the children
+  // branch gives the layout a children slot with nothing for these URLs.
+  ["/deep-default/anything", "deep-default-layout"],
+  ["/intercepted-children/anything", "intercepted-children-layout"],
 ];
 
 describe("strict route matching", () => {
