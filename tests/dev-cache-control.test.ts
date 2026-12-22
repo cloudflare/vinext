@@ -201,12 +201,13 @@ describe("dev Cache-Control (Pages Router, failing error page)", () => {
 
   // base-server.ts renderErrorToResponseImpl() falls back to a 500 when the
   // error page fails for an unmatched route too, and `pipe()` sends it with the
-  // development `no-store`. The fixture has no 404 page, so `_error` renders.
+  // development `no-store`. The fixture has no 404 page, so `_error` renders;
+  // its error reaches Vite's development error page.
   it(
-    "sends no-store for the plain-text 500 fallback of an unmatched route",
+    "sends no-store for the 500 of an unmatched route whose error page fails",
     async () => {
       const res = await fetch(`${baseUrl}/does-not-exist-anywhere`);
-      expect(await res.text()).toContain("Internal Server Error");
+      expect(await res.text()).toContain("error page failure");
       expect(res.status).toBe(500);
       expect(res.headers.get("cache-control")).toBe("no-store");
     },

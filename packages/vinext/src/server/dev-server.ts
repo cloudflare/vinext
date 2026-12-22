@@ -1041,17 +1041,11 @@ export function createSSRHandler(
             errorPageContext,
           );
         } catch (fallbackErr) {
-          // As for a matched route: base-server.ts falls back to a 500 when the
-          // error page fails, sent through `pipe()` with `no-store` in dev.
-          logRequestError(fallbackErr);
-          if (res.headersSent) {
-            res.end();
-            return;
-          }
-          res.statusCode = 500;
-          res.setHeader("Cache-Control", DEV_PAGES_CACHE_CONTROL);
-          res.setHeader("Content-Type", "text/plain");
-          res.end(`Internal Server Error: ${(fallbackErr as Error).message}`);
+          // base-server.ts answers a failed error page with a 500 sent through
+          // `pipe()`, whose development branch sends `no-store`. The error
+          // still goes on to Vite's error page, the development error UI.
+          if (!res.headersSent) res.setHeader("Cache-Control", DEV_PAGES_CACHE_CONTROL);
+          throw fallbackErr;
         }
       });
       return;
