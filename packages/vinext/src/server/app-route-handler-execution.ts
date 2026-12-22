@@ -682,8 +682,13 @@ async function executeAppRouteHandlerImpl(
       );
     }
 
+    // A static export's build calls the handler without storing its
+    // response, as Next.js's exportAppRoute does, so a configured cache
+    // adapter isn't written during the export.
+    // Ported from Next.js: packages/next/src/export/routes/app-route.ts
     if (
       frameworkCacheable &&
+      !isBuildPrerender() &&
       shouldWriteAppRouteHandlerCache({
         dynamicConfig: options.handler.dynamic,
         dynamicUsedInHandler:
@@ -826,6 +831,15 @@ async function executeAppRouteHandlerImpl(
     if (dynamicUsedBeforeSpecialError) {
       recordRouteCacheability({ cacheable: false, dynamicUsage: true });
     }
+    // Read before the request context is cleared: a caught revalidateTag()
+    // or revalidatePath(), or an outermost "use cache" with revalidate 0,
+    // lowered the route's collected revalidate to 0 before the handler
+    // redirected or called notFound(), which exportAppRoute reports as dynamic.
+    // Ported from Next.js: packages/next/src/export/routes/app-route.ts
+    const collectedRevalidateZero =
+      specialError !== null &&
+      isBuildPrerender() &&
+      _peekRequestScopedCacheLife()?.revalidate === 0;
     options.clearRequestContext();
     // As on the normal path, a static export's build fails when the handler
     // marked itself dynamic before it redirected or called notFound().
@@ -847,7 +861,7 @@ async function executeAppRouteHandlerImpl(
           VINEXT_PRERENDER_ROUTE_HANDLER_HEADER,
           encodePrerenderRouteHandlerMarker(options.routePattern),
         );
-        if (prerenderReadingBody || options.revalidateSeconds === 0) {
+        if (prerenderReadingBody || options.revalidateSeconds === 0 || collectedRevalidateZero) {
           applyPrerenderCacheLifeHeader(headers, { revalidate: 0 });
         }
         return new Response(specialResponse.body, {

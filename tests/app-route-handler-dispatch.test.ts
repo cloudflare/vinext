@@ -204,8 +204,9 @@ describe("app route handler dispatch", () => {
   // A static export's build calls the handler directly, as Next.js's
   // exportAppRoute does, so a stored response never answers in its place.
   // Ported from Next.js: packages/next/src/export/routes/app-route.ts
-  it("runs the handler instead of reading the route cache for a static export's build", async () => {
+  it("runs the handler instead of reading or writing the route cache for a static export's build", async () => {
     const isrGet = vi.fn(async () => buildISRCacheEntry(buildCachedRouteValue("stored")));
+    const isrSet = vi.fn(async () => {});
     vi.stubEnv("VINEXT_PRERENDER", "1");
     try {
       const response = await runWithExecutionContext(
@@ -223,7 +224,7 @@ describe("app route handler dispatch", () => {
               isProduction: true,
               isrGet,
               isrRouteKey: (pathname) => "route:" + pathname,
-              async isrSet() {},
+              isrSet,
               middlewareContext: { headers: null, status: null },
               middlewareRequestHeaders: null,
               params: null,
@@ -245,6 +246,9 @@ describe("app route handler dispatch", () => {
       expect(isrGet).not.toHaveBeenCalled();
       expect(response.headers.get("x-vinext-prerender-route-handler")).toBe("%2Fapi%2Fexported");
       await expect(response.text()).resolves.toBe("fresh");
+      // The write would run in the background after the response.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(isrSet).not.toHaveBeenCalled();
     } finally {
       vi.unstubAllEnvs();
     }
