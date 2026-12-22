@@ -182,6 +182,67 @@ function getParallelSegments(
   );
 }
 
+/**
+ * A chain's `dynamic`, outermost segment first: a descendant's value
+ * overrides its ancestors', and `force-dynamic` sticks.
+ */
+function resolveChainDynamicConfig(
+  chain: readonly (AppRouteSegmentConfigModule | null | undefined)[],
+): AppRouteSegmentDynamic | undefined {
+  let dynamicConfig: AppRouteSegmentDynamic | undefined;
+  for (const segment of chain) {
+    if (!isRouteSegmentDynamic(segment?.dynamic)) continue;
+    dynamicConfig = dynamicConfig === "force-dynamic" ? "force-dynamic" : segment.dynamic;
+  }
+  return dynamicConfig;
+}
+
+type ParallelOverrideConfig = Pick<AppRouteSegmentConfigModule, "dynamic" | "runtime">;
+
+/**
+ * The `dynamic` and `runtime` of each nested slot (recursively), reduced along
+ * its chain (its layouts, then its page or default) as on the main chain:
+ * Next.js's reduceAppConfig overwrites both as it visits a branch's deeper
+ * segments, so a nested page's value overrides its layouts'. Each nested slot
+ * then counts as one parallel value.
+ * https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/build/utils.ts
+ */
+function reduceNestedSlotOverrideConfigs(
+  nestedSlots: readonly NestedSlotSegmentModules[] | null | undefined,
+): ParallelOverrideConfig[] {
+  return (nestedSlots ?? []).flatMap((nestedSlot) => {
+    const chain = [...(nestedSlot.layouts ?? []), nestedSlot.page ?? nestedSlot.default];
+    return [
+      {
+        dynamic: resolveChainDynamicConfig(chain),
+        runtime: resolveAppPageStaticGenerationRuntime(chain.map((segment) => segment?.runtime)),
+      },
+      ...reduceNestedSlotOverrideConfigs(nestedSlot.nestedSlots),
+    ];
+  });
+}
+
+/**
+ * The parallel values `dynamic` and `runtime` read, where the first one set
+ * wins (see resolveAppPageSegmentConfig): each slot module, then each nested
+ * slot's reduced chain.
+ */
+function getParallelOverrideConfigs(
+  options: Pick<ResolveAppPageSegmentConfigOptions, "parallelBranches" | "parallelSegments">,
+): readonly (ParallelOverrideConfig | null | undefined)[] {
+  if (!options.parallelBranches) return options.parallelSegments ?? [];
+  return options.parallelBranches.flatMap((branch) =>
+    branch
+      ? [
+          branch.layout,
+          ...(branch.configLayouts ?? []),
+          branch.page,
+          ...reduceNestedSlotOverrideConfigs(branch.nestedSlots),
+        ]
+      : [],
+  );
+}
+
 /** Resolve the effective `dynamic` mode using the same traversal semantics as rendering. */
 export function resolveAppPageDynamicConfig(
   options: Pick<
@@ -189,20 +250,10 @@ export function resolveAppPageDynamicConfig(
     "layouts" | "page" | "parallelBranches" | "parallelSegments"
   >,
 ): AppRouteSegmentDynamic | undefined {
-  const segments = [...(options.layouts ?? []), options.page];
-  const parallelSegments = getParallelSegments(options);
-  let dynamicConfig: AppRouteSegmentDynamic | undefined;
-  let hasForceDynamic = false;
+  let dynamicConfig = resolveChainDynamicConfig([...(options.layouts ?? []), options.page]);
 
-  for (const segment of segments) {
-    if (!isRouteSegmentDynamic(segment?.dynamic)) continue;
-    if (segment.dynamic === "force-dynamic") hasForceDynamic = true;
-    dynamicConfig = hasForceDynamic ? "force-dynamic" : segment.dynamic;
-  }
-
-  for (const segment of parallelSegments) {
+  for (const segment of getParallelOverrideConfigs(options)) {
     if (segment?.dynamic === "force-dynamic") {
-      hasForceDynamic = true;
       dynamicConfig = "force-dynamic";
     } else if (dynamicConfig === undefined && isRouteSegmentDynamic(segment?.dynamic)) {
       dynamicConfig = segment.dynamic;
@@ -291,6 +342,15 @@ export function resolveAppPageSegmentConfig(
     segments.map((segment) => segment?.runtime),
   );
   if (primaryRuntime !== undefined) config.runtime = primaryRuntime;
+  // Next.js traverses every parallel branch. Vinext's flattened route graph
+  // does not preserve the exact breadth-first overwrite order, so primary
+  // chain values remain authoritative when present, and otherwise the first
+  // parallel value sets the route's.
+  for (const segment of getParallelOverrideConfigs(options)) {
+    if (config.runtime !== undefined) break;
+    const runtime = segment?.runtime;
+    if (isRouteSegmentRuntime(runtime)) config.runtime = runtime;
+  }
 
   for (const segment of segments) {
     if (!segment) continue;
@@ -340,15 +400,7 @@ export function resolveAppPageSegmentConfig(
   for (const segment of parallelSegments) {
     if (!segment) continue;
 
-    // Next.js traverses every parallel branch. Vinext's flattened route graph
-    // does not preserve the exact breadth-first overwrite order, so primary
-    // chain values remain authoritative when present. Slot-only values still
-    // define the route, while sticky route-wide constraints aggregate across
-    // every active branch.
-    if (config.runtime === undefined && isRouteSegmentRuntime(segment.runtime)) {
-      config.runtime = segment.runtime;
-    }
-
+    // Sticky route-wide constraints aggregate across every active branch.
     if (isRouteSegmentFetchCache(segment.fetchCache)) {
       const fetchCache = segment.fetchCache;
       if (hasParentDefaultNoStore && (fetchCache === "auto" || isCacheFetchCacheMode(fetchCache))) {

@@ -536,6 +536,55 @@ describe("resolveAppPageSegmentConfig", () => {
 
     expect(resolveAppPageSegmentConfig({ page: {} }).runtime).toBeUndefined();
   });
+
+  it("lets a nested slot's page override its layouts' dynamic and runtime", () => {
+    // Next.js's reduceAppConfig overwrites both as it visits deeper segments,
+    // so within a nested slot's branch the page wins over its layouts.
+    const withNestedSlot = (
+      layout: { dynamic?: string; runtime?: string },
+      page: { dynamic?: string; runtime?: string },
+    ) => ({
+      page: {},
+      parallelBranches: [
+        {
+          layout: {},
+          name: "outer",
+          nestedSlots: [
+            {
+              layouts: [layout],
+              layoutTreePositions: [1],
+              name: "inner",
+              ownerTreePosition: 0,
+              page,
+              routeSegments: ["leaf"],
+            },
+          ],
+          page: {},
+          routeSegments: ["leaf"],
+        },
+      ],
+    });
+
+    const overridden = withNestedSlot(
+      { dynamic: "force-static", runtime: "edge" },
+      { dynamic: "auto", runtime: "nodejs" },
+    );
+    expect(resolveAppPageDynamicConfig(overridden)).toBe("auto");
+    expect(resolveAppPageSegmentConfig(overridden)).toMatchObject({
+      dynamicConfig: "auto",
+      runtime: "nodejs",
+    });
+    // A layout's value still applies when its page sets none, and
+    // `force-dynamic` sticks, as on the main chain.
+    expect(
+      resolveAppPageSegmentConfig(withNestedSlot({ dynamic: "force-static", runtime: "edge" }, {})),
+    ).toMatchObject({ dynamicConfig: "force-static", runtime: "edge" });
+    expect(
+      resolveAppPageDynamicConfig(
+        withNestedSlot({ dynamic: "force-dynamic" }, { dynamic: "auto" }),
+      ),
+    ).toBe("force-dynamic");
+  });
 });
 
 describe("resolveAppRouteHandlerFetchCacheMode", () => {

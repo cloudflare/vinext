@@ -11,7 +11,10 @@ import {
   appRouter,
   matchAppRoute,
 } from "../routing/app-router.js";
-import { collectNestedParallelSlotFiles } from "../routing/app-route-graph.js";
+import {
+  collectNestedParallelSlotFiles,
+  type NestedParallelSlot,
+} from "../routing/app-route-graph.js";
 import { apiRouter, matchRoute, pagesRouter, type Route } from "../routing/pages-router.js";
 import { matchRouteWithTrieRawPathnameExcluding } from "../routing/route-matching.js";
 import { normalizePathnameForRouteMatch } from "../routing/utils.js";
@@ -55,7 +58,10 @@ import { enterPrerenderPhase } from "./prerender-phase.js";
 import type { CdnCacheAdapterCapabilities } from "../cache/cache-adapters-virtual.js";
 import { isExternalUrl, matchHeaders, matchesRewriteSource } from "../config/config-matchers.js";
 import { pagesRouteHasPriorityOverAppRoute } from "../server/hybrid-route-priority.js";
-import { resolveAppPageDynamicConfig } from "../server/app-segment-config.js";
+import {
+  resolveAppPageDynamicConfig,
+  type NestedSlotSegmentModules,
+} from "../server/app-segment-config.js";
 import {
   paramsToJson,
   staticParamsFromJson,
@@ -1081,14 +1087,31 @@ async function collectAppPaths(options: {
         const hasDynamicSegment = segmentClassifications.some(
           (classification) => classification.type === "ssr",
         );
-        const readDynamicConfig = (filePath: string): { dynamic?: string } => {
+        const readDynamicConfig = (filePath: string | null | undefined): { dynamic?: string } => {
+          if (!filePath) return {};
           const dynamic = extractExportConstString(fs.readFileSync(filePath, "utf8"), "dynamic");
           return dynamic === null ? {} : { dynamic };
         };
+        // Each nested slot's chain reduces on its own, as its page's value
+        // overrides its layouts'.
+        const readNestedSlots = (
+          nestedSlots: readonly NestedParallelSlot[],
+        ): NestedSlotSegmentModules[] =>
+          nestedSlots.map((nestedSlot) => ({
+            default: readDynamicConfig(nestedSlot.defaultPath),
+            layouts: nestedSlot.layoutPaths.map(readDynamicConfig),
+            nestedSlots: readNestedSlots(nestedSlot.nestedSlots),
+            page: nestedSlot.pagePath ? readDynamicConfig(nestedSlot.pagePath) : null,
+          }));
         const dynamicConfig = resolveAppPageDynamicConfig({
           layouts: route.layouts.map(readDynamicConfig),
           page: readDynamicConfig(renderEntryPath),
-          parallelSegments: parallelSegments.map(readDynamicConfig),
+          parallelBranches: route.parallelSlots.map((slot) => ({
+            configLayouts: (slot.configLayoutPaths ?? []).map(readDynamicConfig),
+            layout: readDynamicConfig(slot.layoutPath),
+            nestedSlots: readNestedSlots(slot.nestedSlots ?? []),
+            page: readDynamicConfig(slot.pagePath ?? slot.defaultPath),
+          })),
         });
         const hasStaticFallback =
           paramSets !== null || dynamicConfig === "force-static" || dynamicConfig === "error";
