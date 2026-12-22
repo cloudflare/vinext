@@ -168,6 +168,22 @@ describe("cacheComponents static page without cacheLife", () => {
     expect(body).toContain('"initialCacheKind":"dynamic"');
   });
 
+  for (const [pathname, value] of [
+    ["/invalid-revalidate-fetch", "invalid-revalidate-value"],
+    ["/invalid-revalidate-force-cache", "invalid-revalidate-force-cache-value"],
+  ] as const) {
+    // The fetch throws Next.js's "Invalid revalidate value" inside the page's
+    // Suspense boundary, which fails a static generation in Next.js
+    // (packages/next/src/server/app-render/app-render.tsx), so the page is
+    // never stored.
+    it(`never stores a page whose fetch throws on a revalidate value Next.js rejects (${pathname})`, async () => {
+      const { second, body } = await twice(pathname);
+      expect(body).not.toContain(value);
+      expect(second.headers.get("x-vinext-cache")).not.toBe("HIT");
+      expect(second.headers.get("cache-control") ?? "").not.toContain("s-maxage");
+    });
+  }
+
   it("never stores a page awaiting a fetch promise an earlier request memoized", async () => {
     // The first request creates the promise; the later ones await the same
     // one and must record it in their own request.
