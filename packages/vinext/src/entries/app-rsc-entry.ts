@@ -1128,7 +1128,6 @@ import {
 import {
   collectAppPageStaticGenerationRuntimes as __collectAppPageStaticGenerationRuntimes,
   collectNestedSlotLeafModules as __collectNestedSlotLeafModules,
-  collectNestedSlotSegmentModules as __collectNestedSlotSegmentModules,
   collectAppPageStaticParamsWalkSegments as __collectAppPageStaticParamsWalkSegments,
   isAppPageStaticEligible as __isAppPageStaticEligible,
   isEdgeRuntime as __isEdgeRuntime,
@@ -1247,16 +1246,22 @@ const __isrDebug = process.env.NEXT_PRIVATE_DEBUG_CACHE
   ? console.debug.bind(console, "[vinext] ISR:")
   : undefined;
 
+// Each slot's modules, with those its nested slots render, as segment config
+// branches (see getParallelSegments in app-segment-config.ts).
+function __resolveRouteParallelSegmentBranches(route) {
+  return Object.values(route.slots ?? {}).map((slot) => ({
+    layout: slot.layout,
+    configLayouts: slot.configLayouts,
+    page: slot.page ?? slot.default,
+    nestedSlots: slot.nestedSlots,
+  }));
+}
+
 function __resolveRouteFetchCacheMode(route) {
   return __resolveAppPageFetchCacheMode({
     layouts: route.layouts,
     page: route.page,
-    parallelSegments: Object.values(route.slots ?? {}).flatMap((slot) => [
-      slot.layout,
-      ...(slot.configLayouts ?? []),
-      slot.page ?? slot.default,
-      ...__collectNestedSlotSegmentModules(slot.nestedSlots),
-    ]),
+    parallelBranches: __resolveRouteParallelSegmentBranches(route),
   });
 }
 
@@ -1264,12 +1269,7 @@ function __resolveRouteDynamicConfig(route) {
   return __resolveAppPageSegmentConfig({
     layouts: route.layouts,
     page: route.page,
-    parallelSegments: Object.values(route.slots ?? {}).flatMap((slot) => [
-      slot.layout,
-      ...(slot.configLayouts ?? []),
-      slot.page ?? slot.default,
-      ...__collectNestedSlotSegmentModules(slot.nestedSlots),
-    ]),
+    parallelBranches: __resolveRouteParallelSegmentBranches(route),
   }).dynamicConfig ?? null;
 }
 
@@ -1277,12 +1277,7 @@ function __resolveRouteRevalidateSeconds(route) {
   return __resolveAppPageSegmentConfig({
     layouts: route.layouts,
     page: route.page,
-    parallelSegments: Object.values(route.slots ?? {}).flatMap((slot) => [
-      slot.layout,
-      ...(slot.configLayouts ?? []),
-      slot.page ?? slot.default,
-      ...__collectNestedSlotSegmentModules(slot.nestedSlots),
-    ]),
+    parallelBranches: __resolveRouteParallelSegmentBranches(route),
   }).revalidateSeconds;
 }
 
@@ -1290,12 +1285,7 @@ function __resolveRouteRuntime(route) {
   return __resolveAppPageSegmentConfig({
     layouts: route.layouts,
     page: route.page,
-    parallelSegments: Object.values(route.slots ?? {}).flatMap((slot) => [
-      slot.layout,
-      ...(slot.configLayouts ?? []),
-      slot.page ?? slot.default,
-      ...__collectNestedSlotSegmentModules(slot.nestedSlots),
-    ]),
+    parallelBranches: __resolveRouteParallelSegmentBranches(route),
   }).runtime ?? null;
 }
 
