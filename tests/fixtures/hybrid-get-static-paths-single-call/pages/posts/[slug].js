@@ -7,7 +7,7 @@ import fs from "node:fs";
 
 export async function getStaticPaths() {
   const log = process.env["VINEXT_GSP_CALL_LOG"];
-  if (log) fs.appendFileSync(log, "call\n");
+  if (log) fs.appendFileSync(log, "posts\n");
   return { paths: [{ params: { slug: "a" } }, { params: { slug: "b" } }], fallback: false };
 }
 

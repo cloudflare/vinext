@@ -15,13 +15,32 @@ afterEach(() => {
 });
 
 describe.each([
-  { name: "Pages Router", fixture: "pages-get-static-paths-single-call", hybrid: false },
+  {
+    name: "Pages Router",
+    fixture: "pages-get-static-paths-single-call",
+    hybrid: false,
+    // Optional catch-all roots listed as a string path, `slug: []` and
+    // `slug: null`: the root renders with no slug param.
+    pages: ["posts", "root-string", "root-empty", "root-null"],
+    paths: [
+      "/posts/a",
+      "/posts/b",
+      "/root-string",
+      "/root-string/x",
+      "/root-empty",
+      "/root-empty/x",
+      "/root-null",
+      "/root-null/x",
+    ],
+  },
   {
     name: "hybrid App and Pages Router",
     fixture: "hybrid-get-static-paths-single-call",
     hybrid: true,
+    pages: ["posts", "root-string"],
+    paths: ["/posts/a", "/posts/b", "/root-string", "/root-string/x"],
   },
-])("$name: Pages prerender getStaticPaths", ({ fixture, hybrid }) => {
+])("$name: Pages prerender getStaticPaths", ({ fixture, hybrid, pages, paths }) => {
   it("calls getStaticPaths once per page while prerendering its paths", async () => {
     const root = await createIsolatedFixture(
       path.resolve(import.meta.dirname, "fixtures", fixture),
@@ -36,7 +55,7 @@ describe.each([
       });
       await builder.buildApp();
 
-      // The fixture's getStaticPaths appends a line to this file on every
+      // Each page's getStaticPaths appends its name to this file on every
       // call, in whichever prerender process runs it.
       const log = path.join(root, "calls.log");
       fs.writeFileSync(log, "");
@@ -54,10 +73,10 @@ describe.each([
       const rendered = manifest.routes
         .filter((route) => route.status === "rendered")
         .map((route) => route.path ?? route.route);
-      expect(rendered).toEqual(expect.arrayContaining(["/posts/a", "/posts/b"]));
+      expect(rendered).toEqual(expect.arrayContaining(paths));
 
-      const calls = fs.readFileSync(log, "utf8").split("\n").filter(Boolean).length;
-      expect(calls).toBe(1);
+      const calls = fs.readFileSync(log, "utf8").split("\n").filter(Boolean).sort();
+      expect(calls).toEqual([...pages].sort());
     } finally {
       await removeIsolatedFixture(root);
     }

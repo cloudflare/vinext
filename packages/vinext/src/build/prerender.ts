@@ -1379,8 +1379,17 @@ export async function prerenderPages({
           // without calling getStaticPaths again, as Next.js's export worker
           // renders the listed paths (build/utils.ts `buildPagesStaticPaths`
           // is its only call).
+          // The route match omits an optional catch-all with no segments, so a
+          // listed root (`/docs` for `/docs/[[...slug]]`) names no slug param.
           const routeParamsHeader = route.isDynamic
-            ? serializePrerenderRouteParamsHeader(encodePrerenderRouteParams(route.pattern, params))
+            ? serializePrerenderRouteParamsHeader({
+                routePattern: route.pattern,
+                params: Object.fromEntries(
+                  Object.entries(
+                    encodePrerenderRouteParams(route.pattern, params)?.params ?? {},
+                  ).filter(([, value]) => !Array.isArray(value) || value.length > 0),
+                ),
+              })
             : null;
           const response = await renderPage(
             urlPath,
