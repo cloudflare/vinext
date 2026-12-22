@@ -87,7 +87,10 @@ import {
   type PagesStaticPathsEntry,
 } from "./pages-page-data.js";
 import { sanitizeDestination } from "../config/config-matchers.js";
-import { collectPagesDevInitialStylesheetHeadHTML } from "./pages-dev-stylesheets.js";
+import {
+  assertPagesDevGlobalCssImports,
+  collectPagesDevInitialStylesheetHeadHTML,
+} from "./pages-dev-stylesheets.js";
 import {
   assertPagesStaticPathsUsage,
   callPagesStaticPaths,
@@ -825,8 +828,9 @@ export function createSSRHandler(
    */
   getFontOwners?: (files: readonly (string | null)[]) => Promise<FontOwners>,
   /**
-   * The css-global check, applied to the client graph of `_app` and the page
-   * when a page renders, like `next dev` checks the page it compiles.
+   * The css-global check, applied to the client graph of `_app`, the page and
+   * the client runtime modules before the page's code runs, like `next dev`
+   * checks the page it compiles.
    */
   checkGlobalCssImport?: PagesDevGlobalCssImportCheck,
 ) {
@@ -1080,6 +1084,17 @@ export function createSSRHandler(
       ensureFetchPatch();
       try {
         await _alsRegistration;
+
+        // `next dev` fails the page's compilation on a css-global error, so
+        // none of its code runs and no data request, redirect or notFound
+        // answers it: check the page's client graph before loading it.
+        if (checkGlobalCssImport) {
+          await assertPagesDevGlobalCssImports(
+            server,
+            [findRouteFileWithExts(pagesDir, "_app", matcher), route.filePath],
+            checkGlobalCssImport,
+          );
+        }
 
         // Resolve the Pages Router shim now; the SSR navigation context is
         // published below (after the page/_app modules load) in a single call
@@ -2233,6 +2248,19 @@ async function renderErrorPage(
     try {
       errorAssetPath = findRouteFileWithExts(pagesDir, candidate, matcher);
       if (!errorAssetPath && candidate !== "_error") continue;
+
+      // As for a page, check the error page's client graph before its code
+      // runs. Its css-global error surfaces rather than falling back to the
+      // next candidate.
+      if (context.checkGlobalCssImport) {
+        candidateLoaded = true;
+        await assertPagesDevGlobalCssImports(
+          server,
+          [findRouteFileWithExts(pagesDir, "_app", matcher), errorAssetPath],
+          context.checkGlobalCssImport,
+        );
+        candidateLoaded = false;
+      }
 
       const errorPage = candidate === "_error" ? "/_error" : `/${candidate}`;
       const { errorModule, AppComponent, appAssetPath, DocumentComponent } =

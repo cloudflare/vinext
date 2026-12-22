@@ -14,6 +14,7 @@
  * over the page's chunk group). Upstream asserts the redbox; vinext dev fails
  * the page's render with the same error, which its error overlay shows.
  */
+import fs from "node:fs/promises";
 import path from "node:path";
 import type { ViteDevServer } from "vite";
 import { describe, expect, it } from "vite-plus/test";
@@ -23,6 +24,14 @@ const CSS_GLOBAL_TEXT = "Global CSS cannot be imported from files other than you
 
 function fixturePath(fixtureName: string): string {
   return path.resolve(import.meta.dirname, "fixtures", fixtureName);
+}
+
+/**
+ * The error the dev server serialized into the page's `__NEXT_DATA__`, or
+ * the plain-text 500 it sends when the error page fails too.
+ */
+function reportedError(html: string): string {
+  return renderedErrorMessage(html) || html;
 }
 
 /** The error the dev server serialized into the page's `__NEXT_DATA__`. */
@@ -35,11 +44,14 @@ function renderedErrorMessage(html: string): string {
   return nextData.err?.message ?? "";
 }
 
+// A fixed build ID, for `_next/data` URLs.
+const NEXT_CONFIG = { generateBuildId: () => "test-build-id" };
+
 async function withDevServer<T>(
   root: string,
   run: (server: ViteDevServer, baseUrl: string) => Promise<T>,
 ): Promise<T> {
-  const { server, baseUrl } = await startFixtureServer(root);
+  const { server, baseUrl } = await startFixtureServer(root, { nextConfig: NEXT_CONFIG });
   try {
     return await run(server, baseUrl);
   } finally {
@@ -59,8 +71,11 @@ async function withIsolatedDevServer<T>(
   }
 }
 
-async function fetchPage(baseUrl: string): Promise<{ status: number; html: string }> {
-  const response = await fetch(`${baseUrl}/`);
+async function fetchPage(
+  baseUrl: string,
+  pathname = "/",
+): Promise<{ status: number; html: string }> {
+  const response = await fetch(`${baseUrl}${pathname}`);
   return { status: response.status, html: await response.text() };
 }
 
@@ -72,7 +87,7 @@ describe.each([
   it("should show a build error", async () => {
     await withIsolatedDevServer(fixtureName, async (_server, baseUrl) => {
       const { status, html } = await fetchPage(baseUrl);
-      const message = renderedErrorMessage(html);
+      const message = reportedError(html);
 
       expect(status).toBe(500);
       expect(message).toContain(CSS_GLOBAL_TEXT);
@@ -83,23 +98,111 @@ describe.each([
 });
 
 // Turbopack checks every edge of the page's client graph, not only the page's
-// own imports.
-describe("Invalid Global CSS imported from a module a page imports (vinext dev)", () => {
+// own imports, and from every module of the page's chunk group, the client
+// runtime that loads instrumentation-client among them (which `next build`
+// doesn't check). A side-effect re-export loads the stylesheet too.
+describe.each([
+  [
+    "imported from a module a page imports",
+    "pages-invalid-global-css-nested",
+    "/",
+    "components/theme.js",
+    "../styles/global.css",
+  ],
+  [
+    "re-exported with export {} from",
+    "pages-invalid-global-css-reexport",
+    "/",
+    "pages/index.js",
+    "../styles/global.css",
+  ],
+  [
+    "imported from instrumentation-client",
+    "pages-global-css-instrumentation-client",
+    "/",
+    "instrumentation-client.js",
+    "styles/global.css",
+  ],
+])("Invalid Global CSS %s (vinext dev)", (_name, fixtureName, pathname, location, importPath) => {
   it("should show a build error", async () => {
-    await withIsolatedDevServer("pages-invalid-global-css-nested", async (_server, baseUrl) => {
-      const { status, html } = await fetchPage(baseUrl);
-      const message = renderedErrorMessage(html);
+    await withIsolatedDevServer(fixtureName, async (_server, baseUrl) => {
+      const { status, html } = await fetchPage(baseUrl, pathname);
+      const message = reportedError(html);
 
       expect(status).toBe(500);
       expect(message).toContain(CSS_GLOBAL_TEXT);
-      expect(message).toContain("Location: components/theme.js");
-      expect(message).toContain("Import path: ../styles/global.css");
+      expect(message).toContain(`Location: ${location}`);
+      expect(message).toContain(`Import path: ${importPath}`);
+    });
+  }, 60_000);
+});
+
+// The error fails the page before its code runs: a getServerSideProps
+// redirect answers neither the page nor its data request.
+describe("Invalid Global CSS in a page whose getServerSideProps redirects (vinext dev)", () => {
+  it("answers the page and its data request with the error, not the redirect", async () => {
+    await withIsolatedDevServer("pages-invalid-global-css-nested", async (_server, baseUrl) => {
+      const page = await fetch(`${baseUrl}/redirect`, { redirect: "manual" });
+      const html = await page.text();
+
+      expect(page.status).toBe(500);
+      expect(page.headers.get("location")).toBeNull();
+      expect(reportedError(html)).toContain("Location: components/theme.js");
+
+      const data = await fetch(`${baseUrl}/_next/data/test-build-id/redirect.json`, {
+        headers: { "x-nextjs-data": "1" },
+        redirect: "manual",
+      });
+      const body = await data.text();
+
+      expect(data.status).toBe(500);
+      expect(body).not.toContain("__N_REDIRECT");
+    });
+  }, 60_000);
+});
+
+// Vite's dev server injects a `?transform-only` stylesheet like any other;
+// only a build leaves it out of the page, so `vinext build` accepts it.
+describe("Invalid Global CSS imported with ?transform-only (vinext dev)", () => {
+  it("should show a build error", async () => {
+    await withDevServer(fixturePath("pages-valid-global-css"), async (_server, baseUrl) => {
+      const { status, html } = await fetchPage(baseUrl, "/transform-only");
+      const message = reportedError(html);
+
+      expect(status).toBe(500);
+      expect(message).toContain(CSS_GLOBAL_TEXT);
+      expect(message).toContain("Location: pages/transform-only.js");
+      expect(message).toContain("Import path: ../styles/global.scss");
+    });
+  }, 60_000);
+});
+
+// Vite invalidates the module graph only after its plugins' `watchChange`
+// hooks, so a request can walk the old graph after a file watcher has already
+// fired. A later request must not reuse that walk.
+describe("A global CSS import added after a page was checked (vinext dev)", () => {
+  it("reports the error once Vite invalidates the page", async () => {
+    await withIsolatedDevServer("pages-global-css-new-url", async (server, baseUrl) => {
+      // No watcher events: the test drives the invalidation itself.
+      await server.watcher.close();
+      expect((await fetchPage(baseUrl)).status).toBe(200);
+
+      const pageFile = path.join(server.config.root, "pages", "index.js");
+      await fs.writeFile(
+        pageFile,
+        `import "../styles/global.css";\n${await fs.readFile(pageFile, "utf8")}`,
+      );
+      server.environments.client.moduleGraph.onFileChange(pageFile);
+
+      const { status, html } = await fetchPage(baseUrl);
+      expect(status).toBe(500);
+      expect(reportedError(html)).toContain("Import path: ../styles/global.css");
     });
   }, 60_000);
 });
 
 describe("Pages Router global CSS imports that Next.js accepts (vinext dev)", () => {
-  it("serves global CSS from pages/_app, from node_modules, from a path containing node_modules, @imported by a CSS Module, ?inline and ?transform-only", async () => {
+  it("serves global CSS from pages/_app, from node_modules, from a path containing node_modules, @imported by a CSS Module and ?inline", async () => {
     // Served in place: the fixture's own node_modules holds the stylesheet
     // package.
     await withDevServer(fixturePath("pages-valid-global-css"), async (_server, baseUrl) => {

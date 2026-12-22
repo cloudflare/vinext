@@ -27,8 +27,7 @@ import {
   isTypeOnlyImport,
   parseModuleRecord,
   parseProgram,
-  TRIVIA_PATTERN,
-  type ModuleRecord,
+  runtimeStaticDependencySpecifiers,
 } from "./plugins/ast-utils.js";
 import {
   pagesRouter,
@@ -1013,52 +1012,6 @@ function commonjsTransformFilter(
     return transformProjectLocalCommonJs;
   }
   return undefined;
-}
-
-// Matches `export {}`, which may be an `export {} from "x"` re-export. oxc's
-// module record omits those, but they still load `x`.
-const EMPTY_EXPORT_PRESCAN = new RegExp(
-  String.raw`\bexport${TRIVIA_PATTERN}*\{${TRIVIA_PATTERN}*\}`,
-);
-
-/**
- * Sources of a module's static imports and re-exports, in source order.
- * Type-only declarations and declarations with import attributes are skipped.
- */
-function runtimeStaticDependencySpecifiers(
-  code: string,
-  record: ModuleRecord,
-  lang: ReturnType<typeof parserLanguageForScript>,
-): string[] {
-  const dependencies: Array<{ start: number; specifier: string }> = [];
-  for (const statement of record.staticImports) {
-    if (isTypeOnlyImport(code, statement)) continue;
-    if (hasImportAttributes(code, statement.moduleRequest.end, statement.end)) continue;
-    dependencies.push({ start: statement.start, specifier: statement.moduleRequest.value });
-  }
-  for (const statement of record.staticExports) {
-    const source = statement.entries[0]?.moduleRequest;
-    if (!source || statement.entries.every((entry) => entry.isType)) continue;
-    if (hasImportAttributes(code, source.end, statement.end)) continue;
-    dependencies.push({ start: statement.start, specifier: source.value });
-  }
-  if (EMPTY_EXPORT_PRESCAN.test(code)) {
-    let program: ESTree.Program | null = null;
-    try {
-      program = parseProgram(code, { lang });
-    } catch {
-      // The prescan matched, but this fallback can't collect `export {}`
-      // statements from code it can't parse. The invalid module fails
-      // elsewhere, so skip it here.
-    }
-    for (const statement of program?.body ?? []) {
-      if (statement.type !== "ExportNamedDeclaration" || !statement.source) continue;
-      if (statement.specifiers.length > 0 || statement.exportKind === "type") continue;
-      if (statement.attributes.length > 0) continue;
-      dependencies.push({ start: statement.start, specifier: statement.source.value });
-    }
-  }
-  return dependencies.sort((a, b) => a.start - b.start).map(({ specifier }) => specifier);
 }
 
 function resolvedStylesheetToDevManifestAsset(root: string, resolvedId: string): string | null {
@@ -3475,6 +3428,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   };
   const pagesDevGlobalCssImportCheck = createPagesDevGlobalCssImportCheck(
     pagesGlobalCssImportsOptions,
+    () => instrumentationClientPath,
   );
 
   const plugins: PluginOption[] = [

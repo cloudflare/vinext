@@ -194,33 +194,44 @@ export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImports
 }
 
 /**
- * Checks an edge of a page's client module graph in vinext dev, from the
- * importer's id to the resolved id of a stylesheet it imports, and returns the
- * css-global error, or null when Next.js accepts the edge.
- */
-export type PagesDevGlobalCssImportCheck = (
-  root: string,
-  importer: string,
-  resolvedId: string,
-) => string | null;
-
-/**
  * The css-global check for vinext dev, which `next dev` runs on the client
  * graph of the page it compiles with both bundlers (Turbopack:
  * `validate_pages_css_imports_individual` over the page's chunk group, in
- * crates/next-api/src/module_graph.rs). The dev Pages server applies it to the
- * edges of the client graph it already walks from `_app` and the page to
- * collect their stylesheets (server/pages-dev-stylesheets.ts), so an ordinary
- * import costs nothing.
+ * crates/next-api/src/module_graph.rs; webpack: the css rule's issuer
+ * condition). The dev Pages server applies it to the edges of the client graph
+ * it walks from `_app`, the page and {@link runtimeModules} (server/
+ * pages-dev-stylesheets.ts), so an ordinary import costs nothing.
  */
+export type PagesDevGlobalCssImportCheck = {
+  /**
+   * Returns the css-global error for an edge, from the importer's id to the
+   * resolved id of a stylesheet it imports, or null when Next.js accepts it.
+   */
+  check: (root: string, importer: string, resolvedId: string) => string | null;
+  /**
+   * The client modules every page loads besides `_app` and the page: the
+   * instrumentation-client file. Turbopack's dev traversal starts from every
+   * module of the page's chunk group, the client runtime among them.
+   */
+  runtimeModules: () => readonly string[];
+};
+
 export function createPagesDevGlobalCssImportCheck(
   options: PagesGlobalCssImportsOptions,
+  getInstrumentationClientFile: () => string | null,
 ): PagesDevGlobalCssImportCheck {
-  return (root, importer, resolvedId) => {
-    // Accept what the build accepts: it skips Vite's build-only query.
-    if (BUILD_TRANSFORM_ONLY_QUERY_RE.test(resolvedId)) return null;
-    const error = checkGlobalCssImport(options, root, importer, resolvedId);
-    // Read the project layout only for an edge that would fail.
-    return error !== null && options.isEnabled() ? error : null;
+  return {
+    // Unlike the build, the dev check doesn't skip `?transform-only`: Vite's
+    // dev server injects every stylesheet but an `?inline` one, and only its
+    // build leaves a `?transform-only` stylesheet out of the page.
+    check: (root, importer, resolvedId) => {
+      const error = checkGlobalCssImport(options, root, importer, resolvedId);
+      // Read the project layout only for an edge that would fail.
+      return error !== null && options.isEnabled() ? error : null;
+    },
+    runtimeModules: () => {
+      const file = getInstrumentationClientFile();
+      return file === null ? [] : [file];
+    },
   };
 }
