@@ -159,6 +159,18 @@ describe("experimental.turbopackLocalPostcssConfig: true", () => {
     expect(foreign.code).toMatch(TEXT_RED);
     expect(foreign.code).toMatch(/background-color\s*:\s*green/);
   });
+
+  it("rejects a falsy array entry, as Turbopack's loader does", async () => {
+    // styles/falsy-plugin's config is `{ plugins: [false] }`. Turbopack passes
+    // array entries to PostCSS unchanged, and PostCSS rejects `false`.
+    await expect(
+      preprocessCSS(
+        ".x { color: red; }",
+        path.join(dir, "styles/falsy-plugin/x.css"),
+        server.config,
+      ),
+    ).rejects.toThrow(/false is not a PostCSS plugin/);
+  });
 });
 
 describe("experimental.turbopackLocalPostcssConfig: true, production build", () => {
@@ -207,7 +219,7 @@ describe("TypeScript per-directory config, loaded by published vinext", () => {
   it("applies TypeScript configs Node can't run, ES module and CommonJS", async () => {
     // styles/dir3's config imports `./color` without an extension, and an enum
     // through it. styles/dir5's `.cts` config uses `require` and
-    // `module.exports`.
+    // `module.exports`, and styles/dir6's sets `exports.plugins`.
     if (!existsSync(distPostcss)) throw new Error("Build vinext first: vp run vinext#build");
     const script = `
 import path from "node:path";
@@ -225,7 +237,10 @@ const config = await resolveConfig(
 );
 const compile = async (dir) =>
   (await preprocessCSS(".x { color: red; }", path.join(root, "styles", dir, "x.css"), config)).code;
-console.log("css:" + JSON.stringify({ dir3: await compile("dir3"), dir5: await compile("dir5") }));
+console.log(
+  "css:" +
+    JSON.stringify({ dir3: await compile("dir3"), dir5: await compile("dir5"), dir6: await compile("dir6") }),
+);
 `;
     const { stdout } = await execFileAsync(
       process.execPath,
@@ -237,6 +252,7 @@ console.log("css:" + JSON.stringify({ dir3: await compile("dir3"), dir5: await c
     const css = JSON.parse(line!.slice("css:".length));
     expect(css.dir3).toMatch(/color\s*:\s*orange/);
     expect(css.dir5).toMatch(/color\s*:\s*teal/);
+    expect(css.dir6).toMatch(/color\s*:\s*navy/);
   }, 60_000);
 
   it("lets a TypeScript config's plugin import a module when PostCSS runs it", async () => {

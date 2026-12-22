@@ -1029,7 +1029,7 @@ export function referencesCjsGlobals(source: string): boolean {
 /**
  * Static heuristic: returns true when the source appears to assign to
  * `module.exports` — either via `module.exports = …`, `module.exports.foo = …`,
- * or `module.exports[…] = …`. Used to decide whether the injector plugin
+ * `module.exports[…] = …`, `exports.foo = …` or `exports[…] = …`. Used to decide whether the injector plugin
  * needs to wire up the wrapper `module` object so {@link unwrapConfig} can
  * read back the user's CJS-style export.
  *
@@ -1045,8 +1045,13 @@ export function referencesCjsGlobals(source: string): boolean {
  */
 export function reassignsModuleExports(source: string): boolean {
   // Match `module.exports` followed by `=` (not `==` / `===`), `.identifier =`,
-  // or `[...] =`. Whitespace allowed around the dot.
-  return /\bmodule\s*\.\s*exports\b\s*(?:=(?!=)|\.\s*[A-Za-z_$][\w$]*\s*=(?!=)|\[)/.test(source);
+  // or `[...] =`, and the `exports` shorthand followed by `.identifier =` or
+  // `[...] =` (`exports.plugins = …`), which mutates the same object.
+  // Whitespace allowed around the dot.
+  return (
+    /\bmodule\s*\.\s*exports\b\s*(?:=(?!=)|\.\s*[A-Za-z_$][\w$]*\s*=(?!=)|\[)/.test(source) ||
+    /(?<![.$]\s*)\bexports\s*(?:\.\s*[A-Za-z_$][\w$]*\s*=(?!=)|\[)/.test(source)
+  );
 }
 
 /**

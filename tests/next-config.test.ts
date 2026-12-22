@@ -791,6 +791,19 @@ describe("reassignsModuleExports", () => {
     expect(reassignsModuleExports(`module.exports[name] = 1;`)).toBe(true);
   });
 
+  it("returns true for property mutation through the exports shorthand", () => {
+    expect(reassignsModuleExports(`exports.plugins = [];`)).toBe(true);
+    expect(reassignsModuleExports(`exports . foo = 1;`)).toBe(true);
+    expect(reassignsModuleExports(`exports["foo"] = 1;`)).toBe(true);
+  });
+
+  it("does not match another object's exports property", () => {
+    expect(reassignsModuleExports(`other.exports.foo = 1;`)).toBe(false);
+    expect(reassignsModuleExports(`$exports.foo = 1;`)).toBe(false);
+    expect(reassignsModuleExports(`my_exports.foo = 1;`)).toBe(false);
+    expect(reassignsModuleExports(`if (exports.foo === 1) {}`)).toBe(false);
+  });
+
   it("returns false for pure-ESM source", () => {
     expect(reassignsModuleExports(`export default { foo: 1 };`)).toBe(false);
     expect(reassignsModuleExports(`const x = module;`)).toBe(false);

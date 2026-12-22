@@ -294,7 +294,7 @@ const POSTCSS_CONFIG_CONTEXT = { env: "development" };
  * older Node 22 releases don't strip types by default, and TypeScript imports
  * need explicit extensions. So TypeScript configs are loaded only through
  * Vite's module runner, as vinext loads `next.config.ts`, with CommonJS interop
- * for `module.exports` and `require`. The runner stays open, because the
+ * for `module.exports`, `exports` and `require`. The runner stays open, because the
  * config's plugins may import modules through it while PostCSS runs them;
  * `onRunnerKeptOpen` gets the function that closes it. JavaScript configs load
  * natively.
@@ -325,8 +325,8 @@ async function importPostcssConfigValue(
  * entries are plugins, names or `[name, options]` tuples, object entries are
  * `name: options` pairs (falsy options skip the plugin), and each named
  * plugin's factory is called with its options. Names resolve from the config
- * file's directory. Falsy array entries are skipped, as postcss-load-config
- * does, rather than failing the build.
+ * file's directory. Array entries are kept as they are, so PostCSS rejects a
+ * falsy one (`false is not a PostCSS plugin`), as it does under Turbopack.
  */
 async function loadPostcssConfigPlugins(
   configPath: string,
@@ -345,9 +345,7 @@ async function loadPostcssConfigPlugins(
   const plugins = isUnknownRecord(config) ? config.plugins : undefined;
   let entries: unknown[];
   if (Array.isArray(plugins)) {
-    entries = plugins
-      .filter(Boolean)
-      .map((plugin) => (typeof plugin === "string" ? [plugin, {}] : plugin));
+    entries = plugins.map((plugin) => (typeof plugin === "string" ? [plugin, {}] : plugin));
   } else if (isUnknownRecord(plugins)) {
     entries = Object.entries(plugins).filter(([, options]) => options);
   } else {
