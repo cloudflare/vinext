@@ -227,6 +227,54 @@ describe("deprecated config warnings", () => {
     ]);
   });
 
+  it("keeps redirect and rewrite sources as written apart from the locale-prefixed ones", async () => {
+    const config = await resolveNextConfig({
+      i18n: { locales: ["en", "fr"], defaultLocale: "en" },
+      redirects: async () => [{ source: "/old/:slug", destination: "/new", permanent: false }],
+      rewrites: async () => ({
+        beforeFiles: [{ source: "/before", destination: "/x" }],
+        afterFiles: [],
+        fallback: [{ source: "/fallback", destination: "/y" }],
+      }),
+    });
+
+    expect(config.redirects.map((redirect) => redirect.source)).toContain("/en/old/:slug");
+    expect(config.unprocessedCustomRoutes).toEqual({
+      redirects: [{ source: "/old/:slug", destination: "/new", permanent: false }],
+      rewrites: {
+        beforeFiles: [{ source: "/before", destination: "/x" }],
+        afterFiles: [],
+        fallback: [{ source: "/fallback", destination: "/y" }],
+      },
+    });
+  });
+
+  it("resolves typedRoutes", async () => {
+    await expect(resolveNextConfig({})).resolves.toMatchObject({ typedRoutes: false });
+    await expect(resolveNextConfig(null)).resolves.toMatchObject({ typedRoutes: false });
+    await expect(resolveNextConfig({ typedRoutes: true })).resolves.toMatchObject({
+      typedRoutes: true,
+    });
+  });
+
+  // Next.js stabilised typedRoutes and still reads the experimental key,
+  // copying it over the top-level one with a warning
+  // (warnOptionHasBeenMovedOutOfExperimental in packages/next/src/server/config.ts).
+  it("moves the legacy experimental.typedRoutes over the top-level key", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    await expect(
+      resolveNextConfig({ typedRoutes: false, experimental: { typedRoutes: true } }),
+    ).resolves.toMatchObject({ typedRoutes: true });
+    await expect(
+      resolveNextConfig({ typedRoutes: true, experimental: { typedRoutes: null } }),
+    ).resolves.toMatchObject({ typedRoutes: true });
+
+    expect(warn.mock.calls.map(([message]) => message)).toEqual([
+      "`experimental.typedRoutes` has been moved to `typedRoutes`. Please update your next.config.js file accordingly.",
+    ]);
+  });
+
   it("keeps the top-level skipTrailingSlashRedirect when the legacy key is nullish", async () => {
     // A config file name no other test warns for, so warn-once cannot hide a warning.
     const root = makeTempDir();
@@ -2412,6 +2460,75 @@ describe("resolveNextConfig crossOrigin", () => {
   });
 });
 
+describe("resolveNextConfig experimental.sri", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("leaves SRI off by default", async () => {
+    expect((await resolveNextConfig(null)).subresourceIntegrityAlgorithm).toBeUndefined();
+    expect((await resolveNextConfig({})).subresourceIntegrityAlgorithm).toBeUndefined();
+  });
+
+  it("reads the algorithms Next.js accepts", async () => {
+    for (const algorithm of ["sha256", "sha384", "sha512"] as const) {
+      const resolved = await resolveNextConfig({ experimental: { sri: { algorithm } } });
+      expect(resolved.subresourceIntegrityAlgorithm).toBe(algorithm);
+    }
+  });
+
+  it("leaves SRI off without an algorithm, as Next.js does", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const resolved = await resolveNextConfig({ experimental: { sri: {} } });
+    expect(resolved.subresourceIntegrityAlgorithm).toBeUndefined();
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("warns about an algorithm Next.js's config schema rejects and keeps it, as webpack does", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const resolved = await resolveNextConfig({
+      experimental: { sri: { algorithm: "md5" as "sha256" } },
+    });
+
+    expect(resolved.subresourceIntegrityAlgorithm).toBe("md5");
+    expect(warn).toHaveBeenCalledOnce();
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining("Invalid next.config options detected"),
+    );
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('"experimental.sri"'));
+  });
+
+  it("keeps a truthy non-string algorithm so the build fails on it, as webpack's createHash does", async () => {
+    for (const algorithm of [1, () => "sha256", Symbol("sha256"), 1n, { name: "sha256" }]) {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const resolved = await resolveNextConfig({
+        experimental: { sri: { algorithm: algorithm as unknown as "sha256" } },
+      });
+      expect(resolved.subresourceIntegrityAlgorithm).toBe(`[${typeof algorithm}]`);
+      expect(warn).toHaveBeenCalledOnce();
+      warn.mockRestore();
+    }
+  });
+
+  it("warns and leaves SRI off when no algorithm can be read or it is falsy, as webpack does", async () => {
+    for (const sri of [
+      "sha256",
+      { algorithm: null },
+      { algorithm: false },
+      { algorithm: 0 },
+      { algorithm: "" },
+    ]) {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const resolved = await resolveNextConfig({
+        experimental: { sri: sri as { algorithm?: "sha256" } },
+      });
+      expect(resolved.subresourceIntegrityAlgorithm).toBeUndefined();
+      expect(warn).toHaveBeenCalledOnce();
+      warn.mockRestore();
+    }
+  });
+});
+
 describe("resolveNextConfig scrollRestoration", () => {
   it("defaults scrollRestoration to false", async () => {
     const resolved = await resolveNextConfig({});
@@ -2506,6 +2623,53 @@ describe("resolveNextConfig cachedNavigations", () => {
   });
 });
 
+describe("resolveNextConfig useCache", () => {
+  // Next.js copies cacheComponents into an unset experimental.useCache
+  // (packages/next/src/server/config.ts).
+  it("defaults experimental.useCache to cacheComponents", async () => {
+    expect((await resolveNextConfig({})).useCache).toBe(false);
+    expect((await resolveNextConfig({ cacheComponents: true })).useCache).toBe(true);
+  });
+
+  it("reads an explicit experimental.useCache and warns that it is deprecated", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect((await resolveNextConfig({ experimental: { useCache: true } })).useCache).toBe(true);
+      expect((await resolveNextConfig({ experimental: { useCache: false } })).useCache).toBe(false);
+      expect(warn).toHaveBeenCalledWith(
+        "`experimental.useCache` is deprecated. Please use the top-level `cacheComponents` option instead in next.config.js.",
+      );
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("warns that experimental.useCache is not needed with cacheComponents", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const resolved = await resolveNextConfig({
+        cacheComponents: true,
+        experimental: { useCache: true },
+      });
+      expect(resolved.useCache).toBe(true);
+      expect(warn).toHaveBeenCalledWith(
+        '`experimental.useCache` is no longer needed, because `cacheComponents` already enables the `"use cache"` directive. You can remove it from next.config.js.',
+      );
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  // Next.js test: test/unit/isolated/config.test.ts, "experimental.useCache config"
+  it("rejects disabling experimental.useCache with cacheComponents", async () => {
+    await expect(
+      resolveNextConfig({ cacheComponents: true, experimental: { useCache: false } }),
+    ).rejects.toThrow(
+      '`experimental.useCache` cannot be disabled when `cacheComponents` is enabled, because Cache Components relies on the `"use cache"` directive. Please remove it from next.config.js.',
+    );
+  });
+});
+
 describe("resolveNextConfig appNavFailHandling", () => {
   it("defaults experimental.appNavFailHandling to false", async () => {
     const resolved = await resolveNextConfig({});
@@ -2531,6 +2695,113 @@ describe("resolveNextConfig globalNotFound", () => {
       experimental: { globalNotFound: true },
     });
     expect(resolved.globalNotFound).toBe(true);
+  });
+});
+
+// Next.js reads `adapterPath` (moved out of `experimental`) and defaults it to
+// NEXT_ADAPTER_PATH (packages/next/src/server/config-shared.ts, server/config.ts).
+// vinext doesn't run Deployment Adapters, so it warns once and carries on.
+describe("resolveNextConfig adapterPath", () => {
+  const OLD_ENV = process.env.NEXT_ADAPTER_PATH;
+  const adapterWarning = (source: string) =>
+    `[vinext] ${source} is not supported and will be ignored: Next.js Deployment Adapters don't run under vinext, so the adapter's modifyConfig and onBuildComplete hooks are not called. ` +
+    "Deploy with vinext's Cloudflare Workers, standalone output or Nitro targets instead.";
+
+  beforeEach(() => {
+    delete process.env.NEXT_ADAPTER_PATH;
+  });
+
+  afterEach(() => {
+    if (OLD_ENV !== undefined) process.env.NEXT_ADAPTER_PATH = OLD_ENV;
+    else delete process.env.NEXT_ADAPTER_PATH;
+    vi.restoreAllMocks();
+  });
+
+  it("does not warn when no adapter is configured", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    await resolveNextConfig({});
+    await resolveNextConfig(null);
+    process.env.NEXT_ADAPTER_PATH = "";
+    await resolveNextConfig({ adapterPath: "", experimental: { adapterPath: undefined } });
+
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  // Runs before any adapter warning is emitted, since each warns only once per
+  // process and a wrongly chosen source would otherwise be hidden.
+  it("lets an explicit empty value override the other sources", async () => {
+    // Next.js keeps a non-nullish `adapterPath: ""` over the NEXT_ADAPTER_PATH
+    // default, copies a non-nullish `experimental.adapterPath` over the
+    // top-level key, and loads no adapter when the result is empty.
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    process.env.NEXT_ADAPTER_PATH = "./my-adapter.mjs";
+
+    await resolveNextConfig({ adapterPath: "" });
+    await resolveNextConfig({ experimental: { adapterPath: "" } });
+    await resolveNextConfig({ adapterPath: "./other.mjs", experimental: { adapterPath: "" } });
+
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("warns once for adapterPath and still resolves the config", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    // A nullish experimental.adapterPath falls through to the top-level key:
+    // Next.js drops null/undefined config values before applying defaults.
+    await expect(
+      resolveNextConfig({
+        adapterPath: "./my-adapter.mjs",
+        experimental: { adapterPath: null } as never,
+        basePath: "/docs",
+      }),
+    ).resolves.toMatchObject({ basePath: "/docs" });
+    await resolveNextConfig({ adapterPath: "./my-adapter.mjs" });
+
+    expect(warn.mock.calls.map(([message]) => message)).toEqual([
+      adapterWarning('next.config option "adapterPath"'),
+    ]);
+  });
+
+  it("warns for the legacy experimental.adapterPath", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    await expect(
+      resolveNextConfig({ experimental: { adapterPath: "./my-adapter.mjs" } }),
+    ).resolves.toMatchObject({ basePath: "" });
+
+    expect(warn.mock.calls.map(([message]) => message)).toEqual([
+      adapterWarning('next.config option "experimental.adapterPath"'),
+    ]);
+  });
+
+  it("warns once for NEXT_ADAPTER_PATH, with or without a config file", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    process.env.NEXT_ADAPTER_PATH = "./my-adapter.mjs";
+
+    await expect(resolveNextConfig(null)).resolves.toMatchObject({ basePath: "" });
+    await expect(resolveNextConfig({ basePath: "/docs" })).resolves.toMatchObject({
+      basePath: "/docs",
+    });
+
+    expect(warn.mock.calls.map(([message]) => message)).toEqual([
+      adapterWarning("environment variable NEXT_ADAPTER_PATH"),
+    ]);
+  });
+
+  it("falls through a nullish adapterPath to NEXT_ADAPTER_PATH", async () => {
+    // Next.js drops null/undefined config values before applying defaults.
+    // A fresh module, so the warning already emitted above isn't deduplicated.
+    vi.resetModules();
+    const fresh = await import("../packages/vinext/src/config/next-config.js");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    process.env.NEXT_ADAPTER_PATH = "./my-adapter.mjs";
+
+    await fresh.resolveNextConfig({ adapterPath: null } as never);
+
+    expect(warn.mock.calls.map(([message]) => message)).toEqual([
+      adapterWarning("environment variable NEXT_ADAPTER_PATH"),
+    ]);
   });
 });
 
@@ -2875,6 +3146,7 @@ describe("detectNextIntlConfig", () => {
       basePath: "",
       trailingSlash: false,
       skipTrailingSlashRedirect: false,
+      typedRoutes: false,
       compress: true,
       skipProxyUrlNormalize: false,
       typescript: {},
@@ -2884,11 +3156,16 @@ describe("detectNextIntlConfig", () => {
       serverResolveExtensions: null,
       cacheComponents: false,
       cachedNavigations: false,
+      useCache: false,
       appNavFailHandling: false,
       gestureTransition: false,
       prefetchInlining: false,
       redirects: [],
       rewrites: { beforeFiles: [], afterFiles: [], fallback: [] },
+      unprocessedCustomRoutes: {
+        redirects: [],
+        rewrites: { beforeFiles: [], afterFiles: [], fallback: [] },
+      },
       headers: [],
       images: undefined,
       i18n: null,
@@ -2923,10 +3200,12 @@ describe("detectNextIntlConfig", () => {
       removeConsole: false,
       disableOptimizedLoading: false,
       crossOrigin: undefined,
+      subresourceIntegrityAlgorithm: undefined,
       reactStrictMode: null,
       scrollRestoration: false,
       compilerDefine: {},
       compilerDefineServer: {},
+      relay: null,
       instrumentationClientInject: [],
       instrumentationClientRouteManifest: undefined,
       instrumentationServerValueInjections: {},

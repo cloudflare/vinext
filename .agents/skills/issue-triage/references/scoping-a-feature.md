@@ -12,7 +12,9 @@ Before you scope anything, read what happened since the issue was filed
 and check it against the rules' section 2. Don't scope a request that is
 outdated: already done or mostly done, superseded by another design, about
 code, an option or a Next.js behaviour that is gone or changed, or a
-tracking issue whose parts are their own issues. Report it as outdated
+tracking issue whose parts are their own issues. A change to, or a requirement for, a feature Vinext doesn't have yet
+(such as a Next.js change note for it) is outdated too: it changes nothing
+today, and is built with that feature, never on its own. Report it as outdated
 instead, saying what replaced it or where it stands. Never turn the small
 remainder of a mostly done request into a proposal: it closes, and a part
 still worth doing on its own gets a new, focused issue.

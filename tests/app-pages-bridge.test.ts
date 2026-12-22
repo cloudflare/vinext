@@ -667,6 +667,66 @@ describe("renderPagesFallback", () => {
     },
   );
 
+  // Next.js keeps the JSON content type on a getServerSideProps 204 data
+  // response under pass-through middleware, but its HTML ETag 304 has none,
+  // and `/500` answers a data URL with its HTML document.
+  it("keeps a bodyless response's own content type only on Pages data renders", async () => {
+    const render = async (
+      status: number,
+      contentType: string,
+      isDataRequest: boolean,
+      pattern = "/pages-dir/search",
+      withMatcher = true,
+    ) => {
+      const request = new Request(`http://localhost${pattern}`);
+      return renderPagesFallback(
+        {
+          isDataRequest,
+          isRscRequest: false,
+          middlewareContext: {
+            headers: new Headers([["x-middleware-response", "present"]]),
+            requestHeaders: null,
+            status: null,
+          },
+          request,
+          url: new URL(request.url),
+        },
+        {
+          ...defaultDeps,
+          loadPagesEntry: () => ({
+            ...(withMatcher
+              ? { matchPageRoute: vi.fn(() => ({ route: { isDynamic: false, pattern } })) }
+              : {}),
+            renderPage: vi.fn(
+              () => new Response(null, { status, headers: { "content-type": contentType } }),
+            ),
+          }),
+        },
+      );
+    };
+
+    const noContent = await render(204, "application/json", true);
+    expect(noContent?.status).toBe(204);
+    expect(noContent?.headers.get("x-middleware-response")).toBe("present");
+    expect(noContent?.headers.get("content-type")).toBe("application/json");
+
+    // An entry without a matcher renders as "indeterminate"; the data render
+    // is judged from its response.
+    const unmatchedNoContent = await render(204, "application/json", true, undefined, false);
+    expect(unmatchedNoContent?.status).toBe(204);
+    expect(unmatchedNoContent?.headers.get("x-middleware-response")).toBe("present");
+    expect(unmatchedNoContent?.headers.get("content-type")).toBe("application/json");
+
+    const notModified = await render(304, "text/html; charset=utf-8", false);
+    expect(notModified?.status).toBe(304);
+    expect(notModified?.headers.get("x-middleware-response")).toBe("present");
+    expect(notModified?.headers.get("content-type")).toBeNull();
+
+    const errorPageNotModified = await render(304, "text/html; charset=utf-8", true, "/500");
+    expect(errorPageNotModified?.status).toBe(304);
+    expect(errorPageNotModified?.headers.get("content-type")).toBeNull();
+  });
+
   it("matches rewritten Pages data requests against the rewritten destination", async () => {
     const matchPageRoute = vi.fn(() => ({
       route: { isDynamic: false, pattern: "/rewritten-search" },

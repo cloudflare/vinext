@@ -29,6 +29,7 @@ import {
 } from "vinext/internal/server/response-start-tracing";
 import { isWebSocketUpgradeResponse } from "vinext/internal/server/websocket-upgrade-response";
 import { isCanonicalAppPage } from "./app-page-parts.js";
+import { isUnknownRecord } from "../utils/cache-control-metadata.js";
 import {
   finalizeGatewayResponse,
   SHARED_RESPONSE_STAGE_HEADER,
@@ -174,20 +175,26 @@ function serializeDispatchInvocation(invocation: StoredInvocation): string {
   });
 }
 
+function isRouteParams(value: unknown): value is Record<string, string | string[]> {
+  if (!isUnknownRecord(value)) return false;
+  return Object.values(value).every(
+    (entry) =>
+      typeof entry === "string" ||
+      (Array.isArray(entry) && entry.every((part) => typeof part === "string")),
+  );
+}
+
 function parseInvocation(value: unknown): StoredInvocation {
   if (typeof value !== "string") throw new TypeError("Invalid vinext response-store invocation");
-  const invocation = JSON.parse(value) as StoredInvocation;
-  if (
-    !invocation ||
-    typeof invocation !== "object" ||
-    !invocation.request ||
-    typeof invocation.request.url !== "string" ||
-    typeof invocation.request.method !== "string" ||
-    !Array.isArray(invocation.request.headers)
-  ) {
+  const invocation: unknown = JSON.parse(value);
+  if (!isUnknownRecord(invocation) || !isUnknownRecord(invocation.request)) {
     throw new TypeError("Invalid vinext response-store invocation");
   }
-  return invocation;
+  const { headers, method, url } = invocation.request;
+  if (typeof url !== "string" || typeof method !== "string" || !Array.isArray(headers)) {
+    throw new TypeError("Invalid vinext response-store invocation");
+  }
+  return { props: invocation.props, request: { headers, method, url } };
 }
 
 function restoreRequest(invocation: StoredInvocation): Request {
@@ -310,17 +317,22 @@ export function createVinextResponseStoreOptions<Env extends VinextResponseStore
         typeof input.args[0] === "string" &&
         typeof input.args[1] === "string"
       ) {
-        const invocation = JSON.parse(input.args[1]) as VinextCacheFunctionInvocation;
+        const parsed: unknown = JSON.parse(input.args[1]);
         if (
-          !invocation ||
-          typeof invocation.referenceId !== "string" ||
-          typeof invocation.encryptedArgs !== "string" ||
-          !invocation.rootParams ||
-          typeof invocation.rootParams !== "object" ||
-          !Array.isArray(invocation.softTags)
+          !isUnknownRecord(parsed) ||
+          typeof parsed.referenceId !== "string" ||
+          typeof parsed.encryptedArgs !== "string" ||
+          !isRouteParams(parsed.rootParams) ||
+          !Array.isArray(parsed.softTags)
         ) {
           throw new TypeError("Invalid vinext cache function invocation");
         }
+        const invocation: VinextCacheFunctionInvocation = {
+          encryptedArgs: parsed.encryptedArgs,
+          referenceId: parsed.referenceId,
+          rootParams: parsed.rootParams,
+          softTags: parsed.softTags,
+        };
         return captureResponseStoreDataRegeneration(input.args[0], async () => {
           const responseStage = await loadVinextResponseStage<
             VinextResponseStoreEnv,

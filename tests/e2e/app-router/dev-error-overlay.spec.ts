@@ -17,6 +17,39 @@ const CLIENT_HMR_TOGGLE_FILE = path.join(
   process.cwd(),
   "tests/fixtures/app-basic/app/dev-overlay-client-hmr-toggle/client-hmr-toggle.tsx",
 );
+const ATTRIBUTE_MISMATCH_FILE = path.join(
+  process.cwd(),
+  "tests/fixtures/app-basic/app/dev-overlay-attribute-hydration/attribute-mismatch.tsx",
+);
+const ATTRIBUTE_MISMATCH_BROKEN = `"use client";
+
+// Attribute-only hydration mismatch: the server renders aria-label="auto" and
+// the browser "light". React 19 reports it through console.error alone and
+// keeps the server's attribute.
+const isClient = typeof window !== "undefined";
+
+export function AttributeMismatch() {
+  return (
+    <button
+      data-testid="attribute-mismatch-button"
+      aria-label={isClient ? "light" : "auto"}
+      aria-live="polite"
+    >
+      Theme
+    </button>
+  );
+}
+`;
+const ATTRIBUTE_MISMATCH_FIXED = `"use client";
+
+export function AttributeMismatch() {
+  return (
+    <button data-testid="attribute-mismatch-button" aria-label="auto" aria-live="polite">
+      Theme fixed
+    </button>
+  );
+}
+`;
 const SERVER_HMR_TOGGLE_CLEAN = `export function ServerHmrToggle() {
   return <p data-testid="server-hmr-toggle">server hmr clean</p>;
 }
@@ -70,13 +103,31 @@ async function restoreHmrToggleFiles(): Promise<void> {
   await writeFileIfChanged(SERVER_HMR_TOGGLE_FILE, SERVER_HMR_TOGGLE_CLEAN);
   await writeFileIfChanged(LAYOUT_HMR_TOGGLE_FILE, LAYOUT_HMR_TOGGLE_CLEAN);
   await writeFileIfChanged(CLIENT_HMR_TOGGLE_FILE, CLIENT_HMR_TOGGLE_CLEAN);
+  await writeFileIfChanged(ATTRIBUTE_MISMATCH_FILE, ATTRIBUTE_MISMATCH_BROKEN);
 }
 
 async function writeFileIfChanged(file: string, content: string): Promise<void> {
   const current = await readFile(file, "utf8");
   if (current !== content) {
-    await writeFile(file, content);
+    await writeHmrToggleFile(file, content);
   }
+}
+
+// Vite's file watcher (chokidar) drops a change event for a file that comes
+// within 50 ms of the previous one for that file, and never reports it later.
+// An error can reach the overlay faster than that, so a test that writes the
+// fix as soon as the error shows can have its write dropped: Vite keeps the
+// previous module and the overlay stays up. Space writes to the same file well
+// past that window.
+const HMR_TOGGLE_WRITE_GAP_MS = 200;
+const lastHmrToggleWrite = new Map<string, number>();
+
+async function writeHmrToggleFile(file: string, content: string): Promise<void> {
+  const last = lastHmrToggleWrite.get(file);
+  const wait = last === undefined ? 0 : last + HMR_TOGGLE_WRITE_GAP_MS - Date.now();
+  if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+  await writeFile(file, content);
+  lastHmrToggleWrite.set(file, Date.now());
 }
 
 // React doesn't attach onClick until hydration completes. The click can land
@@ -230,6 +281,383 @@ test.describe("Dev error overlay", () => {
     await page.getByTestId("vinext-dev-error-prev").click();
     await expect(page.getByTestId("vinext-dev-error-message")).toContainText(
       "global error threw in the browser",
+    );
+  });
+
+  // Ported from Next.js: test/development/acceptance-app/hydration-error.test.ts
+  // "should show correct hydration error when extra attributes set on server"
+  // https://github.com/vercel/next.js/blob/canary/test/development/acceptance-app/hydration-error.test.ts
+  test("surfaces an attribute-only hydration mismatch as a collapsed Console Error", async ({
+    page,
+  }) => {
+    const consoleErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+
+    await page.goto(`${BASE}/dev-overlay-attribute-hydration`);
+    await waitForAppRouterHydration(page);
+
+    // React still logs the mismatch to the browser console...
+    await expect
+      .poll(() => consoleErrors.filter((t) => t.includes("didn't match the client properties")))
+      .toHaveLength(1);
+    // ...and keeps the server's attribute: React doesn't patch it up, so this
+    // is not a recoverable error that regenerates the tree.
+    await expect(page.getByTestId("attribute-mismatch-button")).toHaveAttribute(
+      "aria-label",
+      "auto",
+    );
+
+    // Next.js shows console errors collapsed (toDisplayCollapsedRedbox).
+    const dialog = page.getByTestId("vinext-dev-error-overlay");
+    const indicator = page.getByTestId("vinext-dev-error-indicator");
+    await expect(indicator).toBeVisible({ timeout: 10_000 });
+    await expect(dialog).toBeHidden();
+    await expect(page.getByTestId("vinext-dev-error-indicator-count")).toHaveText("1");
+
+    await indicator.click();
+    await expect(dialog).toBeVisible();
+    await expect(page.getByTestId("vinext-dev-error-title")).toHaveText("Console Error");
+    const message = page.getByTestId("vinext-dev-error-message");
+    await expect(message).toContainText(
+      "A tree hydrated but some attributes of the server rendered HTML didn't match the client properties. This won't be patched up.",
+    );
+    await expect(message).toContainText("https://react.dev/link/hydration-mismatch");
+    await expect(message).toContainText('+ aria-label="light"');
+    await expect(message).toContainText('- aria-label="auto"');
+    // The owner stack maps to the component that rendered the button.
+    await expect(page.getByTestId("vinext-dev-error-code-frame")).toContainText(
+      "attribute-mismatch.tsx",
+    );
+    // One entry: the overlay's own handling doesn't report it twice.
+    await expect(page.getByTestId("vinext-dev-error-pagination")).toBeHidden();
+  });
+
+  // Ported from Next.js:
+  // test/development/app-dir/capture-console-error-owner-stack/capture-console-error-owner-stack.test.ts
+  // "should capture browser console error and format the error message"
+  test("surfaces a browser console.error with its format arguments applied", async ({ page }) => {
+    const consoleErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    await page.goto(`${BASE}/dev-overlay-test`);
+    await expect(page.getByTestId("dev-overlay-content")).toBeVisible();
+
+    await clickUntilOverlay(page, "trigger-console-error");
+
+    await expect(page.getByTestId("vinext-dev-error-title")).toHaveText("Console Error");
+    await expect(page.getByTestId("vinext-dev-error-message")).toHaveText(
+      "trigger an console <error>",
+    );
+    // A browser console.error carries no environment label.
+    await expect(page.getByTestId("vinext-dev-error-environment")).toHaveCount(0);
+    await expect(page.getByTestId("vinext-dev-error-code-frame")).toContainText(
+      "dev-overlay-triggers.tsx",
+    );
+    // The browser console still receives the call (Playwright's msg.text()
+    // doesn't apply format arguments).
+    expect(consoleErrors).toContain("trigger an console <%s> error");
+  });
+
+  // Ported from Next.js:
+  // test/development/app-dir/capture-console-error-owner-stack/capture-console-error-owner-stack.test.ts
+  // "should capture browser console error in render and dedupe when multi same errors logged"
+  test("shows a console.error logged on every render once", async ({ page }) => {
+    const consoleErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    await page.goto(`${BASE}/dev-overlay-console-error-render`);
+    await waitForAppRouterHydration(page);
+    await expect(page.getByTestId("console-error-render-count")).toHaveText("3");
+    // Each render logged it to the browser console...
+    expect(
+      consoleErrors.filter((t) => t.includes("trigger an console.error in render")).length,
+    ).toBeGreaterThanOrEqual(3);
+
+    // ...and the overlay holds one entry for it.
+    const indicator = page.getByTestId("vinext-dev-error-indicator");
+    await expect(indicator).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByTestId("vinext-dev-error-indicator-count")).toHaveText("1");
+    await indicator.click();
+    await expect(page.getByTestId("vinext-dev-error-title")).toHaveText("Console Error");
+    await expect(page.getByTestId("vinext-dev-error-message")).toHaveText(
+      "trigger an console.error in render",
+    );
+    await expect(page.getByTestId("vinext-dev-error-pagination")).toBeHidden();
+  });
+
+  // Ported from Next.js:
+  // test/development/app-dir/capture-console-error-owner-stack/capture-console-error-owner-stack.test.ts
+  // "should be able to capture rsc logged error"
+  test("labels a console.error React replays from a server component", async ({ page }) => {
+    await page.goto(`${BASE}/dev-overlay-rsc-console-error`);
+    await waitForAppRouterHydration(page);
+
+    const indicator = page.getByTestId("vinext-dev-error-indicator");
+    await expect(indicator).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByTestId("vinext-dev-error-indicator-count")).toHaveText("1");
+    await indicator.click();
+    await expect(page.getByTestId("vinext-dev-error-title")).toHaveText("Console Error");
+    await expect(page.getByTestId("vinext-dev-error-environment")).toHaveText("Server");
+    await expect(page.getByTestId("vinext-dev-error-message")).toHaveText("rsc console boom");
+  });
+
+  test("keeps a logged Error that is then thrown as one Console Error", async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (error) => pageErrors.push(error.message));
+    await page.goto(`${BASE}/dev-overlay-test`);
+    await expect(page.getByTestId("dev-overlay-content")).toBeVisible();
+
+    await clickUntilOverlay(page, "trigger-console-error-then-throw");
+    // The throw reached window.onerror too...
+    await expect.poll(() => pageErrors).toContain("logged then thrown");
+    // ...and the overlay still holds the one Console Error entry.
+    await expect(page.getByTestId("vinext-dev-error-title")).toHaveText("Console Error");
+    await expect(page.getByTestId("vinext-dev-error-message")).toHaveText("logged then thrown");
+    await expect(page.getByTestId("vinext-dev-error-pagination")).toBeHidden();
+  });
+
+  test("keeps a thrown Error deduplicated with a logged one as one Console Error", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (error) => pageErrors.push(error.message));
+    await page.goto(`${BASE}/dev-overlay-test`);
+    await expect(page.getByTestId("dev-overlay-content")).toBeVisible();
+
+    await clickUntilOverlay(page, "trigger-console-error-twins-then-throw");
+    await expect.poll(() => pageErrors).toContain("one call site");
+    await expect(page.getByTestId("vinext-dev-error-title")).toHaveText("Console Error");
+    await expect(page.getByTestId("vinext-dev-error-message")).toHaveText("one call site");
+    await expect(page.getByTestId("vinext-dev-error-pagination")).toBeHidden();
+  });
+
+  test("keeps a logged error-like value that is then rejected as one Console Error", async ({
+    page,
+  }) => {
+    await page.goto(`${BASE}/dev-overlay-test`);
+    await expect(page.getByTestId("dev-overlay-content")).toBeVisible();
+
+    await clickUntilOverlay(page, "trigger-console-error-like-then-reject");
+    await expect(page.getByTestId("vinext-dev-error-title")).toHaveText("Console Error");
+    await expect(page.getByTestId("vinext-dev-error-message")).toHaveText(
+      "error-like logged then rejected",
+    );
+    // Let the rejection from the timer land before counting entries.
+    await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 100)));
+    await expect(page.getByTestId("vinext-dev-error-pagination")).toBeHidden();
+    await expect(page.getByTestId("vinext-dev-error-title")).toHaveText("Console Error");
+    // The value has no stack, so the entry shows none, as in Next.js.
+    await expect(page.getByTestId("vinext-dev-error-stack-container")).toHaveCount(0);
+    await expect(page.getByTestId("vinext-dev-error-code-frame")).toHaveCount(0);
+  });
+
+  test("keeps an unlogged Error equal to a logged one, then thrown, as one Console Error", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (error) => pageErrors.push(error.message));
+    await page.goto(`${BASE}/dev-overlay-test`);
+    await expect(page.getByTestId("dev-overlay-content")).toBeVisible();
+
+    await clickUntilOverlay(page, "trigger-console-error-then-throw-twin");
+    await expect.poll(() => pageErrors).toContain("only the first one logged");
+    await expect(page.getByTestId("vinext-dev-error-title")).toHaveText("Console Error");
+    await expect(page.getByTestId("vinext-dev-error-message")).toHaveText(
+      "only the first one logged",
+    );
+    await expect(page.getByTestId("vinext-dev-error-pagination")).toBeHidden();
+  });
+
+  test("keeps an Error logged after an equal one was thrown, then thrown too, as one entry", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (error) => pageErrors.push(error.message));
+    await page.goto(`${BASE}/dev-overlay-test`);
+    await expect(page.getByTestId("dev-overlay-content")).toBeVisible();
+
+    await clickUntilOverlay(page, "trigger-throw-then-console-error-twin-then-throw");
+    // Both Errors were thrown...
+    await expect
+      .poll(() => pageErrors.filter((m) => m === "thrown, then an equal one logged").length)
+      .toBe(2);
+    // ...and the overlay holds the one entry the first throw added.
+    await expect(page.getByTestId("vinext-dev-error-title")).toHaveText("Unhandled Script Error");
+    await expect(page.getByTestId("vinext-dev-error-message")).toHaveText(
+      "thrown, then an equal one logged",
+    );
+    await expect(page.getByTestId("vinext-dev-error-pagination")).toBeHidden();
+  });
+
+  test("keeps an Error logged and then thrown in the same render as one Console Error", async ({
+    page,
+  }) => {
+    await page.goto(`${BASE}/dev-overlay-console-value`);
+    await waitForAppRouterHydration(page);
+
+    await page.getByTestId("trigger-console-error-then-throw-in-render").click();
+    await expect(page.getByTestId("console-value-error-boundary")).toBeVisible();
+    // React reports the throw before the console report's microtask runs; as
+    // in Next.js, where every report is queued in order, the Console Error is
+    // the one entry. React's retry of the render logs a second, equal Error,
+    // which is the same entry too.
+    const indicator = page.getByTestId("vinext-dev-error-indicator");
+    await expect(indicator).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByTestId("vinext-dev-error-indicator-count")).toHaveText("1");
+    await indicator.click();
+    await expect(page.getByTestId("vinext-dev-error-title")).toHaveText("Console Error");
+    await expect(page.getByTestId("vinext-dev-error-message")).toHaveText(
+      "logged then thrown in render",
+    );
+    await expect(page.getByTestId("vinext-dev-error-pagination")).toBeHidden();
+  });
+
+  test("keeps an Error logged and then an equal one thrown in the same task as one Console Error", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (error) => pageErrors.push(error.message));
+    await page.goto(`${BASE}/dev-overlay-test`);
+    await waitForAppRouterHydration(page);
+
+    await page.getByTestId("trigger-console-error-then-throw-twin-sync").click();
+    // React reports the throw to the window before the console report's
+    // microtask runs; the earlier, collapsed Console Error still wins.
+    await expect.poll(() => pageErrors).toContain("logged, then an equal one thrown");
+    const indicator = page.getByTestId("vinext-dev-error-indicator");
+    await expect(indicator).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByTestId("vinext-dev-error-overlay")).toBeHidden();
+    await expect(page.getByTestId("vinext-dev-error-indicator-count")).toHaveText("1");
+    await indicator.click();
+    await expect(page.getByTestId("vinext-dev-error-title")).toHaveText("Console Error");
+    await expect(page.getByTestId("vinext-dev-error-message")).toHaveText(
+      "logged, then an equal one thrown",
+    );
+  });
+
+  test("keeps a caught Error that is logged and then thrown again as one entry", async ({
+    page,
+  }) => {
+    await page.goto(`${BASE}/dev-overlay-console-value`);
+    await waitForAppRouterHydration(page);
+
+    await page.getByTestId("trigger-throw-log-rethrow").click();
+    const dialog = page.getByTestId("vinext-dev-error-overlay");
+    await expect(dialog).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByTestId("vinext-dev-error-title")).toHaveText("Runtime Error");
+
+    // The dialog covers the page, so click the boundary's button directly.
+    await page.getByTestId("log-then-rethrow").dispatchEvent("click");
+    // The thrower rendered again and the boundary caught it again.
+    await expect(page.getByTestId("log-then-rethrow")).toBeVisible();
+    await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 100)));
+    await expect(dialog).toBeVisible();
+    await expect(page.getByTestId("vinext-dev-error-message")).toHaveText(
+      "thrown, logged, thrown again",
+    );
+    await expect(page.getByTestId("vinext-dev-error-pagination")).toBeHidden();
+  });
+
+  test("logs and shows an Error whose stack is not a string", async ({ page }) => {
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on("console", (message) => {
+      if (message.type() === "error") consoleErrors.push(message.text());
+    });
+    page.on("pageerror", (error) => pageErrors.push(error.message));
+    await page.goto(`${BASE}/dev-overlay-test`);
+    await waitForAppRouterHydration(page);
+
+    await page.getByTestId("trigger-console-error-non-string-stack").click();
+    const indicator = page.getByTestId("vinext-dev-error-indicator");
+    await expect(indicator).toBeVisible({ timeout: 10_000 });
+    await indicator.click();
+    await expect(page.getByTestId("vinext-dev-error-title")).toHaveText("Console Error");
+    await expect(page.getByTestId("vinext-dev-error-message")).toHaveText(
+      "logged with a non-string stack",
+    );
+    await expect(page.getByTestId("vinext-dev-error-pagination")).toBeHidden();
+    // The browser console still got the call, and nothing threw.
+    expect(consoleErrors.some((text) => text.includes("logged with a non-string stack"))).toBe(
+      true,
+    );
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("keeps a caught Error logged in componentDidCatch behind a queued log as one entry", async ({
+    page,
+  }) => {
+    await page.goto(`${BASE}/dev-overlay-console-value`);
+    await waitForAppRouterHydration(page);
+
+    await page.getByTestId("trigger-did-catch-logger").click();
+    const dialog = page.getByTestId("vinext-dev-error-overlay");
+    await expect(dialog).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByTestId("vinext-dev-error-counter")).toHaveText(/of 2$/);
+
+    // The dialog covers the page, so click the boundary's button directly.
+    await page.getByTestId("did-catch-retry").dispatchEvent("click");
+    // The thrower rendered again and the boundary caught it again.
+    await expect(page.getByTestId("did-catch-retry")).toBeVisible();
+    await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 100)));
+    // Still the logged Error's Console Error and the caught Error's entry.
+    await expect(page.getByTestId("vinext-dev-error-counter")).toHaveText(/of 2$/);
+  });
+
+  test("shows the same logged Error again once the overlay is dismissed", async ({ page }) => {
+    await page.goto(`${BASE}/dev-overlay-test`);
+    await expect(page.getByTestId("dev-overlay-content")).toBeVisible();
+
+    await clickUntilOverlay(page, "trigger-console-error-same-object");
+    await expect(page.getByTestId("vinext-dev-error-message")).toHaveText(
+      "logged again after dismissal",
+    );
+    await page.getByTestId("vinext-dev-error-close").click();
+    await expect(page.getByTestId("vinext-dev-error-overlay")).toBeHidden();
+    await expect(page.getByTestId("vinext-dev-error-indicator")).toBeHidden();
+
+    await page.getByTestId("trigger-console-error-same-object").click();
+    await expect(page.getByTestId("vinext-dev-error-indicator")).toBeVisible();
+    await expect(page.getByTestId("vinext-dev-error-indicator-count")).toHaveText("1");
+  });
+
+  test("reports a thrown plain value that was only logged as a console.error argument", async ({
+    page,
+  }) => {
+    await page.goto(`${BASE}/dev-overlay-console-value`);
+    await waitForAppRouterHydration(page);
+
+    await page.getByTestId("trigger-console-value-then-throw").click();
+    await expect(page.getByTestId("console-value-error-boundary")).toBeVisible();
+    // Two entries: the formatted console message, and error.tsx's catch of
+    // the thrown value.
+    await expect(page.getByTestId("vinext-dev-error-overlay")).toBeVisible();
+    await expect(page.getByTestId("vinext-dev-error-counter")).toHaveText(/of 2$/);
+    const titles: string[] = [];
+    for (let i = 0; i < 2; i++) {
+      titles.push((await page.getByTestId("vinext-dev-error-title").textContent()) ?? "");
+      await page.keyboard.press("ArrowLeft");
+    }
+    expect(titles.sort()).toEqual(["Console Error", "Runtime Error"]);
+  });
+
+  test("surfaces a console.error logged during startup, before hydration", async ({ page }) => {
+    // The route manifest import starts as soon as the App Router boots; when
+    // it fails, the runtime logs it through console.error.
+    await page.route(/vinext-app-route-manifest/, (route) => route.abort());
+    await page.goto(`${BASE}/dev-overlay-test`);
+    await expect(page.getByTestId("dev-overlay-content")).toBeVisible();
+
+    const indicator = page.getByTestId("vinext-dev-error-indicator");
+    await expect(indicator).toBeVisible({ timeout: 10_000 });
+    await indicator.click();
+    await expect(page.getByTestId("vinext-dev-error-title")).toHaveText("Console Error");
+    await expect(page.getByTestId("vinext-dev-error-message")).toContainText(
+      "vinext-app-route-manifest",
     );
   });
 
@@ -546,7 +974,7 @@ test.describe("Dev error overlay", () => {
         (response) => isAppRouterRscRequestForPath(response.request(), "/dev-overlay-hmr-toggle"),
         { timeout: 10_000 },
       );
-      await writeFile(SERVER_HMR_TOGGLE_FILE, SERVER_HMR_TOGGLE_BROKEN);
+      await writeHmrToggleFile(SERVER_HMR_TOGGLE_FILE, SERVER_HMR_TOGGLE_BROKEN);
       await waitForBrokenRsc;
       await expect(page.getByTestId("vinext-dev-error-message")).toContainText(
         "server hmr toggle failure",
@@ -557,17 +985,12 @@ test.describe("Dev error overlay", () => {
         (response) => isAppRouterRscRequestForPath(response.request(), "/dev-overlay-hmr-toggle"),
         { timeout: 10_000 },
       );
-      await writeFile(SERVER_HMR_TOGGLE_FILE, SERVER_HMR_TOGGLE_CLEAN);
+      await writeHmrToggleFile(SERVER_HMR_TOGGLE_FILE, SERVER_HMR_TOGGLE_CLEAN);
       await waitForCleanRsc;
       await expect(page.getByTestId("vinext-dev-error-overlay")).toBeHidden({ timeout: 10_000 });
     });
 
-    // FIXME(#1811): flaky — after writing the clean file back, the build-error
-    // overlay intermittently stays visible past the 10s timeout in CI.
-    // https://github.com/cloudflare/vinext/issues/1811
-    test.fixme("server component HMR surfaces Vite build errors after a clean load", async ({
-      page,
-    }) => {
+    test("server component HMR surfaces Vite build errors after a clean load", async ({ page }) => {
       // Next.js dev redbox labels build-time failures as "Build Error":
       // https://github.com/vercel/next.js/blob/canary/test/e2e/swc-plugins/index.test.ts
       await page.goto(`${BASE}/dev-overlay-hmr-toggle`);
@@ -575,7 +998,7 @@ test.describe("Dev error overlay", () => {
       await expect(page.getByTestId("vinext-dev-error-overlay")).toBeHidden();
       await waitForAppRouterHydration(page);
 
-      await writeFile(SERVER_HMR_TOGGLE_FILE, SERVER_HMR_TOGGLE_BUILD_ERROR);
+      await writeHmrToggleFile(SERVER_HMR_TOGGLE_FILE, SERVER_HMR_TOGGLE_BUILD_ERROR);
       await expect(page.getByTestId("vinext-dev-error-title")).toHaveText("Build Error", {
         timeout: 10_000,
       });
@@ -594,7 +1017,7 @@ test.describe("Dev error overlay", () => {
         (response) => isAppRouterRscRequestForPath(response.request(), "/dev-overlay-hmr-toggle"),
         { timeout: 10_000 },
       );
-      await writeFile(SERVER_HMR_TOGGLE_FILE, SERVER_HMR_TOGGLE_CLEAN);
+      await writeHmrToggleFile(SERVER_HMR_TOGGLE_FILE, SERVER_HMR_TOGGLE_CLEAN);
       await waitForCleanRsc;
       await expect(page.getByTestId("vinext-dev-error-overlay")).toBeHidden({ timeout: 10_000 });
     });
@@ -614,7 +1037,7 @@ test.describe("Dev error overlay", () => {
           isAppRouterRscRequestForPath(response.request(), "/dev-overlay-layout-hmr-toggle"),
         { timeout: 10_000 },
       );
-      await writeFile(LAYOUT_HMR_TOGGLE_FILE, LAYOUT_HMR_TOGGLE_BROKEN);
+      await writeHmrToggleFile(LAYOUT_HMR_TOGGLE_FILE, LAYOUT_HMR_TOGGLE_BROKEN);
       await waitForBrokenRsc;
       await expect(page.getByTestId("vinext-dev-error-message")).toContainText(
         "layout hmr toggle failure",
@@ -626,7 +1049,7 @@ test.describe("Dev error overlay", () => {
           isAppRouterRscRequestForPath(response.request(), "/dev-overlay-layout-hmr-toggle"),
         { timeout: 10_000 },
       );
-      await writeFile(LAYOUT_HMR_TOGGLE_FILE, LAYOUT_HMR_TOGGLE_CLEAN);
+      await writeHmrToggleFile(LAYOUT_HMR_TOGGLE_FILE, LAYOUT_HMR_TOGGLE_CLEAN);
       await waitForCleanRsc;
       await expect(page.getByTestId("vinext-dev-error-overlay")).toBeHidden({ timeout: 10_000 });
     });
@@ -639,13 +1062,13 @@ test.describe("Dev error overlay", () => {
       await expect(page.getByTestId("vinext-dev-error-overlay")).toBeHidden();
       await waitForAppRouterHydration(page);
 
-      await writeFile(CLIENT_HMR_TOGGLE_FILE, CLIENT_HMR_TOGGLE_BROKEN);
+      await writeHmrToggleFile(CLIENT_HMR_TOGGLE_FILE, CLIENT_HMR_TOGGLE_BROKEN);
       await expect(page.getByTestId("vinext-dev-error-message")).toContainText(
         "client hmr toggle failure",
         { timeout: 10_000 },
       );
 
-      await writeFile(CLIENT_HMR_TOGGLE_FILE, CLIENT_HMR_TOGGLE_CLEAN);
+      await writeHmrToggleFile(CLIENT_HMR_TOGGLE_FILE, CLIENT_HMR_TOGGLE_CLEAN);
       await expect(page.getByTestId("client-hmr-toggle")).toHaveText("client hmr clean", {
         timeout: 10_000,
       });
@@ -658,13 +1081,13 @@ test.describe("Dev error overlay", () => {
       await expect(page.getByTestId("vinext-dev-error-overlay")).toBeHidden();
       await waitForAppRouterHydration(page);
 
-      await writeFile(CLIENT_HMR_TOGGLE_FILE, CLIENT_HMR_TOGGLE_BROKEN);
+      await writeHmrToggleFile(CLIENT_HMR_TOGGLE_FILE, CLIENT_HMR_TOGGLE_BROKEN);
       await expect(page.getByTestId("vinext-dev-error-message")).toContainText(
         "client hmr toggle failure",
         { timeout: 10_000 },
       );
 
-      await writeFile(CLIENT_HMR_TOGGLE_FILE, CLIENT_HMR_TOGGLE_BROKEN_UPDATED);
+      await writeHmrToggleFile(CLIENT_HMR_TOGGLE_FILE, CLIENT_HMR_TOGGLE_BROKEN_UPDATED);
       await expect(page.getByTestId("vinext-dev-error-message")).toContainText(
         "client hmr updated failure",
         { timeout: 10_000 },
@@ -675,19 +1098,36 @@ test.describe("Dev error overlay", () => {
       await expect(page.getByTestId("vinext-dev-error-pagination")).toBeHidden();
     });
 
+    test("Fast Refresh clears a fixed attribute hydration mismatch", async ({ page }) => {
+      await page.goto(`${BASE}/dev-overlay-attribute-hydration`);
+      await waitForAppRouterHydration(page);
+      await expect(page.getByTestId("vinext-dev-error-indicator")).toBeVisible({
+        timeout: 10_000,
+      });
+
+      await writeHmrToggleFile(ATTRIBUTE_MISMATCH_FILE, ATTRIBUTE_MISMATCH_FIXED);
+      await expect(page.getByTestId("attribute-mismatch-button")).toHaveText("Theme fixed", {
+        timeout: 10_000,
+      });
+      await expect(page.getByTestId("vinext-dev-error-indicator")).toBeHidden({
+        timeout: 10_000,
+      });
+      await expect(page.getByTestId("vinext-dev-error-overlay")).toBeHidden();
+    });
+
     test("client component build errors replace a previous runtime error", async ({ page }) => {
       await page.goto(`${BASE}/dev-overlay-client-hmr-toggle`);
       await expect(page.getByTestId("client-hmr-toggle")).toHaveText("client hmr clean");
       await expect(page.getByTestId("vinext-dev-error-overlay")).toBeHidden();
       await waitForAppRouterHydration(page);
 
-      await writeFile(CLIENT_HMR_TOGGLE_FILE, CLIENT_HMR_TOGGLE_BROKEN);
+      await writeHmrToggleFile(CLIENT_HMR_TOGGLE_FILE, CLIENT_HMR_TOGGLE_BROKEN);
       await expect(page.getByTestId("vinext-dev-error-message")).toContainText(
         "client hmr toggle failure",
         { timeout: 10_000 },
       );
 
-      await writeFile(CLIENT_HMR_TOGGLE_FILE, CLIENT_HMR_TOGGLE_BUILD_ERROR);
+      await writeHmrToggleFile(CLIENT_HMR_TOGGLE_FILE, CLIENT_HMR_TOGGLE_BUILD_ERROR);
       await expect(page.getByTestId("vinext-dev-error-title")).toHaveText("Build Error", {
         timeout: 10_000,
       });

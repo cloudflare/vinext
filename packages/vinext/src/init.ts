@@ -42,6 +42,7 @@ import {
 import type { CloudflareInitOptions, InitPlatform } from "./init-platform.js";
 import { getPluginReactUpgradeDeps } from "./utils/plugin-react-version.js";
 import { findPackageVersion, getReactUpgradeDeps } from "./utils/react-version.js";
+import { isUnknownRecord } from "./utils/record.js";
 
 export { getReactUpgradeDeps } from "./utils/react-version.js";
 
@@ -80,6 +81,17 @@ function hasAutomaticallyIgnoredBuilds(output: string): boolean {
     .some(
       (line) => line.length > 0 && !/^none\.?$/i.test(line) && !/^cannot identify\b/i.test(line),
     );
+}
+
+// The install's output goes through a pipe, so the package manager can't see
+// that it ends up in a terminal and would print no colors. When vinext's own
+// stdout is a color terminal, pass its color depth on as FORCE_COLOR, which
+// pnpm (through supports-color) honors. Node's getColorDepth() accounts for
+// NO_COLOR and TERM=dumb, and a FORCE_COLOR the user set is left alone.
+function packageManagerEnv(): NodeJS.ProcessEnv {
+  if (!process.stdout.isTTY || process.env.FORCE_COLOR !== undefined) return process.env;
+  const level = { 4: "1", 8: "2", 24: "3" }[process.stdout.getColorDepth()];
+  return level ? { ...process.env, FORCE_COLOR: level } : process.env;
 }
 
 function inspectPnpmIgnoredBuilds(root: string): string {
@@ -523,27 +535,42 @@ function parseDependencySpecifier(specifier: string): {
   return { name: specifier, version: "latest", hasExplicitVersion: false };
 }
 
+function dependencyMap(
+  pkg: Record<string, unknown>,
+  key: string,
+): Record<string, unknown> | undefined {
+  const dependencies = pkg[key];
+  return isUnknownRecord(dependencies) ? dependencies : undefined;
+}
+
 function addDependencyEntries(root: string, deps: string[], { dev }: { dev: boolean }): string[] {
   if (deps.length === 0) return [];
 
   const pkgPath = path.join(root, "package.json");
   if (!fs.existsSync(pkgPath)) return [];
 
-  const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf-8")) as {
-    dependencies?: Record<string, string>;
-    devDependencies?: Record<string, string>;
-  };
+  const pkg: unknown = JSON.parse(fs.readFileSync(pkgPath, "utf-8"));
+  if (!isUnknownRecord(pkg)) {
+    throw new Error("Cannot add dependencies: package.json must contain a JSON object.");
+  }
   const targetKey = dev ? "devDependencies" : "dependencies";
-  const target = (pkg[targetKey] ??= {});
+  // Fail visibly rather than overwrite a malformed field or skip required entries.
+  if (pkg[targetKey] != null && !isUnknownRecord(pkg[targetKey])) {
+    throw new Error(`Cannot add dependencies: "${targetKey}" in package.json must be an object.`);
+  }
+  const target = dependencyMap(pkg, targetKey) ?? {};
+  pkg[targetKey] = target;
+  const dependencies = dependencyMap(pkg, "dependencies");
+  const devDependencies = dependencyMap(pkg, "devDependencies");
   const added: string[] = [];
 
   for (const dep of deps) {
     const { name, version, hasExplicitVersion } = parseDependencySpecifier(dep);
     const existingTarget =
-      pkg.dependencies?.[name] !== undefined
-        ? pkg.dependencies
-        : pkg.devDependencies?.[name] !== undefined
-          ? pkg.devDependencies
+      dependencies?.[name] !== undefined
+        ? dependencies
+        : devDependencies?.[name] !== undefined
+          ? devDependencies
           : undefined;
 
     if (existingTarget) {
@@ -567,12 +594,13 @@ function addDependencyEntries(root: string, deps: string[], { dev }: { dev: bool
 /** The spec in the manifest sections `isDepInstalled` reads. */
 function readDeclaredDependency(root: string, name: string): string | undefined {
   try {
-    const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf-8")) as {
-      dependencies?: Record<string, string>;
-      devDependencies?: Record<string, string>;
-      peerDependencies?: Record<string, string>;
-    };
-    return pkg.dependencies?.[name] ?? pkg.devDependencies?.[name] ?? pkg.peerDependencies?.[name];
+    const pkg: unknown = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf-8"));
+    if (!isUnknownRecord(pkg)) return undefined;
+    const declared =
+      dependencyMap(pkg, "dependencies")?.[name] ??
+      dependencyMap(pkg, "devDependencies")?.[name] ??
+      dependencyMap(pkg, "peerDependencies")?.[name];
+    return typeof declared === "string" ? declared : undefined;
   } catch {
     return undefined;
   }
@@ -764,7 +792,7 @@ async function resolvesToStaticExport(
     Reflect.set(process.env, "NODE_ENV", "production");
     const nextConfig = inline
       ? await resolveNextConfigInput(inline, PHASE_PRODUCTION_BUILD)
-      : await loadNextConfig(configRoot, PHASE_PRODUCTION_BUILD);
+      : await loadNextConfig(configRoot, PHASE_PRODUCTION_BUILD, { silent: true });
     return nextConfig?.output === "export";
   } catch {
     return false;
@@ -855,8 +883,16 @@ export async function init(options: InitOptions): Promise<InitResult> {
       new Promise<string>((resolve, reject) => {
         const child = spawn(cmd, {
           cwd: opts.cwd,
+          // `exec` takes the install command as one string (the detected
+          // package manager plus JSON-quoted dependency specs), and on Windows
+          // package managers are `.cmd` shims, which Node only spawns through
+          // a shell.
+          // oxlint-disable-next-line vinext/no-shell-true
           shell: true,
+          // Output is piped so a pnpm build-approval failure can be read from
+          // it, and forwarded to the terminal as it arrives.
           stdio: ["inherit", "pipe", "pipe"],
+          env: packageManagerEnv(),
         });
         let output = "";
         child.stdout.on("data", (chunk: Buffer) => {

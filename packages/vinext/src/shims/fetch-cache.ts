@@ -444,7 +444,8 @@ function snapshotFetchRequest(
 // can't hold, like functions.
 function snapshotCf(cf: object): object {
   try {
-    return JSON.parse(JSON.stringify(cf)) as object;
+    const copy: unknown = JSON.parse(JSON.stringify(cf));
+    return copy !== null && typeof copy === "object" ? copy : cf;
   } catch {
     // Options JSON can't hold, like a cycle, are left for the runtime to reject.
     return cf;
@@ -976,8 +977,11 @@ function lowerCurrentFetchRevalidate(revalidateSeconds: number): void {
   }
 }
 
+// Like Next.js's patch-fetch (`willConsumerServerCache`), a stale entry read in
+// a "use cache" or unstable_cache scope is refetched first, even in a dynamic
+// request, so that scope doesn't store the stale response and extend its life.
 function shouldRefreshStaleFetchInForeground(): boolean {
-  return _getState().refreshStaleFetchesInForeground;
+  return _getState().refreshStaleFetchesInForeground || isInsideAnyCacheScope();
 }
 
 async function buildFetchCacheValue(

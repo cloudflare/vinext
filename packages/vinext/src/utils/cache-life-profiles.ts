@@ -104,5 +104,17 @@ export function parseCacheLifeProfiles(
     profiles.default.stale = 300;
     return profiles;
   }
-  return JSON.parse(serialized, decodeNonFiniteNumber) as Record<string, CacheLifeConfig>;
+  const parsed: unknown = JSON.parse(serialized, decodeNonFiniteNumber);
+  const profiles: Record<string, CacheLifeConfig> = {};
+  if (!isUnknownRecord(parsed)) return profiles;
+  for (const [name, entry] of Object.entries(parsed)) {
+    if (!isUnknownRecord(entry)) continue;
+    const profile: CacheLifeConfig = {};
+    for (const field of CACHE_LIFE_FIELDS) {
+      const value = entry[field];
+      if (typeof value === "number") profile[field] = value;
+    }
+    profiles[name] = profile;
+  }
+  return profiles;
 }

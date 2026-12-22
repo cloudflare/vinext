@@ -32,6 +32,7 @@ import {
   serverDefinesWithBuildValues,
   sourceVinextWorkerDeps,
   startFixtureServer,
+  testCacheDir,
 } from "./helpers.js";
 import { symlinkDir } from "./symlink-dir.js";
 import { registerFrameworkTracingIntegration } from "../packages/vinext/src/server/tracer.js";
@@ -1640,6 +1641,9 @@ describe("Pages Router integration", () => {
     const res = await fetch(`${baseUrl}/_next/data/test-build-id/500.json`);
     expect(res.status).toBe(500);
     expect(res.headers.get("content-type")).toContain("text/html");
+    // Next.js's base-server.ts sets the matched path while the status is still
+    // 200, before it gives a direct /500 request its status.
+    expect(res.headers.get("x-nextjs-matched-path")).toBe("/500");
     expect(await res.text()).toContain("custom pages/500");
   });
 
@@ -2112,6 +2116,7 @@ export default function About({ source }) { return <h1>{source}</h1>; }
       response.text(),
     );
     expect(hydrationProxy).toContain("dev-error-overlay");
+    expect(hydrationProxy).toContain("overlay.interceptPagesDevConsoleErrors()");
     expect(hydrationProxy).toContain("overlay.installDevErrorOverlay()");
     expect(hydrationProxy).toContain("overlay.installViteHmrErrorHandler(import.meta.hot)");
     expect(hydrationProxy).toContain("overlay.reportInitialDevServerErrors()");
@@ -3857,6 +3862,83 @@ export const config = { matcher: "${matcher}" };
       expect(json.pageProps.message).toBe("Hello from getServerSideProps");
     });
 
+    // Next.js gives getServerSideProps the real response and never resets
+    // `res.statusCode` for a data request (pages-handler.ts
+    // `sendRenderResult`), so the data response keeps the gSSP status and
+    // each cookie, like the HTML response for the same page.
+    it("keeps the getServerSideProps status and each cookie on the data response", async () => {
+      const document = await fetch(`${baseUrl}/gssp-status-cookies`);
+      expect(document.status).toBe(401);
+      expect(document.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+
+      const data = await fetch(`${baseUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json`);
+      expect(data.status).toBe(401);
+      expect(data.headers.get("content-type")).toContain("application/json");
+      // Next.js decides the matched path before the page renders, so the
+      // status getServerSideProps sets keeps it.
+      expect(data.headers.get("x-nextjs-matched-path")).toBe("/gssp-status-cookies");
+      expect(data.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+      // getServerSideProps sees it on `res`, as Next.js sets it in the route
+      // module's `prepare`.
+      await expect(data.json()).resolves.toMatchObject({
+        pageProps: { gated: true, matchedPath: "/gssp-status-cookies" },
+      });
+
+      // A status that carries no body (204, 205, 304) can't be paired with the
+      // JSON payload in a fetch Response. Node drops the body for it, so the
+      // data response keeps the status and the cookies with an empty body.
+      const noContent = await fetch(
+        `${baseUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json?status=204`,
+      );
+      expect(noContent.status).toBe(204);
+      expect(noContent.headers.get("content-type")).toContain("application/json");
+      expect(noContent.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+      expect(await noContent.text()).toBe("");
+
+      // Next.js ends a data redirect on the same res too, so the status
+      // getServerSideProps set before returning `{ redirect }` is kept.
+      const redirect = await fetch(
+        `${baseUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json?redirect=1`,
+      );
+      expect(redirect.status).toBe(401);
+      expect(redirect.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+      await expect(redirect.json()).resolves.toMatchObject({
+        pageProps: { __N_REDIRECT: "/about", __N_REDIRECT_STATUS: 307 },
+      });
+
+      // Node sends a body with 205, and fetch hides it, so read it raw. The
+      // dev data response drops it, as the production fetch response does,
+      // with the framing headers getServerSideProps set: a Content-Length
+      // left behind makes the client wait for bytes that never arrive. Node
+      // frames the empty body itself, with a zero-length chunk.
+      const getRaw = (query: string) =>
+        new Promise<{ status: number; body: string; length?: string; encoding?: string }>(
+          (resolve, reject) => {
+            const req = httpGet(
+              `${baseUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json?${query}`,
+              (res) => {
+                const chunks: Buffer[] = [];
+                res.on("data", (chunk: Buffer) => chunks.push(chunk));
+                res.on("end", () =>
+                  resolve({
+                    status: res.statusCode ?? 0,
+                    body: Buffer.concat(chunks).toString(),
+                    length: res.headers["content-length"],
+                    encoding: res.headers["content-encoding"],
+                  }),
+                );
+                res.on("error", reject);
+              },
+            ).on("error", reject);
+            req.setTimeout(5000, () => req.destroy(new Error(`timed out: ${query}`)));
+          },
+        );
+      const bodyless = { status: 205, body: "", length: undefined, encoding: undefined };
+      await expect(getRaw("status=205")).resolves.toEqual(bodyless);
+      await expect(getRaw("status=205&framing=1")).resolves.toEqual(bodyless);
+      await expect(getRaw("status=205&framing=1&redirect=1")).resolves.toEqual(bodyless);
+    });
+
     it("returns { pageProps } JSON for a getStaticProps page", async () => {
       // /isr-test uses getStaticProps with revalidate; the data endpoint
       // must bypass the HTML ISR cache and surface the props as JSON
@@ -4742,6 +4824,7 @@ describe("Virtual server entry generation", () => {
     // Create a minimal server just to access the plugin's virtual module
     const testServer = await createServer({
       root: FIXTURE_DIR,
+      cacheDir: testCacheDir(FIXTURE_DIR),
       configFile: false,
       plugins: [vinext()],
       server: { port: 0 },
@@ -4767,6 +4850,7 @@ describe("Virtual server entry generation", () => {
     // A mismatch prevents client-side hydration for dynamic route pages.
     const testServer = await createServer({
       root: FIXTURE_DIR,
+      cacheDir: testCacheDir(FIXTURE_DIR),
       configFile: false,
       plugins: [vinext()],
       server: { port: 0 },
@@ -4840,6 +4924,7 @@ describe("Virtual server entry generation", () => {
     );
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [
         vinext({ appDir: tmpDir }),
@@ -4933,6 +5018,7 @@ describe("Virtual server entry generation", () => {
     const realTmpDir = fs.realpathSync.native(tmpDir);
     const testServer = await createServer({
       root: realTmpDir,
+      cacheDir: testCacheDir(realTmpDir),
       configFile: false,
       plugins: [
         {
@@ -4993,6 +5079,7 @@ describe("Virtual server entry generation", () => {
     const fixture = writePagesAppGlobalCssFixture(tmpDir);
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext({ appDir: tmpDir })],
       server: { port: 0, cors: false },
@@ -5039,6 +5126,7 @@ describe("Virtual server entry generation", () => {
     );
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext({ appDir: tmpDir })],
       server: { port: 0, cors: false },
@@ -5080,6 +5168,7 @@ describe("Virtual server entry generation", () => {
     );
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext({ appDir: tmpDir })],
       server: { port: 0, cors: false },
@@ -5123,6 +5212,7 @@ describe("Virtual server entry generation", () => {
     const appPath = fixture.appPath;
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext({ appDir: tmpDir })],
       server: { port: 0, cors: false },
@@ -5174,6 +5264,7 @@ describe("Virtual server entry generation", () => {
     const transitivePath = path.join(tmpDir, "lib", "transitive.ts");
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext({ appDir: tmpDir })],
       server: { port: 0, cors: false },
@@ -5232,6 +5323,7 @@ describe("Virtual server entry generation", () => {
     const resolveImporters: string[] = [];
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [
         {
@@ -5297,6 +5389,7 @@ describe("Virtual server entry generation", () => {
     );
     const testServer = await createServer({
       root: linkDir,
+      cacheDir: testCacheDir(linkDir),
       configFile: false,
       plugins: [vinext({ appDir: linkDir })],
       server: { port: 0, cors: false },
@@ -5351,6 +5444,7 @@ describe("Virtual server entry generation", () => {
     );
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext({ appDir: tmpDir })],
       server: { port: 0, cors: false },
@@ -5406,6 +5500,7 @@ describe("Virtual server entry generation", () => {
     );
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext({ appDir: tmpDir })],
       server: { port: 0, cors: false },
@@ -5447,6 +5542,7 @@ describe("Virtual server entry generation", () => {
     );
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext({ appDir: tmpDir })],
       environments: { ssr: { optimizeDeps: { noDiscovery: false } } },
@@ -5566,6 +5662,7 @@ describe("Virtual server entry generation", () => {
   it("client entry statically imports next/router so window.next.router is set before hydration", async () => {
     const testServer = await createServer({
       root: FIXTURE_DIR,
+      cacheDir: testCacheDir(FIXTURE_DIR),
       configFile: false,
       plugins: [vinext()],
       server: { port: 0 },
@@ -5619,6 +5716,7 @@ describe("Virtual server entry generation", () => {
 
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext({ appDir: tmpDir })],
       server: { port: 0, cors: false },
@@ -5682,6 +5780,7 @@ describe("Virtual server entry generation", () => {
 
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext({ appDir: tmpDir })],
       server: { port: 0, cors: false },
@@ -9473,6 +9572,73 @@ describe("Production server middleware (Pages Router)", () => {
       expect(res.headers.get("content-type")).toContain("application/json");
       const json = (await res.json()) as { pageProps: { message: string } };
       expect(json.pageProps.message).toBe("Hello from getServerSideProps");
+    });
+
+    // Next.js gives getServerSideProps the real response and never resets
+    // `res.statusCode` for a data request (pages-handler.ts
+    // `sendRenderResult`), so the data response keeps the gSSP status and
+    // each cookie, like the HTML response for the same page.
+    it("keeps the getServerSideProps status and each cookie on the data response", async () => {
+      const document = await fetch(`${prodUrl}/gssp-status-cookies`);
+      expect(document.status).toBe(401);
+      expect(document.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+
+      const data = await fetch(`${prodUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json`);
+      expect(data.status).toBe(401);
+      expect(data.headers.get("content-type")).toContain("application/json");
+      // Next.js decides the matched path before the page renders, so the
+      // status getServerSideProps sets keeps it.
+      expect(data.headers.get("x-nextjs-matched-path")).toBe("/gssp-status-cookies");
+      expect(data.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+      // getServerSideProps sees it on `res`, as Next.js sets it in the route
+      // module's `prepare`.
+      await expect(data.json()).resolves.toMatchObject({
+        pageProps: { gated: true, matchedPath: "/gssp-status-cookies" },
+      });
+
+      // A status that carries no body (204, 205, 304) can't be paired with the
+      // JSON payload in a fetch Response. Node drops the body for it, so the
+      // data response keeps the status and the cookies with an empty body.
+      const noContent = await fetch(
+        `${prodUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json?status=204`,
+      );
+      expect(noContent.status).toBe(204);
+      expect(noContent.headers.get("content-type")).toContain("application/json");
+      expect(noContent.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+      expect(await noContent.text()).toBe("");
+
+      // Next.js ends a data redirect on the same res too, so the status
+      // getServerSideProps set before returning `{ redirect }` is kept.
+      const redirect = await fetch(
+        `${prodUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json?redirect=1`,
+      );
+      expect(redirect.status).toBe(401);
+      expect(redirect.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+      await expect(redirect.json()).resolves.toMatchObject({
+        pageProps: { __N_REDIRECT: "/about", __N_REDIRECT_STATUS: 307 },
+      });
+
+      // Next.js serializes the props before it drops the payload, so props
+      // JSON can't serialize still fail the request with no body to send.
+      const unserializable = await fetch(
+        `${prodUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json?status=204&bigint=1`,
+      );
+      expect(unserializable.status).toBe(500);
+    });
+
+    // Next.js's base-server.ts sets the matched path while the status is still
+    // 200, before it gives a direct `/500` request its status, so its data URL
+    // (answered with the HTML document) keeps it, as in dev.
+    it("decides the matched path for the /500 and /404 data responses", async () => {
+      const page = await fetch(`${prodUrl}/_next/data/${BUILD_ID}/500.json`);
+      expect(page.status).toBe(500);
+      expect(page.headers.get("content-type")).toContain("text/html");
+      expect(page.headers.get("x-nextjs-matched-path")).toBe("/500");
+
+      // Next.js sets a direct `/404` request's status only when it is not a
+      // data request (base-server.ts), so the `/404` data URL keeps it, as in dev.
+      const notFoundPage = await fetch(`${prodUrl}/_next/data/${BUILD_ID}/404.json`);
+      expect(notFoundPage.headers.get("x-nextjs-matched-path")).toBe("/404");
     });
 
     it("returns { pageProps } JSON for a getStaticProps page (bypasses HTML cache)", async () => {
