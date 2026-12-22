@@ -614,6 +614,13 @@ export function createGoogleFontsPlugin(
   // plugin state must be held in closure variables rather than as properties.
   const fontCache = new Map<string, string>(); // url -> local @font-face CSS
   let cacheDir = "";
+  // The cached files, relative to `cacheDir`, that the inline rules of calls
+  // left with the runtime name under `_vinext_fonts/`. `writeBundle` copies
+  // only these: a CSS module call's files are Vite assets of their own.
+  const servedFontFiles = new Set<string>();
+  // Where the client build serves them from, and those copied there so far.
+  let servedFontDir: string | null = null;
+  const copiedFontFiles = new Set<string>();
 
   return {
     name: "vinext:google-fonts",
@@ -904,6 +911,13 @@ export function createGoogleFontsPlugin(
             CACHED_FONT_DIR_TOKEN,
             transformAssetsDir,
           );
+          const servedFontUrl = new RegExp(
+            String.raw`url\((['"]?)${escapeRegExp(servedRoot)}/([^'")]*)\1\)`,
+            "g",
+          );
+          if (!cssModule) {
+            for (const [, , file] of servedCSS.matchAll(servedFontUrl)) servedFontFiles.add(file!);
+          }
           let preloadUrlsSource = JSON.stringify(preloadUrls);
           if (cssModule) {
             const preloadLocals = preloadUrls.map((url) => {
@@ -939,7 +953,7 @@ export function createGoogleFontsPlugin(
             const cacheUrl = relativeFontCssUrl(ownerFile, cacheDir);
             moduleCss.push(
               css.replace(
-                new RegExp(String.raw`url\((['"]?)${escapeRegExp(servedRoot)}/([^'")]*)\1\)`, "g"),
+                servedFontUrl,
                 (_, _quote: string, file: string) =>
                   `url('${escapeCSSString(`${cacheUrl}/${file}`)}')`,
               ),
@@ -1040,8 +1054,10 @@ export function createGoogleFontsPlugin(
       sequential: true,
       order: "post" as const,
       handler(outputOptions: { dir?: string }) {
-        // Only copy on the client build — the server/SSR environments
-        // don't serve static assets.
+        // Copy into the client build's output — the server/SSR
+        // environments don't serve static assets. An environment built after
+        // the client (the SSR build) copies the files its own transforms
+        // named there too.
         //
         // Optional chaining on `this.environment` matches the convention
         // used by the other build-time plugins in `src/index.ts` (the
@@ -1053,37 +1069,31 @@ export function createGoogleFontsPlugin(
         // environment (e.g. a thin unit test harness that invokes the
         // hook directly). Concretely: under normal Vite builds this
         // always resolves, the early-return is never taken.
-        if (this.environment?.name !== "client") return;
-        if (!cacheDir || !fs.existsSync(cacheDir)) return;
-        const outDir = outputOptions.dir;
-        if (!outDir) return;
+        if (this.environment?.name === "client") {
+          const outDir = outputOptions.dir;
+          if (!outDir) return;
+          // Read the resolved `build.assetsDir` from the same environment
+          // that the transform-time rewrite read it from, so the embedded
+          // URL prefix and the physical copy location cannot diverge even
+          // if a user customizes `build.assetsDir`.
+          const assetsDir = this.environment.config?.build?.assetsDir ?? DEFAULT_ASSETS_DIR;
+          servedFontDir = path.join(outDir, assetsDir, VINEXT_FONT_URL_NAMESPACE);
+          copiedFontFiles.clear();
+        }
+        const targetRoot = servedFontDir;
+        if (!targetRoot || !cacheDir) return;
 
-        // Read the resolved `build.assetsDir` from the same environment
-        // that the transform-time rewrite read it from, so the embedded
-        // URL prefix and the physical copy location cannot diverge even
-        // if a user customizes `build.assetsDir`.
-        const assetsDir = this.environment.config?.build?.assetsDir ?? DEFAULT_ASSETS_DIR;
-        const targetRoot = path.join(outDir, assetsDir, VINEXT_FONT_URL_NAMESPACE);
-
-        // Recursive copy of every cached font file. Skip the companion
-        // stylesheet artifact — that is only read by the build plugin
-        // itself, never served at runtime.
-        const stack: string[] = [cacheDir];
-        while (stack.length > 0) {
-          const dir = stack.pop();
-          if (!dir) continue;
-          for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-            const src = path.join(dir, entry.name);
-            if (entry.isDirectory()) {
-              stack.push(src);
-              continue;
-            }
-            if (!/\.(woff2?|ttf|otf|eot)$/i.test(entry.name)) continue;
-            const relative = path.relative(cacheDir, src);
-            const dest = path.join(targetRoot, relative);
-            fs.mkdirSync(path.dirname(dest), { recursive: true });
-            fs.copyFileSync(src, dest);
-          }
+        // Copy the cached font files the runtime's inline rules name. The
+        // files of CSS module calls ship as Vite assets under `media/`, so
+        // copying the whole cache would ship each of them twice.
+        for (const relative of servedFontFiles) {
+          if (copiedFontFiles.has(relative)) continue;
+          copiedFontFiles.add(relative);
+          const src = path.join(cacheDir, relative);
+          if (!src.startsWith(`${cacheDir}/`) || !fs.existsSync(src)) continue;
+          const dest = path.join(targetRoot, relative);
+          fs.mkdirSync(path.dirname(dest), { recursive: true });
+          fs.copyFileSync(src, dest);
         }
       },
     },

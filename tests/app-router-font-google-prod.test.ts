@@ -389,6 +389,19 @@ describe("App Router Production server self-hosted next/font/google headers", ()
     expect(fontCss).toMatch(/@font-face\s*\{[^}]*font-family:\s*["']?Geist["']?[;}]/);
     expect(fontCss).toMatch(/@font-face\s*\{[^}]*font-family:\s*["']?Geist Mono["']?[;}]/);
   });
+
+  it("ships each server component's Google font file once, as the asset its CSS loads", () => {
+    // Their CSS modules name the files Vite emits under `media/`. Only calls
+    // left with the runtime name files under `_vinext_fonts/`, and this
+    // fixture has none, so nothing is copied there.
+    const staticDir = path.join(fontOutDir, "client", "_next", "static");
+    const servedDir = path.join(staticDir, "_vinext_fonts");
+    const served = fs.existsSync(servedDir) ? fs.readdirSync(servedDir, { recursive: true }) : [];
+    expect(served.filter((file) => /\.(woff2?|ttf|otf|eot)$/.test(String(file)))).toEqual([]);
+    expect(fs.readdirSync(path.join(staticDir, "media"))).toEqual(
+      expect.arrayContaining([expect.stringMatching(/^geist-.*\.woff2$/)]),
+    );
+  });
 });
 
 // ---------------------------------------------------------------------------
