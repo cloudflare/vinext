@@ -168,6 +168,14 @@ const TRACKED_REQUEST_READS = new Map<TrackedRequestRead<RequestDynamicAccess>, 
 
 const NODE_INSPECT_CUSTOM = Symbol.for("nodejs.util.inspect.custom");
 
+// The own properties NextRequest keeps its request data in, and the public
+// getter each one backs.
+const NEXT_REQUEST_INTERNAL_KEYS = new Map<string, "nextUrl" | "url" | "cookies">([
+  ["_nextUrl", "nextUrl"],
+  ["_url", "url"],
+  ["_cookies", "cookies"],
+]);
+
 // `cf` is served from the prototype even for a request without Workers
 // metadata. It is never the request's own property, so enumerating the request
 // can't tell whether it has `cf`, and every read of it is tracked.
@@ -263,13 +271,6 @@ function getResolvedPropertyDescriptor(
   }
   return undefined;
 }
-
-// The getters NextRequest itself defines, which read its private fields.
-const NEXT_REQUEST_GETTERS = new Map(
-  Object.entries(Object.getOwnPropertyDescriptors(NextRequest.prototype)).filter(
-    ([, descriptor]) => descriptor.get !== undefined,
-  ),
-);
 
 function getRequestProperty(
   target: NextRequest,
@@ -555,7 +556,8 @@ export function createTrackedAppRouteRequest(
    * request itself runs get the original value. Returns false, changing
    * nothing, when the request can't take it: it is not extensible, an
    * intercepted property is its own and would shadow the prototype's getter,
-   * or its own cf is non-configurable.
+   * or its own cf or one of NextRequest's internal properties is
+   * non-configurable.
    */
   const interceptRequestReads = (
     request: NextRequest,
@@ -570,13 +572,14 @@ export function createTrackedAppRouteRequest(
   ): boolean => {
     const prototype = Reflect.getPrototypeOf(request);
     const ownCf = Reflect.getOwnPropertyDescriptor(request, "cf");
-    // NextRequest keeps its URL and cookies in private fields, so reflecting
-    // on the request reveals none of them untracked.
     if (
       prototype === null ||
       !Reflect.isExtensible(request) ||
       ownCf?.configurable === false ||
-      INTERCEPTED_REQUEST_KEYS.some((key) => key !== "cf" && Object.hasOwn(request, key))
+      INTERCEPTED_REQUEST_KEYS.some((key) => key !== "cf" && Object.hasOwn(request, key)) ||
+      [...NEXT_REQUEST_INTERNAL_KEYS.keys()].some(
+        (key) => Reflect.getOwnPropertyDescriptor(request, key)?.configurable === false,
+      )
     ) {
       return false;
     }
@@ -587,6 +590,28 @@ export function createTrackedAppRouteRequest(
       if (typeof value !== "function") return value;
       return (...args: unknown[]) => runOwn(() => Reflect.apply(value, request, args));
     };
+    // NextRequest keeps its URL and cookies in own properties (Next.js keeps
+    // them under its INTERNALS symbol). Reflecting on the request
+    // (Object.keys, getOwnPropertyDescriptors, ...) must not read them past
+    // its policy, as it couldn't through the Proxy's traps. They become
+    // non-enumerable accessors that hold the value themselves, so a
+    // descriptor carries no value, and a read of one is a read of its public
+    // getter, also through a Proxy around the request. NextRequest's own
+    // getters read them as they are.
+    for (const [internalKey, publicKey] of NEXT_REQUEST_INTERNAL_KEYS) {
+      const descriptor = Reflect.getOwnPropertyDescriptor(request, internalKey);
+      if (descriptor === undefined || !("value" in descriptor)) continue;
+      let value: unknown = descriptor.value;
+      const readValue = (): unknown => value;
+      Object.defineProperty(request, internalKey, {
+        configurable: true,
+        enumerable: false,
+        get: () => (isOwnRead() ? value : readIntercepted(publicKey, readValue, bindOwn)),
+        set: (next: unknown) => {
+          value = next;
+        },
+      });
+    }
     requestReadInterceptors.set(request, (key, readOriginal) => {
       // NextRequest's ip/geo reading cf counted as a cf read before, too.
       if (key === "cf") return readCf();
@@ -829,17 +854,6 @@ export function createTrackedAppRouteRequest(
           currentProperty !== undefined &&
           !hasSamePropertyImplementation(currentProperty, originalProperty));
       if (!isShadowedBuiltIn) {
-        // NextRequest's own getters (buildId) read its private fields, which
-        // the Proxy doesn't have, so they run on the target.
-        const nextRequestGetter =
-          typeof prop === "string" ? NEXT_REQUEST_GETTERS.get(prop) : undefined;
-        if (
-          nextRequestGetter !== undefined &&
-          currentProperty !== undefined &&
-          hasSamePropertyImplementation(currentProperty, nextRequestGetter)
-        ) {
-          return Reflect.get(target, prop, target);
-        }
         return getRequestProperty(target, prop, receiver, builtInProperties);
       }
 

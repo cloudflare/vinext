@@ -1053,8 +1053,8 @@ describe("app route handler runtime helpers", () => {
   });
 
   it("keeps the request's URL and cookies out of its enumeration and reflection", async () => {
-    for (const requestMode of ["auto", "force-static", "error"] as const) {
-      const tracked = createTrackedAppRouteRequest(
+    const create = (requestMode: "auto" | "force-static" | "error") =>
+      createTrackedAppRouteRequest(
         new Request("https://example.com/demo?secret=query", {
           headers: { cookie: "sid=secret-cookie" },
         }),
@@ -1063,23 +1063,78 @@ describe("app route handler runtime helpers", () => {
           staticGenerationErrorMessage: (expression) => `dynamic access: ${expression}`,
         },
       );
+    for (const requestMode of ["auto", "force-static", "error"] as const) {
+      const tracked = create(requestMode);
 
-      // NextRequest keeps them in private fields, out of every own-key
-      // reflection, so none of these reads them past the request's policy.
+      // NextRequest's internal properties are non-enumerable accessors, so
+      // none of these reads them, and no descriptor carries their value.
       expect(Object.keys(tracked.request)).toEqual([]);
       expect(Object.entries(tracked.request)).toEqual([]);
       expect(JSON.stringify(Object.assign({}, tracked.request))).toBe("{}");
       expect(JSON.stringify(tracked.request)).not.toContain("secret");
-      expect(Object.getOwnPropertyNames(tracked.request)).toEqual([]);
-      const ownValues = Reflect.ownKeys(tracked.request).map((key) =>
-        String(Object.getOwnPropertyDescriptor(tracked.request, key)?.value),
-      );
-      expect(ownValues.join(" ")).not.toContain("secret");
       for (const descriptor of Object.values(Object.getOwnPropertyDescriptors(tracked.request))) {
-        expect(String(descriptor.value)).not.toContain("secret");
+        expect(descriptor.value).toBeUndefined();
       }
       expect(tracked.didAccessDynamicRequest()).toBe(false);
     }
+
+    // A read through a descriptor's getter is a read of the public getter.
+    const auto = create("auto");
+    const autoDescriptors = Object.getOwnPropertyDescriptors(auto.request);
+    expect(autoDescriptors._url.get?.()).toBe("https://example.com/demo?secret=query");
+    expect(auto.didAccessDynamicRequest()).toBe(true);
+    const autoCookies = create("auto");
+    const cookies = Object.getOwnPropertyDescriptor(autoCookies.request, "_cookies")?.get?.();
+    expect((cookies as NextRequest["cookies"]).get("sid")?.value).toBe("secret-cookie");
+    expect(autoCookies.didAccessDynamicRequest()).toBe(true);
+    const autoNextUrl = create("auto");
+    const nextUrl = Object.getOwnPropertyDescriptor(autoNextUrl.request, "_nextUrl")?.get?.();
+    expect(autoNextUrl.didAccessDynamicRequest()).toBe(false);
+    expect((nextUrl as NextURL).search).toBe("?secret=query");
+    expect(autoNextUrl.didAccessDynamicRequest()).toBe(true);
+
+    const error = create("error");
+    for (const key of ["_url", "_cookies"]) {
+      expect(() => Object.getOwnPropertyDescriptor(error.request, key)?.get?.()).toThrow(
+        `dynamic access: request.${key.slice(1)}`,
+      );
+    }
+    const errorNextUrl = Object.getOwnPropertyDescriptor(error.request, "_nextUrl")?.get?.();
+    expect(() => (errorNextUrl as NextURL).search).toThrow("dynamic access: nextUrl.search");
+
+    const forceStatic = create("force-static");
+    expect(Object.getOwnPropertyDescriptor(forceStatic.request, "_url")?.get?.()).toBe(
+      forceStatic.request.url,
+    );
+    expect(forceStatic.request.url).not.toContain("secret");
+    const staticCookies = Object.getOwnPropertyDescriptor(forceStatic.request, "_cookies")?.get?.();
+    expect((staticCookies as NextRequest["cookies"]).get("sid")).toBeUndefined();
+  });
+
+  it("reads the request through a transparent Proxy, with the same tracking", () => {
+    const plain = new NextRequest("https://example.com/demo?x=1", {
+      headers: { cookie: "sid=1" },
+    });
+    const plainProxy = new Proxy(plain, {});
+    expect(plainProxy.url).toBe("https://example.com/demo?x=1");
+    expect(plainProxy.nextUrl.search).toBe("?x=1");
+    expect(plainProxy.cookies.get("sid")?.value).toBe("1");
+
+    const tracked = createTrackedAppRouteRequest(
+      new Request("https://example.com/demo?x=1", { headers: { cookie: "sid=1" } }),
+    );
+    const trackedProxy = new Proxy(tracked.request, {});
+    expect(trackedProxy.nextUrl.pathname).toBe("/demo");
+    expect(tracked.didAccessDynamicRequest()).toBe(false);
+    expect(trackedProxy.url).toBe("https://example.com/demo?x=1");
+    expect(tracked.didAccessDynamicRequest()).toBe(true);
+    expect(trackedProxy.cookies.get("sid")?.value).toBe("1");
+
+    const error = createTrackedAppRouteRequest(new Request("https://example.com/demo?x=1"), {
+      requestMode: "error",
+      staticGenerationErrorMessage: (expression) => `dynamic access: ${expression}`,
+    });
+    expect(() => new Proxy(error.request, {}).url).toThrow("dynamic access: request.url");
   });
 
   it("falls back to the tracked Proxy for a request with a non-configurable cf", async () => {

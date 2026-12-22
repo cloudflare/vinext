@@ -196,12 +196,9 @@ function readStringField(source: object, key: string): string | undefined {
 }
 
 export class NextRequest extends Request {
-  // Private fields, so no reflection on the request (Object.keys,
-  // getOwnPropertyDescriptors, Reflect.ownKeys) reveals its URL or cookies.
-  // The route handler runtime tracks reads of the public getters only.
-  #nextUrl: NextURL;
-  #url: string;
-  #cookies: RequestCookies;
+  private _nextUrl: NextURL;
+  private _url: string;
+  private _cookies: RequestCookies;
 
   constructor(input: URL | RequestInfo, init?: RequestInit) {
     // Match Next.js: reject relative URLs with the canonical error before any
@@ -270,23 +267,23 @@ export class NextRequest extends Request {
           },
         }
       : undefined;
-    this.#nextUrl = new NextURL(url, undefined, urlConfig);
-    this.#url = process.env.__NEXT_NO_MIDDLEWARE_URL_NORMALIZE
+    this._nextUrl = new NextURL(url, undefined, urlConfig);
+    this._url = process.env.__NEXT_NO_MIDDLEWARE_URL_NORMALIZE
       ? url.toString()
-      : this.#nextUrl.toString();
-    this.#cookies = new RequestCookies(this.headers);
+      : this._nextUrl.toString();
+    this._cookies = new RequestCookies(this.headers);
   }
 
   get nextUrl(): NextURL {
-    return this.#nextUrl;
+    return this._nextUrl;
   }
 
   get url(): string {
-    return this.#url;
+    return this._url;
   }
 
   get cookies(): RequestCookies {
-    return this.#cookies;
+    return this._cookies;
   }
 
   get page(): void {
@@ -367,7 +364,7 @@ export class NextRequest extends Request {
    * Can be used in middleware to detect deployment skew between client and server.
    */
   get buildId(): string | undefined {
-    return this.#nextUrl.buildId;
+    return this._nextUrl.buildId;
   }
 }
 
