@@ -268,8 +268,9 @@ describe("Worker image source Cache-Control", () => {
   });
 
   // Next.js's static handler (`send`) keeps an ETag middleware or headers()
-  // set, and extractEtag encodes that one.
-  it("encodes the ETag staged for a signalled public file", async () => {
+  // set when it is non-empty (`!res.getHeader("ETag")`), and extractEtag
+  // encodes the one the response carries.
+  const serveStagedEtag = (stagedEtag: string) => {
     const assets = {
       fetch: async () =>
         new Response("icon", { headers: { "Content-Type": "image/x-icon", ETag: '"asset"' } }),
@@ -279,15 +280,24 @@ describe("Worker image source Cache-Control", () => {
       fetchPipelineSource: async (sourceRequest) =>
         resolvePipelineImageSource(
           createStaticFileSignal("/a.ico", {
-            headers: new Headers({ ETag: '"staged"' }),
+            headers: new Headers({ ETag: stagedEtag }),
             status: null,
           }),
           sourceRequest,
           assets,
         ),
     });
-    const response = await serve("/a.ico", options);
+    return serve("/a.ico", options);
+  };
+
+  it("encodes the ETag staged for a signalled public file", async () => {
+    const response = await serveStagedEtag('"staged"');
     expect(response.headers.get("ETag")).toBe(Buffer.from('"staged"').toString("base64url"));
+  });
+
+  it("keeps the asset's ETag when the staged one is empty", async () => {
+    const response = await serveStagedEtag("");
+    expect(response.headers.get("ETag")).toBe(Buffer.from('"asset"').toString("base64url"));
   });
 });
 

@@ -138,16 +138,17 @@ export async function fetchWorkerImageSource(
 /**
  * Give a public-file source the Cache-Control and ETag middleware or
  * `headers()` staged for it, which a direct request receives in place of the
- * asset's own (Next.js's `send` keeps a preset ETag) and Next.js' internal
- * source fetch reads.
+ * asset's own and Next.js' internal source fetch reads. Like Next.js's `send`,
+ * which keeps a preset ETag only when it is non-empty, an empty staged ETag
+ * leaves the asset's.
  */
 export function withStagedSourceHeaders(asset: Response, staged: Headers): Response {
   const cacheControl = staged.get("Cache-Control");
   const etag = staged.get("ETag");
-  if (cacheControl === null && etag === null) return asset;
+  if (cacheControl === null && !etag) return asset;
   const headers = new Headers(asset.headers);
   if (cacheControl !== null) headers.set("Cache-Control", cacheControl);
-  if (etag !== null) headers.set("ETag", etag);
+  if (etag) headers.set("ETag", etag);
   return new Response(asset.body, {
     status: asset.status,
     statusText: asset.statusText,
