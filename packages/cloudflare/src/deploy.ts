@@ -2732,12 +2732,15 @@ export async function deploy(options: DeployOptions): Promise<void> {
   ) {
     // Local path discovery above, or warm-up discovery against the staged
     // Worker below when it stands in, checks Cache Components root params.
-    // Otherwise check them on their own, as `next build` always does.
-    await validateAppRootParams({
-      root: info.root,
-      nextConfig,
-      routeRootConfig: prerenderOutputDirs,
-    });
+    // Otherwise check them on their own, as `next build` always does, in the
+    // build's environment: generateStaticParams may read CLOUDFLARE_ENV.
+    await withBuildContext(() =>
+      validateAppRootParams({
+        root: info.root,
+        nextConfig,
+        routeRootConfig: prerenderOutputDirs,
+      }),
+    );
   }
 
   // Step 6a: static exports and adapters that package prerender output still

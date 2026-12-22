@@ -498,7 +498,10 @@ async function fetchDiscoveryEndpoint(
   }
 
   const message = lastError instanceof Error ? lastError.message : String(lastError);
-  throw new Error(`${message}${attemptSummary()}`, { cause: lastError });
+  // An unshaped `cloudflare:` failure retries as transient, and stays a
+  // failure of the app's code once the retries run out.
+  const ErrorType = lastError instanceof PathDiscoveryUserError ? PathDiscoveryUserError : Error;
+  throw new ErrorType(`${message}${attemptSummary()}`, { cause: lastError });
 }
 
 function resolveConfiguredRouteDirs(
