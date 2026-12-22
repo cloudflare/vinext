@@ -36,6 +36,7 @@ import {
 import type { PagesPageModule } from "./pages-page-data.js";
 import { resolvePagesPageMethodResponse } from "./pages-page-method.js";
 import { pagesNoFallbackHeaderValue, withoutPagesNoFallbackHeader } from "./pages-no-fallback.js";
+import { pagesDevCacheControl } from "./pages-dev-cache-control.js";
 import {
   applyPagesPrerenderRevalidateHeader,
   renderPagesPageResponse,
@@ -46,7 +47,6 @@ import type { PagesI18nRenderContext } from "./pages-page-response.js";
 import type { RenderPageEnhancers } from "./pages-document-initial-props.js";
 import {
   BROWSER_REVALIDATE_CACHE_CONTROL,
-  DEV_DOCUMENT_CACHE_CONTROL,
   NEVER_CACHE_CONTROL,
   STATIC_CACHE_CONTROL,
   applyCdnResponseHeaders,
@@ -177,43 +177,13 @@ export function finalizePagesPreviewResponse(
   );
 }
 
-const PAGES_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
-
 /**
- * Next.js's pages-handler.ts sends every page it renders in development, a
- * document or a data response, with `no-store` over any value already set,
- * then the private draft-mode policy under a preview; base-server.ts does the
- * same for its error renders. A redirect, a `notFound` data response and a
- * response user code sent leave before that, with their own Cache-Control, and
- * a subresource miss keeps router-server.ts's never-cache policy.
+ * Send a page response with its development Cache-Control
+ * ({@link pagesDevCacheControl}), dropping the internal marker.
  */
 function withPagesDevCacheControl(response: Response, request: Request): Response {
   const ownsPolicy = response.headers.has(VINEXT_PAGES_OWN_CACHE_CONTROL_HEADER);
-  let cacheControl: string | null = null;
-  if (!ownsPolicy && !PAGES_REDIRECT_STATUSES.has(response.status)) {
-    const preview = getPagesPreviewState(request.headers.get("cookie"), {
-      isOnDemandRevalidate: isOnDemandRevalidateRequest(
-        request.headers.get(PRERENDER_REVALIDATE_HEADER),
-      ),
-    });
-    const isErrorStatus = response.status === 404 || response.status === 500;
-    if (
-      (preview.data !== false || preview.shouldClear) &&
-      response.headers.get("cache-control") === PAGES_PREVIEW_CACHE_CONTROL
-    ) {
-      // finalizePagesPreviewResponse's draft-mode or cookie-cleanup policy.
-      cacheControl = null;
-    } else if (
-      response.status === 404 &&
-      isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))
-    ) {
-      cacheControl = NEVER_CACHE_CONTROL;
-    } else if (isErrorStatus && preview.data !== false) {
-      cacheControl = PAGES_PREVIEW_CACHE_CONTROL;
-    } else {
-      cacheControl = DEV_DOCUMENT_CACHE_CONTROL;
-    }
-  }
+  const cacheControl = pagesDevCacheControl(response, request);
   if (!ownsPolicy && cacheControl === null) return response;
   const headers = new Headers(response.headers);
   headers.delete(VINEXT_PAGES_OWN_CACHE_CONTROL_HEADER);

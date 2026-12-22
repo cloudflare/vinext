@@ -31,6 +31,7 @@ import {
   withRequestHeaders,
 } from "./request-pipeline.js";
 import { notFoundStaticAssetResponse } from "./http-error-responses.js";
+import { pagesDevCacheControl } from "./pages-dev-cache-control.js";
 import { withRequestStageBypassCacheState } from "./cache-headers.js";
 import { isExternalUrl } from "../utils/external-url.js";
 import { applyMiddlewareResponseHeadersToRequest } from "../utils/middleware-request-headers.js";
@@ -533,6 +534,14 @@ async function handleRequestImpl(
     // `req.url`, matching prod-server's `originalRenderUrl` and Next.js.
     const originalRenderUrl = pathname + new URL(request.url).search;
     const dataNorm = normalizeDataRequest(request);
+    if (dataNorm.notFoundResponse && pagesEntry.isDev === true) {
+      // Next.js's router-server.ts renders /404 for a stale build ID's data
+      // URL, which the development server sends as a page response. A
+      // deferred miss carries the policy into the response the pipeline
+      // rebuilds for it.
+      const cacheControl = pagesDevCacheControl(dataNorm.notFoundResponse, request);
+      if (cacheControl) dataNorm.notFoundResponse.headers.set("Cache-Control", cacheControl);
+    }
     if (dataNorm.notFoundResponse && !vinextConfig?.skipProxyUrlNormalize) {
       return dataNorm.notFoundResponse;
     }

@@ -428,6 +428,20 @@ describe("dev Cache-Control (Pages Router, Cloudflare dev)", () => {
     );
   }
 
+  // The Worker request stage answers a stale build ID's data URL, which
+  // Next.js's router-server.ts renders as /404.
+  it(
+    "sends no-store for a _next/data request with a stale build ID",
+    async () => {
+      const { cacheControl, status } = await get("/_next/data/stale-build-id/gssp.json", {
+        "x-nextjs-data": "1",
+      });
+      expect(status).toBe(404);
+      expect(cacheControl).toBe("no-store");
+    },
+    TIMEOUT,
+  );
+
   // A redirect, a notFound data response and a response user code ended leave
   // pages-handler.ts before its development `no-store`, with their own policy.
   it(
