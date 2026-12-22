@@ -4849,6 +4849,75 @@ describe("app page route wiring helpers", () => {
     expect(innerLayoutPos).toBeLessThan(pagePos);
   });
 
+  it("keeps an intercepting page that fills its layout's named slot out of that segment's not-found boundary", () => {
+    // Next.js's createComponentTree gives a segment's not-found file only to
+    // its layout's `children`, and the page here is the layout's `info`.
+    function BranchLayout(props: Record<string, unknown>) {
+      return createElement("div", null, props.children as ReactNode, props.info as ReactNode);
+    }
+    function BranchNotFound() {
+      return createElement("p", null, "branch not found");
+    }
+    const pageElements: { component: unknown; slotNotFoundBoundary?: string }[] = [];
+    const elements = buildAppPageElements({
+      createPageElement(component, props, _slotLayoutIndex, slotNotFoundBoundary) {
+        pageElements.push({ component, slotNotFoundBoundary });
+        return createElement(component, props);
+      },
+      element: createElement(PageProbe),
+      makeThenableParams(params) {
+        return Promise.resolve(params);
+      },
+      matchedParams: {},
+      route: {
+        error: null,
+        errors: [null],
+        layoutTreePositions: [],
+        layouts: [],
+        loading: null,
+        notFound: null,
+        notFounds: [null],
+        routeSegments: [],
+        slots: {
+          modal: {
+            default: null,
+            error: null,
+            layout: null,
+            layoutIndex: -1,
+            loading: null,
+            name: "modal",
+            page: null,
+            routeSegments: [],
+          },
+        },
+        templateTreePositions: [],
+        templates: [],
+      },
+      routePath: "/photo",
+      rootNotFoundModule: null,
+      slotOverrides: {
+        modal: {
+          branchSegments: ["(.)photo"],
+          branchSlots: { pageSlots: [{ name: "info", ownerTreePosition: 1 }], nestedSlots: [] },
+          layoutModules: [{ default: BranchLayout }],
+          layoutSegments: [["(.)photo"]],
+          notFoundModules: [{ default: BranchNotFound }],
+          notFoundTreePositions: [1],
+          pageModule: { default: SlotPage },
+        },
+      },
+    });
+
+    const slot = elements[AppElementsWire.encodeSlotId("modal", "/")];
+    const layout = findElement(slot, (element) => element.type === BranchLayout);
+    if (!layout) throw new Error("expected the intercepting layout");
+    expect(findElement(layout.props.info, (element) => element.type === SlotPage)).not.toBeNull();
+    expect(findBoundaryWithFallback(slot, "NotFoundBoundary", "BranchNotFound")).toBeNull();
+    expect(pageElements.find(({ component }) => component === SlotPage)?.slotNotFoundBoundary).toBe(
+      undefined,
+    );
+  });
+
   it("retains slot-root loading outside intercepted branch loading", () => {
     function SlotRootLoading() {
       return createElement("p", null, "Slot root loading");

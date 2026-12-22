@@ -1080,12 +1080,16 @@ export async function buildPageElements<
     ).sort((left, right) => left - right);
 
     // The boundaries of the segment at `treePosition`, around one of its
-    // layout's parallel routes: Next.js's createComponentTree hands them to the
-    // LayoutRouter of every parallel route of the segment, so they wrap the
-    // layout's own slots as they wrap its children.
+    // layout's parallel routes. Next.js's createComponentTree hands the
+    // segment's loading and error files to the LayoutRouter of every parallel
+    // route, but its not-found, forbidden and unauthorized files only to
+    // `children`'s, so a named slot (a nested one, or the one the
+    // intercepting page fills) gets the first two alone.
+    // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/server/app-render/create-component-tree.tsx
     const wrapInSegmentBoundaries = <TNode extends React.ReactNode>(
       node: TNode,
       treePosition: number,
+      isChildren = true,
     ): TNode | ReturnType<typeof createElement> => {
       let wrapped: TNode | ReturnType<typeof createElement> = node;
       const loadingIndex = loadingIndexesByTreePosition.get(treePosition);
@@ -1094,7 +1098,7 @@ export async function buildPageElements<
       if (LoadingComponent) {
         wrapped = createElement(Suspense, { fallback: createElement(LoadingComponent) }, wrapped);
       }
-      const NotFoundComponent = notFoundsByTreePosition.get(treePosition);
+      const NotFoundComponent = isChildren ? notFoundsByTreePosition.get(treePosition) : undefined;
       if (NotFoundComponent) {
         wrapped = createElement(NotFoundBoundary, {
           fallback: createElement(NotFoundComponent),
@@ -1104,7 +1108,7 @@ export async function buildPageElements<
       }
       for (const [module, boundaryTreePosition, AccessBoundary] of accessBoundaries) {
         const FallbackComponent = module?.default;
-        if (!FallbackComponent || boundaryTreePosition !== treePosition) continue;
+        if (!isChildren || !FallbackComponent || boundaryTreePosition !== treePosition) continue;
         wrapped = createElement(AccessBoundary, {
           fallback: createElement(FallbackComponent),
           // oxlint-disable-next-line react/no-children-prop
@@ -1124,7 +1128,13 @@ export async function buildPageElements<
 
     for (let index = treePositions.length - 1; index >= 0; index--) {
       const treePosition = treePositions[index];
-      element = wrapInSegmentBoundaries(element, treePosition);
+      // Where the intercepting page fills one of its layout's named slots,
+      // it is that slot's route rather than the layout's children.
+      const fillsNamedSlot =
+        opts?.interceptBranchSlots?.pageSlots.some(
+          (branchPageSlot) => branchPageSlot.ownerTreePosition === treePosition,
+        ) ?? false;
+      element = wrapInSegmentBoundaries(element, treePosition, !fillsNamedSlot);
 
       const layoutIndexes = layoutIndexesByTreePosition.get(treePosition) ?? [];
       for (let layoutOffset = layoutIndexes.length - 1; layoutOffset >= 0; layoutOffset--) {
@@ -1176,6 +1186,7 @@ export async function buildPageElements<
             nestedSlotLayoutProps.props[slotName] = wrapInSegmentBoundaries(
               slotElement,
               treePosition,
+              false,
             );
           }
         }

@@ -2091,6 +2091,16 @@ export function buildAppPageElements<
       const treePosition = slotErrorTreePositions?.[index];
       if (component && treePosition !== undefined) branchErrors.set(treePosition, component);
     }
+    // Where an intercepting page fills one of its layout's named slots, it is
+    // that slot's route, not the layout's children (which render nothing), and
+    // Next.js gives a segment's not-found, forbidden and unauthorized files
+    // only to its children, so they don't catch the page there.
+    if (hasSlotTreeOverride && overrideOrPageComponent) {
+      for (const pageSlot of slotOverride?.branchSlots?.pageSlots ?? []) {
+        branchNotFounds.delete(pageSlot.ownerTreePosition);
+        branchAccessBoundaries.delete(pageSlot.ownerTreePosition);
+      }
+    }
     // The id of the innermost of those boundaries above a component at
     // `treePosition`, which catches its notFound() on the client. The document
     // renders that boundary caught instead of the fallback above the layout
