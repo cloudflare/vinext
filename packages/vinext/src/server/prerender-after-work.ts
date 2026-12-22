@@ -12,7 +12,6 @@ import { markFullyBufferedBody } from "./fully-buffered-response.js";
 import {
   VINEXT_PRERENDER_AFTER_ERROR_HEADER,
   VINEXT_PRERENDER_AFTER_TIMEOUT_HEADER,
-  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
 } from "./headers.js";
 
 // Installed on a build prerender's request context before the route renders.
@@ -113,14 +112,13 @@ export async function finishBuildPrerenderResponse(
  * The response the build gets for a route whose after() work failed. The
  * route fails, so its body and its own headers are dropped: the error header
  * then always fits under the build's HTTP client header limit, however much
- * of it the route's headers used. It keeps the status and the render-error
- * marker, which the build reads before the after() error (a failed render
- * keeps its own report).
+ * of it the route's headers used. Only the status is kept. A render-error
+ * marker on this response is never genuine: the prerender server sets it only
+ * on the 500 it sends when the handler throws, which never gets here, so one
+ * here came from next.config headers, middleware or the route itself.
  */
 function afterErrorResponse(response: Response, error: unknown): Response {
   const headers = new Headers();
-  const renderError = response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER);
-  if (renderError !== null) headers.set(VINEXT_PRERENDER_RENDER_ERROR_HEADER, renderError);
   headers.set(VINEXT_PRERENDER_AFTER_ERROR_HEADER, encodeAfterErrorMessage(error));
   if (error instanceof AfterWorkTimeoutError) {
     headers.set(VINEXT_PRERENDER_AFTER_TIMEOUT_HEADER, String(error.timeoutSeconds));

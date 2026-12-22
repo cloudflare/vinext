@@ -132,6 +132,7 @@ describe("after() errors at build time fail the build", () => {
     "/callback/:myParam",
     "/rewrite-overlap/:rest+",
     "/robots.txt",
+    "/large-render-error-metadata/icon",
     "/no-store-metadata/icon",
     "/not-found-status-metadata/icon",
   ]) {
@@ -162,6 +163,10 @@ describe("after() errors at build time fail the build", () => {
     const large = result.routes.find((r) => r.route === "/page-throws-in-after/large-headers");
     if (large?.status !== "error") throw new Error(JSON.stringify(large));
     expect(large.error).toContain(`"/page-throws-in-after/large-headers" ${"错".repeat(100)}`);
+
+    const largeMarker = result.routes.find((r) => r.route === "/large-render-error-metadata/icon");
+    if (largeMarker?.status !== "error") throw new Error(JSON.stringify(largeMarker));
+    expect(largeMarker.error).toContain(`"/large-render-error-metadata/icon" ${"错".repeat(100)}`);
   });
 
   it("prerenders a page whose after() work succeeds, even with a spoofed after-error header", () => {
@@ -457,6 +462,22 @@ describe("staticPageGenerationTimeout and after() work at build time", () => {
       route: "/dynamic-page-hangs-in-after/:slug",
       status: "error",
       error: `Failed to build ${pageKey} because it took more than 1 seconds.`,
+      fatal: true,
+    });
+  });
+
+  it("retries a timed-out metadata route that carries the render-error header name", () => {
+    expect(
+      infoMessages.filter((message) => message.includes("/metadata-hangs-in-after/icon")),
+    ).toEqual([
+      "Failed to build /metadata-hangs-in-after/icon (attempt 1 of 3) because it took more than 1 seconds. Retrying again shortly.",
+      "Failed to build /metadata-hangs-in-after/icon (attempt 2 of 3) because it took more than 1 seconds. Retrying again shortly.",
+      "Failed to build /metadata-hangs-in-after/icon after 3 attempts.",
+    ]);
+    expect(result.routes.find((r) => r.route === "/metadata-hangs-in-after/icon")).toEqual({
+      route: "/metadata-hangs-in-after/icon",
+      status: "error",
+      error: "Failed to build /metadata-hangs-in-after/icon because it took more than 1 seconds.",
       fatal: true,
     });
   });

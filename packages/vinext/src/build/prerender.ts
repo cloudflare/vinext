@@ -2191,6 +2191,15 @@ export async function prerenderApp({
           const response = await runWithHeadersContext(headersContextFromRequest(request), () =>
             rscHandler(request),
           );
+          // exportAppRoute waits for the after() work before it reads the
+          // route's revalidate. Checked first: the server reports an after()
+          // error only for a handler that returned, so a render-error marker
+          // beside it came from the route, not from a failed render.
+          const afterError = readPrerenderAfterErrorHeader(response.headers);
+          if (afterError !== null) {
+            await response.body?.cancel();
+            return afterErrorResult(routePattern, urlPath, afterError, response.headers);
+          }
           if (response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1") {
             await response.body?.cancel();
             return {
@@ -2207,13 +2216,6 @@ export async function prerenderApp({
           if (response.status >= 400 && response.status !== 404) {
             await response.body?.cancel();
             return { route: routePattern, status: "skipped", reason: "dynamic" };
-          }
-          // exportAppRoute waits for the after() work here, before it reads
-          // the route's revalidate.
-          const afterError = readPrerenderAfterErrorHeader(response.headers);
-          if (afterError !== null) {
-            await response.body?.cancel();
-            return afterErrorResult(routePattern, urlPath, afterError, response.headers);
           }
           const cacheControl = response.headers.get("cache-control") ?? "";
           const requestCacheLife = readPrerenderCacheLifeHeader(response.headers);
@@ -2377,11 +2379,12 @@ export async function prerenderApp({
         // right after buffering the render, before it reads the status or the
         // revalidate. The server never reports a task error for a render that
         // used a dynamic API, which ends Next.js' prerender before that point.
-        // A render error also ends it before, so it keeps its own report.
-        // Checked before a render left to runtime (rewritten or resumed past a
+        // Nor for a render that threw, which ends it before too: the server's
+        // render-error marker only comes on that 500, never beside an after()
+        // error, so a marker the route set can't hide the error. Checked before a render left to runtime (rewritten or resumed past a
         // closed route) too: its after() work ran in this build, and Next.js,
         // which exports the page directly, fails on the error.
-        if (htmlRender.afterError !== null && !htmlRender.fatal) {
+        if (htmlRender.afterError !== null) {
           return afterErrorResult(
             routePattern,
             urlPath,
