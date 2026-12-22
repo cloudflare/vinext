@@ -915,7 +915,7 @@ class ConsumptionTrackedPromise<T> extends Promise<T> {
           }
         : onrejected,
     );
-    return carryPendingFetch(result, pending);
+    return carryPendingFetch(result, pending, this.opensStaticShellHole);
   }
 
   override finally(onfinally?: (() => void) | null): Promise<T> {
@@ -936,12 +936,24 @@ class ConsumptionTrackedPromise<T> extends Promise<T> {
             }),
         )
       : super.then();
-    return carryPendingFetch(result, pending);
+    return carryPendingFetch(result, pending, this.opensStaticShellHole);
   }
 }
 
-function carryPendingFetch<T>(promise: Promise<T>, pending: PendingUncachedFetch | undefined) {
-  if (pending && promise instanceof ConsumptionTrackedPromise) promise.pending = pending;
+/**
+ * Carries the pending fetch onto a derived promise. A fetch the static shell
+ * validation left unissued never settles, so a promise derived through
+ * `catch()` or `finally()` opens the hole too when it's consumed.
+ */
+function carryPendingFetch<T>(
+  promise: Promise<T>,
+  pending: PendingUncachedFetch | undefined,
+  opensStaticShellHole = false,
+) {
+  if (promise instanceof ConsumptionTrackedPromise) {
+    if (pending) promise.pending = pending;
+    if (opensStaticShellHole) promise.opensStaticShellHole = true;
+  }
   return promise;
 }
 

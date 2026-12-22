@@ -1135,6 +1135,12 @@ export async function handleSsr(
                   htmlStream = caughtHtmlStream;
                 } catch (caughtRenderError) {
                   void caughtHtmlStream?.cancel().catch(() => {});
+                  // The caught document's shell failed on a hole: the route has
+                  // no static shell either, whichever error came first.
+                  if (isPrerenderStaticShellHoleError(caughtRenderError)) {
+                    reportPrerenderStaticShellMissing(caughtRenderError);
+                    throw caughtRenderError;
+                  }
                   const widenedRoot = widenCaughtNotFoundRoot(error, caughtRenderError);
                   if (widenedRoot) {
                     caughtRoot = widenedRoot;

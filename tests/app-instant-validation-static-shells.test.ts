@@ -90,19 +90,31 @@ describe("instant validation", () => {
     expect(output).toContain(
       'Route "/unanswered-fetch": Next.js encountered uncached data during prerendering.',
     );
-    // A route with both kinds reports the one outside Suspense.
+    // Catching around the access, or chaining catch()/finally() on a fetch,
+    // can't complete the shell.
     expect(output).toContain(
-      'Route "/mixed-runtime-outside": Next.js encountered runtime data during prerendering.',
+      'Route "/caught-connection": Next.js encountered uncached data during prerendering.',
     );
     expect(output).toContain(
-      'Route "/mixed-dynamic-outside": Next.js encountered uncached data during prerendering.',
+      'Route "/fetch-catch": Next.js encountered uncached data during prerendering.',
     );
-    expect(output).not.toContain(
-      'Route "/mixed-runtime-outside": Next.js encountered uncached data during prerendering.',
+    expect(output).toContain(
+      'Route "/fetch-finally": Next.js encountered uncached data during prerendering.',
     );
-    expect(output).not.toContain(
-      'Route "/mixed-dynamic-outside": Next.js encountered runtime data during prerendering.',
+    // A shell that first fails on a slot's caught notFound() still reports the
+    // hole its caught document then fails on.
+    expect(output).toContain(
+      'Route "/slot-not-found-hole": Next.js encountered runtime data during prerendering.',
     );
-    expect(output).toContain("Prerender failed: 7 routes errored during static generation.");
+    // With both kinds open, one abort ends the render, so the hole that
+    // rejected the shell can't be told apart: Next.js's message for build-time
+    // validation that can't pinpoint the reason.
+    expect(output).toContain(
+      'Route "/mixed-runtime-outside": Next.js encountered uncached or runtime data during prerendering.',
+    );
+    expect(output).toContain(
+      'Route "/mixed-dynamic-outside": Next.js encountered uncached or runtime data during prerendering.',
+    );
+    expect(output).toContain("Prerender failed: 11 routes errored during static generation.");
   }, 240_000);
 });
