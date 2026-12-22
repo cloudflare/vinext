@@ -535,11 +535,14 @@ describe("app route handler cache helpers", () => {
     expect(isKnownDynamicAppRoute(routePattern)).toBe(true);
   });
 
-  it("skips regeneration writes when a stale handler enumerates a request without cf", async () => {
+  // The handler gets a real request whose cf is served from its prototype, so
+  // enumerating it can't tell a request with Workers metadata from one without:
+  // cf never appears, and the regeneration may store what it renders.
+  it("keeps cf out of a stale handler's enumeration of a request without cf", async () => {
     const dynamicUsage = createDynamicUsageState();
     const routePattern = "/api/stale-cf-reflection-" + Date.now();
     const scheduledRegens: Array<() => Promise<void>> = [];
-    let wroteCache = false;
+    const writtenBodies: string[] = [];
 
     await readAppRouteHandlerCacheResponse(
       createReadOptions({
@@ -547,6 +550,40 @@ describe("app route handler cache helpers", () => {
         consumeDynamicUsage: dynamicUsage.consumeDynamicUsage,
         handlerFn(request) {
           return Response.json({ hasCf: Object.keys(request).includes("cf") });
+        },
+        async isrGet() {
+          return buildISRCacheEntry(buildCachedRouteValue("from-stale"), true);
+        },
+        async isrSet(_key, value) {
+          if (value.kind === "APP_ROUTE") writtenBodies.push(new TextDecoder().decode(value.body));
+        },
+        markDynamicUsage: dynamicUsage.markDynamicUsage,
+        routePattern,
+        scheduleBackgroundRegeneration(_key, renderFn) {
+          scheduledRegens.push(renderFn);
+        },
+      }),
+    );
+
+    expect(scheduledRegens).toHaveLength(1);
+    await scheduledRegens[0]!();
+
+    expect(writtenBodies).toEqual([JSON.stringify({ hasCf: false })]);
+    expect(isKnownDynamicAppRoute(routePattern)).toBe(false);
+  });
+
+  it("skips regeneration writes when a stale handler reads cf on a request without cf", async () => {
+    const dynamicUsage = createDynamicUsageState();
+    const routePattern = "/api/stale-cf-read-" + Date.now();
+    const scheduledRegens: Array<() => Promise<void>> = [];
+    let wroteCache = false;
+
+    await readAppRouteHandlerCacheResponse(
+      createReadOptions({
+        cleanPathname: "/api/stale-cf-read",
+        consumeDynamicUsage: dynamicUsage.consumeDynamicUsage,
+        handlerFn(request) {
+          return Response.json({ hasCf: Reflect.get(request, "cf") !== undefined });
         },
         async isrGet() {
           return buildISRCacheEntry(buildCachedRouteValue("from-stale"), true);
