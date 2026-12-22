@@ -1,4 +1,11 @@
-import type { EnvironmentModuleGraph, EnvironmentModuleNode, ViteDevServer } from "vite";
+import type {
+  DevEnvironment,
+  EnvironmentModuleGraph,
+  EnvironmentModuleNode,
+  ViteDevServer,
+} from "vite";
+import { parseModuleRecord, quotedStringAt } from "../plugins/ast-utils.js";
+import type { PagesDevGlobalCssImportCheck } from "../plugins/pages-global-css-imports.js";
 import type { ModuleImporter } from "./instrumentation.js";
 import { escapeHtmlAttr } from "./html.js";
 import { getManifestFilesForModule } from "./pages-asset-tags.js";
@@ -45,9 +52,15 @@ export function isViteInjectedStylesheetModule(
   );
 }
 
+type TransformedStylesheetAssets = {
+  assets: readonly PagesDevStylesheetAsset[];
+  /** The css-global error for the walked graph, or null when it has none. */
+  globalCssImportError: string | null;
+};
+
 const transformedStylesheetAssetsCache = new WeakMap<
   ViteDevServer,
-  Map<string, readonly PagesDevStylesheetAsset[]>
+  Map<string, TransformedStylesheetAssets>
 >();
 const transformedStylesheetAssetsWatchers = new WeakSet<ViteDevServer>();
 
@@ -114,15 +127,52 @@ async function collectManifestStylesheetAssets(
   return assets;
 }
 
+/**
+ * Whether the transformed code of `importer` imports `stylesheet`, statically
+ * or with `import()`. Vite also records the files a plugin adds with
+ * `addWatchFile()` as imported modules, such as the asset of a
+ * `new URL("./global.css", import.meta.url)` reference, which adds no
+ * stylesheet to the page.
+ */
+async function importsModule(
+  environment: DevEnvironment,
+  importer: EnvironmentModuleNode,
+  stylesheet: EnvironmentModuleNode,
+): Promise<boolean> {
+  const code = importer.transformResult?.code;
+  if (code === undefined) return false;
+  const record = parseModuleRecord(code, "js");
+  if (!record) return false;
+  const specifiers = [
+    ...record.staticImports.map((statement) => statement.moduleRequest.value),
+    ...record.staticExports.flatMap(
+      (statement) => statement.entries[0]?.moduleRequest?.value ?? [],
+    ),
+    ...record.dynamicImports.flatMap(
+      (dynamicImport) => quotedStringAt(code, dynamicImport.moduleRequest) ?? [],
+    ),
+  ];
+  // Vite's import analysis prefixes the browser URLs it writes with `base`.
+  const base = environment.config.base;
+  for (const specifier of specifiers) {
+    const url =
+      base !== "/" && specifier.startsWith(base) ? specifier.slice(base.length - 1) : specifier;
+    if (!url.startsWith("/")) continue;
+    if ((await environment.moduleGraph.getModuleByUrl(url)) === stylesheet) return true;
+  }
+  return false;
+}
+
 async function collectTransformedStylesheetAssets(
   server: ViteDevServer,
   moduleIds: (string | null | undefined)[],
-): Promise<readonly PagesDevStylesheetAsset[]> {
+  checkGlobalCssImport?: PagesDevGlobalCssImportCheck,
+): Promise<TransformedStylesheetAssets> {
   const clientEnvironment = server.environments.client;
-  if (!clientEnvironment) return [];
+  if (!clientEnvironment) return { assets: [], globalCssImportError: null };
 
   const cachedServerAssets = transformedStylesheetAssetsCache.get(server);
-  const cache = cachedServerAssets ?? new Map<string, readonly PagesDevStylesheetAsset[]>();
+  const cache = cachedServerAssets ?? new Map<string, TransformedStylesheetAssets>();
   if (!cachedServerAssets) transformedStylesheetAssetsCache.set(server, cache);
   if (!transformedStylesheetAssetsWatchers.has(server)) {
     transformedStylesheetAssetsWatchers.add(server);
@@ -139,6 +189,7 @@ async function collectTransformedStylesheetAssets(
   const assets: PagesDevStylesheetAsset[] = [];
   const assetKeyIndexes = new Map<string, number>();
   const seenModules = new Set<string>();
+  let globalCssImportError: string | null = null;
   async function addStylesheet(moduleNode: EnvironmentModuleNode): Promise<void> {
     const href = createViteStylesheetHref(moduleNode.url);
     const viteDevId = await resolvePagesDevStylesheetId(
@@ -159,6 +210,25 @@ async function collectTransformedStylesheetAssets(
       const moduleNode = await clientEnvironment.moduleGraph.getModuleByUrl(moduleUrl);
       if (!moduleNode) return;
       for (const importedModule of moduleNode.importedModules) {
+        // Like `next dev`, check each edge of the page's client graph to a
+        // stylesheet, including the edges this walk doesn't follow: the
+        // check itself skips the queries that add no global CSS. Only an
+        // edge that would fail reads the importer's code.
+        if (
+          checkGlobalCssImport &&
+          globalCssImportError === null &&
+          moduleNode.id &&
+          importedModule.id &&
+          DEV_STYLESHEET_MODULE_RE.test(importedModule.url)
+        ) {
+          const error = checkGlobalCssImport(server.config.root, moduleNode.id, importedModule.id);
+          if (
+            error !== null &&
+            (await importsModule(clientEnvironment, moduleNode, importedModule))
+          ) {
+            globalCssImportError = error;
+          }
+        }
         // Vite can retain the underlying CSS file as a graph dependency of a
         // special-query wrapper (for example, `style.css?raw` points at
         // `style.css`). The browser does not execute that file as a stylesheet,
@@ -180,7 +250,7 @@ async function collectTransformedStylesheetAssets(
     if (!moduleId) continue;
     await visitModule(createPagesDevModuleUrl(server.config.root, moduleId, "/"));
   }
-  const result = assets;
+  const result = { assets, globalCssImportError };
   cache.set(cacheKey, result);
   return result;
 }
@@ -241,9 +311,13 @@ export async function collectPagesDevInitialStylesheetHeadHTML(
   runner: ModuleImporter,
   moduleIds: (string | null | undefined)[],
   nonceAttr: string,
+  checkGlobalCssImport?: PagesDevGlobalCssImportCheck,
 ): Promise<string> {
   const manifestAssets = await collectManifestStylesheetAssets(server, runner, moduleIds);
-  const transformedAssets = await collectTransformedStylesheetAssets(server, moduleIds);
+  const { assets: transformedAssets, globalCssImportError } =
+    await collectTransformedStylesheetAssets(server, moduleIds, checkGlobalCssImport);
+  // `next dev` fails the page's compilation with the css-global error.
+  if (globalCssImportError !== null) throw new Error(globalCssImportError);
   const assets: PagesDevStylesheetAsset[] = [];
   const assetKeyIndexes = new Map<string, number>();
   for (const asset of [...manifestAssets, ...transformedAssets]) {

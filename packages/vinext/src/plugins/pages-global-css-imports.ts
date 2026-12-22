@@ -24,7 +24,7 @@ const NODE_MODULES_RE = /(?:^|\/)node_modules\//;
 // Webpack's `/node_modules/` rule condition: anywhere in the path.
 const WEBPACK_NODE_MODULES_RE = /node_modules/;
 
-type PagesGlobalCssImportsOptions = {
+export type PagesGlobalCssImportsOptions = {
   /**
    * Whether the check applies: a Pages Router project with no `app/`
    * directory. Turbopack only validates Pages CSS imports when the project
@@ -149,8 +149,9 @@ function checkGlobalCssImport(
  * complete, leaving out the entry's runtime imports (the instrumentation-client
  * file), as a Turbopack production build does.
  *
- * The dev server doesn't check: checking each import as Vite resolves it costs
- * dev cold start on large apps.
+ * The dev server checks each page's graph as it renders the page instead (see
+ * {@link createPagesDevGlobalCssImportCheck}): checking each import as Vite
+ * resolves it costs dev cold start on large apps.
  */
 export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImportsOptions): Plugin {
   return {
@@ -189,5 +190,37 @@ export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImports
         }
       }
     },
+  };
+}
+
+/**
+ * Checks an edge of a page's client module graph in vinext dev, from the
+ * importer's id to the resolved id of a stylesheet it imports, and returns the
+ * css-global error, or null when Next.js accepts the edge.
+ */
+export type PagesDevGlobalCssImportCheck = (
+  root: string,
+  importer: string,
+  resolvedId: string,
+) => string | null;
+
+/**
+ * The css-global check for vinext dev, which `next dev` runs on the client
+ * graph of the page it compiles with both bundlers (Turbopack:
+ * `validate_pages_css_imports_individual` over the page's chunk group, in
+ * crates/next-api/src/module_graph.rs). The dev Pages server applies it to the
+ * edges of the client graph it already walks from `_app` and the page to
+ * collect their stylesheets (server/pages-dev-stylesheets.ts), so an ordinary
+ * import costs nothing.
+ */
+export function createPagesDevGlobalCssImportCheck(
+  options: PagesGlobalCssImportsOptions,
+): PagesDevGlobalCssImportCheck {
+  return (root, importer, resolvedId) => {
+    // Accept what the build accepts: it skips Vite's build-only query.
+    if (BUILD_TRANSFORM_ONLY_QUERY_RE.test(resolvedId)) return null;
+    const error = checkGlobalCssImport(options, root, importer, resolvedId);
+    // Read the project layout only for an edge that would fail.
+    return error !== null && options.isEnabled() ? error : null;
   };
 }

@@ -293,7 +293,11 @@ import { createClientCompileHintsPlugin } from "./plugins/client-compile-hints.j
 import { clientReferenceDedupPlugin } from "./plugins/client-reference-dedup.js";
 import { dataUrlCssPlugin } from "./plugins/css-data-url.js";
 import { createCssModuleImportCompatibilityPlugin } from "./plugins/css-module-imports.js";
-import { createPagesGlobalCssImportsPlugin } from "./plugins/pages-global-css-imports.js";
+import {
+  createPagesDevGlobalCssImportCheck,
+  createPagesGlobalCssImportsPlugin,
+  type PagesGlobalCssImportsOptions,
+} from "./plugins/pages-global-css-imports.js";
 import { createCssTargetPlugin } from "./plugins/css-target.js";
 import {
   createRouteClientReferencesFallbackPlugin,
@@ -3457,6 +3461,22 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // shows Vite would load that config.
   let postcssConfigFailure: { error: unknown; searchPath: string | undefined } | undefined;
 
+  // The css-global check for first-party global CSS imported outside
+  // pages/_app in a Pages-only project: the build plugin and the dev Pages
+  // server share it. See plugins/pages-global-css-imports.ts.
+  const pagesGlobalCssImportsOptions: PagesGlobalCssImportsOptions = {
+    // Turbopack skips the check when an `app/` directory exists, even when
+    // vinext's App Router is disabled.
+    isEnabled: () => hasPagesDir && !fs.existsSync(appDir),
+    pagesClientEntryId: RESOLVED_CLIENT_ENTRY,
+    getAppFile: () => findRouteFileWithExts(pagesDir, "_app", fileMatcher),
+    canonicalize,
+    includeExternalCssImports: () => nextConfig?.includeExternalCssImports ?? false,
+  };
+  const pagesDevGlobalCssImportCheck = createPagesDevGlobalCssImportCheck(
+    pagesGlobalCssImportsOptions,
+  );
+
   const plugins: PluginOption[] = [
     buildLifecyclePlugins[0],
     {
@@ -3926,15 +3946,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     createCssModuleImportCompatibilityPlugin(),
     // Rejects first-party global CSS imported outside pages/_app in a
     // Pages-only project, like next build. See plugins/pages-global-css-imports.ts.
-    createPagesGlobalCssImportsPlugin({
-      // Turbopack skips the check when an `app/` directory exists, even when
-      // vinext's App Router is disabled.
-      isEnabled: () => hasPagesDir && !fs.existsSync(appDir),
-      pagesClientEntryId: RESOLVED_CLIENT_ENTRY,
-      getAppFile: () => findRouteFileWithExts(pagesDir, "_app", fileMatcher),
-      canonicalize,
-      includeExternalCssImports: () => nextConfig?.includeExternalCssImports ?? false,
-    }),
+    createPagesGlobalCssImportsPlugin(pagesGlobalCssImportsOptions),
     // Pins `build.cssTarget` where the app leaves it unset. See plugins/css-target.ts.
     createCssTargetPlugin(),
     createDevServerLifecyclePlugin(
@@ -9315,6 +9327,7 @@ export const loadServerActionClient = ${
                             ownerKey: (id) => fontOwnerKey(root, id),
                           });
                         },
+                        pagesDevGlobalCssImportCheck,
                       ),
                     };
                   }

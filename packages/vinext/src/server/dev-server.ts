@@ -128,6 +128,7 @@ import {
 } from "./pages-execution-tracing.js";
 import { logRequestError } from "./request-error-log.js";
 import type { FontOwners } from "vinext/shims/font-utils";
+import type { PagesDevGlobalCssImportCheck } from "../plugins/pages-global-css-imports.js";
 import {
   createPagesStyleRegistry,
   isEdgeRuntimePage,
@@ -823,6 +824,11 @@ export function createSSRHandler(
    * `_app` and the page reach. null carries every font.
    */
   getFontOwners?: (files: readonly (string | null)[]) => Promise<FontOwners>,
+  /**
+   * The css-global check, applied to the client graph of `_app` and the page
+   * when a page renders, like `next dev` checks the page it compiles.
+   */
+  checkGlobalCssImport?: PagesDevGlobalCssImportCheck,
 ) {
   const matcher = fileMatcher ?? createValidFileMatcher();
 
@@ -953,6 +959,7 @@ export function createSSRHandler(
       crossOrigin,
       trailingSlash,
       requestPathname: new URL(originalUrl, "http://vinext.local").pathname,
+      checkGlobalCssImport,
     };
 
     const match = noFallbackRoutes
@@ -1866,6 +1873,7 @@ export function createSSRHandler(
           runner,
           [appAssetPath, route.filePath],
           nonceAttr,
+          checkGlobalCssImport,
         );
         const allFontStyles: string[] = [];
         const allFontPreloads: Array<{ href: string; type: string }> = [];
@@ -2208,6 +2216,8 @@ async function renderErrorPage(
      * its error page from the page's edge entry, so it keeps that runtime.
      */
     isEdgeRuntime?: boolean;
+    /** The css-global check, applied to the error page's client graph. */
+    checkGlobalCssImport?: PagesDevGlobalCssImportCheck;
   } = { basePath: "" },
 ): Promise<void> {
   attachPagesRequestCookies(req);
@@ -2393,6 +2403,7 @@ async function renderErrorPage(
         runner,
         [appAssetPath, errorAssetPath],
         nonceAttr,
+        context.checkGlobalCssImport,
       );
       const errorModuleUrl = errorAssetPath
         ? createPagesDevModuleUrl(server.config.root, errorAssetPath, server.config.base)
