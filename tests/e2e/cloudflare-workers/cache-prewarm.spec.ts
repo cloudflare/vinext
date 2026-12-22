@@ -422,17 +422,21 @@ test("revalidateTag with a cacheLife profile serves the stale value while it reg
   // shared with production, so deployed E2Es never call it.
   test.skip(backend === "workers-cache", "Workers Cache revalidation purges the edge");
   if (!baseURL) throw new Error("deployed test requires a base URL");
-  test.setTimeout(180_000);
+  test.setTimeout(150_000);
 
+  // Each attempt, a retry included, reads a cache entry and tag of its own, so
+  // no revalidation or regeneration left by an earlier attempt can touch them.
+  const run = randomUUID();
+  const tag = `getter-args-tagged:${run}`;
   const read = async () => {
-    const response = await request.get(`${baseURL}/use-cache-getter-args-tagged`);
+    const response = await request.get(`${baseURL}/use-cache-getter-args-tagged?run=${run}`);
     const headers = response.headers();
     expect(response.ok(), JSON.stringify({ backend, headers })).toBe(true);
     const match =
       /data-testid="getter-args-tagged" data-produced-at="(\d+)" data-rendered-at="(\d+)">([^<]+)</.exec(
         await response.text(),
       );
-    expect(match?.[3], JSON.stringify({ backend, headers })).toMatch(/^getter-args-tagged:/);
+    expect(match?.[3], JSON.stringify({ backend, headers })).toMatch(new RegExp(`^${tag}:`));
     const producedAt = Number(match![1]);
     const renderedAt = Number(match![2]);
     // Both times come from the server, so the age needs no client clock.
@@ -441,13 +445,11 @@ test("revalidateTag with a cacheLife profile serves the stale value while it reg
   const reads: Awaited<ReturnType<typeof read>>[] = [];
   const trace = () => JSON.stringify({ backend, reads: reads.slice(-6) });
 
-  // Wait until a fresh value is stored and served. The deploy or an earlier
-  // test may have stored the entry more than its 60 s revalidate ago. A read
-  // then serves the old value stale and regenerates it in the background, so
-  // the next reads can serve the old value again until the regenerated one is
-  // written and visible, and that one is what the revalidation makes
-  // stale. Equal reads alone don't prove the stored value is settled; equal
-  // reads of a fresh value do, as a fresh read regenerates nothing.
+  // Wait until the value is stored and served. The entry is new, so the first
+  // read stores it, but the write takes time to show up, and a read in another
+  // isolate before then stores a value of its own. Three equal reads of a
+  // fresh value mean it is settled: a fresh read regenerates nothing, and the
+  // 30 s margin keeps it fresh until after the revalidation.
   await expect
     .poll(
       async () => {
@@ -458,7 +460,7 @@ test("revalidateTag with a cacheLife profile serves the stale value while it reg
           recent.every((entry) => entry.value === recent[0].value && entry.age < 30_000)
         );
       },
-      { intervals: [1_000], timeout: 90_000 },
+      { intervals: [1_000], timeout: 45_000 },
     )
     .toBe(true);
   const before = reads.at(-1)!.value;
@@ -466,7 +468,7 @@ test("revalidateTag with a cacheLife profile serves the stale value while it reg
   // The demo route revalidates with the "default" profile, so the next read
   // still serves the stale value and the backend regenerates it.
   const revalidate = await request.post(`${baseURL}/api/revalidate-tag`, {
-    data: { tag: "getter-args-tagged" },
+    data: { tag },
   });
   expect(revalidate.ok(), await revalidate.text()).toBe(true);
   reads.push(await read());
