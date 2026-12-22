@@ -11,8 +11,9 @@
  *
  * Vite's own asset URL transform only runs for the client, so in a server
  * build the expression kept naming the source file. This plugin applies
- * Next.js's rule to each server module that route discovery names only as a
- * file of edge routes (see routing/edge-route-modules.ts): it rewrites the
+ * Next.js's rule to each server module that route discovery names as an edge
+ * middleware, API route, route handler or metadata route (see
+ * routing/edge-route-modules.ts; pages are left alone): it rewrites the
  * expression to `new URL("blob:<name>")`, where `<name>` is the file's
  * basename with a content hash (`text-file.0123456789abcdef.txt`, webpack's
  * `[name].[hash].[ext]`), and imports a generated module that inlines the
@@ -59,16 +60,48 @@ function isImportMetaUrl(node: ESTree.Node | undefined): boolean {
   );
 }
 
-// A `webpackIgnore: true` or `turbopackIgnore: true` magic comment.
-const IGNORE_COMMENT_RE = /\/\*\s*(?:webpack|turbopack)Ignore\s*:\s*true\s*\*\//;
+// A comment, or the argument list's opening parenthesis.
+const LEADING_COMMENT_RE = /\/\*([\s\S]*?)\*\/|\/\/([^\n\r]*)|(\()/g;
+
+/**
+ * Whether the comments in `code` before the first argument opt the
+ * `new URL(...)` out of bundling, as Turbopack reads them (`parse_directives`
+ * in turbopack-ecmascript's analyzer/imports.rs): each of the first argument's
+ * leading comments, block or line, in order, whose text is
+ * `<directive>: <value>` with the directive `webpackIgnore` or
+ * `turbopackIgnore` and the value `true` or `false`. The last one wins.
+ */
+function isOptedOutByLeadingComments(code: string): boolean {
+  let inArguments = false;
+  let ignore = false;
+  for (const match of code.matchAll(LEADING_COMMENT_RE)) {
+    if (match[3] !== undefined) {
+      // A second parenthesis opens a parenthesized argument: comments after it
+      // lead what is inside, not the argument.
+      if (inArguments) break;
+      inArguments = true;
+      continue;
+    }
+    if (!inArguments) continue;
+    const text = (match[1] ?? match[2]).trim();
+    const colon = text.indexOf(":");
+    if (colon === -1) continue;
+    const directive = text.slice(0, colon).trim();
+    if (directive !== "webpackIgnore" && directive !== "turbopackIgnore") continue;
+    const value = text.slice(colon + 1).trim();
+    if (value === "true") ignore = true;
+    else if (value === "false") ignore = false;
+  }
+  return ignore;
+}
 
 /**
  * Every `new URL("<string>", import.meta.url)` that calls the global `URL`,
  * except one a magic comment before its first argument opts out of bundling.
  * This is Turbopack's rule (`visit_new_expr` and `parse_directives` in
  * turbopack-ecmascript's analyzer/imports.rs): only the first argument's
- * leading comments count, and only a comment that is exactly
- * `webpackIgnore: true` or `turbopackIgnore: true`. webpack's URLParserPlugin
+ * leading comments count, each `webpackIgnore: <bool>` or
+ * `turbopackIgnore: <bool>` on its own, the last one winning. webpack's URLParserPlugin
  * reads the options of every comment in the whole expression, so it also
  * leaves `new URL("./a", /* webpackIgnore: true *\/ import.meta.url)` or a
  * comment with several options as written; where the two bundlers disagree,
@@ -81,7 +114,7 @@ function findAssetUrlExpressions(program: ESTree.Program, code: string): AssetUr
     if (node.arguments.length !== 2 || !isImportMetaUrl(node.arguments[1])) return;
     const specifier = staticStringValue(node.arguments[0]);
     if (specifier === null || findAstBindingScope(scope, "URL") !== null) return;
-    if (IGNORE_COMMENT_RE.test(code.slice(node.callee.end, node.arguments[0].start))) return;
+    if (isOptedOutByLeadingComments(code.slice(node.callee.end, node.arguments[0].start))) return;
     expressions.push({ start: node.start, end: node.end, specifier });
   });
   return expressions;
@@ -103,7 +136,7 @@ function shortHash(value: string): string {
  * Create the `vinext:edge-asset-urls` plugin.
  *
  * @param isEdgeRouteModule - Whether the file at a module's path (no query)
- *   belongs only to routes that run on the edge runtime.
+ *   is an edge middleware, API route, route handler or metadata route.
  */
 export function createEdgeAssetUrlsPlugin(options: {
   isEdgeRouteModule: (filePath: string) => boolean | Promise<boolean>;

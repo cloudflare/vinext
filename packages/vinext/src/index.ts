@@ -342,7 +342,7 @@ import { createOgInlineFetchAssetsPlugin, createOgAssetsPlugin } from "./plugins
 import { createEdgeAssetUrlsPlugin } from "./plugins/edge-asset-urls.js";
 import {
   createEdgeRouteModuleIndex,
-  isEdgeRouteEntryList,
+  isEdgeRouteEntry,
   type EdgeRouteModuleIndex,
 } from "./routing/edge-route-modules.js";
 import { createOgHarfbuzzPlugin } from "./plugins/og-harfbuzz.js";
@@ -2742,34 +2742,26 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     appSegmentConfigFilesCache = { metadataRoutes, routes, files };
     return files;
   };
-  // The route files of the scanned routes, for vinext:edge-asset-urls to ask
-  // whether a module belongs to an edge route. Built the first time a server
+  // The middleware, API route, route handler and metadata route files of the
+  // scanned routes, for vinext:edge-asset-urls to ask whether a module is one
+  // on the edge runtime. Built the first time a server
   // module references a file with `new URL(..., import.meta.url)`, and
   // memoized on the route scans, which are cached until the route tree changes.
   let edgeRouteModuleIndexCache:
     | { sources: readonly unknown[]; index: EdgeRouteModuleIndex }
     | undefined;
   const getEdgeRouteModuleIndex = async (): Promise<EdgeRouteModuleIndex> => {
-    const [pageRoutes, apiRoutes, appRoutes] = await Promise.all([
-      hasPagesDir ? pagesRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher) : [],
+    const [apiRoutes, appRoutes] = await Promise.all([
       hasPagesDir ? apiRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher) : [],
       hasAppDir ? appRouter(appDir, nextConfig?.pageExtensions, fileMatcher) : [],
     ]);
     const metadataRoutes = hasAppDir ? scanMetadataFiles(appDir, fileMatcher.extensions) : [];
-    const sources = [pageRoutes, apiRoutes, appRoutes, metadataRoutes, middlewarePath];
+    const sources = [apiRoutes, appRoutes, metadataRoutes, middlewarePath];
     if (edgeRouteModuleIndexCache?.sources.every((source, i) => source === sources[i])) {
       return edgeRouteModuleIndexCache.index;
     }
     const index = createEdgeRouteModuleIndex(
-      {
-        pageRoutes,
-        apiRoutes,
-        appRoutes,
-        metadataRoutes,
-        appNotFoundPath: hasAppDir ? findFileWithExts(appDir, "not-found", fileMatcher) : null,
-        appRootLayoutPath: hasAppDir ? findFileWithExts(appDir, "layout", fileMatcher) : null,
-        middlewarePath,
-      },
+      { apiRoutes, appRoutes, metadataRoutes, middlewarePath },
       canonicalize,
     );
     edgeRouteModuleIndexCache = { sources, index };
@@ -10110,8 +10102,8 @@ export const loadServerActionClient = ${
     // edge compiler does — see src/plugins/edge-asset-urls.ts
     createEdgeAssetUrlsPlugin({
       async isEdgeRouteModule(filePath) {
-        const entries = (await getEdgeRouteModuleIndex()).get(filePath);
-        return entries !== undefined && isEdgeRouteEntryList(entries);
+        const entry = (await getEdgeRouteModuleIndex()).get(filePath);
+        return entry !== undefined && isEdgeRouteEntry(entry);
       },
     }),
     // Inline binary assets fetched via `fetch(new URL("./asset", import.meta.url))` —

@@ -32,22 +32,39 @@ const handlers = new Map<string, () => Promise<Response>>([
     },
   ],
   [
-    // Opted out of bundling by a comment before the first argument, which
-    // webpack and Turbopack both read: the URL stays as written.
+    // Opted out of bundling by the first argument's leading comments, as
+    // Turbopack reads them (each `<name>Ignore: <bool>`, block or line, the
+    // last one winning): the URLs stay as written.
     "ignored",
     async () => {
-      let protocol = "unresolved";
-      try {
-        protocol = new URL(/* webpackIgnore: true */ "../../src/text-file.txt", import.meta.url)
-          .protocol;
-      } catch {}
-      return new Response(protocol);
+      const protocols: string[] = [];
+      for (const create of [
+        () => new URL(/* webpackIgnore: true */ "../../src/text-file.txt", import.meta.url),
+        () =>
+          new URL(
+            // turbopackIgnore: true
+            "../../src/text-file.txt",
+            import.meta.url,
+          ),
+        () =>
+          new URL(
+            /* webpackIgnore: false */ /* turbopackIgnore: true */ "../../src/text-file.txt",
+            import.meta.url,
+          ),
+      ]) {
+        let protocol = "unresolved";
+        try {
+          protocol = create().protocol;
+        } catch {}
+        protocols.push(protocol);
+      }
+      return new Response(protocols.join(" "));
     },
   ],
   [
-    // Comments Turbopack doesn't read as an opt-out (it only reads the first
-    // argument's leading comments, each exactly `<name>Ignore: <bool>`), so it
-    // bundles both, though webpack would leave them as written.
+    // Comments Turbopack doesn't read as an opt-out, so it bundles these,
+    // though webpack, which reads every comment in the expression, would leave
+    // the first two as written.
     "not-ignored",
     async () => {
       const afterFirst = new URL(
@@ -58,7 +75,13 @@ const handlers = new Map<string, () => Promise<Response>>([
         /* webpackIgnore: true, webpackPrefetch: true */ "../../src/text-file.txt",
         import.meta.url,
       );
-      return new Response(`${afterFirst.protocol} ${severalOptions.protocol}`);
+      const overridden = new URL(
+        /* webpackIgnore: true */ /* webpackIgnore: false */ "../../src/text-file.txt",
+        import.meta.url,
+      );
+      return new Response(
+        [afterFirst, severalOptions, overridden].map((url) => url.protocol).join(" "),
+      );
     },
   ],
 ]);

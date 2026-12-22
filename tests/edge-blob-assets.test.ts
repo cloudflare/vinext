@@ -7,11 +7,12 @@
  * Next.js's edge compiler emits each referenced file with the edge function and
  * rewrites the URL to `blob:<name>`, which the edge sandbox's fetch serves from
  * the file (server/web/sandbox/fetch-inline-assets.ts). Node.js routes keep the
- * `file:` URL. Besides the ported Pages API route cases, the fixture covers the
- * other edge entries: middleware, an App route handler, an App page that
- * inherits the edge runtime from its layout and a dynamic metadata route, and
- * that a Node.js route keeps the `file:` URL, also in a file it shares with an
- * edge entry. The remote-URL cases are left out: they need the network.
+ * `file:` URL, and pages render the client static media URL instead, also on
+ * the edge runtime (canary's test/e2e/url). Besides the ported Pages API route
+ * cases, the fixture covers the other edge entries that serve server assets:
+ * middleware, an App route handler and a dynamic metadata route, and that
+ * Node.js routes and edge pages keep their URL as before. The remote-URL cases
+ * are left out: they need the network.
  */
 import fs from "node:fs";
 import type { Server } from "node:http";
@@ -101,54 +102,6 @@ function defineCases(getBaseUrl: () => string, options: { workers?: boolean } = 
     expect(buffer.equals(IMAGE)).toBe(true);
   });
 
-  it("serves assets to an App page that inherits the edge runtime from its layout", async () => {
-    const res = await fetch(`${getBaseUrl()}/inherited`);
-    const body = await res.text();
-    expect(res.status, body.slice(0, 500)).toBe(200);
-    expect(body).toContain(`<p id="asset">${TEXT}`);
-  });
-
-  it("serves assets to an edge route rendered only through a parallel-slot page", async () => {
-    const res = await fetch(`${getBaseUrl()}/slotted/sub`);
-    const body = await res.text();
-    expect(res.status, body.slice(0, 500)).toBe(200);
-    expect(body).toContain(`<p id="slot-asset">${TEXT}`);
-  });
-
-  it("serves assets to a slot default that only an edge route renders", async () => {
-    // `/parallel/node` (Node.js) renders the slot's page, not its default.
-    const node = await fetch(`${getBaseUrl()}/parallel/node`);
-    const nodeBody = await node.text();
-    expect(node.status, nodeBody.slice(0, 500)).toBe(200);
-    expect(nodeBody).toContain(`<p id="side-node">`);
-    expect(nodeBody).not.toContain(`id="side-default-asset"`);
-
-    const res = await fetch(`${getBaseUrl()}/parallel`);
-    const body = await res.text();
-    expect(res.status, body.slice(0, 500)).toBe(200);
-    expect(body).toContain(`<p id="side-default-asset" data-protocol="blob:">${TEXT}`);
-  });
-
-  it("serves assets to a slot's not-found boundary that only an edge route renders", async () => {
-    // `/inverse` (Node.js) renders the slot's default, without its boundaries.
-    const node = await fetch(`${getBaseUrl()}/inverse`);
-    const nodeBody = await node.text();
-    expect(node.status, nodeBody.slice(0, 500)).toBe(200);
-    expect(nodeBody).toContain(`<p id="aside-default">`);
-    expect(nodeBody).not.toContain(`id="aside-not-found-asset"`);
-
-    const res = await fetch(`${getBaseUrl()}/inverse/edge`);
-    const body = await res.text();
-    expect(body).toContain(`<p id="aside-not-found-asset" data-protocol="blob:">${TEXT}`);
-  });
-
-  it("serves assets to an edge boundary in a segment without a layout", async () => {
-    const res = await fetch(`${getBaseUrl()}/inherited/boundary/inner`);
-    const body = await res.text();
-    expect(res.status, body.slice(0, 500)).toBe(404);
-    expect(body).toContain(`<p id="segment-not-found-asset">${TEXT}`);
-  });
-
   it("serves assets to an edge metadata route", async () => {
     const res = await fetch(`${getBaseUrl()}/robots.txt`);
     const body = await res.text();
@@ -170,37 +123,28 @@ function defineCases(getBaseUrl: () => string, options: { workers?: boolean } = 
     }
   });
 
-  it("keeps the URL a magic comment opts out of bundling", async () => {
+  it("keeps the URLs the first argument's leading comments opt out of bundling", async () => {
     const res = await fetch(`${getBaseUrl()}/api/edge?handler=ignored`);
     expect(res.status).toBe(200);
-    expectNodeProtocol(await res.text(), "/api/edge?handler=ignored");
+    const protocols = (await res.text()).split(" ");
+    expect(protocols).toHaveLength(3);
+    for (const [i, protocol] of protocols.entries()) expectNodeProtocol(protocol, `URL ${i}`);
   });
 
-  it("bundles a URL whose comments Turbopack doesn't read as an opt-out", async () => {
+  it("bundles URLs whose comments Turbopack doesn't read as an opt-out", async () => {
     const res = await fetch(`${getBaseUrl()}/api/edge?handler=not-ignored`);
     expect(res.status).toBe(200);
-    expect(await res.text()).toBe("blob: blob:");
+    expect(await res.text()).toBe("blob: blob: blob:");
   });
 
-  it("keeps the file: URL in a Node.js page's files that edge entries share", async () => {
-    // The root not-found, which is also the edge `/_not-found` entry, rendered
-    // by a Node.js page's `notFound()`.
-    const missing = await fetch(`${getBaseUrl()}/missing`);
-    const missingBody = await missing.text();
-    expect(missing.status, missingBody.slice(0, 500)).toBe(404);
-    expectNodeProtocol(
-      /<p id="not-found-asset" data-protocol="([^"]*)"/.exec(missingBody)?.[1],
-      "/missing",
-    );
-
-    // A layout of an edge page and this Node.js sibling page.
-    const sibling = await fetch(`${getBaseUrl()}/shared/node`);
-    const siblingBody = await sibling.text();
-    expect(sibling.status, siblingBody.slice(0, 500)).toBe(200);
-    expectNodeProtocol(
-      /<div id="shared-layout" data-protocol="([^"]*)"/.exec(siblingBody)?.[1],
-      "/shared/node",
-    );
+  it("leaves edge pages alone", async () => {
+    // Next.js renders the client static media URL there, not an edge asset.
+    for (const pathname of ["/app-edge-page", "/pages-edge-page"]) {
+      const res = await fetch(`${getBaseUrl()}${pathname}`);
+      const body = await res.text();
+      expect(res.status, body.slice(0, 500)).toBe(200);
+      expectNodeProtocol(/<p id="page-asset" data-protocol="([^"]*)"/.exec(body)?.[1], pathname);
+    }
   });
 }
 
