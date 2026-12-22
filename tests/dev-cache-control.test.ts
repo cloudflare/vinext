@@ -689,20 +689,20 @@ describe("dev Cache-Control (Pages Router, Cloudflare dev)", () => {
 
 // The policy a forced /404 render starts from when `_app.getInitialProps` ends
 // the response under the Cloudflare plugin. Next.js's pages-handler.ts renders
-// the 404 on the source page's res, so a policy next.config or the source's
-// `_app.getInitialProps` set there stays; it only fills a missing one (the
-// getServerSideProps `revalidate: 0` default, or the getStaticProps lifetime)
-// before `render404(..., false)`. A
+// the 404 on the source page's res, so the policy it holds stays, whether
+// next.config set it or the source's `_app.getInitialProps` replaced it; a
+// missing one is filled (the getServerSideProps `revalidate: 0` default, or
+// the getStaticProps lifetime) before `render404(..., false)`. A
 // `fallback: false` miss reaches router-server.ts's 404 case instead, which
-// sets the never-cache policy. Each case has a server of its own: the first
-// /404 render stores its getStaticProps entry, which answers later 404s
-// without running `_app`.
+// sets the never-cache policy over any other. Each case has a server of its
+// own: the first /404 render stores its getStaticProps entry, which answers
+// later 404s without running `_app`.
 for (const [route, expected] of [
   ["/not-found", PRIVATE_NEVER_CACHE],
   ["/gsp-not-found", "s-maxage=30, stale-while-revalidate=31535970"],
-  // next.config sets `public, max-age=3600` on it.
+  // next.config sets `public, max-age=3600` on these three.
   ["/not-found-config", "public, max-age=3600"],
-  // The source page's `_app.getInitialProps` sets `public, max-age=60`.
+  // The source page's `_app.getInitialProps` replaces it with `public, max-age=60`.
   ["/gsp-not-found-app-policy", "public, max-age=60"],
   ["/fallback-false/unlisted", PRIVATE_NEVER_CACHE],
 ] as const) {
