@@ -210,3 +210,100 @@ describe("getStaticPaths usage errors that fail next build", () => {
     expect(routeErrors(routes, "/initial-props/:slug")).toEqual([]);
   }, 120_000);
 });
+
+// Next.js checks each page module during page-data collection and prerenders
+// it without routing (build/utils.ts isPageStatic, export/worker.ts), so a
+// next.config redirect or rewrite of its URL doesn't stop the build failing.
+const SHADOWED_FIXTURE_DIR = path.resolve(
+  import.meta.dirname,
+  "fixtures/pages-get-static-paths-shadowed",
+);
+const SHADOWED_NEXT_CONFIG = {
+  async redirects() {
+    return [
+      { source: "/redirected", destination: "/", permanent: false },
+      { source: "/redirected-ssg", destination: "/", permanent: false },
+      { source: "/404", destination: "/", permanent: false },
+      { source: "/moved", destination: "/", permanent: false },
+    ];
+  },
+  async rewrites() {
+    return {
+      beforeFiles: [{ source: "/rewritten", destination: "/" }],
+      afterFiles: [],
+      fallback: [],
+    };
+  },
+};
+
+async function prerenderShadowedFixture(
+  nextConfig: Record<string, unknown>,
+): Promise<PrerenderRouteResult[]> {
+  const pagesBundlePath = await buildPagesFixture(SHADOWED_FIXTURE_DIR, nextConfig);
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-shadowed-gsp-"));
+  try {
+    const { prerenderPages } = await import("../packages/vinext/src/build/prerender.js");
+    const { pagesRouter, apiRouter } =
+      await import("../packages/vinext/src/routing/pages-router.js");
+    const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
+    const pagesDir = path.join(SHADOWED_FIXTURE_DIR, "pages");
+    const result = await prerenderPages({
+      mode: "default",
+      pagesBundlePath,
+      routes: await pagesRouter(pagesDir),
+      apiRoutes: await apiRouter(pagesDir),
+      pagesDir,
+      outDir,
+      config: await resolveNextConfig(nextConfig),
+    });
+    return result.routes;
+  } finally {
+    fs.rmSync(outDir, { recursive: true, force: true });
+  }
+}
+
+function shadowedStatuses(routes: PrerenderRouteResult[]) {
+  return Object.fromEntries(
+    ["/redirected", "/redirected-ssg", "/rewritten", "/404", "/moved"].map((pattern) => [
+      pattern,
+      routes
+        .filter((route) => route.route === pattern)
+        .map((route) =>
+          route.status === "error"
+            ? { status: route.status, fatal: route.fatal === true }
+            : { status: route.status },
+        ),
+    ]),
+  );
+}
+
+const DATA_METHOD_ERRORS = {
+  "/redirected": [{ status: "error", fatal: true }],
+  "/redirected-ssg": [{ status: "error", fatal: true }],
+  "/rewritten": [{ status: "error", fatal: true }],
+  "/404": [{ status: "error", fatal: true }],
+};
+
+describe("data-method errors on pages shadowed by a redirect or rewrite", () => {
+  it("fails the build for the pages without a redirect or rewrite", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(shadowedStatuses(await prerenderShadowedFixture({}))).toEqual({
+      ...DATA_METHOD_ERRORS,
+      "/moved": [{ status: "rendered" }],
+    });
+  }, 120_000);
+
+  it("still fails the build when a redirect or rewrite shadows them", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const routes = await prerenderShadowedFixture(SHADOWED_NEXT_CONFIG);
+    expect(shadowedStatuses(routes)).toEqual({
+      ...DATA_METHOD_ERRORS,
+      // A valid page behind a redirect is still left to runtime.
+      "/moved": [{ status: "skipped" }],
+    });
+    const redirected = routes.find((route) => route.route === "/redirected");
+    expect(redirected?.status === "error" ? redirected.error : undefined).toContain(
+      "getStaticPaths is only allowed for dynamic SSG pages and was found on '/redirected'.",
+    );
+  }, 120_000);
+});
