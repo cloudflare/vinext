@@ -206,6 +206,45 @@ describe.each(ROOT_FILE_FIXTURES)(
   },
 );
 
+// Next.js's /_not-found root segment holds the app directory's own files even
+// in an app with only Route Handlers, which list none of them.
+describe("App Router root forbidden file without a default export in a Route Handler-only app (dev)", () => {
+  let root: string;
+  let server: ViteDevServer;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    root = await createIsolatedFixture(
+      path.resolve(
+        import.meta.dirname,
+        "./fixtures/app-undefined-default-export-route-handler-only",
+      ),
+      "vinext-undefined-route-handler-only-",
+    );
+    ({ server, baseUrl } = await startFixtureServer(root));
+  }, 120_000);
+
+  afterAll(async () => {
+    await server?.close();
+    if (root) removeIsolatedFixtureSync(root);
+  });
+
+  it("errors for a route miss with Next.js' message", async () => {
+    const res = await fetch(`${baseUrl}/does-not-exist`);
+    const body = await res.text();
+    expect(res.status, body.slice(0, 300)).toBe(500);
+    expect(body.replace(/&quot;|&#34;|\\"/g, '"')).toContain(
+      'The default export is not a React Component in "/_not-found/forbidden"',
+    );
+  });
+
+  it("still answers its Route Handler", async () => {
+    const res = await fetch(`${baseUrl}/api`);
+    expect(res.status).toBe(200);
+    await expect(res.text()).resolves.toBe("ok");
+  });
+});
+
 // A next.config header can't pose as the not-found page's render error marker:
 // this app's valid 404 is still written.
 const FORGED_RENDER_ERROR_CONFIG = {

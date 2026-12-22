@@ -1034,4 +1034,44 @@ describe("app fallback renderer route miss without a component default export", 
       vi.unstubAllEnvs();
     }
   });
+  // Like global-not-found's, the import runs outside the request that
+  // triggered the 404, so the module's scope can't read that request.
+  it("loads the app directory's files outside the request context", async () => {
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    let moduleScopeCookieAccess = "loader-not-called";
+    try {
+      const { renderer } = createRenderer({
+        appRootSegmentLoaders: {
+          error: async () => {
+            moduleScopeCookieAccess = await cookies().then(
+              (jar) => `read:${jar.get("session")?.value ?? "none"}`,
+              () => "rejected-no-request-context",
+            );
+            return routeErrorModule;
+          },
+          loading: null,
+          forbidden: null,
+          unauthorized: null,
+        },
+      });
+      const request = new Request("https://example.com/missing", {
+        headers: { cookie: "session=victim-secret" },
+      });
+      const requestContext = createRequestContext({
+        headersContext: headersContextFromRequest(request),
+      });
+      const liveCookie = await runWithRequestContext(requestContext, async () => {
+        const live = (await cookies()).get("session")?.value;
+        await renderer.renderNotFound(null, false, request, undefined, undefined, {
+          headers: null,
+          status: null,
+        });
+        return live;
+      });
+      expect(liveCookie).toBe("victim-secret");
+      expect(moduleScopeCookieAccess).toBe("rejected-no-request-context");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 });

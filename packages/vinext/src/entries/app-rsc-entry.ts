@@ -8,7 +8,7 @@
  * Previously housed in server/app-dev-server.ts.
  */
 import fs from "node:fs";
-import { buildAppRscManifestCode } from "./app-rsc-manifest.js";
+import { buildAppRscManifestCode, type AppRootSegmentPaths } from "./app-rsc-manifest.js";
 import { resolveEntryPath } from "./runtime-entry-module.js";
 import { VIRTUAL_USE_CACHE_MEMORY_SIZE } from "./use-cache-memory-size-module.js";
 import { toSlash } from "pathslash";
@@ -245,6 +245,8 @@ type AppRouterConfig = {
   globalNotFoundPath?: string | null;
   /** Absolute path to `app/not-found.{tsx,ts,js,jsx}` when present. */
   appNotFoundPath?: string | null;
+  /** The app directory's own error, loading, forbidden and unauthorized files. */
+  appRootSegmentPaths?: AppRootSegmentPaths | null;
   /**
    * When true, the project has a `pages/` directory alongside the App Router.
    * The generated RSC entry exposes `/__vinext/prerender/pages-static-paths`
@@ -904,6 +906,7 @@ export function generateRscEntry(
     globalNotFoundPath:
       config?.globalNotFound === true ? (config.globalNotFoundPath ?? null) : null,
     appNotFoundPath: config?.appNotFoundPath ?? null,
+    appRootSegmentPaths: config?.appRootSegmentPaths ?? null,
     projectRoot: config?.projectRoot,
   });
   const {

@@ -354,8 +354,11 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
           // The root segment is the app directory's: the root layout (or
           // global-not-found) and the app directory's own boundary files. The
           // not-found page renders below it.
+          // Outside the request's scopes, like the route-module loader, so the
+          // module's scope never binds to this request
+          // (app-route-module-loader.ts).
           const load = (loader: AppRootSegmentLoader<TModule> | undefined) =>
-            loader ? loader() : null;
+            loader ? runOutsideRequestScopes(() => Promise.resolve().then(loader)) : null;
           const [rootError, rootLoading, appForbidden, appUnauthorized] = await Promise.all([
             load(appRootSegmentLoaders?.error),
             load(appRootSegmentLoaders?.loading),

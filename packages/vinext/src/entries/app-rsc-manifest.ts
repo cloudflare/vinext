@@ -13,6 +13,13 @@ import {
 import { createMetadataRouteEntriesSource } from "../server/metadata-route-build-data.js";
 import type { MetadataFileRoute } from "../server/metadata-routes.js";
 
+export type AppRootSegmentPaths = {
+  error: string | null;
+  loading: string | null;
+  forbidden: string | null;
+  unauthorized: string | null;
+};
+
 type AppRootSegmentLoaderVars = {
   error: string | null;
   loading: string | null;
@@ -79,6 +86,11 @@ type BuildAppRscManifestCodeOptions = {
   globalNotFoundPath?: string | null;
   /** Optional `app/not-found.tsx` path, which renders without `app/layout`. */
   appNotFoundPath?: string | null;
+  /**
+   * The app directory's own error, loading, forbidden and unauthorized files,
+   * which Next.js's /_not-found root segment holds.
+   */
+  appRootSegmentPaths?: AppRootSegmentPaths | null;
   /** The project root, which build issues name metadata files relative to. */
   projectRoot?: string;
 };
@@ -117,24 +129,6 @@ function rootRouteLayoutPaths(route: AppRoute | undefined): readonly string[] {
 
   const rootPosition = route.layoutTreePositions[0];
   return route.layouts.filter((_, index) => route.layoutTreePositions[index] === rootPosition);
-}
-
-/**
- * The app directory's own file of a per-segment convention: the entry at tree
- * position 0, which every route's segment files list when it exists.
- */
-function appRootSegmentPath(
-  routes: readonly AppRoute[],
-  segmentFiles: (
-    route: AppRoute,
-  ) => readonly [readonly string[] | undefined, readonly number[] | undefined],
-): string | null {
-  for (const route of routes) {
-    const [paths, positions] = segmentFiles(route);
-    const index = positions?.indexOf(0) ?? -1;
-    if (index >= 0 && paths?.[index]) return paths[index];
-  }
-  return null;
 }
 
 function rootRouteBoundaryPath(
@@ -759,26 +753,15 @@ export function buildAppRscManifestCode(
   const hasAppRootLayout = options.routes.some(hasAppDirectoryLayout);
   const appNotFoundPath = appDirectoryNotFoundPath(options.routes, options.appNotFoundPath);
   const appNotFoundVar = appNotFoundPath ? imports.getImportVar(appNotFoundPath) : null;
-  // The routes already register these lazy loaders, so this imports nothing.
-  const appRootSegmentLoaderVar = (
-    segmentFiles: (
-      route: AppRoute,
-    ) => readonly [readonly string[] | undefined, readonly number[] | undefined],
-  ): string | null => {
-    const filePath = appRootSegmentPath(options.routes, segmentFiles);
-    return filePath ? imports.getLazyLoaderVar(filePath) : null;
-  };
+  // Lazy loaders, which only the route-miss check in dev and the prerender
+  // calls. A page route already registers the same ones.
+  const appRootSegmentLoaderVar = (filePath: string | null | undefined): string | null =>
+    filePath ? imports.getLazyLoaderVar(filePath) : null;
   const appRootSegmentLoaderVars: AppRootSegmentLoaderVars = {
-    error: appRootSegmentLoaderVar((route) => [route.errorPaths, route.errorTreePositions]),
-    loading: appRootSegmentLoaderVar((route) => [route.loadingPaths, route.loadingTreePositions]),
-    forbidden: appRootSegmentLoaderVar((route) => [
-      route.segmentForbiddenPaths,
-      route.segmentForbiddenTreePositions,
-    ]),
-    unauthorized: appRootSegmentLoaderVar((route) => [
-      route.segmentUnauthorizedPaths,
-      route.segmentUnauthorizedTreePositions,
-    ]),
+    error: appRootSegmentLoaderVar(options.appRootSegmentPaths?.error),
+    loading: appRootSegmentLoaderVar(options.appRootSegmentPaths?.loading),
+    forbidden: appRootSegmentLoaderVar(options.appRootSegmentPaths?.forbidden),
+    unauthorized: appRootSegmentLoaderVar(options.appRootSegmentPaths?.unauthorized),
   };
   const globalErrorVar = options.globalErrorPath
     ? imports.getImportVar(options.globalErrorPath)
