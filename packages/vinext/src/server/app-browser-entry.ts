@@ -47,6 +47,8 @@ import {
   disableNavigationResponsePrefetchCacheReuse,
   DYNAMIC_NAVIGATION_CACHE_TTL,
   PREFETCH_CACHE_TTL,
+  findPrefetchedHead,
+  waitForPrefetchedHead,
   getMountedSlotsHeader,
   getPrefetchCache,
   hasPrefetchCacheEntryForNavigation,
@@ -239,6 +241,7 @@ import {
   isOptimisticRoutePredictionMismatch,
   getOptimisticRouteTemplateKey,
   keepOptimisticStreamingMetadata,
+  keepPrefetchedHeadMetadata,
   resolveOptimisticNavigationParamsForHref,
   resolveOptimisticNavigationPayload,
   type LearnedOptimisticRouteTemplate,
@@ -831,6 +834,25 @@ async function learnOptimisticRouteTemplateFromPrefetch(options: {
     }),
     template,
   };
+}
+
+/**
+ * The elements of a prefetched loading shell, which carry the route's head,
+ * once its response has arrived, or null when it failed or came from another
+ * deployment.
+ */
+async function decodePrefetchedHead(
+  entry: PrefetchCacheEntry,
+  isCurrentNavigation: () => boolean,
+): Promise<AppElements | null> {
+  await waitForPrefetchedHead(entry, isCurrentNavigation);
+  const snapshot = entry.snapshot;
+  if (snapshot === undefined || !isRscResponseCompatible(snapshot.compatibilityIdHeader)) {
+    return null;
+  }
+  return decodeAppElementsPromise(
+    createFromFetch<AppWireElements>(Promise.resolve(restoreRscResponse(snapshot))),
+  );
 }
 
 async function learnOptimisticRouteTemplatesFromPrefetchCache(options: {
@@ -3346,6 +3368,41 @@ function bootstrapHydration(
 
         if (!browserNavigationController.isCurrentNavigation(navId)) return;
 
+        // The head a prefetched loading shell carries shows until this
+        // payload's own metadata streams in. A consumed prefetch already
+        // holds its metadata, and an optimistic shell shows the metadata it
+        // carries.
+        const prefetchedHeadEntry =
+          navigationKind === "navigate" &&
+          !shouldBypassNavigationCache &&
+          consumedPrefetchSnapshot === undefined &&
+          optimisticShellElements === null
+            ? findPrefetchedHead(
+                rscUrl,
+                requestInterceptionContext,
+                mountedSlotsHeader,
+                additionalPrefetchRscUrls,
+              )
+            : null;
+        const keepPrefetchedHead = (
+          payload: Promise<AppElements> | AppElements,
+        ): Promise<AppElements> | AppElements => {
+          if (prefetchedHeadEntry === null) return payload;
+          const prefetchedHead = decodePrefetchedHead(prefetchedHeadEntry, () =>
+            browserNavigationController.isCurrentNavigation(navId),
+          );
+          // The payload's own metadata replaces it.
+          void prefetchedHead.catch(() => {});
+          return Promise.resolve(payload).then((elements) =>
+            keepPrefetchedHeadMetadata(
+              elements,
+              prefetchedHead,
+              String(navId),
+              navigationInitiationState.routeId,
+            ),
+          );
+        };
+
         let committedState: AppRouterState | null = null;
         const renderOutcome = await renderNavigationPayload({
           actionType: toActionType(navigationKind),
@@ -3373,7 +3430,7 @@ function bootstrapHydration(
           },
           operationLane: toOperationLane(navigationKind),
           params: navParams,
-          payload: keepOptimisticShellMetadata(rscPayload),
+          payload: keepOptimisticShellMetadata(keepPrefetchedHead(rscPayload)),
           payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
           pendingRouterState: detachedNavigationCommits ? null : pendingRouterState,
           previousNextUrl: requestPreviousNextUrl,
