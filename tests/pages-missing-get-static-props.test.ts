@@ -225,6 +225,7 @@ const SHADOWED_NEXT_CONFIG = {
       { source: "/redirected-ssg", destination: "/", permanent: false },
       { source: "/404", destination: "/", permanent: false },
       { source: "/moved", destination: "/", permanent: false },
+      { source: "/dynamic/a", destination: "/", permanent: false },
     ];
   },
   async rewrites() {
@@ -301,6 +302,13 @@ describe("data-method errors on pages shadowed by a redirect or rewrite", () => 
       // A valid page behind a redirect is still left to runtime.
       "/moved": [{ status: "skipped" }],
     });
+    // A dynamic page behind a redirect isn't checked again: its getStaticPaths,
+    // which throws when called twice, ran once, while its paths were collected.
+    expect(
+      routes
+        .filter((route) => route.route === "/dynamic/:slug")
+        .map((route) => (route.status === "error" ? route.error : route.status)),
+    ).toEqual(["skipped"]);
     const redirected = routes.find((route) => route.route === "/redirected");
     expect(redirected?.status === "error" ? redirected.error : undefined).toContain(
       "getStaticPaths is only allowed for dynamic SSG pages and was found on '/redirected'.",

@@ -1053,10 +1053,12 @@ export async function prerenderPages({
     // (build/utils.ts `isPageStatic`) and prerenders a static page by its page
     // path (export/worker.ts), so a redirect, rewrite or middleware answering
     // the page's URL doesn't hide a data-method error. When the routed render
-    // didn't reach the page, check its module through the static-paths
-    // endpoint, which throws the usage error `next build` fails on, and never
-    // calls getStaticPaths for a page without dynamic segments. One check per
-    // page, whatever its locales.
+    // didn't reach a page without dynamic segments, check its module through
+    // the static-paths endpoint, which throws the usage error `next build`
+    // fails on, and never calls getStaticPaths for such a page. A dynamic page
+    // was already checked there while its paths were collected, which must
+    // not call its getStaticPaths again. One check per page, whatever its
+    // locales.
     const shadowedPageChecks = new Map<string, Promise<void>>();
     const assertShadowedPageDataMethods = (pattern: string): Promise<void> => {
       let check = shadowedPageChecks.get(pattern);
@@ -1348,7 +1350,7 @@ export async function prerenderPages({
               `renderPage returned ${response.status} for ${urlPath}`,
             );
           }
-          if (response.headers.get(VINEXT_PRERENDER_REWRITTEN_HEADER) !== "0") {
+          if (!route.isDynamic && response.headers.get(VINEXT_PRERENDER_REWRITTEN_HEADER) !== "0") {
             try {
               await assertShadowedPageDataMethods(route.pattern);
             } catch (e) {
