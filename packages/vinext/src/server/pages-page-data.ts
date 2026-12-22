@@ -811,6 +811,7 @@ function buildPagesRedirectResponse(
   props: PagesRenderProps = { pageProps: {} },
   method: "getStaticProps" | "getServerSideProps" = "getStaticProps",
   responseHeaders?: Headers,
+  dataStatus?: number,
 ): Response {
   const resolved = resolvePagesRedirect(redirect, {
     method,
@@ -841,7 +842,10 @@ function buildPagesRedirectResponse(
     if (options.deploymentId) {
       headers.set(NEXTJS_DEPLOYMENT_ID_HEADER, options.deploymentId);
     }
-    return buildNextDataPropsJsonResponse(redirectProps, options.safeJsonStringify, { headers });
+    return buildNextDataPropsJsonResponse(redirectProps, options.safeJsonStringify, {
+      headers,
+      status: dataStatus,
+    });
   }
 
   const location = resolvePagesRedirectLocation(resolved, options.basePath);
@@ -1449,6 +1453,9 @@ export async function resolvePagesPageData(
           renderProps,
           "getServerSideProps",
           responseHeaders,
+          // Next.js ends a data redirect on the same res getServerSideProps
+          // wrote, so a status it set there is kept.
+          res.statusCode,
         ),
       };
     }

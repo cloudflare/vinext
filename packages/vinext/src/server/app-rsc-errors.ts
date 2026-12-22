@@ -2,8 +2,10 @@ import { resolveAppPageSpecialError } from "./app-page-execution.js";
 import { isNavigationSignalError } from "../utils/navigation-signal.js";
 import { isAppRenderAbortError } from "./app-render-abort-error.js";
 import { getProperError } from "./proper-error.js";
+import { logPrerenderPageError } from "./prerender-error-log.js";
 import { logRequestError } from "./request-error-log.js";
 import { rewriteClientHookError } from "vinext/shims/client-hook-error";
+import { isStaticGenerationAccessError } from "vinext/shims/internal/headers-state";
 
 type DigestError = Error & { digest?: string };
 const ORIGINAL_SERVER_ERROR = Symbol.for("vinext.originalServerError");
@@ -137,8 +139,35 @@ export function createRscOnErrorHandler(
     loggedErrors.add(error);
     return false;
   };
+  // Prerender uses production bundles, but failures must reach the build
+  // terminal even when speculative rendering skips the route. Instrumentation
+  // alone is a no-op without a user hook. A digest may come from sanitization
+  // or user code, so deduplicate by the original error, not digest presence.
+  // Worded as `next build` reports a failed page (export/worker.ts), which
+  // logs any thrown value, a string or `null` too, as an Error, once per page:
+  // an object goes in the request's shared set, so the RSC and SSR passes'
+  // handlers log it once; a primitive, which a WeakSet can't hold, in this
+  // handler's own set.
+  const logPrerenderError = (reportableError: unknown, properError: Error): void => {
+    if (
+      (typeof reportableError === "object" && reportableError !== null) ||
+      typeof reportableError === "function"
+    ) {
+      if (wasLogged(reportableError)) return;
+    } else {
+      if (loggedPrerenderErrors?.has(reportableError)) return;
+      (loggedPrerenderErrors ??= new Set()).add(reportableError);
+    }
+    const route = options.requestInfo?.path ?? options.errorContext?.routePath ?? "<unknown>";
+    logPrerenderPageError(route, properError, {
+      // A `dynamic = "error"` page's request API read: Next.js's
+      // StaticGenBailoutError, a framework signal printed without its stack.
+      staticGenBailout: isStaticGenerationAccessError(reportableError),
+    });
+  };
   return (error) => {
     const nodeEnv = options.nodeEnv ?? process.env.NODE_ENV;
+    const isPrerender = process.env.VINEXT_PRERENDER === "1";
     const reportableError =
       error && typeof error === "object" && ORIGINAL_SERVER_ERROR in error
         ? Reflect.get(error, ORIGINAL_SERVER_ERROR)
@@ -147,6 +176,7 @@ export function createRscOnErrorHandler(
     // Ported from Next.js: packages/next/src/server/app-render/create-error-handler.tsx
     // A thrown string is only hashed: not reported and not logged.
     if (typeof reportableError === "string") {
+      if (isPrerender) logPrerenderError(reportableError, getProperError(reportableError));
       return hasDigest(error) ? String(error.digest) : errorDigest(reportableError);
     }
 
@@ -220,19 +250,8 @@ export function createRscOnErrorHandler(
       options.reportRequestError(properError, options.requestInfo, options.errorContext);
     }
 
-    // Prerender uses production bundles, but failures must reach the build
-    // terminal even when speculative rendering skips the route. Instrumentation
-    // alone is a no-op without a user hook. A digest may come from sanitization
-    // or user code, so deduplicate by the original error, not digest presence.
-    if (process.env.VINEXT_PRERENDER === "1" && error) {
-      if (!loggedPrerenderErrors?.has(reportableError)) {
-        (loggedPrerenderErrors ??= new Set()).add(reportableError);
-        const route = options.requestInfo?.path ?? options.errorContext?.routePath ?? "<unknown>";
-        console.error(
-          `[vinext] Error prerendering route ${JSON.stringify(route)}:`,
-          reportableError,
-        );
-      }
+    if (isPrerender) {
+      logPrerenderError(reportableError, properError);
     } else if (
       // A sanitized error was reported where it was sanitized.
       !(reportableError !== error && thrownHasDigest) &&

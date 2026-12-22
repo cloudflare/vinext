@@ -11,6 +11,9 @@
  *   https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/partial-prefetching-segment-config
  * - test/e2e/app-dir/instant-validation-client (the "use client" error)
  *   https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/instant-validation-client
+ *
+ * The "use client" and cacheComponents checks also cover the `instant` and
+ * `ensureStatic` configs, whichever of the three a module exports.
  */
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -35,6 +38,16 @@ const NOT_FOUND_FIXTURE_DIR = path.resolve(
 const METADATA_FIXTURE_DIR = path.resolve(
   import.meta.dirname,
   "fixtures/app-prefetch-segment-config-metadata",
+);
+
+const INSTANT_METADATA_FIXTURE_DIR = path.resolve(
+  import.meta.dirname,
+  "fixtures/app-instant-segment-config-metadata",
+);
+
+const INSTANT_NOT_FOUND_FIXTURE_DIR = path.resolve(
+  import.meta.dirname,
+  "fixtures/app-instant-segment-config-not-found",
 );
 
 const BUILD_FIXTURE_DIR = path.resolve(
@@ -422,6 +435,39 @@ describe("App Router prefetch segment config", () => {
     expect(body).toContain(PLUGIN_MARKER);
   });
 
+  // The RSC transform's segment config check doesn't cover the root
+  // not-found, so the static check reports `instant` alone there.
+  it("rejects instant in the root not-found without cacheComponents", async () => {
+    const baseUrl = await start(INSTANT_NOT_FOUND_FIXTURE_DIR, false);
+
+    const response = await fetch(`${baseUrl}/does-not-exist`);
+    expect(response.status).toBe(500);
+    const body = await response.text();
+    expect(body).toContain(
+      escaped(
+        'Route "/_not-found/page" cannot use `export const instant = ...` without enabling `cacheComponents`.',
+      ),
+    );
+    expect(body).toContain(PLUGIN_MARKER);
+  });
+
+  // Canary's route discovery analyses dynamic metadata files with
+  // `nextConfig: {}` (packages/next/src/build/route-discovery.ts), so an
+  // `instant` export alone fails there too.
+  it("rejects instant in a dynamic metadata file even with cacheComponents", async () => {
+    const baseUrl = await start(INSTANT_METADATA_FIXTURE_DIR, true);
+
+    const response = await fetch(`${baseUrl}/robots.txt`);
+    expect(response.status).toBe(500);
+    const body = await response.text();
+    expect(body).toContain(
+      escaped(
+        'Route "/robots" cannot use `export const instant = ...` without enabling `cacheComponents`.',
+      ),
+    );
+    expect(body).toContain(PLUGIN_MARKER);
+  });
+
   // Next.js compares the decoded export name, so an escaped identifier counts.
   it("rejects an invalid prefetch value exported under an escaped identifier", async () => {
     const baseUrl = await start(INVALID_FIXTURE_DIR, true);
@@ -496,6 +542,59 @@ describe("App Router prefetch segment config", () => {
       ),
     );
     expect(body).toContain(PLUGIN_MARKER);
+  });
+
+  // Ported from Next.js: test/e2e/app-dir/instant-validation-client/instant-validation-client.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/instant-validation-client/instant-validation-client.test.ts
+  // getAppPageStaticInfo and Turbopack's server_only_route_configs reject
+  // each of `instant`, `prefetch` and `ensureStatic` in a "use client"
+  // module, not only modules exporting `prefetch`.
+  it.each([
+    ["instant", "page", "/client-instant", "client-instant/page.tsx"],
+    ["ensureStatic", "page", "/client-ensure-static", "client-ensure-static/page.tsx"],
+    ["instant", "layout", "/client-layout-instant/inner", "client-layout-instant/layout.tsx"],
+  ])('rejects %s in a "use client" %s', async (exportName, _kind, pathname, file) => {
+    const baseUrl = await start(INVALID_FIXTURE_DIR, true);
+
+    const response = await fetch(`${baseUrl}${pathname}`);
+    expect(response.status).toBe(500);
+    const body = await response.text();
+    expect(body).toContain(
+      escaped(
+        `"${exportName}" is a route segment config and can only be used when the segment is a Server Component module. Remove the "use client" directive from "${path.join(INVALID_FIXTURE_DIR, "app", file)}" to use this API.`,
+      ),
+    );
+    expect(body).toContain(PLUGIN_MARKER);
+  });
+
+  it("rejects ensureStatic without cacheComponents", async () => {
+    const baseUrl = await start(INVALID_FIXTURE_DIR, false);
+
+    const response = await fetch(`${baseUrl}/ensure-static`);
+    expect(response.status).toBe(500);
+    const body = await response.text();
+    expect(body).toContain(
+      escaped(
+        'Route "/ensure-static/page" cannot use `export const ensureStatic = ...` without enabling `cacheComponents`.',
+      ),
+    );
+    expect(body).toContain(PLUGIN_MARKER);
+  });
+
+  // The RSC transform's check reports a Server Component exporting only
+  // `instant` without cacheComponents.
+  it("leaves instant alone without cacheComponents to the RSC transform's check", async () => {
+    const baseUrl = await start(INVALID_FIXTURE_DIR, false);
+
+    const response = await fetch(`${baseUrl}/instant-only`);
+    expect(response.status).toBe(500);
+    const body = await response.text();
+    expect(body).toContain(
+      escaped(
+        'Route segment config "instant" requires `nextConfig.cacheComponents` to be enabled.',
+      ),
+    );
+    expect(body).not.toContain(PLUGIN_MARKER);
   });
 
   // Turbopack reads segment config only from .js/.jsx/.ts/.tsx sources
@@ -638,6 +737,14 @@ describe("App Router prefetch segment config", () => {
   it("fails the build on instant in MDX before checking its prefetch value", async () => {
     await expect(buildCase("mdx-instant", [], false)).rejects.toThrow(
       'Route segment config "instant" requires `nextConfig.cacheComponents` to be enabled.',
+    );
+  }, 120_000);
+
+  // Ported from Next.js: test/e2e/app-dir/instant-validation-client/instant-validation-client.test.ts
+  // ("should error when a client component exports instant")
+  it("fails the build when a client component exports instant", async () => {
+    await expect(buildCase("client-instant")).rejects.toThrow(
+      '"instant" is a route segment config and can only be used when the segment is a Server Component module. Remove the "use client" directive',
     );
   }, 120_000);
 
