@@ -42,8 +42,9 @@ const IMAGE = fs.readFileSync(path.join(FIXTURE_DIR, "src/vercel.png"));
 // resolver plugin rejects.
 const RESOLVER_ERROR_REQUEST = "resolver-error-pkg/data.txt";
 const RESOLVER_ERROR_MESSAGE = "test resolver rejects resolver-error-pkg";
-// The request pages/api/edge-virtual-resolution.ts makes, which the dev test's
-// resolver plugin resolves to a virtual module.
+// The request pages/api/edge-virtual-resolution.ts and
+// edge-external-resolution.ts make, which the dev test's resolver plugin
+// resolves to a virtual module, and to an external one.
 const VIRTUAL_RESOLUTION_REQUEST = "my-pkg/hello/world.json";
 
 /**
@@ -275,6 +276,12 @@ describe("new URL(asset, import.meta.url) in edge routes", () => {
               ) {
                 return "\0virtual:test-my-pkg-world";
               }
+              if (
+                source === VIRTUAL_RESOLUTION_REQUEST &&
+                importer?.endsWith("edge-external-resolution.ts")
+              ) {
+                return { id: "\0virtual:test-my-pkg-world-external", external: true };
+              }
             },
           },
         ],
@@ -300,6 +307,14 @@ describe("new URL(asset, import.meta.url) in edge routes", () => {
       // The package has a file at the request's path, but the resolver's
       // module is no file: its bytes aren't the file's to bundle.
       const res = await fetch(`${baseUrl}/api/edge-virtual-resolution`);
+      const body = await res.text();
+      expect(res.status, body.slice(0, 500)).toBe(200);
+      expect(body).toBe("file:");
+    });
+
+    it("leaves a request the resolver resolves to an external module as written", async () => {
+      // The resolver's external module isn't the package's file either.
+      const res = await fetch(`${baseUrl}/api/edge-external-resolution`);
       const body = await res.text();
       expect(res.status, body.slice(0, 500)).toBe(200);
       expect(body).toBe("file:");

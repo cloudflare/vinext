@@ -19,7 +19,9 @@ const appFetch = vi.fn((input: string | URL | Request, init?: RequestInit) =>
   runtimeFetch(input, init),
 );
 
-let registerEdgeAsset: typeof import("../packages/vinext/src/shims/fetch-cache.js").registerEdgeAsset;
+type FetchCacheModule = typeof import("../packages/vinext/src/shims/fetch-cache.js");
+let registerEdgeAsset: FetchCacheModule["registerEdgeAsset"];
+let ensureFetchPatch: FetchCacheModule["ensureFetchPatch"];
 
 const toBase64 = (text: string) => Buffer.from(text).toString("base64");
 
@@ -27,7 +29,8 @@ describe("registerEdgeAsset", () => {
   beforeAll(async () => {
     // Before fetch-cache captures the runtime's fetch.
     vi.stubGlobal("fetch", runtimeFetch);
-    ({ registerEdgeAsset } = await import("../packages/vinext/src/shims/fetch-cache.js"));
+    ({ registerEdgeAsset, ensureFetchPatch } =
+      await import("../packages/vinext/src/shims/fetch-cache.js"));
     vi.stubGlobal("fetch", appFetch);
   });
 
@@ -88,6 +91,20 @@ describe("registerEdgeAsset", () => {
 
     runtimeFetch.mockClear();
     expect(await (await fetch("blob:c.0000000000000001.txt")).text()).toBe("built");
+    expect(runtimeFetch).not.toHaveBeenCalled();
+  });
+
+  it("serves a registered asset to internal fetches once the full patch is installed", async () => {
+    // Next.js sends `next.internal` fetches to its origin fetch, which the edge
+    // sandbox answers from the asset first (server/lib/patch-fetch.ts,
+    // server/web/sandbox/context.ts).
+    const url = registerEdgeAsset("d.0000000000000001.txt", toBase64("internal"));
+    ensureFetchPatch();
+
+    runtimeFetch.mockClear();
+    const res = await fetch(url, { next: { internal: true } } as RequestInit);
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("internal");
     expect(runtimeFetch).not.toHaveBeenCalled();
   });
 });

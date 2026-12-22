@@ -1930,8 +1930,10 @@ function createPatchedFetch(): typeof globalThis.fetch {
   };
 
   return ((input: string | URL | Request, init?: RequestInit) => {
+    // Internal fetches skip the caching layer but still reach the origin
+    // fetch, edge assets included, as Next.js sends them to its originFetch.
     if ((init?.next as InternalNextFetchOptions | undefined)?.internal === true) {
-      return originalFetch(input, init);
+      return fetchOrigin(input, init);
     }
     const run = () => traceAppFetch(input, init, (span) => patchedFetch(input, init, span));
     return tracksUncachedFetches ? recordUncachedFetchWhenConsumed(run) : run();

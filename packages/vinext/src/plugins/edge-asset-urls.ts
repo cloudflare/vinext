@@ -243,18 +243,19 @@ export function createEdgeAssetUrlsPlugin(options: {
             if (!isRelative && isUnexportedSubpathError(error, request)) return null;
             throw error;
           }
-          if (resolved && !resolved.external) {
-            // The resolver's module is the asset: one that is no file on disk
-            // (a virtual module) names no file to bundle, so the URL stays as
-            // written rather than reading another file at the request's path.
+          if (resolved) {
+            // The resolver's module is the asset: an external one, or one that
+            // is no file on disk (a virtual module), names no file to bundle,
+            // so the URL stays as written rather than reading another file at
+            // the request's path.
             const resolvedPath = stripViteModuleQuery(resolved.id);
-            return path.isAbsolute(resolvedPath) && isFile(resolvedPath) ? resolvedPath : null;
+            return !resolved.external && path.isAbsolute(resolvedPath) && isFile(resolvedPath)
+              ? resolvedPath
+              : null;
           }
           if (isRelative) return null;
           // A file of a package without a manifest, which the resolver
-          // doesn't find, as Node.js resolves it; or one the resolver leaves
-          // external (on Workers, the Cloudflare plugin's `.txt` modules),
-          // whose bytes are the same file's.
+          // doesn't find, as Node.js resolves it.
           const packageFile = findInNodeModules(path.dirname(modulePath), request);
           return packageFile !== null && isFile(packageFile) ? packageFile : null;
         };
