@@ -3228,6 +3228,42 @@ describe("fallback: false resumption", () => {
     }
   });
 
+  it("drops a build prerender render-error marker middleware or config headers stage", async () => {
+    // The prerender fails the build for a page response carrying it, so a
+    // healthy page must never get it from middleware or next.config.
+    const renderPage = vi.fn(
+      async (_req: Request, _url: string, _manifest: unknown, staged?: Headers | null) => {
+        const response = new Response("user page");
+        staged?.forEach((value, key) => response.headers.set(key, value));
+        return response;
+      },
+    );
+    const result = await runPagesRequest(
+      makeRequest("/listed"),
+      baseDeps({
+        hasMiddleware: true,
+        runMiddleware: makeMiddleware({
+          continue: true,
+          responseHeaders: new Headers({ "x-vinext-prerender-render-error": "page-render" }),
+        }),
+        configHeaders: [
+          {
+            source: "/:path*",
+            headers: [{ key: "X-Vinext-Prerender-Render-Error", value: "page-render" }],
+          },
+        ],
+        matchPageRoute: () => SLUG,
+        renderPage,
+      }),
+    );
+
+    expect(result.type).toBe("response");
+    if (result.type !== "response") return;
+    await expect(result.response.text()).resolves.toBe("user page");
+    expect(result.response.headers.has("x-vinext-prerender-render-error")).toBe(false);
+    expect(renderPage).toHaveBeenCalledOnce();
+  });
+
   it("does not reroute a successful page that sets the marker to its own pattern", async () => {
     const renderPage = vi.fn(
       async () =>

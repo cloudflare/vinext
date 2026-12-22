@@ -1460,6 +1460,7 @@ export function createPagesPageHandler(
                 __notFoundExpireSeconds: pageDataResult.expireSeconds,
                 __notFoundCachePathname: isrCachePathname,
                 __notFoundSourceHeaders: pageDataResult.responseHeaders,
+                isBuildPrerender,
               },
               initialResponseHeaders,
             );
@@ -1716,6 +1717,7 @@ export function createPagesPageHandler(
                   __isEdgeRuntime: isEdgeRuntime,
                   __forcedRoute: errorRoute,
                   err: e instanceof Error ? e : new Error(String(e)),
+                  isBuildPrerender,
                 },
                 initialResponseHeaders,
               );

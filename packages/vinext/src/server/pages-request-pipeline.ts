@@ -87,6 +87,7 @@ import {
 import {
   VINEXT_PAGES_NO_FALLBACK_HEADER,
   VINEXT_PRERENDER_NOT_FOUND_HEADER,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_REWRITTEN_HEADER,
 } from "./headers.js";
 import { pagesNoFallbackHeaderValue, withoutPagesNoFallbackHeader } from "./pages-no-fallback.js";
@@ -781,6 +782,9 @@ export async function runPagesRequest(
     // Collect middleware response headers (Set-Cookie as array, same logic as both prod copies)
     if (result.responseHeaders) {
       for (const [key, value] of result.responseHeaders) {
+        // vinext's build-prerender render-error marker, which middleware can't
+        // forge onto a page response.
+        if (key === VINEXT_PRERENDER_RENDER_ERROR_HEADER) continue;
         if (key === "set-cookie") {
           const existing = middlewareHeaders[key];
           if (Array.isArray(existing)) {

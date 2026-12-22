@@ -2072,6 +2072,7 @@ describe("createPagesPageHandler — getStaticProps page whose response was sent
   }
 
   type SendingContext = {
+    pathname: string;
     res: { writeHead: (status: number, headers: Record<string, string>) => void; end: () => void };
   };
   function sendLoginRedirect(res: SendingContext["res"]) {
@@ -2083,6 +2084,8 @@ describe("createPagesPageHandler — getStaticProps page whose response was sent
     sender: "_app" | "_document",
     overrides: Partial<Pick<CreatePagesPageHandlerOptions, "renderToReadableStream">> & {
       getStaticProps?: () => Promise<Record<string, unknown>>;
+      extraRoutes?: PageRoute[];
+      sendsOn?: string;
     } = {},
   ) {
     const page = (props: Record<string, unknown>) =>
@@ -2098,6 +2101,7 @@ describe("createPagesPageHandler — getStaticProps page whose response was sent
                 (async () => ({ props: { value: "fresh" }, revalidate: 1 })),
             }),
           ),
+          ...(overrides.extraRoutes ?? []),
         ],
         renderToReadableStream: overrides.renderToReadableStream ?? renderToReadableStream,
         createPageElement: (_Page, _App, props) => page(props),
@@ -2105,7 +2109,12 @@ describe("createPagesPageHandler — getStaticProps page whose response was sent
       }),
       AppComponent: Object.assign(() => null, {
         async getInitialProps({ ctx }: { ctx: SendingContext }) {
-          if (sender === "_app") sendLoginRedirect(ctx.res);
+          if (
+            sender === "_app" &&
+            (overrides.sendsOn === undefined || ctx.pathname === overrides.sendsOn)
+          ) {
+            sendLoginRedirect(ctx.res);
+          }
           return { pageProps: {} };
         },
       }) as unknown as CreatePagesPageHandlerOptions["AppComponent"],
@@ -2328,6 +2337,39 @@ describe("createPagesPageHandler — getStaticProps page whose response was sent
       })(makeRequest(), "/", null, null, { isBuildPrerender: true });
       expect(response.status).toBe(302);
       expect(response.headers.get("location")).toBe("/login");
+      expect(response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("page-render");
+    } finally {
+      consoleError.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("marks the sent response when a build prerender's custom 404 fails afterwards", async () => {
+    // The source page's notFound renders the custom 404 with the same
+    // authenticated build prerender, so it waits for that render too. Only
+    // the 404 render's `_app` sends: a response sent during the source render
+    // answers its notFound itself.
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    serveEntry("miss");
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const response = await makeHandler("_app", {
+        sendsOn: "/404",
+        async getStaticProps() {
+          return { notFound: true };
+        },
+        extraRoutes: [
+          makeRoute(
+            "/404",
+            makePageModule({
+              async getStaticProps() {
+                throw new Error("404 getStaticProps failed");
+              },
+            }),
+          ),
+        ],
+      })(makeRequest(), "/", null, null, { isBuildPrerender: true });
+      await response.body?.cancel();
       expect(response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("page-render");
     } finally {
       consoleError.mockRestore();

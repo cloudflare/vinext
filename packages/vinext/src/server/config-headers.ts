@@ -319,6 +319,9 @@ export function applyConfigHeadersToHeaderRecord(
     findHeaderRecordKey(headers, "set-cookie") !== undefined;
   for (const header of matched) {
     const lowerName = header.key.toLowerCase();
+    // vinext's build-prerender render-error marker, which a config header
+    // can't forge onto a page response.
+    if (lowerName === VINEXT_PRERENDER_RENDER_ERROR_HEADER) continue;
     if (lowerName === "set-cookie") {
       if (!middlewareSetsCookie) appendHeaderRecord(headers, lowerName, header.value);
     } else if (lowerName === "vary") {
