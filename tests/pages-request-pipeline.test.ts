@@ -572,6 +572,40 @@ describe("middleware", () => {
     expect(result.response.headers.get("x-mw-seen")).toBe("1");
   });
 
+  // The page handler strips the development own-Cache-Control marker from page
+  // responses; the deferred data 404 never reaches it, so the pipeline drops a
+  // copy continuing middleware staged.
+  it.each([
+    ["the JSON 404", undefined],
+    ["the subresource 404", "image"],
+  ])(
+    "drops a middleware copy of the development marker from %s for a stale build ID",
+    async (_name, dest) => {
+      const result = await runPagesRequest(
+        makeRequest("/_next/data/stale/journal.json", dest ? { "sec-fetch-dest": dest } : {}),
+        baseDeps({
+          isDev: true,
+          hasMiddleware: true,
+          dataNotFoundResponse: new Response("{}", { status: 404 }),
+          isDataReq: true,
+          isDataRequest: true,
+          runMiddleware: makeMiddleware({
+            continue: true,
+            responseHeaders: [
+              ["x-mw-seen", "1"],
+              ["x-vinext-pages-own-cache-control", "middleware"],
+            ],
+          }),
+        }),
+      );
+
+      if (result.type !== "response") throw new Error("expected response");
+      expect(result.response.status).toBe(404);
+      expect(result.response.headers.get("x-mw-seen")).toBe("1");
+      expect(result.response.headers.has("x-vinext-pages-own-cache-control")).toBe(false);
+    },
+  );
+
   // router-server.ts's 404 case sets its never-cache policy after middleware,
   // and with middleware answers the data request before /404 renders, so the
   // development `no-store` the deferred miss carries doesn't apply.

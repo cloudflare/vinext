@@ -823,6 +823,12 @@ export async function runPagesRequest(
     middlewareStatus = result.status ?? result.rewriteStatus;
   }
 
+  // A copy of the development own-Cache-Control marker middleware staged is
+  // dropped before any response is built from these headers, the deferred
+  // `_next/data` miss below included; a next.config copy is dropped once
+  // config headers are staged.
+  delete middlewareHeaders[VINEXT_PAGES_OWN_CACHE_CONTROL_HEADER];
+
   // Step 6: Unpack middleware request headers
   const { postMwReqCtx, request: postMwReq } = applyMiddlewareRequestHeaders(
     middlewareHeaders,
@@ -930,9 +936,9 @@ export async function runPagesRequest(
   // here, so it never reaches the page render or any response produced after
   // this point (middleware's own terminal responses returned earlier).
   delete middlewareHeaders[VINEXT_PAGES_NO_FALLBACK_HEADER];
-  // Likewise the development marker of a page response that keeps its own
-  // Cache-Control: a staged copy would be merged back into the page response
-  // after the page handler stripped its own.
+  // Likewise a next.config copy of the development marker of a page response
+  // that keeps its own Cache-Control: it would be merged back into the page
+  // response after the page handler stripped its own.
   delete middlewareHeaders[VINEXT_PAGES_OWN_CACHE_CONTROL_HEADER];
 
   // Next.js proxies a next.config external rewrite without the config and
