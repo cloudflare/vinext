@@ -651,13 +651,15 @@ describe("middleware", () => {
   // document request still becomes the plain-text 404 for a subresource.
   it.each([
     ["an image request", { "Sec-Fetch-Dest": "image" }, "page", 404, 404, "Not Found"],
-    ["a document request", { "Sec-Fetch-Dest": "document" }, "page", 404, 201, "<html>404</html>"],
+    // Next.js sets the notFound 404 after middleware's status too
+    // (pages-handler.ts), whatever the request's destination.
+    ["a document request", { "Sec-Fetch-Dest": "document" }, "page", 404, 404, "<html>404</html>"],
     [
       "an RSC image request",
       { "Sec-Fetch-Dest": "image", RSC: "1" },
       "page",
       404,
-      201,
+      404,
       "<html>404</html>",
     ],
     ["an unmarked 404", { "Sec-Fetch-Dest": "image" }, null, 404, 201, "<html>404</html>"],
@@ -711,7 +713,7 @@ describe("middleware", () => {
       expect(result.response.headers.get("x-mw-seen")).toBe("1");
       expect(result.response.headers.get("x-nextjs-cache")).toBe("HIT");
       expect(result.response.headers.has("x-vinext-pages-not-found-render")).toBe(false);
-      if (status === 404) {
+      if (body === "Not Found") {
         expect(result.response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
         expect(result.response.headers.get("cache-control")).toBe(
           "private, no-cache, no-store, max-age=0, must-revalidate",

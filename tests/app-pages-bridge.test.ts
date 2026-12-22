@@ -555,6 +555,52 @@ describe("renderPagesFallback", () => {
     },
   );
 
+  // Next.js sets the notFound 404 after middleware's status
+  // (resolve-routes.ts, then pages-handler.ts) for any request, so a document
+  // or RSC request gets the 404 page with 404. A copy of the marker isn't one.
+  it.each([
+    ["a document request", { "sec-fetch-dest": "document" }, "page", 404],
+    ["an RSC image request", { "sec-fetch-dest": "image", rsc: "1" }, "page", 404],
+    ["a copy of the marker", { "sec-fetch-dest": "document" }, "1", 201],
+  ] as const)(
+    "keeps a marked notFound 404 page's status over middleware's for %s",
+    async (_name, headers, marker, status) => {
+      const response = await renderPagesFallback(
+        {
+          isRscRequest: false,
+          middlewareContext: {
+            headers: new Headers({ "x-mw-seen": "1" }),
+            requestHeaders: null,
+            status: 201,
+          },
+          pathname: "/gsp-not-found",
+          request: new Request("http://localhost/gsp-not-found", { headers }),
+          url: new URL("http://localhost/gsp-not-found"),
+        },
+        {
+          ...defaultDeps,
+          loadPagesEntry: () => ({
+            matchPageRoute: () => ({
+              route: { dataKind: "static" as const, isDynamic: false, pattern: "/gsp-not-found" },
+            }),
+            renderPage: () =>
+              new Response("<html>404</html>", {
+                status: 404,
+                headers: {
+                  "content-type": "text/html; charset=utf-8",
+                  "x-vinext-pages-not-found-render": marker,
+                },
+              }),
+          }),
+        },
+      );
+
+      expect(response?.status).toBe(status);
+      expect(response?.headers.get("x-mw-seen")).toBe("1");
+      expect(await response!.text()).toBe("<html>404</html>");
+    },
+  );
+
   // The plain-text 404 is no-store, so the CDN adapter clears the provider
   // policy and tags a stored render or middleware carried.
   it("clears the adapter's provider cache headers on the plain-text 404", async () => {

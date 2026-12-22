@@ -1453,6 +1453,16 @@ export async function runPagesRequest(
       };
     }
 
+    // Next.js answers a getStaticProps or getServerSideProps `notFound` with
+    // 404 after middleware's status (resolve-routes.ts, then pages-handler.ts
+    // `res.statusCode = 404`), so a marked notFound render keeps its own.
+    const responseMiddlewareStatus =
+      notFoundRender.notFoundRender !== null &&
+      renderPageMatch !== null &&
+      renderPageMatch.route.pattern !== "/404"
+        ? undefined
+        : middlewareStatus;
+
     const matchedPathHeaders = { ...middlewareHeaders };
     if (
       (isDataReq || isDataRequest) &&
@@ -1484,7 +1494,7 @@ export async function runPagesRequest(
       // left to runtime like a rewrite, including its getStaticProps redirect
       // or `notFound`; any other status still surfaces to the build.
       // The public status, as `mergeHeaders` sets it.
-      const status = response.status === 304 ? 304 : (middlewareStatus ?? response.status);
+      const status = response.status === 304 ? 304 : (responseMiddlewareStatus ?? response.status);
       const resumedResultForRuntime =
         resumedPastNoFallback && ((status >= 200 && status < 400) || status === 404);
       matchedPathHeaders[VINEXT_PRERENDER_REWRITTEN_HEADER] =
@@ -1494,7 +1504,7 @@ export async function runPagesRequest(
     // keeps its JSON Content-Type, as in Next.js. Judge it from the response,
     // not the route match, which is optional: `/500` answers a data URL with
     // its HTML document, whose ETag 304 carries none.
-    const merged = mergeHeaders(response, matchedPathHeaders, middlewareStatus, {
+    const merged = mergeHeaders(response, matchedPathHeaders, responseMiddlewareStatus, {
       keepOwnBodylessContentType: (isDataReq || isDataRequest) && isNextDataJsonResponse(response),
     });
     // Preserve the streaming marker so the adapter can decide stream-vs-buffer.

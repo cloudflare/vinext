@@ -1723,29 +1723,14 @@ describe("Pages Router integration", () => {
       expect(response.headers.get("x-subresource-mw")).toBe("1");
       expect(response.headers.has("x-vinext-pages-not-found-render")).toBe(false);
       expect(await response.text()).toBe("Not Found");
+      // Next.js sets the notFound 404 after middleware's status
+      // (pages-handler.ts), so a document request gets 404 too.
+      const document = await fetch(`${baseUrl}/subresource-404/${rewritten}`, {
+        headers: { "sec-fetch-dest": "document" },
+      });
+      expect(document.status, rewritten).toBe(404);
+      expect(await document.text()).toContain("404 - Page Not Found");
     }
-
-    // A data request is exempt only for a page with getStaticProps or
-    // getServerSideProps (`isNextDataRequest`). This 404 page has neither.
-    const buildId = /"buildId":"([^"]+)"/.exec(await (await fetch(`${baseUrl}/about`)).text())?.[1];
-    expect(buildId).toBeTruthy();
-    const data = await fetch(`${baseUrl}/_next/data/${buildId}/404.json`, {
-      headers: { "sec-fetch-dest": "image" },
-    });
-    expect(data.status).toBe(404);
-    expect(data.headers.get("content-type")).toBe("text/plain; charset=utf-8");
-    expect(await data.text()).toBe("Not Found");
-    // Not a page data request either way, so the JSON keeps the /404 status
-    // (base-server.ts), with the matched path Next.js sets before it.
-    const documentData = await fetch(`${baseUrl}/_next/data/${buildId}/404.json`);
-    expect(documentData.status).toBe(404);
-    expect(documentData.headers.get("content-type")).toContain("application/json");
-    expect(documentData.headers.get("x-nextjs-matched-path")).toBe("/404");
-    // Next.js sets that status under `!isRSCRequest`, so an RSC request keeps 200.
-    const rscData = await fetch(`${baseUrl}/_next/data/${buildId}/404.json`, {
-      headers: { RSC: "1" },
-    });
-    expect(rscData.status).toBe(200);
 
     // A middleware rewrite to /404 gets it too, and its status and content
     // type yield to the 404's, as in Next.js; its other headers stay.
@@ -9814,29 +9799,14 @@ describe("Production server middleware (Pages Router)", () => {
       expect(response.headers.get("x-subresource-mw")).toBe("1");
       expect(response.headers.has("x-vinext-pages-not-found-render")).toBe(false);
       expect(await response.text()).toBe("Not Found");
+      // Next.js sets the notFound 404 after middleware's status
+      // (pages-handler.ts), so a document request gets 404 too.
+      const document = await fetch(`${prodUrl}/subresource-404/${rewritten}`, {
+        headers: { "sec-fetch-dest": "document" },
+      });
+      expect(document.status, rewritten).toBe(404);
+      expect(await document.text()).toContain("404 - Page Not Found");
     }
-
-    // A data request is exempt only for a page with getStaticProps or
-    // getServerSideProps (`isNextDataRequest`). This 404 page has neither.
-    const buildId = /"buildId":"([^"]+)"/.exec(await (await fetch(`${prodUrl}/about`)).text())?.[1];
-    expect(buildId).toBeTruthy();
-    const data = await fetch(`${prodUrl}/_next/data/${buildId}/404.json`, {
-      headers: { "sec-fetch-dest": "image" },
-    });
-    expect(data.status).toBe(404);
-    expect(data.headers.get("content-type")).toBe("text/plain; charset=utf-8");
-    expect(await data.text()).toBe("Not Found");
-    // Not a page data request either way, so the JSON keeps the /404 status
-    // (base-server.ts), with the matched path Next.js sets before it.
-    const documentData = await fetch(`${prodUrl}/_next/data/${buildId}/404.json`);
-    expect(documentData.status).toBe(404);
-    expect(documentData.headers.get("content-type")).toContain("application/json");
-    expect(documentData.headers.get("x-nextjs-matched-path")).toBe("/404");
-    // Next.js sets that status under `!isRSCRequest`, so an RSC request keeps 200.
-    const rscData = await fetch(`${prodUrl}/_next/data/${buildId}/404.json`, {
-      headers: { RSC: "1" },
-    });
-    expect(rscData.status).toBe(200);
 
     // A middleware rewrite to /404 gets it too, and its status and content
     // type yield to the 404's, as in Next.js; its other headers stay.

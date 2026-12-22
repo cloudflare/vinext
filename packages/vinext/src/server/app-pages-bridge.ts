@@ -500,12 +500,22 @@ export async function renderPagesFallback(
         getDraftModeCookieHeader(),
       );
     }
+    // Next.js answers a getStaticProps or getServerSideProps `notFound` with
+    // 404 after middleware's status (resolve-routes.ts, then pages-handler.ts
+    // `res.statusCode = 404`), so a marked notFound render keeps its own, as
+    // in the Pages request pipeline.
+    const notFoundRenderMarker =
+      pageMatch !== null && pageMatch.route.pattern !== "/404"
+        ? pagesRes.headers.get(VINEXT_PAGES_NOT_FOUND_RENDER_HEADER)
+        : null;
+    const isMarkedNotFoundRender =
+      notFoundRenderMarker === "page" || notFoundRenderMarker === "plain-text";
     const response = applyDraftModeCookie(
       // Judged from the response, since an entry may have no matcher: `/500`
       // answers a data URL with its HTML document.
       applyPagesMiddlewareContext(
         pagesRes,
-        middlewareContext,
+        isMarkedNotFoundRender ? { ...middlewareContext, status: null } : middlewareContext,
         isDataRequest && isNextDataJsonResponse(pagesRes),
       ),
       getDraftModeCookieHeader(),

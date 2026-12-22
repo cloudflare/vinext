@@ -553,6 +553,13 @@ describe("createPagesPageHandler — route miss", () => {
       null,
     ],
     ["a data request for a /404 without data methods", "document", true, makePageModule(), "page"],
+    [
+      "an image data request for a /404 without data methods",
+      "image",
+      true,
+      makePageModule(),
+      "plain-text",
+    ],
   ])("marks a top-level /404 render for %s", async (_name, dest, isDataReq, pageModule, marker) => {
     const handler = createPagesPageHandler(
       makeOpts({ pageRoutes: [makeRoute("/", makePageModule()), makeRoute("/404", pageModule)] }),
