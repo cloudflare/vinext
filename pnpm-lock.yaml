@@ -1519,6 +1519,8 @@ importers:
 
   tests/fixtures/app-cache-consumer-foreground-revalidate: {}
 
+  tests/fixtures/app-cache-stages: {}
+
   tests/fixtures/app-cjs-esmodule-default: {}
 
   tests/fixtures/app-cjs-mjs-pages: {}
