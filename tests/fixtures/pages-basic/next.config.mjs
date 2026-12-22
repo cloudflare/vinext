@@ -264,7 +264,7 @@ const nextConfig = {
       },
       // Used by Vitest: pages-router.test.ts. Only an image replaces the
       // staged representation headers; an error keeps Content-Type and
-      // Content-Encoding.
+      // Content-Encoding. Content-Range is kept on both.
       {
         source: "/_next/image",
         has: [{ type: "header", key: "x-representation-headers" }],

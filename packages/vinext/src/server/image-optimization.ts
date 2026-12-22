@@ -43,12 +43,12 @@ export const VINEXT_IMAGE_OPTIMIZATION_PATH = "/_vinext/image";
  * Representation headers belong to the image, not to the config or middleware
  * headers staged for the image endpoint's response. Next.js drops middleware's
  * Content-Encoding, Transfer-Encoding (ipcForbiddenHeaders) and Content-Length
- * (resolve-routes.ts).
+ * (resolve-routes.ts). A configured Content-Range is kept, as the image
+ * optimizer's sendResponse never replaces it.
  */
 export const IMAGE_REPRESENTATION_HEADER_NAMES: ReadonlySet<string> = new Set([
   "content-encoding",
   "content-length",
-  "content-range",
   "transfer-encoding",
 ]);
 

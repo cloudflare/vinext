@@ -246,7 +246,7 @@ import {
 } from "./server/image-source-host.js";
 import {
   createNodeImageSourceHost,
-  createViteStaticFileResolver,
+  guardStaticFileMiddleware,
 } from "./server/node-request-mocks.js";
 import { resetFrameworkRequestRoute, traceFrameworkRequest } from "./server/request-tracing.js";
 
@@ -8320,6 +8320,23 @@ export const loadServerActionClient = ${
             }
           }
 
+          // An image source dispatched with a method other than GET or HEAD
+          // that Vite's static file middlewares answer is a 405, as Next.js
+          // answers a static file.
+          for (const entry of server.middlewares.stack) {
+            const { handle } = entry;
+            if (
+              typeof handle === "function" &&
+              (handle.name === "viteServePublicMiddleware" ||
+                handle.name === "viteServeStaticMiddleware" ||
+                handle.name === "viteServeRawFsMiddleware")
+            ) {
+              entry.handle = guardStaticFileMiddleware(
+                handle as import("vite").Connect.NextHandleFunction,
+              ) as import("vite").Connect.NextHandleFunction;
+            }
+          }
+
           const serveRewrittenViteFilesystemRoute = async (
             req: import("node:http").IncomingMessage,
             res: import("node:http").ServerResponse,
@@ -8400,14 +8417,7 @@ export const loadServerActionClient = ${
           // its source dispatched through this server as Next.js dispatches it
           // through its router.
           if (hasAppDir && !hasCloudflarePlugin && !hasNitroPlugin) {
-            const imageSourceHost = createNodeImageSourceHost(
-              server.middlewares,
-              createViteStaticFileResolver({
-                roots: [server.config.publicDir, server.config.root].filter(Boolean),
-                base: server.config.base,
-                rawFs: true,
-              }),
-            );
+            const imageSourceHost = createNodeImageSourceHost(server.middlewares);
             server.middlewares.use((req, _res, next) => {
               attachNodeImageSourceHost(req, imageSourceHost);
               next();
@@ -9090,14 +9100,7 @@ export const loadServerActionClient = ${
                     // Like Next.js' fetchInternalImage, the source is
                     // dispatched through this server, so it is what a direct
                     // request receives.
-                    const imageSourceHost = createNodeImageSourceHost(
-                      server.middlewares,
-                      createViteStaticFileResolver({
-                        roots: [server.config.publicDir, server.config.root].filter(Boolean),
-                        base: server.config.base,
-                        rawFs: true,
-                      }),
-                    );
+                    const imageSourceHost = createNodeImageSourceHost(server.middlewares);
                     return serveNodeHostImageOptimization(
                       // The request headers after middleware's overrides.
                       new Request(imageRequestUrl, {
@@ -10810,21 +10813,26 @@ export const loadServerActionClient = ${
           // is. Serve the public file a rewrite reaches from the client build
           // output, as `vinext start` serves it.
           const { createNodeStaticFileHost } = await import("./server/prod-server.js");
-          const clientDir = path.resolve(
-            root,
-            environments.client?.build.outDir ?? path.join(build.outDir, "client"),
+          const staticFileHost = await createNodeStaticFileHost(
+            path.resolve(
+              root,
+              environments.client?.build.outDir ?? path.join(build.outDir, "client"),
+            ),
+            { cache: true },
           );
-          const staticFileHost = await createNodeStaticFileHost(clientDir, { cache: true });
           // Its image endpoint response is replaced with the image, as in dev.
-          const imageSourceHost = createNodeImageSourceHost(
-            server.middlewares,
-            createViteStaticFileResolver({
-              roots: [clientDir],
-              base: server.config.base,
-              rawFs: false,
-            }),
-          );
+          const imageSourceHost = createNodeImageSourceHost(server.middlewares);
           return () => {
+            // As in dev, an image source dispatched with a method other than
+            // GET or HEAD that Vite's client build middleware answers is a 405.
+            for (const entry of server.middlewares.stack) {
+              const { handle } = entry;
+              if (typeof handle === "function" && handle.name === "viteAssetMiddleware") {
+                entry.handle = guardStaticFileMiddleware(
+                  handle as import("vite").Connect.NextHandleFunction,
+                ) as import("vite").Connect.NextHandleFunction;
+              }
+            }
             server.middlewares.use((req, _res, next) => {
               attachNodeStaticFileHost(req, staticFileHost);
               attachNodeImageSourceHost(req, imageSourceHost);

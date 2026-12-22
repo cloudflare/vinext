@@ -4668,7 +4668,8 @@ describe("Pages Router dev server origin check", () => {
     expect(res.headers.get("x-config-image")).toBe("1");
     expect(res.headers.get("content-type")).toBe("image/png");
     expect(res.headers.get("content-encoding")).toBeNull();
-    expect(res.headers.get("content-range")).toBeNull();
+    // As Next.js' sendResponse, which never replaces a configured Content-Range.
+    expect(res.headers.get("content-range")).toBe("bytes 0-1/2");
     const file = await fsp.readFile(path.join(FIXTURE_DIR, "public/heart.png"));
     expect(Buffer.from(await res.arrayBuffer()).equals(file)).toBe(true);
   });
@@ -4695,7 +4696,7 @@ describe("Pages Router dev server origin check", () => {
     expect(headers["x-config-image"]).toBe("1");
     expect(headers["content-type"]).toBe("text/x-config");
     expect(headers["content-encoding"]).toBe("gzip");
-    expect(headers["content-range"]).toBeUndefined();
+    expect(headers["content-range"]).toBe("bytes 0-1/2");
   });
 
   it("refuses an SVG dev /_next/image source without dangerouslyAllowSVG", async () => {
