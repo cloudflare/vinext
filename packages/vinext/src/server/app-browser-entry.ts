@@ -967,6 +967,7 @@ type RenderNavigationPayloadOptions = {
   onCommittedState?: (state: AppRouterState) => void;
   onVisibleCommitDispatched?: () => void;
   isDiscarded?: () => boolean;
+  serverActionRedirect?: boolean;
   operationLane?: OperationLane;
   params: Record<string, string | string[]>;
   payload: Promise<AppElements> | AppElements;
@@ -1000,6 +1001,7 @@ async function renderNavigationPayload(
     onCommittedState: options.onCommittedState,
     onVisibleCommitDispatched: options.onVisibleCommitDispatched,
     isDiscarded: options.isDiscarded,
+    serverActionRedirect: options.serverActionRedirect,
     operationLane: options.operationLane ?? "navigation",
     params: options.params,
     payloadOrigin: options.payloadOrigin,
@@ -2133,6 +2135,13 @@ function registerServerActionCallback(): void {
     return serverActionQueue
       .run((queue) => {
         const actionInitiation = createActionInitiationSnapshot(queue);
+        // Like Next.js' needsRefresh: a discarded action that revalidated
+        // refreshes the page left showing, once the queue is idle.
+        const scheduleRefreshIfDiscarded = (revalidation: ServerActionRevalidationKind) => {
+          if (queue.isDiscarded() && shouldScheduleRefreshForDiscardedServerAction(revalidation)) {
+            serverActionQueue.scheduleRefresh();
+          }
+        };
         return loadServerActionClient!().then(({ invokeClientServerAction }) =>
           invokeClientServerAction(id, args, actionInitiation, {
             basePath: __basePath,
@@ -2142,10 +2151,13 @@ function registerServerActionCallback(): void {
             commitSameUrlNavigatePayload,
             navigationPlanner,
             onRouterStateReady: queue.release,
-            performHardNavigation: (url, historyMode) => {
+            performHardNavigation: (url, historyMode, revalidation = "none") => {
               // A discarded action's outcome is not applied, a document load
               // included.
-              if (queue.isDiscarded()) return;
+              if (queue.isDiscarded()) {
+                scheduleRefreshIfDiscarded(revalidation);
+                return;
+              }
               browserNavigationController.performHardNavigation(url, historyMode);
             },
             renderRedirectPayload(elements, target, actionInitiation, revalidation) {
@@ -2215,27 +2227,22 @@ function registerServerActionCallback(): void {
                 scrollIntent: actionScrollIntent,
                 targetHref: target.href,
                 isDiscarded: queue.isDiscarded,
+                // Approved against, and applied to, the state the previous
+                // queued action dispatched, which this action started from.
+                serverActionRedirect: true,
                 onVisibleCommitDispatched: releaseQueue,
               })
                 .then((outcome) => {
-                  // Like Next.js' needsRefresh for any discarded action that
-                  // revalidated: the page it leaves showing refreshes.
-                  if (
-                    outcome === "no-commit" &&
-                    queue.isDiscarded() &&
-                    shouldScheduleRefreshForDiscardedServerAction(revalidation)
-                  ) {
-                    serverActionQueue.scheduleRefresh();
-                  }
+                  if (outcome === "no-commit") scheduleRefreshIfDiscarded(revalidation);
                 })
                 .catch(() => {
                   // A newer navigation aborts the source page's fetch, and owns
-                  // the document now.
-                  if (
-                    browserNavigationController.isCurrentNavigation(
-                      actionInitiation.navigationId,
-                    ) &&
-                    !queue.isDiscarded()
+                  // the document now. A URL-only navigation discarded the
+                  // action: nothing loads, but its revalidation still refreshes.
+                  if (queue.isDiscarded()) {
+                    scheduleRefreshIfDiscarded(revalidation);
+                  } else if (
+                    browserNavigationController.isCurrentNavigation(actionInitiation.navigationId)
                   ) {
                     browserNavigationController.performHardNavigation(target.href);
                   }

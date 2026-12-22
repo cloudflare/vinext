@@ -354,4 +354,33 @@ test.describe("Server Action queue", () => {
     expect(url.pathname).toBe(ORIGIN);
     expect(url.search).toBe("?shallow=1");
   });
+
+  // Next.js' reducer sets didRevalidate before it handles an external
+  // redirect: a discarded one loads no document, but still refreshes.
+  test("a discarded revalidating external redirect refreshes the page left showing", async ({
+    page,
+  }) => {
+    const externalLoads: string[] = [];
+    await page.route("https://external.invalid/**", (route) => {
+      externalLoads.push(route.request().url());
+      return route.fulfill({ status: 200, contentType: "text/html", body: "<h1>external</h1>" });
+    });
+    const { gate, initialRender } = await openOrigin(page);
+
+    const heldA = gate.holdNextAction();
+    await page.click("#dispatch-revalidate-redirect-external");
+    const actionA = await heldA;
+
+    await page.click("#shallow-push");
+    await expect(page.locator("#search")).toHaveText("shallow=1");
+
+    actionA.release();
+    await expect(page.locator("#status-a")).toHaveAttribute("data-status", "redirected");
+    await expect(page.locator("#stamp")).not.toHaveAttribute("data-render", initialRender);
+    expect(externalLoads).toEqual([]);
+    await expect(page.locator("#origin")).toHaveText("Origin page");
+    const url = new URL(page.url());
+    expect(url.pathname).toBe(ORIGIN);
+    expect(url.search).toBe("?shallow=1");
+  });
 });

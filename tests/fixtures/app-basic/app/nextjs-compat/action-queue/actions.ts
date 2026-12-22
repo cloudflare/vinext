@@ -28,3 +28,8 @@ export async function revalidateAndRedirect() {
   revalidatePath("/nextjs-compat/action-queue", "layout");
   redirect("/nextjs-compat/action-queue/dest");
 }
+
+export async function revalidateAndRedirectExternal() {
+  revalidatePath("/nextjs-compat/action-queue", "layout");
+  redirect("https://external.invalid/landing");
+}

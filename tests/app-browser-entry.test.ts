@@ -5825,6 +5825,108 @@ describe("app browser navigation controller", () => {
     }
   });
 
+  // Next.js runs the redirect's navigate reducer on actionQueue.state too: B
+  // redirects from A's state though React hasn't rendered A's transition.
+  it("commits a queued action's redirect on the state the previous action dispatched", async () => {
+    const initialState = createState({
+      rootLayoutTreePath: "/",
+      routeId: "route:/settings",
+      navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/settings", {}),
+    });
+    const controller = createAppBrowserNavigationController();
+    const stateRef: { current: AppRouterState } = { current: initialState };
+    // React hasn't rendered the dispatched transitions: the ref keeps the
+    // committed state.
+    const setBrowserRouterState = vi.fn();
+    const detach = controller.attachBrowserRouterState(setBrowserRouterState, stateRef);
+    stubWindow("https://example.com/settings");
+
+    try {
+      await controller.commitSameUrlNavigatePayload(
+        Promise.resolve(createResolvedElements("route:/settings/a", "/")),
+        initialState.navigationSnapshot,
+        { data: "a-result", ok: true },
+        initialState,
+        { targetHref: "https://example.com/settings" },
+      );
+      const stateA = setBrowserRouterState.mock.calls[0]?.[0] as AppRouterState;
+      const initiationB = controller.getActionInitiationState();
+      expect(initiationB.state).toBe(stateA);
+
+      void controller.renderNavigationPayload({
+        actionType: "navigate",
+        createNavigationCommitEffect: noopCommitEffect,
+        historyUpdateMode: "push",
+        navigationInitiationState: initiationB.state,
+        navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/dest", {}),
+        navId: controller.getActiveNavigationId(),
+        nextElements: Promise.resolve(createResolvedElements("route:/dest", "/")),
+        operationLane: "server-action",
+        params: {},
+        payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
+        pendingRouterState: null,
+        previousNextUrl: null,
+        serverActionRedirect: true,
+        targetHref: "https://example.com/dest",
+      });
+
+      await vi.waitFor(() => {
+        expect(setBrowserRouterState).toHaveBeenCalledTimes(2);
+      });
+      const redirectState = setBrowserRouterState.mock.calls[1]?.[0] as AppRouterState;
+      expect(redirectState.routeId).toBe("route:/dest");
+      expect(redirectState.visibleCommitVersion).toBe(stateA.visibleCommitVersion + 1);
+      expect(stateRef.current).toBe(initialState);
+    } finally {
+      detach();
+    }
+  });
+
+  it("doesn't load a discarded action's redirect as a document when the route manifest fails", async () => {
+    const { controller, detach, stateRef } = createControllerHarness(
+      createState({
+        rootLayoutTreePath: "/",
+        routeId: "route:/settings",
+        navigationSnapshot: createClientNavigationRenderSnapshot(
+          "https://example.com/settings",
+          {},
+        ),
+      }),
+      { loadRouteManifest: () => Promise.resolve(false) },
+    );
+    const { assign } = stubWindow("https://example.com/settings");
+    const renderRedirect = (isDiscarded: () => boolean) =>
+      controller.renderNavigationPayload({
+        actionType: "navigate",
+        createNavigationCommitEffect: noopCommitEffect,
+        historyUpdateMode: "push",
+        isDiscarded,
+        navigationInitiationState: stateRef.current,
+        navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/dest", {}),
+        navId: controller.getActiveNavigationId(),
+        nextElements: Promise.resolve(createResolvedElements("route:/dest", "/")),
+        operationLane: "server-action",
+        params: {},
+        payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
+        pendingRouterState: null,
+        previousNextUrl: null,
+        serverActionRedirect: true,
+        targetHref: "https://example.com/dest",
+      });
+
+    try {
+      // A URL-only navigation discarded the action; its id is still current.
+      await expect(renderRedirect(() => true)).resolves.toBe("no-commit");
+      expect(assign).not.toHaveBeenCalled();
+
+      await expect(renderRedirect(() => false)).resolves.toBe("no-commit");
+      expect(assign).toHaveBeenCalledWith("https://example.com/dest");
+      expect(stateRef.current.routeId).toBe("route:/settings");
+    } finally {
+      detach();
+    }
+  });
+
   it("syncs cleared previousNextUrl after same-URL server action commits", async () => {
     const interception = createInterceptionProof("/feed", "/photos/42");
     const initialState = createState({

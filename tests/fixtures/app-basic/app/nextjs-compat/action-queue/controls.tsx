@@ -9,6 +9,7 @@ import {
   reject,
   revalidate,
   revalidateAndRedirect,
+  revalidateAndRedirectExternal,
 } from "./actions";
 
 // Rendered in the layout so the statuses survive navigations.
@@ -107,6 +108,12 @@ export function Controls() {
         onClick={() => dispatchRedirecting(revalidateAndRedirect)}
       >
         dispatch revalidating redirecting action
+      </button>
+      <button
+        id="dispatch-revalidate-redirect-external"
+        onClick={() => dispatchRedirecting(revalidateAndRedirectExternal)}
+      >
+        dispatch revalidating externally redirecting action
       </button>
       <button id="dispatch-b" onClick={dispatchB}>
         dispatch queued action

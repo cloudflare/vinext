@@ -156,6 +156,12 @@ type BrowserNavigationPayloadOptions = {
   onVisibleCommitDispatched?: () => void;
   /** A Server Action's render whose action was discarded commits nothing. */
   isDiscarded?: () => boolean;
+  /**
+   * A Server Action's redirect: like the same-URL action commit, it is
+   * approved against, and composes on, the state an earlier queued action
+   * dispatched that React hasn't rendered yet.
+   */
+  serverActionRedirect?: boolean;
   operationLane: OperationLane;
   params: Record<string, string | string[]>;
   payloadOrigin: AppNavigationPayloadOrigin;
@@ -911,6 +917,7 @@ export function createAppBrowserNavigationController(
     visibleCommitMode: NavigationRuntimeVisibleCommitMode,
     republishPendingRouterState: boolean,
     takeTransitionTypes: (() => readonly string[] | undefined) | undefined,
+    getBaseState: () => AppRouterState,
   ): void {
     const setter = getBrowserRouterStateSetter();
     // Every dispatch takes the types, whichever branch it runs. React claims
@@ -943,7 +950,7 @@ export function createAppBrowserNavigationController(
       // "synchronous" caller (gesture push) never has a pending router state.
       if (pendingRouterState.settled) return;
       const committedState = captureCandidateState(
-        applyApprovedVisibleCommit(getBrowserRouterState(), commit),
+        applyApprovedVisibleCommit(getBaseState(), commit),
       );
       pendingRouterState.settled = true;
       pendingRouterState.resolve(committedState);
@@ -968,7 +975,7 @@ export function createAppBrowserNavigationController(
     if (visibleCommitMode === "synchronous") {
       flushSync(() => {
         const committedState = captureCandidateState(
-          applyApprovedVisibleCommit(getBrowserRouterState(), commit),
+          applyApprovedVisibleCommit(getBaseState(), commit),
         );
         setter(committedState);
       });
@@ -978,7 +985,7 @@ export function createAppBrowserNavigationController(
     startTransition(() => {
       addNavigationTransitionTypes(transitionTypes);
       const committedState = captureCandidateState(
-        applyApprovedVisibleCommit(getBrowserRouterState(), commit),
+        applyApprovedVisibleCommit(getBaseState(), commit),
       );
       setter(committedState);
     });
@@ -1118,7 +1125,7 @@ export function createAppBrowserNavigationController(
     if (routeManifestLoad !== null && !(await routeManifestLoad)) {
       settlePendingBrowserRouterState(options.pendingRouterState);
       consumeAppRouterScrollIntent(options.scrollIntent ?? null);
-      if (isCurrentNavigation(options.navId)) {
+      if (isCurrentNavigation(options.navId) && !options.isDiscarded?.()) {
         performHardNavigation(
           options.targetHref,
           options.historyUpdateMode === "push" ? "assign" : "replace",
@@ -1176,9 +1183,12 @@ export function createAppBrowserNavigationController(
               nextElements: options.nextElements,
             });
 
+      const getBaseState = options.serverActionRedirect
+        ? getStateForServerActionCommit
+        : getBrowserRouterState;
       const approval = approvePendingNavigationCommit({
         activeNavigationId,
-        currentState: getBrowserRouterState(),
+        currentState: getBaseState(),
         pending,
         routeManifest: getRouteManifest(),
         startedNavigationId: options.navId,
@@ -1230,10 +1240,7 @@ export function createAppBrowserNavigationController(
       // including planner-approved retained slots and BFCache identities. The
       // raw response action can mark those slots default/unmatched even though
       // the reducer preserves their active content.
-      const approvedVisibleState = applyApprovedVisibleCommit(
-        getBrowserRouterState(),
-        approvedCommit,
-      );
+      const approvedVisibleState = applyApprovedVisibleCommit(getBaseState(), approvedCommit);
 
       const commitEffect = options.createNavigationCommitEffect({
         activeRoutePaths: resolveActiveRoutePaths(approvedVisibleState.slotBindings),
@@ -1270,6 +1277,7 @@ export function createAppBrowserNavigationController(
         options.visibleCommitMode ?? "transition",
         shouldRepublishPendingRouterState(options),
         options.takeTransitionTypes,
+        getBaseState,
       );
       const dispatchedState = pendingNavigationCommits.get(renderId)?.committedState ?? null;
       // An optimistic shell is not the navigation's result; its authoritative

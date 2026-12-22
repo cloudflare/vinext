@@ -272,7 +272,7 @@ describe("app browser server action client", () => {
       handled: true,
     });
 
-    expect(performHardNavigation).toHaveBeenCalledWith(target, undefined);
+    expect(performHardNavigation).toHaveBeenCalledWith(target, undefined, "none");
     expect(renderRedirectPayload).not.toHaveBeenCalled();
   });
 
@@ -688,6 +688,8 @@ describe("app browser server action client", () => {
       expect(deps.performHardNavigation).toHaveBeenCalledWith(
         "https://example.com/source?tab=1",
         undefined,
+        // A discarded action that revalidated still refreshes the page.
+        "staticAndDynamic",
       );
       // The newer build's tree is discarded, not committed.
       expect(deps.commitSameUrlNavigatePayload).not.toHaveBeenCalled();
@@ -745,6 +747,7 @@ describe("app browser server action client", () => {
       expect(deps.performHardNavigation).toHaveBeenCalledWith(
         "https://example.com/target",
         "assign",
+        "none",
       );
       expect(createFromFetch).not.toHaveBeenCalled();
     });
@@ -763,6 +766,7 @@ describe("app browser server action client", () => {
       expect(deps.performHardNavigation).toHaveBeenCalledWith(
         "https://example.com/base/target?step=2",
         "assign",
+        "none",
       );
     });
 
@@ -811,6 +815,31 @@ describe("app browser server action client", () => {
       expect(deps.performHardNavigation).toHaveBeenCalledWith(
         "https://other.example/landing",
         undefined,
+        "none",
+      );
+    });
+
+    // Next.js' server-action-reducer.ts sets didRevalidate before it handles
+    // an external redirect: a discarded action still asks for its refresh.
+    it("hands a cross-origin redirect's hard navigation the action's revalidation", async () => {
+      const { deps, result } = invokeWithResponse(
+        new Response(null, {
+          status: 303,
+          headers: {
+            [ACTION_REDIRECT_HEADER]: "https://other.example/landing",
+            [ACTION_REVALIDATED_HEADER]: "1",
+            "content-type": "text/plain",
+          },
+        }),
+      );
+
+      await expect(result).rejects.toMatchObject({
+        digest: "NEXT_REDIRECT;push;https://other.example/landing;307;",
+      });
+      expect(deps.performHardNavigation).toHaveBeenCalledWith(
+        "https://other.example/landing",
+        undefined,
+        "staticAndDynamic",
       );
     });
 
@@ -825,7 +854,11 @@ describe("app browser server action client", () => {
       await expect(result).rejects.toMatchObject({
         digest: "NEXT_REDIRECT;push;/target;307;",
       });
-      expect(deps.performHardNavigation).toHaveBeenCalledWith("https://example.com/target");
+      expect(deps.performHardNavigation).toHaveBeenCalledWith(
+        "https://example.com/target",
+        undefined,
+        "none",
+      );
     });
 
     it("rejects with the redirect error on an RSC action redirect without a tree", async () => {
@@ -842,7 +875,11 @@ describe("app browser server action client", () => {
       await expect(result).rejects.toMatchObject({
         digest: "NEXT_REDIRECT;push;/target;307;",
       });
-      expect(deps.performHardNavigation).toHaveBeenCalledWith("https://example.com/target");
+      expect(deps.performHardNavigation).toHaveBeenCalledWith(
+        "https://example.com/target",
+        undefined,
+        "none",
+      );
       expect(deps.renderRedirectPayload).not.toHaveBeenCalled();
     });
   });

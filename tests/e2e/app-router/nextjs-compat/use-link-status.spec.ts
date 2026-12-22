@@ -17,11 +17,15 @@ test.describe("useLinkStatus navigation ownership", () => {
     // navigation's response arrives, not until its page has rendered.
     await page.locator("#post-2-link").click({ noWaitAfter: true });
     await expect(page.locator("#post-2-loading")).toHaveText("(Loading)");
+    const actionResponse = page.waitForResponse(
+      (response) => response.request().method() === "POST",
+    );
     await page.locator("#server-action-home-btn").click();
+    await actionResponse;
 
-    // Buffer for the server action to return a redirect.
-    await page.waitForTimeout(1_000);
-    await expect(page.locator("#post-2-loading")).toHaveCount(0, { timeout: 0 });
+    // As upstream, retried until the pending state is gone once the server
+    // action returned a redirect.
+    await expect(page.locator("#post-2-loading")).toHaveCount(0);
     await expect(page.locator("#use-link-status-home")).toBeVisible();
   });
 
