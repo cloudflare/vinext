@@ -4,7 +4,8 @@ import { readFile } from "node:fs/promises";
 // `@import` apart from a plugin's read: only that frame in Vite's bundled
 // postcss-import.js may count.
 async function loadImportContent(file) {
-  return readFile(file, "utf-8");
+  // Awaited, so this frame is on the read error's async stack.
+  return await readFile(file, "utf-8");
 }
 
 // A PostCSS plugin whose own file read fails, for styles/plugin-read.css only.
