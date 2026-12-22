@@ -33,7 +33,14 @@ test("a client navigation from a fontless route applies the target's fonts under
   });
   await page.goto("/font-navigation/plain?csp-nonce");
   await waitForAppRouterHydration(page);
-  expect(await page.locator("style[nonce], style[data-vinext-fonts]").count()).toBe(0);
+  // Counted in the document itself: Playwright locators also reach into the
+  // dev overlay's shadow root, which React's dev warning that this CSP blocks
+  // eval() opens as a Console Error, with a nonce-bearing <style> of its own.
+  expect(
+    await page.evaluate(
+      () => document.querySelectorAll("style[nonce], style[data-vinext-fonts]").length,
+    ),
+  ).toBe(0);
 
   await page.getByTestId("font-navigation-plain-link").click();
   await expect(page.getByTestId("font-navigation-b")).toBeVisible();

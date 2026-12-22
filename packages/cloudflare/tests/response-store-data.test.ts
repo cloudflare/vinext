@@ -557,6 +557,39 @@ test("retries a suppressed soft-tag failure after purging a corrupt blob", async
   expect(purge).toHaveBeenCalledOnce();
 });
 
+test.each([
+  ["a FETCH entry without data", { kind: "FETCH" }],
+  [
+    "a FETCH entry with non-object data.headers",
+    { kind: "FETCH", data: { headers: "x", body: "" } },
+  ],
+  ["a FETCH entry without data.body", { kind: "FETCH", data: { headers: {} } }],
+  ["an entry of an unknown kind", { kind: "NOT_A_KIND" }],
+])("reads %s as a miss and purges it", async (_name, value) => {
+  const store = new TestStore();
+  const purge = vi.spyOn(store, "purge");
+  store.response = new Response(JSON.stringify({ lastModified: Date.now(), value }), {
+    headers: { "X-Workers-Response-Store": "BLOB-FRESH" },
+  });
+
+  const handler = new WorkersResponseStoreCacheHandler(store);
+  await expect(handler.get("key")).resolves.toBeNull();
+  expect(purge).toHaveBeenCalledOnce();
+});
+
+test("reads a well-formed FETCH entry without data.url", async () => {
+  const store = new TestStore();
+  const purge = vi.spyOn(store, "purge");
+  const value = { kind: "FETCH", data: { headers: { a: "b" }, body: "aGk=", status: 200 } };
+  store.response = new Response(JSON.stringify({ lastModified: Date.now(), value }), {
+    headers: { "X-Workers-Response-Store": "BLOB-FRESH" },
+  });
+
+  const handler = new WorkersResponseStoreCacheHandler(store);
+  await expect(handler.get("key")).resolves.toMatchObject({ value });
+  expect(purge).not.toHaveBeenCalled();
+});
+
 test("does not speculate soft-tag expiration for invalid or non-ok responses", async () => {
   const store = new TestStore();
   const handler = new WorkersResponseStoreCacheHandler(store);

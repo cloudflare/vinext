@@ -1,0 +1,7 @@
+{
+  "name": "my-app",
+  "main": "vinext/server/fetch-handler",
+  "compatibility_date": "2026-01-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "assets": { "directory": "dist/client", "binding": "ASSETS", "not_found_handling": "none" },
+}

@@ -819,9 +819,10 @@ export type RegisterCachedFunctionOptions = {
 };
 
 // Like Next.js, an entry past its `expire` is a miss: it is regenerated, never served. A
-// stale entry is served only by a dynamic render, which regenerates it in the background;
-// static generation (a prerender, a cacheability probe, an ISR regeneration) regenerates it
-// first. The request's revalidation mode is set before its prerender work unit, so check
+// stale entry is served only to a dynamic render outside any cache scope, which regenerates
+// it in the background; static generation (a prerender, a cacheability probe, an ISR
+// regeneration) and an enclosing "use cache" or unstable_cache, which would persist it,
+// regenerate it first. The request's revalidation mode is set before its prerender work unit, so check
 // the prerender conditions too.
 function isServableCacheState(cacheState: string | undefined): boolean {
   if (cacheState === "expired") return false;
