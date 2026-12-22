@@ -3589,26 +3589,41 @@ function collectInterceptingPages(
  * intercepting route in Next.js: the layout gets the first as `children` and
  * the second as `sidebar`. The ordinary page's intercept already renders the
  * slot page as one of its nested slots, so the slot page's own intercept for
- * the same target, which would leave `children` empty, is dropped.
+ * the same target, which would leave `children` empty, is dropped. The same
+ * holds a level down: `@outer/more/page.tsx` renders `@outer/@info/more/page.tsx`
+ * in `@outer/layout`'s `info`, so of two intercepts for one target, the one
+ * filling fewer slots, whose nested slots render the other's page at any
+ * depth, is kept.
  */
 function dropCoveredPageSlotIntercepts(results: InterceptingRoute[], start: number): void {
+  const branchResults = results.slice(start);
   const covered = new Set<InterceptingRoute>();
-  for (let index = start; index < results.length; index++) {
-    const entry = results[index];
-    if (!entry.branchSlots?.pageSlots.length) continue;
-    const coveredByOrdinaryPage = results
-      .slice(start)
-      .some(
-        (other) =>
-          other.targetPattern === entry.targetPattern &&
-          !other.branchSlots?.pageSlots.length &&
-          other.branchSlots?.nestedSlots.some((nested) => nested.pagePath === entry.pagePath),
-      );
-    if (coveredByOrdinaryPage) covered.add(entry);
+  for (const entry of branchResults) {
+    const pageSlotCount = entry.branchSlots?.pageSlots.length ?? 0;
+    if (pageSlotCount === 0) continue;
+    const coveredByShallowerPage = branchResults.some(
+      (other) =>
+        other.targetPattern === entry.targetPattern &&
+        (other.branchSlots?.pageSlots.length ?? 0) < pageSlotCount &&
+        nestedSlotsRenderPage(other.branchSlots?.nestedSlots, entry.pagePath),
+    );
+    if (coveredByShallowerPage) covered.add(entry);
   }
   if (covered.size === 0) return;
-  const kept = results.slice(start).filter((entry) => !covered.has(entry));
-  results.splice(start, results.length - start, ...kept);
+  results.splice(
+    start,
+    results.length - start,
+    ...branchResults.filter((entry) => !covered.has(entry)),
+  );
+}
+
+function nestedSlotsRenderPage(
+  nestedSlots: readonly NestedParallelSlot[] | undefined,
+  pagePath: string,
+): boolean {
+  return (nestedSlots ?? []).some(
+    (nested) => nested.pagePath === pagePath || nestedSlotsRenderPage(nested.nestedSlots, pagePath),
+  );
 }
 
 /**

@@ -127,6 +127,20 @@ function defineNestedSlotTests(getBaseUrl: () => string): void {
     expect(payload).toContain("Intercepted photo extra default");
   });
 
+  // (..)album/@outer has both more/page.tsx and @info/more/page.tsx: the
+  // first fills `outer`, and @outer/layout gets the second as `info`.
+  it("renders a slot page and its layout's nested slot page for the same intercepted URL", async () => {
+    const res = await fetchRsc(getBaseUrl(), "/album/more", {
+      headers: { "X-Vinext-Interception-Context": "/gallery" },
+    });
+    expect(res.status).toBe(200);
+    const payload = await res.text();
+    expect(payload).toContain("intercepting-album-outer-layout");
+    expect(payload).not.toContain("Actual album more page");
+    expect(payload).toContain("Intercepted album outer more");
+    expect(payload).toContain("Intercepted album outer info more");
+  });
+
   it("still renders the intercepted routes themselves on a document request", async () => {
     const testNested = await fetchHtml(getBaseUrl(), "/test-nested");
     expect(testNested.res.status).toBe(200);
@@ -350,6 +364,26 @@ describe("nested parallel slots below a slot: route graph", () => {
       { name: "extra", page: null },
       { name: "info", page: "app/gallery/(..)photo/@info/more/page.tsx" },
     ]);
+  });
+
+  it("keeps the intercept filling fewer slots when a deeper slot page shares its URL", async () => {
+    invalidateAppRouteCache();
+    const routes = await appRouter(path.join(FIXTURE_DIR, "app"));
+    const intercepts = routes
+      .find((route) => route.pattern === "/gallery")
+      ?.siblingIntercepts.filter((entry) => entry.targetPattern === "/album/more");
+    expect(intercepts?.map((entry) => path.relative(FIXTURE_DIR, entry.pagePath))).toEqual([
+      "app/gallery/(..)album/@outer/more/page.tsx",
+    ]);
+    expect(intercepts?.[0]?.branchSlots?.pageSlots).toEqual([
+      { name: "outer", ownerTreePosition: 1 },
+    ]);
+    expect(
+      intercepts?.[0]?.branchSlots?.nestedSlots.map((nested) => ({
+        name: nested.name,
+        page: nested.pagePath && path.relative(FIXTURE_DIR, nested.pagePath),
+      })),
+    ).toEqual([{ name: "info", page: "app/gallery/(..)album/@outer/@info/more/page.tsx" }]);
   });
 
   it("doesn't let a nested slot's generator, which isn't run, keep a route from every-param", async () => {

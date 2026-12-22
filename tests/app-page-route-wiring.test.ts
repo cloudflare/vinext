@@ -4993,6 +4993,73 @@ describe("app page route wiring helpers", () => {
     );
   });
 
+  it("names an intercepting branch's @children folder as its (__SLOT__) segment", () => {
+    // (.)target/layout owns @aux; the page is (.)target/@children/deeper.
+    function BranchLayout(props: Record<string, unknown>) {
+      return createElement("div", null, props.children as ReactNode, props.aux as ReactNode);
+    }
+    function AuxDefault() {
+      return createElement("p", null, "aux default");
+    }
+    const elements = buildAppPageElements({
+      element: createElement(PageProbe),
+      makeThenableParams(params) {
+        return Promise.resolve(params);
+      },
+      matchedParams: {},
+      route: {
+        error: null,
+        errors: [null],
+        layoutTreePositions: [],
+        layouts: [],
+        loading: null,
+        notFound: null,
+        notFounds: [null],
+        routeSegments: [],
+        slots: {
+          modal: {
+            default: null,
+            error: null,
+            layout: null,
+            layoutIndex: -1,
+            loading: null,
+            name: "modal",
+            page: null,
+            routeSegments: [],
+          },
+        },
+        templateTreePositions: [],
+        templates: [],
+      },
+      routePath: "/target/deeper",
+      rootNotFoundModule: null,
+      slotOverrides: {
+        modal: {
+          branchSegments: ["(.)target", "@children", "deeper"],
+          branchSlots: {
+            pageSlots: [],
+            nestedSlots: [{ name: "aux", ownerTreePosition: 1, default: { default: AuxDefault } }],
+          },
+          layoutModules: [{ default: BranchLayout }],
+          layoutSegments: [["(.)target"]],
+          pageModule: { default: SlotPage },
+        },
+      },
+    });
+
+    const slot = elements[AppElementsWire.encodeSlotId("modal", "/")];
+    const segmentMaps: Record<string, unknown>[] = [];
+    findElement(slot, (element) => {
+      if (getElementTypeName(element.type) === "LayoutSegmentProvider") {
+        segmentMaps.push(element.props.segmentMap as Record<string, unknown>);
+      }
+      return false;
+    });
+    expect(segmentMaps.filter((segmentMap) => "aux" in segmentMap)).toEqual([
+      { children: ["(__SLOT__)", "deeper"], aux: [] },
+    ]);
+  });
+
   it("retains slot-root loading outside intercepted branch loading", () => {
     function SlotRootLoading() {
       return createElement("p", null, "Slot root loading");

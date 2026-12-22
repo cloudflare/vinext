@@ -825,7 +825,8 @@ export function resolveAppPageLayoutSegmentProviderSegments(
  * A parallel route's segments in an interception branch, from `treePosition`
  * down to the next `@slot` folder the intercepting page lives in. That folder
  * is a slot of a layout further down, not a child segment, and that layout's
- * `children` render nothing.
+ * `children` render nothing. An `@children` folder is the layout's children,
+ * as its loader-tree segment `(__SLOT__)`, as the route graph names it.
  */
 export function resolveInterceptBranchSegmentProviderSegments(
   branchSegments: readonly string[],
@@ -835,11 +836,10 @@ export function resolveInterceptBranchSegmentProviderSegments(
   const slotFolderIndex = branchSegments.findIndex(
     (segment, index) => index >= treePosition && segment.startsWith("@") && segment !== "@children",
   );
-  return resolveAppPageLayoutSegmentProviderSegments(
-    slotFolderIndex === -1 ? branchSegments : branchSegments.slice(0, slotFolderIndex),
-    treePosition,
-    params,
-  );
+  const childSegments = (
+    slotFolderIndex === -1 ? branchSegments : branchSegments.slice(0, slotFolderIndex)
+  ).map((segment) => (segment === "@children" ? APP_PAGE_SLOT_SEGMENT_KEY : segment));
+  return resolveAppPageLayoutSegmentProviderSegments(childSegments, treePosition, params);
 }
 
 function createAppPageErrorEntries<TErrorModule extends AppPageErrorModule>(
