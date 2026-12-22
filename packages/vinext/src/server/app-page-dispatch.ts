@@ -25,6 +25,7 @@ import {
 } from "vinext/shims/headers";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
 import {
+  bindRequestContext,
   closeAfterResponse,
   createRequestContext,
   runWithRequestContext,
@@ -1728,18 +1729,26 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       // keeps for the render's cacheLife stale time when it has one. That only
       // resolves once the stream completes, so, as renderAppPageLifecycle does
       // for a page's own shell, the footer carries it on a dynamic render that
-      // isn't force-static.
+      // isn't force-static. The interception's own config gives its dynamic
+      // stale bound and whether it's known dynamic (force-dynamic or
+      // revalidate = 0) before it renders.
       const isInterceptedLoadingShell =
         options.renderMode === APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL &&
         interceptConfig?.dynamicConfig !== "force-static";
       if (isInterceptedLoadingShell) {
         const requestCacheLife = _captureRequestScopedCacheLifeAccessors();
         const dynamicStaleTimeSeconds =
-          options.dynamicStaleTimeSeconds ?? resolveConfiguredDynamicStaleTimeSeconds();
+          interceptConfig?.dynamicStaleTimeSeconds ??
+          options.dynamicStaleTimeSeconds ??
+          resolveConfiguredDynamicStaleTimeSeconds();
+        const isKnownDynamic = isInterceptKnownDynamic;
+        // The footer is written from the response stream's pull, outside this
+        // render's request scope, as renderAppPageLifecycle binds its reader.
+        const readDynamicUsage = bindRequestContext(consumeDynamicUsage);
         interceptHeaders.set(VINEXT_RSC_COMPLETION_METADATA_HEADER, "1");
         return new Response(
           appendRscCompletionMetadata(interceptStream, () => {
-            if (!consumeDynamicUsage()) return undefined;
+            if (!readDynamicUsage() && !isKnownDynamic) return undefined;
             const serverStaleTimeSeconds = resolveClientStaleTimeSeconds(requestCacheLife.peek());
             return {
               dynamicStaleTimeSeconds,
