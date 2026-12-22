@@ -954,6 +954,26 @@ export default { plugins: [vinext(), cloudflare({
       );
     });
 
+    it.each([
+      ['{ childEnvironments: ["other"] }', '{ name: "ssr", childEnvironments: ["other"] }'],
+      ["{}", '{ name: "ssr" }'],
+    ])("adds the ssr name to an existing viteEnvironment %s without one", (before, after) => {
+      const input = `import vinext from "vinext";
+import { cloudflare } from "@cloudflare/vite-plugin";
+import { responseStoreServiceBinding } from "./cloudflare.config";
+export default { plugins: [vinext(), cloudflare({
+  auxiliaryWorkers: [{ config: responseStoreServiceBinding }],
+  viteEnvironment: ${before},
+})] };
+`;
+
+      const output = updateViteConfigForCloudflare("vite.config.ts", input, options);
+
+      expectValidConfig(output);
+      expect(output).toContain(`viteEnvironment: ${after},`);
+      expect(updateViteConfigForCloudflare("vite.config.ts", output, options)).toBe(output);
+    });
+
     it("leaves cloudflare() alone without the auxiliary Worker", () => {
       const input = `import vinext from "vinext";
 import { cloudflare } from "@cloudflare/vite-plugin";

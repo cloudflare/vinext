@@ -2281,8 +2281,20 @@ function ensureCloudflareViteEnvironment(
     );
     const name = nameProperties[0];
     const childEnvironments = childEnvironmentProperties[0];
+    const hasSpread = environmentObject.properties.some(
+      (property) => property.type === "SpreadElement",
+    );
+    if (!isAppRouter && !hasSpread && nameProperties.length === 0) {
+      // Plugin v2 resolves an omitted name to `ssr`; plugin v1 doesn't, so
+      // write it out. Other names stay rejected below.
+      output.appendLeft(
+        environmentObject.start + 1,
+        environmentObject.properties.length === 0 ? ' name: "ssr" ' : ' name: "ssr",',
+      );
+      return;
+    }
     const hasAmbiguousProperties =
-      environmentObject.properties.some((property) => property.type === "SpreadElement") ||
+      hasSpread ||
       nameProperties.length !== 1 ||
       (isAppRouter && childEnvironmentProperties.length !== 1);
     const hasRequiredName = name?.value.type === "Literal" && name.value.value === environment;
