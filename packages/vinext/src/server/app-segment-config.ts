@@ -200,29 +200,36 @@ function resolveChainDynamicConfig(
 type ParallelOverrideConfig = Pick<AppRouteSegmentConfigModule, "dynamic" | "runtime">;
 
 /**
- * The `dynamic` and `runtime` of each of a branch's nested slots, each one
- * value reduced over the slot's whole subtree: its layouts, its page or
- * default, and its own nested slots, recursively. Next.js's
+ * The `dynamic` and `runtime` of a slot whose layouts have their own `@slot`s,
+ * one value reduced over the slot's whole subtree: its root layout, its other
+ * layouts, its page or default, and its nested slots, recursively. Next.js's
  * collectAppPageSegments visits the loader tree breadth-first and
  * reduceAppConfig overwrites both as it goes, so a deeper segment's value
- * overrides its ancestors' (a nested page's over its layouts', a slot's inside
- * a nested layout over that layout's). `force-dynamic` sticks, as on the main
- * chain. Each nested slot then counts as one parallel value.
+ * overrides its ancestors' (a nested page's over the slot layout that owns
+ * it, a slot's inside a nested layout over that layout's). `force-dynamic`
+ * sticks, as on the main chain. The slot then counts as one parallel value.
  * https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/build/segment-config/app/app-segments.ts
  * https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/build/utils.ts
  */
-function reduceNestedSlotOverrideConfigs(
-  nestedSlots: readonly NestedSlotSegmentModules[] | null | undefined,
-): ParallelOverrideConfig[] {
-  return (nestedSlots ?? []).map((nestedSlot) => {
-    const chain = collectNestedSlotModulesByDepth(nestedSlot, 0)
-      .sort((left, right) => left.depth - right.depth)
-      .map(({ segment }) => segment);
-    return {
-      dynamic: resolveChainDynamicConfig(chain),
-      runtime: resolveAppPageStaticGenerationRuntime(chain.map((segment) => segment?.runtime)),
-    };
-  });
+function reduceBranchWithNestedSlotsOverrideConfig(
+  branch: ParallelAppPageSegmentConfigBranch,
+): ParallelOverrideConfig {
+  const chain = collectNestedSlotModulesByDepth(
+    {
+      layouts: [branch.layout, ...(branch.configLayouts ?? [])],
+      layoutTreePositions: [0, ...(branch.configLayoutTreePositions ?? [])],
+      nestedSlots: branch.nestedSlots,
+      page: branch.page,
+      routeSegments: branch.routeSegments,
+    },
+    0,
+  )
+    .sort((left, right) => left.depth - right.depth)
+    .map(({ segment }) => segment);
+  return {
+    dynamic: resolveChainDynamicConfig(chain),
+    runtime: resolveAppPageStaticGenerationRuntime(chain.map((segment) => segment?.runtime)),
+  };
 }
 
 /**
@@ -257,8 +264,8 @@ function collectNestedSlotModulesByDepth(
 
 /**
  * The parallel values `dynamic` and `runtime` read, where the first one set
- * wins (see resolveAppPageSegmentConfig): each slot module, then each nested
- * slot's reduced chain.
+ * wins (see resolveAppPageSegmentConfig): each slot module, or, for a slot
+ * with nested slots, its whole subtree's reduced value.
  */
 function getParallelOverrideConfigs(
   options: Pick<ResolveAppPageSegmentConfigOptions, "parallelBranches" | "parallelSegments">,
@@ -266,12 +273,9 @@ function getParallelOverrideConfigs(
   if (!options.parallelBranches) return options.parallelSegments ?? [];
   return options.parallelBranches.flatMap((branch) =>
     branch
-      ? [
-          branch.layout,
-          ...(branch.configLayouts ?? []),
-          branch.page,
-          ...reduceNestedSlotOverrideConfigs(branch.nestedSlots),
-        ]
+      ? branch.nestedSlots?.length
+        ? [reduceBranchWithNestedSlotsOverrideConfig(branch)]
+        : [branch.layout, ...(branch.configLayouts ?? []), branch.page]
       : [],
   );
 }
