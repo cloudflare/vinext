@@ -82,6 +82,11 @@ export type HeadersContext = {
    * as a fetch's does, is given as a function of the route.
    */
   markDynamicError?: (expression: string | ((route: string) => string)) => Error;
+  /**
+   * The DynamicServerError revalidateTag() and revalidatePath() throw in the
+   * same Route Handler context, as Next.js's legacy prerender store does.
+   */
+  markDynamicServerUsage?: (expression: string) => Error;
   draftModeEnabled?: boolean;
   forceStatic?: boolean;
   mutableCookies?: RequestCookies;
@@ -1314,6 +1319,11 @@ export async function draftMode(): Promise<DraftModeResult> {
       return context.draftModeEnabled ?? context.cookies.get(DRAFT_MODE_COOKIE) === secret;
     },
     enable(): void {
+      // Under a static export's `dynamic = "error"`, Next.js throws before the
+      // mutation, so the handler can catch it.
+      // Ported from Next.js: packages/next/src/server/request/draft-mode.ts
+      // (trackDynamicDraftMode)
+      if (context.markDynamicError) throw context.markDynamicError("`draftMode().enable()`");
       // Mutating draft mode inside a cache scope would freeze a Set-Cookie
       // side-effect into the cached entry, so Next.js throws here. Match that.
       throwIfInsideCacheScope("draftMode().enable()");
@@ -1326,6 +1336,11 @@ export async function draftMode(): Promise<DraftModeResult> {
       state.draftModeCookieHeader = serialized;
     },
     disable(): void {
+      // Under a static export's `dynamic = "error"`, Next.js throws before the
+      // mutation, so the handler can catch it.
+      // Ported from Next.js: packages/next/src/server/request/draft-mode.ts
+      // (trackDynamicDraftMode)
+      if (context.markDynamicError) throw context.markDynamicError("`draftMode().disable()`");
       throwIfInsideCacheScope("draftMode().disable()");
       const activeContext = requireActiveDraftModeContext(state, context, "draftMode().disable()");
       markDynamicUsage();

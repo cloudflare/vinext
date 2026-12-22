@@ -17,6 +17,7 @@ import {
   _peekRequestScopedCacheLife,
 } from "vinext/shims/cache-request-state";
 import { runWithRootParamsUsage } from "vinext/shims/root-params";
+import { DynamicServerError, isDynamicServerError } from "vinext/shims/navigation-errors";
 import {
   applyCdnResponseHeaders,
   hasCdnResponsePolicy,
@@ -307,6 +308,12 @@ function configureAppRouteStaticGenerationContext(options: RunAppRouteHandlerOpt
     // Next.js's markCurrentScopeAsDynamic() throws at the API's call site.
     // Ported from Next.js: packages/next/src/server/app-render/dynamic-rendering.ts
     if (options.dynamicConfig === "error" && isBuildPrerender()) {
+      const route = options.routePattern ?? "unknown route";
+      // Ported from Next.js: packages/next/src/server/web/spec-extension/revalidate.ts
+      context.markDynamicServerUsage = (expression) =>
+        new DynamicServerError(
+          `Route ${route} couldn't be rendered statically because it used \`${expression}\`. See more info here: https://nextjs.org/docs/messages/dynamic-server-error`,
+        );
       context.markDynamicError = (expression) =>
         new Error(
           getAppRouteStaticGenerationErrorMessage(
@@ -882,6 +889,20 @@ async function executeAppRouteHandlerImpl(
           shouldApplyDraftPolicy,
         ),
       );
+    }
+
+    // Next.js's exportAppRoute writes nothing for a handler that threw dynamic
+    // usage, such as the DynamicServerError revalidateTag() throws during the
+    // build, and doesn't fail the build for it.
+    // Ported from Next.js: packages/next/src/export/routes/app-route.ts
+    if (isBuildPrerender() && !buildDynamicUsageError && isDynamicServerError(error)) {
+      const headers = new Headers();
+      applyPrerenderCacheLifeHeader(headers, { revalidate: 0 });
+      headers.set(
+        VINEXT_PRERENDER_ROUTE_HANDLER_HEADER,
+        encodePrerenderRouteHandlerMarker(options.routePattern),
+      );
+      return new Response(null, { status: 500, headers });
     }
 
     const handlerError = buildDynamicUsageError ?? error;
