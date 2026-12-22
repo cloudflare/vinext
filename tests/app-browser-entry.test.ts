@@ -1592,7 +1592,7 @@ describe("app browser entry navigation scheduling", () => {
       runRefresh,
     });
 
-    queue.markNavigationStart();
+    queue.markNavigationStart(1);
     queue.scheduleRefresh();
     queue.scheduleRefresh();
     expect(runRefresh).not.toHaveBeenCalled();
@@ -1600,7 +1600,7 @@ describe("app browser entry navigation scheduling", () => {
     queued.shift()?.();
     expect(runRefresh).not.toHaveBeenCalled();
 
-    queue.markNavigationSettled();
+    queue.markNavigationSettled(1);
     queued.shift()?.();
     expect(runRefresh).toHaveBeenCalledTimes(1);
 
@@ -1670,12 +1670,54 @@ describe("app browser entry navigation scheduling", () => {
       const queue = createServerActionQueue({ runRefresh: vi.fn() });
       const start = vi.fn(() => Promise.resolve("b-result"));
 
-      queue.markNavigationStart();
+      queue.markNavigationStart(1);
       const result = queue.run(start);
       await flush();
       expect(start).not.toHaveBeenCalled();
 
-      queue.markNavigationSettled();
+      queue.markNavigationSettled(1);
+      expect(start).toHaveBeenCalledTimes(1);
+      await expect(result).resolves.toBe("b-result");
+    });
+
+    // Like Next.js' navigate reducer resolving: the action runs against the
+    // navigation's new state while React may still be rendering it.
+    it("releases the queue once the navigation's new state is dispatched", async () => {
+      const runRefresh = vi.fn();
+      const queue = createServerActionQueue({ runRefresh });
+      const start = vi.fn(() => Promise.resolve("b-result"));
+
+      queue.markNavigationStart(1);
+      const result = queue.run(start);
+      queue.markNavigationDispatched(2);
+      expect(start).not.toHaveBeenCalled();
+
+      queue.markNavigationDispatched(1);
+      expect(start).toHaveBeenCalledTimes(1);
+      await expect(result).resolves.toBe("b-result");
+
+      // The deferred refresh still waits until the navigation settles: it
+      // re-renders the URL the page shows.
+      queue.scheduleRefresh();
+      await flush();
+      expect(runRefresh).not.toHaveBeenCalled();
+      queue.markNavigationSettled(1);
+      await flush();
+      expect(runRefresh).toHaveBeenCalledTimes(1);
+    });
+
+    it("waits for every navigation that holds the queue", async () => {
+      const queue = createServerActionQueue({ runRefresh: vi.fn() });
+      const start = vi.fn(() => Promise.resolve("b-result"));
+
+      queue.markNavigationStart(1);
+      queue.markNavigationStart(2);
+      const result = queue.run(start);
+      // The superseded navigation settles without dispatching.
+      queue.markNavigationSettled(1);
+      expect(start).not.toHaveBeenCalled();
+
+      queue.markNavigationDispatched(2);
       expect(start).toHaveBeenCalledTimes(1);
       await expect(result).resolves.toBe("b-result");
     });
@@ -1687,7 +1729,7 @@ describe("app browser entry navigation scheduling", () => {
 
       const resultA = queue.run(() => a.promise);
       const resultB = queue.run(startB);
-      queue.markNavigationStart();
+      queue.markNavigationStart(1);
 
       // The discarded action settling mid-navigation doesn't start B: B would
       // run against the state from before the navigation.
@@ -1695,7 +1737,7 @@ describe("app browser entry navigation scheduling", () => {
       await expect(resultA).resolves.toBe("a-result");
       expect(startB).not.toHaveBeenCalled();
 
-      queue.markNavigationSettled();
+      queue.markNavigationSettled(1);
       expect(startB).toHaveBeenCalledTimes(1);
       await expect(resultB).resolves.toBe("b-result");
     });
@@ -1708,8 +1750,8 @@ describe("app browser entry navigation scheduling", () => {
 
       const resultA = queue.run(() => a.promise);
       const resultB = queue.run(() => b.promise);
-      queue.markNavigationStart();
-      queue.markNavigationSettled();
+      queue.markNavigationStart(1);
+      queue.markNavigationSettled(1);
       const resultC = queue.run(startC);
 
       // A was discarded: settling it now must not start C while B is in flight.
@@ -1730,7 +1772,7 @@ describe("app browser entry navigation scheduling", () => {
 
       const resultA = queue.run(() => a.promise);
       const resultB = queue.run(() => b.promise);
-      queue.markNavigationStart();
+      queue.markNavigationStart(1);
 
       // A revalidated, but the navigation discarded it.
       a.resolve("revalidated");
@@ -1739,7 +1781,7 @@ describe("app browser entry navigation scheduling", () => {
       await flush();
       expect(runRefresh).not.toHaveBeenCalled();
 
-      queue.markNavigationSettled();
+      queue.markNavigationSettled(1);
       await flush();
       expect(runRefresh).not.toHaveBeenCalled();
 
@@ -4134,6 +4176,53 @@ describe("app browser navigation controller", () => {
       expect(stateRef.current.routeId).toBe("route:/dashboard");
     } finally {
       clearSpy.mockRestore();
+      detach();
+    }
+  });
+
+  // A Server Action starting while a navigation renders runs against the
+  // navigation's state, as Next.js' action queue does once the navigate
+  // reducer resolves.
+  it("gives a starting action the dispatched navigation's state until its render settles", async () => {
+    const onNavigationPayloadDispatched = vi.fn();
+    const { controller, detach, stateRef, waitForNextVisibleCommitDispatch } =
+      createControllerHarness(createState(), { onNavigationPayloadDispatched });
+    vi.stubGlobal("window", { location: { href: "https://example.com/dashboard" } });
+
+    try {
+      const navId = controller.beginNavigation();
+      const dispatched = waitForNextVisibleCommitDispatch();
+      void renderCurrentStateNavigationPayload(controller, {
+        payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
+        actionType: "navigate",
+        createNavigationCommitEffect: noopCommitEffect,
+        historyUpdateMode: "push",
+        navigationSnapshot: createClientNavigationRenderSnapshot(
+          "https://example.com/dashboard",
+          {},
+        ),
+        nextElements: Promise.resolve(createResolvedElements("route:/dashboard", "/")),
+        operationLane: "navigation",
+        params: {},
+        pendingRouterState: null,
+        previousNextUrl: null,
+        targetHref: "/dashboard",
+        navId,
+      });
+      await dispatched;
+
+      expect(onNavigationPayloadDispatched).toHaveBeenCalledWith(navId);
+      const pending = controller.getActionInitiationState();
+      expect(pending.fromPendingNavigation).toBe(true);
+      expect(pending.href).toBe("https://example.com/dashboard");
+      expect(pending.state.routeId).toBe("route:/dashboard");
+
+      controller.commitNavigationRender(stateRef.current.renderId);
+      const committed = controller.getActionInitiationState();
+      expect(committed.fromPendingNavigation).toBe(false);
+      expect(committed.state).toBe(stateRef.current);
+    } finally {
+      vi.unstubAllGlobals();
       detach();
     }
   });

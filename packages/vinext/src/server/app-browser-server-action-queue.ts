@@ -5,12 +5,15 @@
  *
  * - Actions run one at a time, in dispatch order.
  * - A navigation discards the action in flight and takes its place at the
- *   head of the queue: the waiting actions run once it settles, against the
- *   state it committed. (The discarded action's result is dropped where it
+ *   head of the queue. (The discarded action's result is dropped where it
  *   commits, by its navigation id; its caller still settles.)
- * - An action dispatched while a navigation is pending waits for it.
+ * - Like Next.js' navigate reducer, a navigation holds the queue until its
+ *   new router state is known: here, until its payload is dispatched (or it
+ *   settles without one). The waiting actions then run against that state,
+ *   while React may still be rendering it.
  * - A refresh requested by a discarded action that revalidated runs once,
- *   when nothing is in flight and nothing waits.
+ *   when nothing is in flight, nothing waits and no navigation is still
+ *   pending: the refresh re-renders the URL the page shows.
  */
 
 type QueuedServerAction = {
@@ -23,8 +26,10 @@ export type ServerActionQueue = {
   /** Starts the action once every action before it and every pending navigation settled. */
   run<T>(start: () => Promise<T>): Promise<T>;
   /** A navigation started: it discards the action in flight and holds the queue. */
-  markNavigationStart(): void;
-  markNavigationSettled(): void;
+  markNavigationStart(navigationId: number): void;
+  /** The navigation's new router state was dispatched: it no longer holds the queue. */
+  markNavigationDispatched(navigationId: number): void;
+  markNavigationSettled(navigationId: number): void;
   /** Requests one refresh for when the queue is idle. */
   scheduleRefresh(): void;
 };
@@ -41,12 +46,15 @@ export function createServerActionQueue(options: ServerActionQueueOptions): Serv
   // discarded action is no longer here and doesn't advance the queue when it
   // settles.
   let inFlight: QueuedServerAction | null = null;
-  let activeNavigationCount = 0;
+  // Navigations whose new router state isn't known yet: they hold the queue.
+  const holdingNavigations = new Set<number>();
+  // Navigations that haven't settled yet: they hold the deferred refresh.
+  const activeNavigations = new Set<number>();
   let refreshPending = false;
   let flushQueued = false;
 
   function isIdle(): boolean {
-    return activeNavigationCount === 0 && inFlight === null && waiting.length === 0;
+    return activeNavigations.size === 0 && inFlight === null && waiting.length === 0;
   }
 
   function flushRefresh(): void {
@@ -72,10 +80,10 @@ export function createServerActionQueue(options: ServerActionQueueOptions): Serv
   }
 
   function runNext(): void {
-    if (inFlight !== null || activeNavigationCount > 0) return;
+    if (inFlight !== null || holdingNavigations.size > 0) return;
     const action = waiting.shift();
     if (action === undefined) {
-      if (refreshPending) queueRefreshFlush();
+      if (refreshPending && isIdle()) queueRefreshFlush();
       return;
     }
     inFlight = action;
@@ -108,14 +116,17 @@ export function createServerActionQueue(options: ServerActionQueueOptions): Serv
         runNext();
       });
     },
-    markNavigationStart() {
-      activeNavigationCount += 1;
+    markNavigationStart(navigationId) {
+      holdingNavigations.add(navigationId);
+      activeNavigations.add(navigationId);
       inFlight = null;
     },
-    markNavigationSettled() {
-      if (activeNavigationCount > 0) {
-        activeNavigationCount -= 1;
-      }
+    markNavigationDispatched(navigationId) {
+      if (holdingNavigations.delete(navigationId)) runNext();
+    },
+    markNavigationSettled(navigationId) {
+      holdingNavigations.delete(navigationId);
+      activeNavigations.delete(navigationId);
       runNext();
     },
     scheduleRefresh() {

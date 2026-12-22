@@ -124,6 +124,17 @@ type BrowserNavigationControllerDeps = {
     previousNextUrl: string | null,
     bfcacheIds?: Readonly<Record<string, string>> | null,
   ) => void;
+  // A navigation's new router state was dispatched; React may still be
+  // rendering it.
+  onNavigationPayloadDispatched?: (navId: number) => void;
+};
+
+/** The router state, and its URL, that a Server Action starting now runs against. */
+export type ActionInitiationState = {
+  href: string;
+  /** The state is a navigation's that React hasn't committed yet. */
+  fromPendingNavigation: boolean;
+  state: AppRouterState;
 };
 
 type BrowserNavigationPayloadOptions = {
@@ -162,6 +173,7 @@ type BrowserNavigationPayloadOptions = {
 
 type BrowserNavigationController = {
   beginNavigation(): number;
+  getActionInitiationState(): ActionInitiationState;
   getActiveNavigationId(): number;
   hasBrowserRouterState(): boolean;
   getBrowserRouterState(): AppRouterState;
@@ -381,6 +393,16 @@ export function createAppBrowserNavigationController(
   // navigation's own URL: its authoritative render still commits, but keeps
   // the URL the write set, as in Next.js.
   let retiredNavigationUrl: { navigationId: number; href: string } | null = null;
+  // The current navigation's dispatched router state until its render
+  // settles. Like the state Next.js' action queue holds once the navigate
+  // reducer resolves, it is what a Server Action starting meanwhile runs
+  // against.
+  let dispatchedNavigation: {
+    href: string;
+    navId: number;
+    renderId: number;
+    state: AppRouterState;
+  } | null = null;
 
   let setBrowserRouterState: Dispatch<AppRouterState | Promise<AppRouterState>> | null = null;
   let browserRouterStateRef: BrowserRouterStateRef | null = null;
@@ -436,11 +458,31 @@ export function createAppBrowserNavigationController(
     pendingUserNavigationCommitStarted = false;
     pendingUserNavigationShellHref = null;
     retiredNavigationUrl = null;
+    dispatchedNavigation = null;
     return activeNavigationId;
   }
 
   function getActiveNavigationId(): number {
     return activeNavigationId;
+  }
+
+  function getActionInitiationState(): ActionInitiationState {
+    if (dispatchedNavigation !== null && dispatchedNavigation.navId === activeNavigationId) {
+      const { href, navId } = dispatchedNavigation;
+      return {
+        // A retired URL is not becoming visible: the render keeps the current one.
+        href: isRetiredNavigationUrl(navId, href)
+          ? window.location.href
+          : normalizeBrowserHref(href),
+        fromPendingNavigation: true,
+        state: dispatchedNavigation.state,
+      };
+    }
+    return {
+      href: window.location.href,
+      fromPendingNavigation: false,
+      state: getBrowserRouterState(),
+    };
   }
 
   function allocateRenderId(): number {
@@ -668,6 +710,7 @@ export function createAppBrowserNavigationController(
       }
 
       pendingNavigationCommits.delete(pendingId);
+      if (dispatchedNavigation?.renderId === pendingId) dispatchedNavigation = null;
       const didCommit = committed && pendingId === renderId;
       if (didCommit && pendingCommit.committedState !== null) {
         pendingCommit.onCommittedState?.(pendingCommit.committedState);
@@ -1188,6 +1231,22 @@ export function createAppBrowserNavigationController(
         shouldRepublishPendingRouterState(options),
         options.takeTransitionTypes,
       );
+      const dispatchedState = pendingNavigationCommits.get(renderId)?.committedState ?? null;
+      // An optimistic shell is not the navigation's result; its authoritative
+      // render that follows is.
+      if (
+        dispatchedState !== null &&
+        options.navigationCommitKind !== "detached" &&
+        isCurrentNavigation(options.navId)
+      ) {
+        dispatchedNavigation = {
+          href: options.targetHref,
+          navId: options.navId,
+          renderId,
+          state: dispatchedState,
+        };
+        deps.onNavigationPayloadDispatched?.(options.navId);
+      }
       if (options.navigationResponseCompletion) {
         // Keep the live Flight branch streaming. If React commits it normally,
         // NavigationCommitSignal removes this render from the pending map
@@ -1345,6 +1404,7 @@ export function createAppBrowserNavigationController(
 
   return {
     beginNavigation,
+    getActionInitiationState,
     getActiveNavigationId,
     hasBrowserRouterState,
     getBrowserRouterState,

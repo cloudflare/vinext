@@ -415,6 +415,7 @@ const browserNavigationController = createAppBrowserNavigationController({
   },
   syncHistoryStatePreviousNextUrl: (previousNextUrl, bfcacheIds) =>
     historyController.syncCurrentHistoryStatePreviousNextUrl(previousNextUrl, bfcacheIds),
+  onNavigationPayloadDispatched: (navId) => serverActionQueue.markNavigationDispatched(navId),
 });
 const serverActionQueue: ServerActionQueue = hasServerActions
   ? createServerActionQueue({
@@ -431,6 +432,7 @@ const serverActionQueue: ServerActionQueue = hasServerActions
       },
     })
   : {
+      markNavigationDispatched() {},
       markNavigationSettled() {},
       markNavigationStart() {},
       run: (start) => start(),
@@ -865,12 +867,17 @@ async function learnOptimisticRouteTemplatesFromPrefetchCache(options: {
 }
 
 function createActionInitiationSnapshot() {
-  const routerState = getBrowserRouterState();
-  return createServerActionInitiationSnapshot({
-    href: window.location.href,
-    navigationId: browserNavigationController.getActiveNavigationId(),
-    routerState,
-  });
+  // A navigation whose state was dispatched but not committed yet gives the
+  // state (and URL) the action runs against, as Next.js' action queue state.
+  const initiation = browserNavigationController.getActionInitiationState();
+  return {
+    ...createServerActionInitiationSnapshot({
+      href: initiation.href,
+      navigationId: browserNavigationController.getActiveNavigationId(),
+      routerState: initiation.state,
+    }),
+    fromPendingNavigation: initiation.fromPendingNavigation,
+  };
 }
 
 type ActionInitiationSnapshot = ReturnType<typeof createActionInitiationSnapshot>;
@@ -2119,8 +2126,12 @@ function registerServerActionCallback(): void {
                 }
               });
             },
-            syncCurrentHistoryState: (previousNextUrl, bfcacheIds) =>
-              historyController.syncCurrentHistoryStatePreviousNextUrl(previousNextUrl, bfcacheIds),
+            syncCurrentHistoryState: (previousNextUrl, bfcacheIds) => {
+              // The current entry is still the page the navigation leaves; its
+              // own commit writes the metadata of the state the action used.
+              if (actionInitiation.fromPendingNavigation) return;
+              historyController.syncCurrentHistoryStatePreviousNextUrl(previousNextUrl, bfcacheIds);
+            },
             syncServerActionHttpFallbackHead,
           }),
         );
@@ -2364,7 +2375,7 @@ function bootstrapHydration(
     // Hoist navId above try so the catch and finally blocks can reference it.
     const navId = browserNavigationController.beginNavigation();
     const navigationCacheGeneration = clientNavigationCacheGeneration;
-    serverActionQueue.markNavigationStart();
+    serverActionQueue.markNavigationStart(navId);
 
     // Loop variables for inline redirect following. On a redirect, these are
     // updated and the loop continues without returning or re-entering navigateRsc,
@@ -3468,7 +3479,7 @@ function bootstrapHydration(
       // checks, and error paths. The finally runs even when the catch returns.
       // settlePendingBrowserRouterState is idempotent via the settled flag.
       browserNavigationController.finalizeNavigation(navId, pendingRouterState);
-      serverActionQueue.markNavigationSettled();
+      serverActionQueue.markNavigationSettled(navId);
       releaseNavigationInFlight();
       if (startedHardNavigation) {
         await waitForMpaNavigationRestore();
@@ -3582,11 +3593,11 @@ function bootstrapHydration(
     const snapshotNavigationId = browserNavigationController.beginNavigation();
     // A traversal discards the Server Action in flight, as any navigation
     // does, and queued actions run once it has restored its entry.
-    serverActionQueue.markNavigationStart();
+    serverActionQueue.markNavigationStart(snapshotNavigationId);
     try {
       restorePopstateEntry(event, href, snapshotNavigationId, isExternalHistoryEntry);
     } finally {
-      serverActionQueue.markNavigationSettled();
+      serverActionQueue.markNavigationSettled(snapshotNavigationId);
     }
   });
 
