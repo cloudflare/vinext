@@ -1802,6 +1802,31 @@ describe("app browser entry navigation scheduling", () => {
       expect(isADiscarded()).toBe(true);
     });
 
+    // ACTION_RESTORE replaces the pending navigation node in Next.js' queue:
+    // a navigation a raw history write discarded holds nothing, though its
+    // Flight body (no longer abortable) never lets it settle.
+    it("releases a navigation's hold once a URL-only navigation discards it", async () => {
+      const runRefresh = vi.fn();
+      const queue = createServerActionQueue({ runRefresh });
+      const start = vi.fn(() => Promise.resolve("b-result"));
+
+      queue.markNavigationStart(1);
+      const result = queue.run(start);
+      queue.scheduleRefresh();
+      await flush();
+      expect(start).not.toHaveBeenCalled();
+      expect(runRefresh).not.toHaveBeenCalled();
+
+      queue.discardNavigation();
+      expect(start).toHaveBeenCalledTimes(1);
+      await expect(result).resolves.toBe("b-result");
+      await flush();
+      expect(runRefresh).toHaveBeenCalledTimes(1);
+
+      // The discarded navigation settling later changes nothing.
+      queue.markNavigationSettled(1);
+    });
+
     // A newer navigation replaces the older one as the queue's pending node,
     // so its settlement flushes the refresh though the older never settles.
     it("doesn't hold the deferred refresh for a superseded navigation", async () => {
@@ -5666,6 +5691,19 @@ describe("app browser navigation controller", () => {
       expect(next.uncommitted).toBe(true);
       expect(next.state).toBe(dispatched);
       expect(next.href).toBe("https://example.com/settings");
+
+      // A URL-only navigation (a shallow history write) before React renders
+      // A's state: the next action posts from the URL the write set, as
+      // ACTION_RESTORE updates the queue state's canonical URL.
+      vi.stubGlobal("window", {
+        ...window,
+        location: { ...window.location, href: "https://example.com/settings?shallow=1" },
+      });
+      expect(controller.getActionInitiationState()).toMatchObject({
+        href: "https://example.com/settings?shallow=1",
+        state: dispatched,
+        uncommitted: true,
+      });
 
       stateRef.current = dispatched;
       controller.commitNavigationRender(dispatched.renderId);

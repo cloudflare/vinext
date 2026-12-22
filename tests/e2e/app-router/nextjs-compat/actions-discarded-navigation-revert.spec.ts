@@ -307,4 +307,51 @@ test.describe("Server Action queue", () => {
     expect(url.pathname).toBe(ORIGIN);
     expect(url.search).toBe("?shallow=1");
   });
+  // Next.js checks the discarded flag before applying any reducer result, a
+  // document load for an external redirect included.
+  test("a shallow history.pushState keeps a discarded action from loading a document", async ({
+    page,
+  }) => {
+    const externalLoads: string[] = [];
+    await page.route("https://external.invalid/**", (route) => {
+      externalLoads.push(route.request().url());
+      return route.fulfill({ status: 200, contentType: "text/html", body: "<h1>external</h1>" });
+    });
+    const { gate } = await openOrigin(page);
+
+    const heldA = gate.holdNextAction();
+    await page.click("#dispatch-redirect-external");
+    const actionA = await heldA;
+
+    await page.click("#shallow-push");
+    await expect(page.locator("#search")).toHaveText("shallow=1");
+
+    actionA.release();
+    await expect(page.locator("#status-a")).toHaveAttribute("data-status", "redirected");
+    await page.waitForTimeout(NO_REQUEST_WINDOW_MS);
+    expect(externalLoads).toEqual([]);
+    await expect(page.locator("#origin")).toHaveText("Origin page");
+    expect(new URL(page.url()).search).toBe("?shallow=1");
+  });
+
+  // needsRefresh is set for any discarded action that revalidated, a
+  // redirecting one included: the page left showing refreshes.
+  test("a discarded revalidating redirect refreshes the page left showing", async ({ page }) => {
+    const { gate, initialRender } = await openOrigin(page);
+
+    const heldA = gate.holdNextAction();
+    await page.click("#dispatch-revalidate-redirect");
+    const actionA = await heldA;
+
+    await page.click("#shallow-push");
+    await expect(page.locator("#search")).toHaveText("shallow=1");
+
+    actionA.release();
+    await expect(page.locator("#status-a")).toHaveAttribute("data-status", "redirected");
+    await expect(page.locator("#stamp")).not.toHaveAttribute("data-render", initialRender);
+    await expect(page.locator("#origin")).toHaveText("Origin page");
+    const url = new URL(page.url());
+    expect(url.pathname).toBe(ORIGIN);
+    expect(url.search).toBe("?shallow=1");
+  });
 });

@@ -2,7 +2,14 @@
 
 import { useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { echo, redirectToDest, reject, revalidate } from "./actions";
+import {
+  echo,
+  redirectExternal,
+  redirectToDest,
+  reject,
+  revalidate,
+  revalidateAndRedirect,
+} from "./actions";
 
 // Rendered in the layout so the statuses survive navigations.
 export function Controls() {
@@ -40,10 +47,10 @@ export function Controls() {
     }
   }
 
-  async function dispatchRedirect() {
+  async function dispatchRedirecting(action: () => Promise<void>) {
     setA("pending");
     try {
-      await redirectToDest();
+      await action();
       setA("resolved");
     } catch {
       // The redirect rejects the caller while the router follows it.
@@ -89,8 +96,17 @@ export function Controls() {
       <button id="dispatch-revalidate" onClick={dispatchRevalidate}>
         dispatch revalidating action
       </button>
-      <button id="dispatch-redirect" onClick={dispatchRedirect}>
+      <button id="dispatch-redirect" onClick={() => dispatchRedirecting(redirectToDest)}>
         dispatch redirecting action
+      </button>
+      <button id="dispatch-redirect-external" onClick={() => dispatchRedirecting(redirectExternal)}>
+        dispatch externally redirecting action
+      </button>
+      <button
+        id="dispatch-revalidate-redirect"
+        onClick={() => dispatchRedirecting(revalidateAndRedirect)}
+      >
+        dispatch revalidating redirecting action
       </button>
       <button id="dispatch-b" onClick={dispatchB}>
         dispatch queued action

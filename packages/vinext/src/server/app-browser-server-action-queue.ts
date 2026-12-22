@@ -45,6 +45,12 @@ export type ServerActionQueue = {
   run<T>(start: (control: ServerActionQueueControl) => Promise<T>): Promise<T>;
   /** A URL-only navigation discards the action in flight, which leaves the head. */
   discardInFlight(): void;
+  /**
+   * A URL-only navigation discarded the pending navigation too: it takes its
+   * place, as ACTION_RESTORE replaces the pending node in Next.js' queue, so
+   * the discarded one no longer holds the queue or the deferred refresh.
+   */
+  discardNavigation(): void;
   /** A navigation started: it discards the action in flight and holds the queue. */
   markNavigationStart(navigationId: number): void;
   /** The navigation's new router state was dispatched: it no longer holds the queue. */
@@ -163,6 +169,11 @@ export function createServerActionQueue(options: ServerActionQueueOptions): Serv
     discardInFlight() {
       if (inFlight === null) return;
       discardHead();
+      runNext();
+    },
+    discardNavigation() {
+      holdingNavigation = null;
+      activeNavigation = null;
       runNext();
     },
     markNavigationStart(navigationId) {

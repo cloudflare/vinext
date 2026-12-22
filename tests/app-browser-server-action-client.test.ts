@@ -637,6 +637,7 @@ describe("app browser server action client", () => {
         clientRscCompatibilityId: options.clientRscCompatibilityId ?? null,
         commitSameUrlNavigatePayload: vi.fn(),
         navigationPlanner,
+        onRouterStateReady: vi.fn(),
         performHardNavigation: vi.fn(),
         renderRedirectPayload: vi.fn(),
         syncCurrentHistoryState: vi.fn(),
@@ -705,6 +706,30 @@ describe("app browser server action client", () => {
 
       await expect(result).rejects.toBe(thrown);
       expect(deps.performHardNavigation).toHaveBeenCalledTimes(1);
+    });
+
+    // The action queue moves on once the router state is decided, as Next.js'
+    // reducer resolves apart from the caller's still-streaming thrown value.
+    it("reports the router state ready on a mismatch before the thrown value settles", async () => {
+      const thrown = new Error("save failed");
+      let settleThrown!: (value: unknown) => void;
+      const thrownValue = new Promise<unknown>((resolve) => {
+        settleThrown = resolve;
+      });
+      vi.mocked(createFromFetch).mockResolvedValueOnce({
+        returnValue: { ok: false, data: thrownValue },
+      });
+      const { deps, result } = invokeWithResponse(skewedResponse({}, 500), {
+        clientRscCompatibilityId: "older-build",
+      });
+      const rejection = expect(result).rejects.toBe(thrown);
+
+      await vi.waitFor(() => {
+        expect(deps.onRouterStateReady).toHaveBeenCalledTimes(1);
+      });
+      expect(deps.performHardNavigation).toHaveBeenCalledTimes(1);
+      settleThrown(thrown);
+      await rejection;
     });
 
     it("rejects with the redirect error on a mismatched action redirect", async () => {

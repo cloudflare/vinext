@@ -247,6 +247,8 @@ export async function invokeClientServerAction(
       );
     } finally {
       applyHardNavigationDecision();
+      // The router state is decided; the caller's value may still stream.
+      deps.onRouterStateReady?.();
     }
     return readServerActionReturnValue(skewedResult, fetchResponse.status);
   }

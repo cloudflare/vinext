@@ -19,3 +19,12 @@ export async function revalidate() {
 export async function redirectToDest() {
   redirect("/nextjs-compat/action-queue/dest");
 }
+
+export async function redirectExternal() {
+  redirect("https://external.invalid/landing");
+}
+
+export async function revalidateAndRedirect() {
+  revalidatePath("/nextjs-compat/action-queue", "layout");
+  redirect("/nextjs-compat/action-queue/dest");
+}

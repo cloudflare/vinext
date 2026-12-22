@@ -476,12 +476,16 @@ export function createAppBrowserNavigationController(
 
   function getActionInitiationState(): ActionInitiationState {
     if (uncommittedState !== null && uncommittedState.navId === activeNavigationId) {
-      const { href, navId } = uncommittedState;
+      const { href, kind, navId } = uncommittedState;
       return {
-        // A retired URL is not becoming visible: the render keeps the current one.
-        href: isRetiredNavigationUrl(navId, href)
-          ? window.location.href
-          : normalizeBrowserHref(href),
+        // A same-URL action keeps the URL, so the current one is its URL, also
+        // after a URL-only navigation (as ACTION_RESTORE updates the queue
+        // state's canonical URL). A retired navigation URL is not becoming
+        // visible: the render keeps the current one.
+        href:
+          kind === "action" || isRetiredNavigationUrl(navId, href)
+            ? window.location.href
+            : normalizeBrowserHref(href),
         uncommitted: true,
         state: uncommittedState.state,
       };

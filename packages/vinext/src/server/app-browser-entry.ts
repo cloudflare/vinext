@@ -114,6 +114,7 @@ import {
   createServerActionInitiationSnapshot,
   resolveServerActionOperationLane,
   resolveServerActionReturnValue,
+  shouldScheduleRefreshForDiscardedServerAction,
   type ServerActionRevalidationKind,
   type AppBrowserServerActionResult,
 } from "./app-browser-action-result.js";
@@ -437,6 +438,7 @@ const serverActionQueue: ServerActionQueue = hasServerActions
     })
   : {
       discardInFlight() {},
+      discardNavigation() {},
       markNavigationDispatched() {},
       markNavigationSettled() {},
       markNavigationStart() {},
@@ -2140,8 +2142,12 @@ function registerServerActionCallback(): void {
             commitSameUrlNavigatePayload,
             navigationPlanner,
             onRouterStateReady: queue.release,
-            performHardNavigation: (url, historyMode) =>
-              browserNavigationController.performHardNavigation(url, historyMode),
+            performHardNavigation: (url, historyMode) => {
+              // A discarded action's outcome is not applied, a document load
+              // included.
+              if (queue.isDiscarded()) return;
+              browserNavigationController.performHardNavigation(url, historyMode);
+            },
             renderRedirectPayload(elements, target, actionInitiation, revalidation) {
               // Action redirects bypass navigateClientSide. Reset the previous
               // link's pending indicator when this action still owns navigation;
@@ -2211,6 +2217,17 @@ function registerServerActionCallback(): void {
                 isDiscarded: queue.isDiscarded,
                 onVisibleCommitDispatched: releaseQueue,
               })
+                .then((outcome) => {
+                  // Like Next.js' needsRefresh for any discarded action that
+                  // revalidated: the page it leaves showing refreshes.
+                  if (
+                    outcome === "no-commit" &&
+                    queue.isDiscarded() &&
+                    shouldScheduleRefreshForDiscardedServerAction(revalidation)
+                  ) {
+                    serverActionQueue.scheduleRefresh();
+                  }
+                })
                 .catch(() => {
                   // A newer navigation aborts the source page's fetch, and owns
                   // the document now.
@@ -3660,6 +3677,7 @@ function bootstrapHydration(
         // Only cancels a request still waiting for its response; a Flight body
         // React is already decoding has released its abort handle.
         navigationAbortCoordinator.abortActive();
+        serverActionQueue.discardNavigation();
       }
       preemptServerActionInFlight();
     },
