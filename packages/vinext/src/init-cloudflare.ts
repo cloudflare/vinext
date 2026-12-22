@@ -283,12 +283,23 @@ export function setupCloudflareStaticExportFiles(
         generateTypedCloudflareConfig(projectInfo, cloudflare, context.today),
       );
       generatedPlatformFiles.push("cloudflare.config.ts");
-    } else if (fs.readFileSync(configPath, "utf-8").includes("entrypoint")) {
-      nextSteps.push(
-        "Warning: cloudflare.config.ts may set a Worker entrypoint. A static export deploys as",
-        "   static assets only: remove the entrypoint and the Worker bindings, and set",
-        '   "assets.notFoundHandling" to "404-page" so unmatched URLs get the exported 404.html.',
-      );
+    } else {
+      // Like the Wrangler `main` check above, a text match: `cf deploy <dir>`
+      // rejects both a Worker entrypoint and Containers.
+      const existingConfig = fs.readFileSync(configPath, "utf-8");
+      if (existingConfig.includes("entrypoint")) {
+        nextSteps.push(
+          "Warning: cloudflare.config.ts may set a Worker entrypoint. A static export deploys as",
+          "   static assets only: remove the entrypoint and the Worker bindings, and set",
+          '   "assets.notFoundHandling" to "404-page" so unmatched URLs get the exported 404.html.',
+        );
+      }
+      if (existingConfig.includes("containers")) {
+        nextSteps.push(
+          "Warning: cloudflare.config.ts may configure Containers. A static export deploys as",
+          "   static assets only, with no Worker to run them: remove the containers.",
+        );
+      }
     }
   }
   if (

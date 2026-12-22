@@ -1465,6 +1465,63 @@ export function createBuilder(config) {
     });
   });
 
+  // Wrangler rejects both for an assets-only Worker (validateAssetsArgsAndConfig,
+  // resolveAssetOptions), so a dry run reports them before the build.
+  it.each([
+    ['"binding":"ASSETS"', 'wrangler.jsonc sets "assets.binding"'],
+    ['"run_worker_first":true', 'wrangler.jsonc sets "assets.run_worker_first"'],
+    ['"run_worker_first":["/api/*"]', 'wrangler.jsonc sets "assets.run_worker_first"'],
+  ])(
+    "rejects a static export whose Wrangler assets set %s, in a dry run too",
+    async (assetsOption, message) => {
+      for (const dryRun of [true, false]) {
+        writeStaticExportProject("wrangler");
+        writeFile(
+          "wrangler.jsonc",
+          `{"name":"static-export-app","compatibility_date":"2026-01-01","assets":{"directory":"dist/client",${assetsOption}}}\n`,
+        );
+        const { deploy } = await import("../packages/cloudflare/src/deploy.js");
+
+        await expect(deploy({ root: tmpDir, skipBuild: true, dryRun })).rejects.toThrow(message);
+        expect(runPrerenderMock).not.toHaveBeenCalled();
+        expect(spawn).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it("deploys a static export whose Wrangler assets set run_worker_first: false", async () => {
+    writeStaticExportProject("wrangler");
+    writeFile(
+      "wrangler.jsonc",
+      '{"name":"static-export-app","compatibility_date":"2026-01-01","assets":{"directory":"dist/client","run_worker_first":false}}\n',
+    );
+    const { deploy } = await import("../packages/cloudflare/src/deploy.js");
+
+    await expect(deploy({ root: tmpDir, skipBuild: true, dryRun: true })).resolves.toBeUndefined();
+  });
+
+  // A cloudflare() the Vite config composes from another module is missed by
+  // the source scan, but not by the loaded plugins: the export keeps its
+  // Worker path, which reports the plugin the scan can't see, as before.
+  it("doesn't deploy a static export as assets only when its loaded config composes cloudflare()", async () => {
+    writeStaticExportProject("wrangler");
+    writeFile(
+      "worker-plugins.ts",
+      'import { cloudflare } from "@cloudflare/vite-plugin";\n\nexport const workerPlugins = () => [cloudflare()];\n',
+    );
+    writeFile(
+      "vite.config.ts",
+      'import vinext from "../packages/vinext/src/index";\nimport { workerPlugins } from "./worker-plugins";\n\nexport default { plugins: [vinext(), ...workerPlugins()] };\n',
+    );
+    const { deploy } = await import("../packages/cloudflare/src/deploy.js");
+
+    await expect(deploy({ root: tmpDir, skipBuild: true, dryRun: true })).rejects.toThrow(
+      "Missing @cloudflare/vite-plugin",
+    );
+    expect(runPrerenderMock).not.toHaveBeenCalled();
+    expect(spawn).not.toHaveBeenCalled();
+  });
+
   it("rejects cache warming for a static export, which has no Worker", async () => {
     writeStaticExportProject("wrangler");
     const { deploy } = await import("../packages/cloudflare/src/deploy.js");

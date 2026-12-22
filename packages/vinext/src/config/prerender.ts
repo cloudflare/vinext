@@ -161,6 +161,24 @@ export function resolveViteConfigClientOutDir(
   );
 }
 
+/**
+ * Whether a loaded Vite config's plugins include `@cloudflare/vite-plugin`'s
+ * `cloudflare()`, however the config composes them, by the plugin names vinext
+ * itself detects it by.
+ */
+export async function hasCloudflarePluginInPlugins(
+  plugins: PluginOption[] | undefined,
+): Promise<boolean> {
+  const flattened = await flattenPluginOptions(plugins);
+  return flattened.some(
+    (plugin) =>
+      isUnknownRecord(plugin) &&
+      typeof plugin.name === "string" &&
+      (plugin.name === "vite-plugin-cloudflare" ||
+        plugin.name.startsWith("vite-plugin-cloudflare:")),
+  );
+}
+
 export async function loadVinextRouteRootConfigFromViteConfig(
   vite: ViteConfigLoader,
   root: string,

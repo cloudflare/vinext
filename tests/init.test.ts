@@ -1818,6 +1818,36 @@ export default defineConfig({
     expect(output).toContain("Warning: vite.config.ts adds cloudflare()");
   });
 
+  // `cf deploy <directory>` rejects a Worker entrypoint and Containers.
+  it.each([
+    {
+      name: "a Worker entrypoint",
+      worker: 'entrypoint: "./worker/index.ts" ',
+      containers: "",
+      warning: "Warning: cloudflare.config.ts may set a Worker entrypoint",
+    },
+    {
+      name: "Containers",
+      worker: "",
+      containers: ', containers: [{ name: "box", image: { dockerfile: "./Dockerfile" } }]',
+      warning: "Warning: cloudflare.config.ts may configure Containers",
+    },
+  ])(
+    "warns about $name an existing static export cloudflare.config.ts keeps",
+    async ({ worker, containers, warning }) => {
+      setupProject(tmpDir, { router: "app", typeModule: true });
+      writeFile(tmpDir, "next.config.mjs", 'export default { output: "export" };\n');
+      const config = `export default { worker: { name: "existing", compatibilityDate: "2026-01-01", ${worker}}${containers} };\n`;
+      writeFile(tmpDir, "cloudflare.config.ts", config);
+      const { output } = await runInit(tmpDir, {
+        install: false,
+        cloudflare: { dataCache: "none", cdnCache: "none", imageOptimization: "none" },
+      });
+      expect(readFile(tmpDir, "cloudflare.config.ts")).toBe(config);
+      expect(output).toContain(warning);
+    },
+  );
+
   it.each([
     {
       name: "a shorthand output property",

@@ -39,6 +39,7 @@ import {
   findVinextCacheConfigInPlugins,
   findVinextPrerenderConfigInPlugins,
   findVinextRouteRootConfigInPlugins,
+  hasCloudflarePluginInPlugins,
   isConfiguredCdnResponsePolicyHeader,
   hasBuildIdentityResponseHeader,
   hasUncachedRequestRouting,
@@ -224,6 +225,7 @@ type ProjectWranglerApi = {
   ): {
     configPath?: string;
     main?: string;
+    assets?: { binding?: string; run_worker_first?: boolean | string[] };
     version_metadata?: { binding: string };
   };
 };
@@ -248,6 +250,8 @@ type DeployViteConfigMetadata = {
    * file says. A static export is exported into it and uploaded from it.
    */
   clientOutDir: string;
+  /** Whether the loaded config's plugins include cloudflare(), however composed. */
+  hasCloudflarePlugin: boolean;
 };
 
 /** The typed cf Vite plugin emits Worker and asset bundles into Build Output. */
@@ -722,6 +726,7 @@ async function loadDeployViteConfigMetadata(
     prerenderConfig: await findVinextPrerenderConfigInPlugins(plugins),
     routeRootConfig: outDir === undefined ? routeRootConfig : { ...routeRootConfig, outDir },
     clientOutDir: resolveViteConfigClientOutDir(root, loaded?.config, routeRootConfig),
+    hasCloudflarePlugin: await hasCloudflarePluginInPlugins(plugins),
   };
 }
 
@@ -2462,6 +2467,19 @@ async function resolveStaticExportWranglerConfig(
       `${configName} sets "main", but a static export deploys as static assets only, with no Worker. Remove "main" and the assets binding.`,
     );
   }
+  // Wrangler rejects both for an assets-only Worker (validateAssetsArgsAndConfig,
+  // resolveAssetOptions); `run_worker_first: false` is allowed.
+  if (resolved.assets?.binding !== undefined) {
+    throw new Error(
+      `${configName} sets "assets.binding", but a static export deploys as static assets only, with no Worker to bind them to. Remove the binding.`,
+    );
+  }
+  const runWorkerFirst = resolved.assets?.run_worker_first;
+  if (runWorkerFirst === true || Array.isArray(runWorkerFirst)) {
+    throw new Error(
+      `${configName} sets "assets.run_worker_first", but a static export deploys as static assets only, with no Worker to run first. Remove it.`,
+    );
+  }
   return resolved.configPath;
 }
 
@@ -2737,7 +2755,11 @@ export async function deploy(options: DeployOptions): Promise<void> {
       // A config that can't load can't build either; report the missing plugin.
     }
   }
-  const isAssetsOnlyExport = deployConfig?.nextConfig.output === "export";
+  // The source scan can miss a cloudflare() the config composes; the loaded
+  // plugins can't, so an export that still builds a Worker keeps it.
+  const isAssetsOnlyExport =
+    deployConfig?.nextConfig.output === "export" &&
+    !deployConfig.viteConfigMetadata.hasCloudflarePlugin;
   if (isAssetsOnlyExport) assertStaticExportDeployOptions(options);
   const missingDeps = getMissingDeps(info).filter(
     (dependency) => !isAssetsOnlyExport || dependency.name !== "@cloudflare/vite-plugin",
