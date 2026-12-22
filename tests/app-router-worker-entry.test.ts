@@ -715,10 +715,19 @@ describe("App Router Production server worker entry compatibility", () => {
           request: Request,
           env: unknown,
           ctx: undefined,
-          dispatchResponseStage: () => Promise<Response>,
+          dispatchResponseStage: (
+            request: Request,
+            props: { kind: string },
+            options: unknown,
+          ) => Promise<Response>,
         ): Promise<Response>;
       };
-      const dispatchResponseStage = vi.fn(async () => new Response("page"));
+      const dispatchResponseStage = vi.fn(
+        async (_request: Request, props: { kind: string }, _options: unknown) =>
+          props.kind === "app-not-found"
+            ? new Response("not found", { status: 404 })
+            : new Response("page"),
+      );
       const requestImage = (source: string) =>
         entry.handleRequestStage(
           new Request(
@@ -745,17 +754,24 @@ describe("App Router Production server worker entry compatibility", () => {
       expect(admitted.headers.get("x-middleware-image")).toBe("admitted");
       expect(fetchAsset).toHaveBeenCalledOnce();
 
-      // A source is served only as a public file; it never renders a page.
+      // A source is served only as a public file. A route it reaches runs, like
+      // Next.js' fetchInternalImage, and a 2xx it answers with isn't an image.
       const page = await requestImage("/page.png");
       expect(page.status).toBe(400);
       expect(await page.text()).toBe("The requested resource isn't a valid image.");
-      // A miss keeps the 404 of the not-found page it would render.
+      // A miss keeps the 404 its not-found page answers with.
       const missing = await requestImage("/missing.png");
       expect(missing.status).toBe(404);
       expect(await missing.text()).toBe(
         '"url" parameter is valid but internal response is invalid',
       );
-      expect(dispatchResponseStage).not.toHaveBeenCalled();
+      // The source's route runs outside the image request's shared cache.
+      expect(
+        dispatchResponseStage.mock.calls.map(([, props, options]) => [props.kind, options]),
+      ).toEqual([
+        ["page", { cache: "bypass" }],
+        ["app-not-found", { cache: "bypass" }],
+      ]);
       expect(fetchAsset).toHaveBeenCalledOnce();
 
       // A probe of a route that resolves to the image endpoint still receives
