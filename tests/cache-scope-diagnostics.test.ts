@@ -49,6 +49,12 @@ describe("cache-scope diagnostics match Next.js", () => {
       // Next.js: trackDynamic() in packages/next/src/server/route-modules/app-route/module.ts
       // rejects request reads in a private cache too, with the "use cache" message.
       requestUrlInPrivateCache: `Route "${route}": \`request.url\` can't be read inside \`"use cache"\`. Read it outside the cached function and pass what you need as an argument.\nLearn more: ${NEXT_REQUEST_IN_USE_CACHE}`,
+      // trackDynamic() throws without recording the error on the cache scope, so
+      // a private cached function that catches the read returns normally.
+      requestUrlCaughtInPrivateCache: "fallback",
+      // connection() and draftMode() keep the first caught violation
+      // (`workStore.invalidDynamicUsageError ??= error`), which fails the fill.
+      twoCaughtViolationsInPrivateCache: `Route "${route}": \`connection()\` can't be called inside \`"use cache: private"\` because private cached functions may run during prefetching, without a navigation request. Call it outside the cached function.\nLearn more: ${USE_CACHE_PRIVATE_API_DOCS}`,
     });
   }, 60_000);
 

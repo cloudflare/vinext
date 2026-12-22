@@ -335,10 +335,12 @@ export function getCacheScopeRoute(
  */
 export function recordUseCacheInvalidDynamicUsageError(error: Error): void {
   try {
+    // The first violation wins, as Next.js keeps it with
+    // `workStore.invalidDynamicUsageError ??= error`.
     const cacheCtx = _getUseCacheGuardContext();
-    if (cacheCtx) cacheCtx.invalidDynamicUsageError = error;
+    if (cacheCtx) cacheCtx.invalidDynamicUsageError ??= error;
     const ctx = getRequestContext();
-    if (ctx) ctx.invalidDynamicUsageError = error;
+    if (ctx) ctx.invalidDynamicUsageError ??= error;
     propagateInvalidDynamicUsageError(getHeadersShimState(), error);
   } catch {
     // Ignore — best-effort recording for dev diagnostics
@@ -388,19 +390,19 @@ export function throwIfInsideCacheScope(api: CacheScopeRequestApi): void {
  * Throw if a Route Handler reads request data (`expression`, such as
  * `request.cookies`) inside "use cache", "use cache: private" or
  * unstable_cache(). Unlike `cookies()`/`headers()`, the request object's
- * reads are rejected in a private cache too.
+ * reads are rejected in a private cache too. As in Next.js, the error is
+ * thrown without being recorded, so a cached function that catches it can
+ * still return.
  * Ported from Next.js: trackDynamic() in
  * packages/next/src/server/route-modules/app-route/module.ts
  */
 export function throwIfRouteHandlerRequestInsideCacheScope(expression: string): void {
   const cacheCtx = _getUseCacheGuardContext();
   if (_isInnermostUnstableCache(cacheCtx)) {
-    throwUnstableCacheError(
-      createRouteHandlerRequestInUnstableCacheError(getCacheScopeRoute(), expression),
-    );
+    throw createRouteHandlerRequestInUnstableCacheError(getCacheScopeRoute(), expression);
   }
   if (cacheCtx !== null) {
-    throwUseCacheError(createRouteHandlerRequestInUseCacheError(getCacheScopeRoute(), expression));
+    throw createRouteHandlerRequestInUseCacheError(getCacheScopeRoute(), expression);
   }
 }
 

@@ -54,6 +54,30 @@ async function requestUrlInPrivateCache() {
   return String(readRequest());
 }
 
+// Next.js throws a Route Handler request read without recording it on the
+// cache scope, so a private cached function that catches it still returns.
+async function requestUrlCaughtInPrivateCache() {
+  "use cache: private";
+  try {
+    return String(readRequest());
+  } catch {
+    return "fallback";
+  }
+}
+
+// Next.js keeps the first violation a cached function catches
+// (`workStore.invalidDynamicUsageError ??= error`), and rejects the fill with it.
+async function twoCaughtViolationsInPrivateCache() {
+  "use cache: private";
+  try {
+    await connection();
+  } catch {}
+  try {
+    (await draftMode()).enable();
+  } catch {}
+  return "caught";
+}
+
 async function message(run: () => Promise<unknown>) {
   try {
     await run();
@@ -73,5 +97,9 @@ export async function GET(request: NextRequest) {
     draftModeEnableInUseCache: await message(draftModeEnableInUseCache),
     privateCacheInUnstableCache: await message(privateCacheInUnstableCache),
     requestUrlInPrivateCache: await message(requestUrlInPrivateCache),
+    requestUrlCaughtInPrivateCache: await requestUrlCaughtInPrivateCache().catch((error: unknown) =>
+      error instanceof Error ? error.message : String(error),
+    ),
+    twoCaughtViolationsInPrivateCache: await message(twoCaughtViolationsInPrivateCache),
   });
 }
