@@ -109,6 +109,23 @@ function isEdgeRuntimePageModule(pageModule: PagesStaticPathsUsageModule): boole
 }
 
 /**
+ * Call a page's `getStaticPaths` export for the build prerender. `next build`
+ * treats any truthy export as present (build/utils.ts `isPageStatic`:
+ * `hasStaticPaths = !!getStaticPaths`) and then calls it
+ * (build/static-paths/pages.ts `buildPagesStaticPaths`), so an export that
+ * isn't a function throws a TypeError, which fails the build.
+ */
+export function callPagesStaticPathsForBuild(
+  getStaticPaths: unknown,
+  context: { locales: string[]; defaultLocale: string },
+): unknown {
+  if (typeof getStaticPaths !== "function") {
+    throw new TypeError("getStaticPaths is not a function");
+  }
+  return getStaticPaths(context);
+}
+
+/**
  * Check a page before the prerender calls its `getStaticPaths`. Throws the
  * usage error when it fails `next build`, and returns false when Next.js
  * builds the page but never calls its `getStaticPaths`.
