@@ -1825,8 +1825,9 @@ function buildResolveAliasEntries(
             ? // A `false` alias matches only its exact key, as Turbopack's
               // `AliasPattern::Exact` does, where a string find would also
               // match `key/...`. Turbopack matches the request's path, so
-              // `key?query` and `key#hash` are aliased too.
-              { find: exactTsconfigKeyFind(find), replacement }
+              // `key?query` and `key#hash` are aliased too. The find takes the
+              // suffix with it: a stylesheet reads the target from disk.
+              { find: new RegExp(`^${escapeRegExp(find)}(?:[?#].*)?$`, "s"), replacement }
             : { find, replacement },
     ),
   ];

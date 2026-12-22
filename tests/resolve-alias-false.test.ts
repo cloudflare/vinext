@@ -12,11 +12,13 @@
 //   runs, above the import declarations and from a module cycle;
 // - `/api/escaped`: an escaped specifier;
 // - `/api/subpath`: a query on an aliased specifier, which is aliased too, and
-//   a subpath of an aliased package, which resolves as usual;
+//   a subpath of an aliased package, which resolves as usual, and a `#optional`
+//   package-internal specifier aliased to `false`;
 // - `/client`: the same imports in a client component, a dependency
 //   pre-bundled for the browser (with an escaped specifier, also after a
 //   comment) and a worker;
-// - `app/alias.css`: a stylesheet's `@import` of the aliased module;
+// - `app/alias.css`: a stylesheet's `@import` of the aliased module, also with a
+//   hash;
 // - `lib/assignment.js`: assignments to the imported bindings;
 // - `overridden-lib`: a `false` alias a user Vite alias overrides.
 
@@ -53,6 +55,7 @@ const SUBPATH_VALUES = {
   queried: {},
   queriedNamedIsUndefined: true,
   subValue: "from-subpath",
+  internalNamedIsUndefined: true,
 };
 
 const HOISTING_VALUES = {

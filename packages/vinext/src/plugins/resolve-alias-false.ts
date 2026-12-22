@@ -28,10 +28,9 @@ export const EMPTY_ALIAS_TARGET = toSlash(
 const EMPTY_ALIAS_MODULE_ID = "\0vinext:empty-alias-module";
 
 const EMPTY_ALIAS_MODULE_ID_RE = new RegExp(`^${escapeRegExp(EMPTY_ALIAS_MODULE_ID)}$`);
-// The alias keeps a request's query or hash (`some-lib?raw` becomes
-// `<target>?raw`). Turbopack matches the path alone, so any query still gets
-// the empty module.
-const EMPTY_ALIAS_TARGET_RE = new RegExp(`^${escapeRegExp(EMPTY_ALIAS_TARGET)}(?:[?#].*)?$`);
+// The alias replaces a request's query or hash along with the specifier
+// (`some-lib?raw` becomes `<target>`), so the target never carries one.
+const EMPTY_ALIAS_TARGET_RE = new RegExp(`^${escapeRegExp(EMPTY_ALIAS_TARGET)}$`);
 
 const isEmptyAliasId = (id: string): boolean =>
   EMPTY_ALIAS_MODULE_ID_RE.test(id) || EMPTY_ALIAS_TARGET_RE.test(id);
@@ -224,9 +223,9 @@ async function rewriteEmptyAliasImports(
 
   // Only an aliased specifier, with or without a query or hash, can resolve to
   // the empty module through the alias, so other imports are never resolved
-  // here.
+  // here. A `#` that starts a specifier (`#optional`) is part of its path.
   const mayBeAliased = (request: { value: string }): boolean =>
-    specifiers.includes(request.value.replace(/[?#].*$/s, ""));
+    specifiers.includes(request.value.replace(/^(.+?)[?#].*$/s, "$1"));
 
   let output: MagicString | null = null;
 

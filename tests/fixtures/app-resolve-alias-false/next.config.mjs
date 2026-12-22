@@ -8,6 +8,8 @@ const aliases = {
   // Installed in the fixture. Only the exact specifier is aliased, so
   // `partly-aliased-lib/sub` still resolves to the package's module.
   "partly-aliased-lib": false,
+  // A package-internal (`#`) specifier.
+  "#optional": false,
 };
 
 export default {
