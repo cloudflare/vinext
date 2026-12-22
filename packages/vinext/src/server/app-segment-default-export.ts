@@ -93,6 +93,19 @@ export function createMissingDefaultExportError(
   return error;
 }
 
+/**
+ * Next.js's StaticGenBailoutError for a force-dynamic segment in a static
+ * export, which fails the page like the missing default export error does.
+ * Ported from Next.js: packages/next/src/server/app-render/create-component-tree.tsx
+ */
+function createForceDynamicExportError(): Error {
+  const error = new Error(
+    'Page with `dynamic = "force-dynamic"` couldn\'t be exported. `output: "export"` requires all pages be renderable statically because there is no runtime server to dynamically render routes in this output format. Learn more: https://nextjs.org/docs/app/building-your-application/deploying/static-exports',
+  );
+  Object.defineProperty(error, MISSING_DEFAULT_EXPORT_ERROR, { value: true });
+  return error;
+}
+
 export function isMissingDefaultExportError(error: unknown): error is Error {
   return error instanceof Error && Reflect.get(error, MISSING_DEFAULT_EXPORT_ERROR) === true;
 }
@@ -177,18 +190,19 @@ const CONVENTION_ORDER: Readonly<Record<SegmentConvention, number>> = {
  * exports `dynamic = "force-dynamic"`, or `revalidate = 0` without force-static
  * in effect, before it checks that segment's files, so neither they nor the
  * files below it are checked: the route renders at runtime instead
- * (createComponentTreeInternal). An export, which has no runtime, checks them. Each segment that sets `dynamic`, other than
+ * (createComponentTreeInternal). In a static export, a force-dynamic segment
+ * throws Next.js's export error there instead. Each segment that sets `dynamic`, other than
  * to "error", decides whether force-static is in effect from there down.
  */
 export function assertAppPageSegmentDefaultExports(
   pagePath: string,
   files: readonly AppPageSegmentFile[],
 ): void {
-  // With output: "export", Next.js turns both bailouts into export errors
-  // (a force-dynamic segment throws StaticGenBailoutError, a revalidate = 0
-  // one dynamic usage), so an export checks every file instead.
-  const bailsOutOfDynamicSegments =
-    process.env.VINEXT_PRERENDER === "1" && process.env.__NEXT_CONFIG_OUTPUT !== "export";
+  const isPrerendering = process.env.VINEXT_PRERENDER === "1";
+  // With output: "export", Next.js reads a segment without `dynamic` (or with
+  // "auto") as "error", and a force-dynamic segment throws its export error
+  // there instead of bailing out.
+  const isExport = process.env.__NEXT_CONFIG_OUTPUT === "export";
   const ordered = [...files].sort(
     (left, right) =>
       left.depth - right.depth ||
@@ -197,9 +211,15 @@ export function assertAppPageSegmentDefaultExports(
   const checked = new Set<object>();
   let forceStatic = false;
   for (const { module, convention } of ordered) {
-    if (bailsOutOfDynamicSegments && module && (convention === "layout" || convention === "page")) {
-      const dynamic = module.dynamic;
-      if (dynamic === "force-dynamic") return;
+    if (isPrerendering && module && (convention === "layout" || convention === "page")) {
+      const dynamic =
+        isExport && (module.dynamic === undefined || module.dynamic === "auto")
+          ? "error"
+          : module.dynamic;
+      if (dynamic === "force-dynamic") {
+        if (isExport) throw createForceDynamicExportError();
+        return;
+      }
       // `dynamic = "error"` keeps the force-static it inherits.
       if (typeof dynamic === "string" && dynamic !== "error") {
         forceStatic = dynamic === "force-static";

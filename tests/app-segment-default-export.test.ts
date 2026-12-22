@@ -171,11 +171,14 @@ describe("assertAppPageSegmentDefaultExports", () => {
       vi.unstubAllEnvs();
     }
     expect(assertThrows(files)).toContain('"/blog/layout"');
-    // An export, which has no runtime to leave them to, checks them all.
+    // A static export throws Next.js's export error at that segment instead,
+    // before checking its files.
     vi.stubEnv("VINEXT_PRERENDER", "1");
     vi.stubEnv("__NEXT_CONFIG_OUTPUT", "export");
     try {
-      expect(assertThrows(files)).toContain('"/blog/layout"');
+      expect(assertThrows(files)).toBe(
+        'Page with `dynamic = "force-dynamic"` couldn\'t be exported. `output: "export"` requires all pages be renderable statically because there is no runtime server to dynamically render routes in this output format. Learn more: https://nextjs.org/docs/app/building-your-application/deploying/static-exports',
+      );
     } finally {
       vi.unstubAllEnvs();
     }
@@ -224,6 +227,28 @@ describe("assertAppPageSegmentDefaultExports", () => {
       vi.unstubAllEnvs();
     }
     expect(assertThrows([page])).toContain('"/blog/page"');
+
+    // A static export reads a segment without `dynamic`, or with "auto", as
+    // "error", which keeps the force-static it inherits. It still bails out
+    // of a revalidate = 0 segment without force-static.
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    vi.stubEnv("__NEXT_CONFIG_OUTPUT", "export");
+    try {
+      expect(assertThrows([page])).toBeNull();
+      expect(
+        assertThrows([
+          {
+            module: { dynamic: "force-static", default: Component },
+            convention: "layout",
+            depth: 0,
+          },
+          { module: { dynamic: "auto", default: Component }, convention: "layout", depth: 1 },
+          page,
+        ]),
+      ).toContain('"/blog/page"');
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });
 

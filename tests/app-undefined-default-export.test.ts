@@ -254,10 +254,10 @@ describe("App Router root forbidden file without a default export in a Route Han
   });
 });
 
-// With output: "export", Next.js's createComponentTreeInternal turns a
-// force-dynamic or revalidate = 0 segment into an export error instead of
-// leaving it to a runtime the export doesn't have, so the check doesn't bail
-// out of them: their files without a component fail the export.
+// With output: "export", Next.js's createComponentTreeInternal throws its
+// export error at a force-dynamic segment, before checking that segment's
+// files. A revalidate = 0 segment still bails out as dynamic usage, which the
+// export doesn't check either (exportAppPage).
 describe("App Router segment file without a default export below a dynamic segment (static export)", () => {
   let outDir: string;
   let routes: PrerenderRouteResult[];
@@ -288,17 +288,23 @@ describe("App Router segment file without a default export below a dynamic segme
   });
 
   it.each([
-    ["/force-dynamic-page/:id", "/force-dynamic-page/1", "/force-dynamic-page/[id]/page"],
-    ["/force-dynamic/:id", "/force-dynamic/1", "/force-dynamic/[id]/layout"],
-    ["/revalidate-zero/:id", "/revalidate-zero/1", "/revalidate-zero/[id]/layout"],
-  ])("fails the export of %s, printing Next.js' message", (route, pathname, segment) => {
+    ["/force-dynamic-page/:id", "/force-dynamic-page/1"],
+    ["/force-dynamic/:id", "/force-dynamic/1"],
+  ])("fails the export of %s with Next.js' force-dynamic export error", (route, pathname) => {
     expect(routes.find((result) => result.route === route)).toEqual({
       route,
       status: "error",
       error:
         `Error occurred prerendering page "${pathname}". Read more: https://nextjs.org/docs/messages/prerender-error\n` +
-        `Error: The default export is not a React Component in "${segment}"`,
+        'Error: Page with `dynamic = "force-dynamic"` couldn\'t be exported. `output: "export"` requires all pages be renderable statically because there is no runtime server to dynamically render routes in this output format. Learn more: https://nextjs.org/docs/app/building-your-application/deploying/static-exports',
       fatal: true,
+    });
+  });
+
+  it("leaves a revalidate = 0 segment's files unchecked", () => {
+    expect(routes.find((result) => result.route === "/revalidate-zero/:id")).toMatchObject({
+      status: "skipped",
+      reason: "dynamic",
     });
   });
 });
