@@ -5843,13 +5843,32 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         config.optimizeDeps ??= {};
         config.optimizeDeps.rolldownOptions ??= {};
         const optimizerPlugins = config.optimizeDeps.rolldownOptions.plugins;
+        // Vite keys a pre-bundle on its optimizer plugins' names only, so the
+        // name carries the bytes flag the plugin's output depends on: turning
+        // the flag on or off rebuilds the pre-bundle.
+        const importTypeOptimizer = isImportTypeBytesEnabled()
+          ? {
+              ...importTypeAttributesOptimizeDepsPlugin,
+              name: `${importTypeAttributesOptimizeDepsPlugin.name}:bytes`,
+            }
+          : importTypeAttributesOptimizeDepsPlugin;
+        // configEnvironment can run more than once for an environment.
         config.optimizeDeps.rolldownOptions.plugins = [
-          importTypeAttributesOptimizeDepsPlugin,
+          importTypeOptimizer,
           ...(Array.isArray(optimizerPlugins)
             ? optimizerPlugins
             : optimizerPlugins
               ? [optimizerPlugins]
-              : []),
+              : []
+          ).filter(
+            (plugin) =>
+              !(
+                plugin &&
+                typeof plugin === "object" &&
+                "name" in plugin &&
+                String(plugin.name).startsWith(importTypeAttributesOptimizeDepsPlugin.name)
+              ),
+          ),
         ];
 
         if (!isClientConsumer) {

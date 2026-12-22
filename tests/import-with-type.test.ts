@@ -253,6 +253,20 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
       expect(some).toMatch(/throw new Error\(["']please dont execute me["']\)/);
     }, 60_000);
 
+    // Vite keys a pre-bundle on its optimizer plugins' names only, so the
+    // name carries the bytes flag (on in this fixture).
+    it("names the optimizer plugin after the bytes flag", () => {
+      for (const name of ["client", "ssr", "rsc"]) {
+        const plugins = server!.environments[name].config.optimizeDeps.rolldownOptions?.plugins;
+        const names = (Array.isArray(plugins) ? plugins : [])
+          .map((plugin) =>
+            plugin && typeof plugin === "object" && "name" in plugin ? plugin.name : "",
+          )
+          .filter((pluginName) => String(pluginName).startsWith("vinext:import-type-attributes"));
+        expect(names, name).toEqual(["vinext:import-type-attributes:optimize-deps:bytes"]);
+      }
+    });
+
     // Vite's optimizer bundles the dependency in its own Rolldown pipeline.
     it("pre-bundles a dependency's imports with a type attribute for the browser", async () => {
       const moduleCode = await (await fetch(`${baseUrl}/app/client/dep-view.tsx`)).text();
@@ -438,6 +452,16 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
             `export const later = () => import("./data.txt");\n`,
           );
         }
+      }
+      // Parentheses around either argument don't leave stray text.
+      for (const call of [
+        `import("./x", ({ with: { type: "text" } }))`,
+        `import(("./x"), { with: { type: "text" } })`,
+        `import("./x", /* , */ { with: { type: "text" } },)`,
+      ]) {
+        expect(transform(`export const later = () => ${call};\n`, false), call).toBe(
+          `export const later = () => import("./x");\n`,
+        );
       }
       // Other types are left to the runtime.
       expect(

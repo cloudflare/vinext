@@ -176,8 +176,16 @@ export function createImportTypeAttributesPlugin(
           if (node.type !== "ImportExpression" || !node.options) return;
           const type = dynamicAttributeType(node.options);
           if (type !== "text" && type !== "bytes") return;
+          // The call is rebuilt from its source, as Turbopack does, so
+          // parentheses around either argument can't leave stray text. Its
+          // subtree is not visited again, so edits never overlap.
           output ??= new MagicString(code);
-          output.remove(node.source.end, node.options.end);
+          output.overwrite(
+            node.start,
+            node.end,
+            `import(${code.slice(node.source.start, node.source.end)})`,
+          );
+          return false;
         });
 
         return output ? magicStringTransformResult(output) : null;
