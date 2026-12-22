@@ -5695,10 +5695,7 @@ describe("app browser navigation controller", () => {
       // A URL-only navigation (a shallow history write) before React renders
       // A's state: the next action posts from the URL the write set, as
       // ACTION_RESTORE updates the queue state's canonical URL.
-      vi.stubGlobal("window", {
-        ...window,
-        location: { ...window.location, href: "https://example.com/settings?shallow=1" },
-      });
+      stubWindow("https://example.com/settings?shallow=1");
       expect(controller.getActionInitiationState()).toMatchObject({
         href: "https://example.com/settings?shallow=1",
         state: dispatched,
