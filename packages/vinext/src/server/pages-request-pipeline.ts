@@ -137,6 +137,11 @@ export type PagesRenderOptions = {
    * `getStaticPaths()` again.
    */
   noFallbackRejected?: string;
+  /**
+   * The build's own prerender of the page, from the adapter's authenticated
+   * {@link PagesPipelineDeps.isBuildPrerender}. Set only by the pipeline.
+   */
+  isBuildPrerender?: boolean;
 };
 
 export type FilesystemRoutePhase = "direct" | "beforeFiles" | "afterFiles" | "fallback";
@@ -1195,6 +1200,19 @@ export async function runPagesRequest(
 
   // Step 13: Render + fallback rewrites
   if (typeof deps.renderPage === "function") {
+    const adapterRenderPage = deps.renderPage;
+    // Tells the page handler that this is the build's own prerender, which
+    // the adapter authenticated, on every render of this request.
+    const renderPage: typeof adapterRenderPage =
+      deps.isBuildPrerender === true
+        ? (renderRequest, renderUrl, options, headers) =>
+            adapterRenderPage(
+              renderRequest,
+              renderUrl,
+              { ...options, isBuildPrerender: true },
+              headers,
+            )
+        : adapterRenderPage;
     // Reuse the Step 12 match unless afterFiles changed the pathname.
     let renderPageMatch = pageMatch;
     if (
@@ -1248,7 +1266,7 @@ export async function runPagesRequest(
     if (renderPageMatch) {
       setFrameworkRequestRoute(matchedPathnameForRoute(renderPageMatch.route.pattern));
     }
-    let response = await deps.renderPage(request, resolvedUrl, initialRenderOptions, stagedHeaders);
+    let response = await renderPage(request, resolvedUrl, initialRenderOptions, stagedHeaders);
 
     // Fallback rewrites if 404 + deferred
     let matchedFallbackRewrite = false;
@@ -1280,7 +1298,7 @@ export async function runPagesRequest(
         if (renderPageMatch) {
           setFrameworkRequestRoute(matchedPathnameForRoute(renderPageMatch.route.pattern));
         }
-        response = await deps.renderPage(
+        response = await renderPage(
           request,
           resolvedUrl,
           reportsNoFallback(renderPageMatch) ? { reportNoFallback: true } : undefined,
@@ -1330,7 +1348,7 @@ export async function runPagesRequest(
         resumedPastNoFallback = true;
       }
       stagedHeaders = stageRenderHeaders(renderPageMatch);
-      response = await deps.renderPage(
+      response = await renderPage(
         request,
         resolvedUrl,
         resumed
@@ -1363,7 +1381,7 @@ export async function runPagesRequest(
 
     // Deferred 404 re-render
     if (response.status === 404 && shouldDeferErrorPageOnMiss && !matchedFallbackRewrite) {
-      response = await deps.renderPage(request, resolvedUrl, undefined, stagedHeaders);
+      response = await renderPage(request, resolvedUrl, undefined, stagedHeaders);
     }
 
     // The page handler answers a subresource that reaches Next.js's 404 case

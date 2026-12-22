@@ -1476,7 +1476,9 @@ export async function prerenderPages({
         // error: fatal to a default build, and failing a static export.
         const notFoundRenderError = notFoundRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER);
         if (
-          notFoundRenderError !== null &&
+          (notFoundRenderError === "1" ||
+            notFoundRenderError === VINEXT_PRERENDER_PAGE_RENDER_ERROR ||
+            notFoundRenderError === VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR) &&
           notFoundRes.headers.get(VINEXT_PRERENDER_REWRITTEN_HEADER) === "0"
         ) {
           void notFoundRes.body?.cancel().catch(() => {});
@@ -2541,7 +2543,11 @@ export async function prerenderApp({
         headersContextFromRequest(notFoundRequest),
         () => rscHandler(notFoundRequest),
       );
-      if (notFoundRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) !== null) {
+      const notFoundRenderError = notFoundRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER);
+      if (
+        notFoundRenderError === "1" ||
+        notFoundRenderError === VINEXT_PRERENDER_PAGE_RENDER_ERROR
+      ) {
         // The not-found page's render failed: like any other page's, its
         // error is fatal to a default build, and fails a static export.
         await notFoundRes.body?.cancel();

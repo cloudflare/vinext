@@ -2288,6 +2288,53 @@ describe("createPagesPageHandler — getStaticProps page whose response was sent
     }
   });
 
+  it("returns the sent response early under the prerender process flag alone", async () => {
+    // next.config `env` or Worker vars can set the flag in a deployment; only
+    // the pipeline's authenticated build prerender waits for the render.
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    try {
+      const pageWrites = serveEntry("miss");
+      let releaseProps: (() => void) | undefined;
+      const handler = makeHandler("_app", {
+        async getStaticProps() {
+          await new Promise<void>((resolve) => {
+            releaseProps = resolve;
+          });
+          return { props: { value: "fresh" }, revalidate: 1 };
+        },
+      });
+
+      const response = await handler(makeRequest(), "/", null, null, null);
+      expect(response.status).toBe(302);
+      expect(response.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+
+      releaseProps?.();
+      await vi.waitFor(() => expect(pageWrites()).toHaveLength(1));
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("marks the sent response when a build prerender's page fails afterwards", async () => {
+    // Next.js's export worker records the error, so the build fails for it.
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    serveEntry("miss");
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const response = await makeHandler("_app", {
+        async getStaticProps() {
+          throw new Error("getStaticProps failed");
+        },
+      })(makeRequest(), "/", null, null, { isBuildPrerender: true });
+      expect(response.status).toBe(302);
+      expect(response.headers.get("location")).toBe("/login");
+      expect(response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("page-render");
+    } finally {
+      consoleError.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it.each(["_app", "_document"] as const)(
     "stores a stale regeneration when %s sends the response",
     async (sender) => {

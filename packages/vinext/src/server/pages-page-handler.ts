@@ -343,11 +343,15 @@ function markPagesPrerenderPageError(
   }
   const headers = new Headers(response.headers);
   headers.set(VINEXT_PRERENDER_RENDER_ERROR_HEADER, kind);
-  return new Response(response.body, {
-    headers,
-    status: response.status,
-    statusText: response.statusText,
-  });
+  // Keeps a streamed error page streamed, so the marked headers go out first.
+  return preservePagesBodyMetadata(
+    response,
+    new Response(response.body, {
+      headers,
+      status: response.status,
+      statusText: response.statusText,
+    }),
+  );
 }
 
 export function shouldEmitPagesClientTraceMetadata(
@@ -484,6 +488,11 @@ type RenderPageOptions = {
   reportNoFallback?: boolean;
   /** Pattern of a `fallback: false` route already known to reject this path. */
   noFallbackRejected?: string;
+  /**
+   * The build's own prerender of this page, as the request pipeline's adapter
+   * authenticated it against the build's prerender secret.
+   */
+  isBuildPrerender?: boolean;
   err?: unknown;
 };
 
@@ -904,8 +913,13 @@ export function createPagesPageHandler(
     const sendsEarly =
       isStaticPropsRoute &&
       !isOnDemandRevalidateRequest(request.headers.get(PRERENDER_REVALIDATE_HEADER));
+    // Only an authenticated build prerender: the process flag alone isn't
+    // proof, since next.config `env` or Worker vars can set it in a
+    // deployment. The request pipeline passes its adapter's authenticated
+    // flag; a Pages page an App Router request renders has it on the
+    // request's execution context.
     const isBuildPrerender =
-      typeof process !== "undefined" && process.env?.VINEXT_PRERENDER === "1";
+      options?.isBuildPrerender === true || getRequestExecutionContext()?.isBuildPrerender === true;
     let resolveSentResponse: (response: Response) => void = () => {};
     const sentResponse = new Promise<Response>((resolve) => {
       resolveSentResponse = resolve;
