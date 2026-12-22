@@ -49,6 +49,19 @@ describe("explicit parallel-route children detection", () => {
     expect(html).toMatch(/<span id="nested-sidebar-slug">anything<\/span>/);
   });
 
+  it("fills an ancestor slot's catch-all whose base path is only below the parent of a slot route", async () => {
+    // @sidebar/content/[...slug] covers no URL until content/@left/foo and
+    // content/@right/foo make /nested-suffix/content/foo. Next.js's
+    // normalizeCatchAllRoutes adds it to that matcher, its base path
+    // /nested-suffix/content being a prefix.
+    const res = await fetch(`${baseUrl}/nested-suffix/content/foo`);
+    const html = await res.text();
+    expect(res.status).toBe(200);
+    expect(html).toContain('id="nested-suffix-left"');
+    expect(html).toContain('id="nested-suffix-right"');
+    expect(html).toMatch(/<span id="nested-suffix-sidebar-slug">foo<\/span>/);
+  });
+
   // Ported from Next.js:
   // test/e2e/app-dir/parallel-routes-pruned-matchers ("keeps a broad matcher composed entirely from named slots")
   // https://github.com/vercel/next.js/tree/v16.6.0-canary.26/test/e2e/app-dir/parallel-routes-pruned-matchers
