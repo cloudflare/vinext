@@ -62,6 +62,18 @@ describe("explicit parallel-route children detection", () => {
     expect(html).toMatch(/<span id="nested-suffix-sidebar-slug">foo<\/span>/);
   });
 
+  it("fills a nested-only sibling slot's catch-all on a route made from another slot's page", async () => {
+    // @sidebar/content/[...slug] covers no URL of the /same-owner page route,
+    // but its base path /same-owner/content is a prefix of
+    // /same-owner/content/foo, made by the sibling @left/content/foo.
+    const res = await fetch(`${baseUrl}/same-owner/content/foo`);
+    const html = await res.text();
+    expect(res.status).toBe(200);
+    expect(html).toContain('id="same-owner-default"');
+    expect(html).toContain('id="same-owner-left"');
+    expect(html).toMatch(/<span id="same-owner-sidebar-slug">foo<\/span>/);
+  });
+
   // Ported from Next.js:
   // test/e2e/app-dir/parallel-routes-pruned-matchers ("keeps a broad matcher composed entirely from named slots")
   // https://github.com/vercel/next.js/tree/v16.6.0-canary.26/test/e2e/app-dir/parallel-routes-pruned-matchers

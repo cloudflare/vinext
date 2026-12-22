@@ -956,6 +956,27 @@ describe("App Router route graph builder", () => {
       });
     });
 
+    it("mirrors a nested-only sibling slot's catch-all that covers no URL of the owner route", async () => {
+      // The /same-owner page route leaves out @sidebar, whose only page is
+      // content/[...slug]. Next.js still adds that catch-all to the
+      // /same-owner/content/foo matcher made by the sibling @left/content/foo.
+      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+
+      const parent = findRoute(graph.routes, "/same-owner");
+      expect(parent.parallelSlots.some((slot) => slot.name === "sidebar")).toBe(false);
+
+      const route = findRoute(graph.routes, "/same-owner/content/foo");
+      expect(route.parallelSlots.find((slot) => slot.name === "left")?.pagePath).toBe(
+        canonical(appDir, "same-owner/@left/content/foo/page.tsx"),
+      );
+      expect(route.parallelSlots.find((slot) => slot.name === "sidebar")).toMatchObject({
+        pagePath: canonical(appDir, "same-owner/@sidebar/content/[...slug]/page.tsx"),
+        routeSegments: ["content", "[...slug]"],
+        slotPatternParts: ["same-owner", "content", ":slug+"],
+        slotParamNames: ["slug"],
+      });
+    });
+
     // Ported from Next.js:
     // test/e2e/app-dir/parallel-routes-pruned-matchers ("keeps a named-only matcher when every declared slot matches")
     // https://github.com/vercel/next.js/tree/v16.6.0-canary.26/test/e2e/app-dir/parallel-routes-pruned-matchers/app/named-catchall
