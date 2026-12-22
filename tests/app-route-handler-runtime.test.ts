@@ -524,11 +524,19 @@ describe("app route handler runtime helpers", () => {
   });
 
   it("follows a plain request's cf receiver, freeze and clone semantics", () => {
+    type CfRequest = NextRequest & { cf?: unknown };
     const url = "https://example.com/demo";
-    const writable = { value: { country: "AU" }, writable: true, enumerable: true, configurable: true };
-    const track = (descriptor: PropertyDescriptor) =>
+    const writable = {
+      value: { country: "AU" },
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    };
+    const track = (descriptor: PropertyDescriptor): CfRequest =>
       createTrackedAppRouteRequest(Object.defineProperty(new Request(url), "cf", descriptor))
         .request;
+    const plain = (descriptor: PropertyDescriptor): CfRequest =>
+      Object.defineProperty(new NextRequest(url), "cf", descriptor);
 
     // A source accessor runs with the receiver as `this`, as on the plain
     // NextRequest it is copied to.
@@ -544,12 +552,12 @@ describe("app route handler runtime helpers", () => {
       configurable: true,
     };
     const input = Object.defineProperty(new Request(url), "cf", receiverSensitive);
-    const plainAccessor = new NextRequest(input);
-    const trackedAccessor = createTrackedAppRouteRequest(input).request;
+    const plainAccessor: CfRequest = new NextRequest(input);
+    const trackedAccessor: CfRequest = createTrackedAppRouteRequest(input).request;
     for (const request of [plainAccessor, trackedAccessor]) {
       request.cf = "own";
       expect(request.cf).toBe("own");
-      const child = Object.create(request) as NextRequest;
+      const child = Object.create(request) as CfRequest;
       child.cf = "child";
       expect(child.cf).toBe("child");
       expect(request.cf).toBe("own");
@@ -558,15 +566,15 @@ describe("app route handler runtime helpers", () => {
 
     // Assigning through an object inheriting from a writable cf gives that
     // object its own property, as on a plain request.
-    for (const request of [Object.defineProperty(new NextRequest(url), "cf", writable), track(writable)]) {
-      const child = Object.create(request) as NextRequest;
+    for (const request of [plain(writable), track(writable)]) {
+      const child = Object.create(request) as CfRequest;
       child.cf = "child";
       expect(Object.getOwnPropertyDescriptor(child, "cf")?.value).toBe("child");
       expect(request.cf).toEqual({ country: "AU" });
     }
 
     // Freezing the request makes a writable cf read-only.
-    for (const request of [Object.defineProperty(new NextRequest(url), "cf", writable), track(writable)]) {
+    for (const request of [plain(writable), track(writable)]) {
       Object.freeze(request);
       expect(() => {
         request.cf = "replaced";
@@ -581,13 +589,13 @@ describe("app route handler runtime helpers", () => {
     const deleted = track(writable);
     expect(Reflect.deleteProperty(deleted, "cf")).toBe(true);
     expect(Object.hasOwn(deleted.clone(), "cf")).toBe(false);
-    expect(deleted.clone().cf).toBeUndefined();
+    expect(Reflect.get(deleted.clone(), "cf")).toBeUndefined();
     const redefined = track(writable);
     Object.defineProperty(redefined, "cf", { value: { country: "GB" }, configurable: true });
-    expect(redefined.clone().cf).toEqual({ country: "GB" });
+    expect(Reflect.get(redefined.clone(), "cf")).toEqual({ country: "GB" });
     const assigned = track(writable);
     assigned.cf = { country: "NZ" };
-    expect(assigned.clone().cf).toEqual({ country: "NZ" });
+    expect(Reflect.get(assigned.clone(), "cf")).toEqual({ country: "NZ" });
   });
 
   it("keeps a non-configurable request.cf for force-dynamic route handlers", () => {
