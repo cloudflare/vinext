@@ -836,7 +836,8 @@ async function handleRequestImpl(
                 basePath,
                 assetPathPrefix,
                 clientBuildFiles,
-                fetchPublicFile: (sourceRequest) => resolvePublicImageSource(sourceRequest, assets),
+                fetchPipelineSource: (sourceRequest) =>
+                  resolvePublicImageSource(sourceRequest, assets),
               }),
             allowedWidths,
             imageConfig,

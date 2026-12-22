@@ -61,10 +61,6 @@ type AppRequestStageContext = ExecutionContextLike & VinextRequestStageContext;
 const clientBuildFiles: ReadonlySet<string> = new Set(__clientBuildFiles);
 const assetPathPrefix = assetPrefixPathname(__assetPrefix);
 
-// An image source is served only as a public file, so it never renders a page.
-const rejectResponseStage: DispatchAppWorkerResponseStage = () =>
-  Promise.resolve(new Response(null, { status: 404 }));
-
 export function handleRequestStage(
   request: Request,
   env: AppRequestStageEnv | undefined,
@@ -243,7 +239,7 @@ async function handleRequest(
   // Pages Router Worker and the Node server do.
   const imageSignal = assets ? readImageOptimizationSignal(response) : null;
   if (imageSignal && assets) {
-    const { fetchSignalledPublicFile, serveWorkerImageOptimization } =
+    const { resolvePipelineImageSource, serveWorkerImageOptimization } =
       await import("./worker-image-optimization.js");
     response = await serveWorkerImageOptimization(
       request,
@@ -255,11 +251,19 @@ async function handleRequest(
         basePath: __basePath,
         assetPathPrefix,
         clientBuildFiles,
-        // The source runs outside this request's cacheability probe.
-        fetchPublicFile: async (sourceRequest) =>
-          fetchSignalledPublicFile(
+        // The source runs outside this request's cacheability probe, and a
+        // Route Handler or page that serves it renders in the response stage.
+        fetchPipelineSource: async (sourceRequest) =>
+          resolvePipelineImageSource(
             await runWithExecutionContext(requestCtx, () =>
-              requestRscHandler(sourceRequest, requestCtx, rejectResponseStage, null, false, null),
+              requestRscHandler(
+                sourceRequest,
+                requestCtx,
+                dispatchResponseStage,
+                null,
+                false,
+                null,
+              ),
             ),
             sourceRequest,
             assets,

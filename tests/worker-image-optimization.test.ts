@@ -1,8 +1,13 @@
 import { describe, expect, it, vi } from "vite-plus/test";
-import { handleImageOptimization } from "../packages/vinext/src/server/image-optimization.js";
+import {
+  handleImageOptimization,
+  IMAGE_TYPE_NOT_ALLOWED_MESSAGE as IMAGE_TYPE_NOT_ALLOWED,
+  INVALID_IMAGE_SOURCE_MESSAGE as INVALID_IMAGE,
+  routeResponseImageSource,
+} from "../packages/vinext/src/server/image-optimization.js";
 import { createStaticFileSignal } from "../packages/vinext/src/server/static-file-signal.js";
 import {
-  fetchSignalledPublicFile,
+  resolvePipelineImageSource,
   fetchWorkerImageSource,
   type WorkerImageSourceOptions,
 } from "../packages/vinext/src/server/worker-image-optimization.js";
@@ -20,7 +25,7 @@ const callerRequest = () =>
 
 function sourceOptions(overrides: Partial<WorkerImageSourceOptions> = {}) {
   const assets = { fetch: vi.fn(async (_request: Request) => new Response("asset")) };
-  const fetchPublicFile = vi.fn(
+  const fetchPipelineSource = vi.fn(
     async (_request: Request): Promise<Response | null> => new Response("public"),
   );
   const options: WorkerImageSourceOptions = {
@@ -28,15 +33,15 @@ function sourceOptions(overrides: Partial<WorkerImageSourceOptions> = {}) {
     basePath: "",
     assetPathPrefix: "",
     clientBuildFiles: new Set(),
-    fetchPublicFile,
+    fetchPipelineSource,
     ...overrides,
   };
-  return { options, assets, fetchPublicFile };
+  return { options, assets, fetchPipelineSource };
 }
 
 describe("fetchWorkerImageSource", () => {
   it("fetches build output from the asset binding without the caller's headers", async () => {
-    const { options, assets, fetchPublicFile } = sourceOptions();
+    const { options, assets, fetchPipelineSource } = sourceOptions();
 
     const response = await fetchWorkerImageSource(
       "/_next/static/media/a.png",
@@ -45,21 +50,21 @@ describe("fetchWorkerImageSource", () => {
     );
 
     expect(await response.text()).toBe("asset");
-    expect(fetchPublicFile).not.toHaveBeenCalled();
+    expect(fetchPipelineSource).not.toHaveBeenCalled();
     const assetRequest = assets.fetch.mock.calls[0][0];
     expect(new URL(assetRequest.url).pathname).toBe("/_next/static/media/a.png");
     expect([...assetRequest.headers]).toEqual([]);
   });
 
   it("fetches build output under a path assetPrefix at its emitted URL", async () => {
-    const { options, assets, fetchPublicFile } = sourceOptions({
+    const { options, assets, fetchPipelineSource } = sourceOptions({
       basePath: "/docs",
       assetPathPrefix: "/cdn",
     });
 
     await fetchWorkerImageSource("/cdn/_next/static/media/a.png", callerRequest(), options);
 
-    expect(fetchPublicFile).not.toHaveBeenCalled();
+    expect(fetchPipelineSource).not.toHaveBeenCalled();
     expect(new URL(assets.fetch.mock.calls[0][0].url).pathname).toBe(
       "/cdn/_next/static/media/a.png",
     );
@@ -75,11 +80,11 @@ describe("fetchWorkerImageSource", () => {
       ["/_next/static/media/logo@2x.png", "/_next/static/media/logo%402x.png"],
       ["/_next/static/media/100%25.png", "/_next/static/media/100%25.png"],
     ]) {
-      const { options, assets, fetchPublicFile } = sourceOptions();
+      const { options, assets, fetchPipelineSource } = sourceOptions();
 
       await fetchWorkerImageSource(source, callerRequest(), options);
 
-      expect(fetchPublicFile, source).not.toHaveBeenCalled();
+      expect(fetchPipelineSource, source).not.toHaveBeenCalled();
       expect(new URL(assets.fetch.mock.calls[0][0].url).pathname, source).toBe(pathname);
     }
   });
@@ -101,12 +106,12 @@ describe("fetchWorkerImageSource", () => {
       "/_next/static/media%2F%2Fa.png",
       "/_next/static//media/a.png",
     ]) {
-      const { options, assets, fetchPublicFile } = sourceOptions();
+      const { options, assets, fetchPipelineSource } = sourceOptions();
 
       await fetchWorkerImageSource(source, callerRequest(), options);
 
       expect(assets.fetch, source).not.toHaveBeenCalled();
-      expect(new URL(fetchPublicFile.mock.calls[0][0].url).pathname, source).toBe(source);
+      expect(new URL(fetchPipelineSource.mock.calls[0][0].url).pathname, source).toBe(source);
     }
   });
 
@@ -121,34 +126,88 @@ describe("fetchWorkerImageSource", () => {
   });
 
   it("runs any other source through the pipeline as a GET without the caller's headers", async () => {
-    const { options, assets, fetchPublicFile } = sourceOptions({ basePath: "/docs" });
+    const { options, assets, fetchPipelineSource } = sourceOptions({ basePath: "/docs" });
 
     const response = await fetchWorkerImageSource("/docs/a.png?v=1", callerRequest(), options);
 
     expect(await response.text()).toBe("public");
     expect(assets.fetch).not.toHaveBeenCalled();
-    const sourceRequest = fetchPublicFile.mock.calls[0][0];
+    const sourceRequest = fetchPipelineSource.mock.calls[0][0];
     expect(sourceRequest.method).toBe("GET");
     expect(sourceRequest.url).toBe("https://example.com/docs/a.png?v=1");
     expect([...sourceRequest.headers]).toEqual([]);
   });
 
+  // Next.js' fetchInternalImage keeps the image request's method, with HEAD
+  // run as GET.
+  it("runs the source with the image request's method, and HEAD as GET", async () => {
+    for (const [method, sourceMethod] of [
+      ["POST", "POST"],
+      ["HEAD", "GET"],
+    ]) {
+      const { options, fetchPipelineSource } = sourceOptions();
+      const request = new Request("https://example.com/_next/image?url=%2Fa&w=64&q=75", {
+        method,
+      });
+
+      await fetchWorkerImageSource("/a", request, options);
+
+      expect(fetchPipelineSource.mock.calls[0][0].method, method).toBe(sourceMethod);
+    }
+  });
+
+  // Next.js serves a static file to GET and HEAD only (router-server.ts).
+  it("refuses build output requested with another method, without the binding", async () => {
+    for (const source of ["/_next/static/media/a.png", "/client-build.png"]) {
+      const { options, assets, fetchPipelineSource } = sourceOptions({
+        clientBuildFiles: new Set(["/client-build.png"]),
+      });
+      const request = new Request("https://example.com/_next/image?url=%2Fa&w=64&q=75", {
+        method: "POST",
+      });
+
+      const response = await fetchWorkerImageSource(source, request, options);
+
+      expect(response.status, source).toBe(400);
+      expect(await response.text(), source).toBe("The requested resource isn't a valid image.");
+      expect(assets.fetch, source).not.toHaveBeenCalled();
+      expect(fetchPipelineSource, source).not.toHaveBeenCalled();
+    }
+  });
+
+  it("fetches build output as a GET for a GET or HEAD image request", async () => {
+    for (const method of ["HEAD", "GET"]) {
+      for (const source of ["/_next/static/media/a.png", "/client-build.png"]) {
+        const { options, assets } = sourceOptions({
+          clientBuildFiles: new Set(["/client-build.png"]),
+        });
+        const request = new Request("https://example.com/_next/image?url=%2Fa&w=64&q=75", {
+          method,
+        });
+
+        await fetchWorkerImageSource(source, request, options);
+
+        expect(assets.fetch.mock.calls[0][0].method, `${method} ${source}`).toBe("GET");
+      }
+    }
+  });
+
   it("keeps the connection's Cloudflare metadata on the source request", async () => {
-    const { options, fetchPublicFile } = sourceOptions();
+    const { options, fetchPipelineSource } = sourceOptions();
     const request = callerRequest();
     const cf = { country: "NZ" };
     Object.defineProperty(request, "cf", { value: cf, enumerable: true });
 
     await fetchWorkerImageSource("/a.png", request, options);
 
-    expect(Reflect.get(fetchPublicFile.mock.calls[0][0], "cf")).toBe(cf);
+    expect(Reflect.get(fetchPipelineSource.mock.calls[0][0], "cf")).toBe(cf);
   });
 
-  it("answers 400 when the pipeline selects no public file or a non-2xx or no-body outcome", async () => {
+  it("answers 400 when the pipeline serves nothing or a non-2xx or no-body outcome", async () => {
     const cancel = vi.fn();
     const denied = new Response(new ReadableStream({ cancel }), { status: 403 });
     for (const result of [null, denied, new Response(null, { status: 204 })]) {
-      const { options } = sourceOptions({ fetchPublicFile: async () => result });
+      const { options } = sourceOptions({ fetchPipelineSource: async () => result });
 
       const response = await fetchWorkerImageSource("/a.png", callerRequest(), options);
 
@@ -183,7 +242,7 @@ describe("Worker image source Cache-Control", () => {
   });
 
   it("revalidates a public file under a _next/static folder", async () => {
-    const { options } = sourceOptions({ fetchPublicFile: async () => icon() });
+    const { options } = sourceOptions({ fetchPipelineSource: async () => icon() });
     const response = await serve("/avatars/_next/static/a.ico", options);
     expect(response.headers.get("Cache-Control")).toBe("public, max-age=14400, must-revalidate");
   });
@@ -192,8 +251,8 @@ describe("Worker image source Cache-Control", () => {
     const assets = { fetch: async () => icon("public, max-age=0, must-revalidate") };
     const { options } = sourceOptions({
       assets,
-      fetchPublicFile: async (sourceRequest) =>
-        fetchSignalledPublicFile(
+      fetchPipelineSource: async (sourceRequest) =>
+        resolvePipelineImageSource(
           createStaticFileSignal("/a.ico", {
             headers: new Headers({ "Cache-Control": "public, max-age=86400" }),
             status: null,
@@ -207,12 +266,12 @@ describe("Worker image source Cache-Control", () => {
   });
 });
 
-describe("fetchSignalledPublicFile", () => {
+describe("resolvePipelineImageSource", () => {
   it("fetches the decoded public file a 2xx static-file signal selects", async () => {
     const assets = { fetch: vi.fn(async (_request: Request) => new Response("file")) };
     const sourceRequest = new Request("https://example.com/members%20only/a.png");
 
-    const response = await fetchSignalledPublicFile(
+    const response = await resolvePipelineImageSource(
       createStaticFileSignal("/members%20only/a.png", { headers: null, status: null }),
       sourceRequest,
       assets,
@@ -226,7 +285,7 @@ describe("fetchSignalledPublicFile", () => {
     const assets = { fetch: vi.fn(async (_request: Request) => new Response("file")) };
     const sourceRequest = new Request("https://example.com/a.png");
 
-    await fetchSignalledPublicFile(
+    await resolvePipelineImageSource(
       createStaticFileSignal(
         "/a.png",
         { headers: null, status: null },
@@ -241,17 +300,439 @@ describe("fetchSignalledPublicFile", () => {
     expect([...assetRequest.headers]).toEqual([["x-from-middleware", "1"]]);
   });
 
-  it("returns null for a non-2xx or no-body signal or a response that is not a signal", async () => {
+  it("returns null for a non-2xx outcome or a no-body public file", async () => {
     const assets = { fetch: vi.fn(async (_request: Request) => new Response("file")) };
     const sourceRequest = new Request("https://example.com/a.png");
 
     for (const response of [
       createStaticFileSignal("/a.png", { headers: null, status: 404 }),
       createStaticFileSignal("/a.png", { headers: null, status: 204 }),
-      new Response("rendered by middleware"),
+      new Response("not found", { status: 404 }),
     ]) {
-      expect(fetchSignalledPublicFile(response, sourceRequest, assets)).toBeNull();
+      expect(resolvePipelineImageSource(response, sourceRequest, assets)).toBeNull();
     }
     expect(assets.fetch).not.toHaveBeenCalled();
+  });
+
+  // Next.js' fetchInternalImage reads any 2xx a route sends, and refuses an
+  // empty one as an invalid internal response.
+  it("keeps a route's no-body 2xx response, which the optimizer refuses", async () => {
+    const assets = { fetch: vi.fn(async (_request: Request) => new Response("file")) };
+    const source = resolvePipelineImageSource(
+      new Response(null, { status: 205 }),
+      new Request("https://example.com/empty"),
+      assets,
+    ) as Response;
+    expect(source.status).toBe(205);
+    expect(assets.fetch).not.toHaveBeenCalled();
+
+    const response = await handleImageOptimization(
+      new Request("https://example.com/_next/image?url=%2Fempty&w=64&q=75"),
+      { fetchAsset: async () => source },
+      [64],
+    );
+    expect(response.status).toBe(400);
+    expect(await response.text()).toBe('"url" parameter is valid but internal response is invalid');
+  });
+
+  // Next.js' MockedResponse keeps every chunk written, a zero-length one too,
+  // and refuses the source as an invalid internal response only when it holds
+  // none (`mocked.res.buffers.length === 0`). A route that emits an empty chunk
+  // reaches image-type validation instead.
+  it("tells a route's emitted empty chunk from a body that emits nothing", async () => {
+    const optimize = async (chunks: Uint8Array[]) =>
+      handleImageOptimization(
+        new Request("https://example.com/_next/image?url=%2Fempty&w=64&q=75"),
+        {
+          fetchAsset: async () =>
+            routeResponseImageSource(
+              new Response(
+                new ReadableStream<Uint8Array>({
+                  start(controller) {
+                    for (const chunk of chunks) controller.enqueue(chunk);
+                    controller.close();
+                  },
+                }),
+              ),
+            ),
+        },
+        [64],
+      );
+
+    const nothing = await optimize([]);
+    expect(nothing.status).toBe(400);
+    expect(await nothing.text()).toBe('"url" parameter is valid but internal response is invalid');
+
+    for (const chunks of [[new Uint8Array(0)], [new Uint8Array(0), new Uint8Array(0)]]) {
+      const emptyChunk = await optimize(chunks);
+      expect(emptyChunk.status).toBe(400);
+      expect(await emptyChunk.text()).toBe(INVALID_IMAGE);
+    }
+  });
+
+  // Next.js' fetchInternalImage optimizes the body any route sends for a local
+  // source (test/e2e/og-api/index.test.ts, a Route Handler's PNG).
+  it("keeps the body, Cache-Control and ETag of a 2xx response a route sent", async () => {
+    const assets = { fetch: vi.fn(async (_request: Request) => new Response("file")) };
+    const sourceRequest = new Request("https://example.com/pixel/1");
+    const headers = new Headers({
+      "Cache-Control": "public, max-age=60",
+      "Content-Length": "5",
+      "Content-Type": "image/png",
+      ETag: '"route"',
+      "X-Route": "1",
+    });
+    headers.append("Set-Cookie", "route=1");
+
+    const response = await resolvePipelineImageSource(
+      new Response("bytes", { headers }),
+      sourceRequest,
+      assets,
+    );
+
+    expect(response?.status).toBe(200);
+    expect(Object.fromEntries(response?.headers ?? [])).toEqual({
+      "cache-control": "public, max-age=60",
+      etag: '"route"',
+    });
+    expect(await response?.text()).toBe("bytes");
+    expect(assets.fetch).not.toHaveBeenCalled();
+  });
+});
+
+describe("route-served image sources", () => {
+  // Next.js buffers an internal source (MockedResponse), answers 413 past
+  // images.maximumResponseBody, types it by its bytes (detectContentType) and
+  // derives its ETag from it (extractEtag). It fetches it once.
+  const PNG = Uint8Array.from(
+    atob(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M/wHwAF/gL+X8mN6QAAAABJRU5ErkJggg==",
+    ),
+    (char) => char.charCodeAt(0),
+  );
+  const imageRequest = () => new Request("https://example.com/_next/image?url=%2Fpixel&w=64&q=75");
+  const routeSource = (body: BodyInit, headers: HeadersInit = {}) =>
+    routeResponseImageSource(new Response(body, { headers }));
+
+  it("labels the source with the length read, not the length it declared", async () => {
+    const transformImage = vi.fn(async (body: ReadableStream) => new Response(body));
+    const response = await handleImageOptimization(
+      imageRequest(),
+      {
+        fetchAsset: async () => routeSource(PNG, { "Content-Length": "999999" }),
+        transformImage,
+      },
+      [64],
+      { maximumResponseBody: 1000 },
+    );
+    expect(response.status).toBe(200);
+    expect(transformImage).toHaveBeenCalledOnce();
+
+    const passthrough = await handleImageOptimization(
+      imageRequest(),
+      { fetchAsset: async () => routeSource(PNG, { "Content-Length": "999999" }) },
+      [64],
+    );
+    expect(passthrough.headers.get("content-length")).toBe(String(PNG.byteLength));
+    // extractEtag's bare base64url value, unquoted, as Next.js sends it.
+    expect(passthrough.headers.get("etag")).toMatch(/^[\w-]+$/);
+    const upstream = await handleImageOptimization(
+      imageRequest(),
+      { fetchAsset: async () => routeSource(PNG, { ETag: '"v1"' }) },
+      [64],
+    );
+    expect(upstream.headers.get("etag")).toBe(btoa('"v1"').replace(/=+$/, ""));
+  });
+
+  it("answers 413 for a source past images.maximumResponseBody without an optimizer", async () => {
+    const cancel = vi.fn();
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(PNG);
+      },
+      cancel,
+    });
+    const response = await handleImageOptimization(
+      imageRequest(),
+      { fetchAsset: async () => routeSource(body) },
+      [64],
+      { maximumResponseBody: PNG.byteLength * 3 },
+    );
+    expect(response.status).toBe(413);
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it("cancels a stalled source when the image request is aborted", async () => {
+    const cancel = vi.fn();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(PNG);
+        // Never closes.
+      },
+      cancel,
+    });
+    const controller = new AbortController();
+    const request = new Request(imageRequest(), { signal: controller.signal });
+    const pending = handleImageOptimization(
+      request,
+      { fetchAsset: async () => routeSource(body) },
+      [64],
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    controller.abort(new Error("client disconnected"));
+
+    const response = await pending;
+    expect(response.status).toBe(500);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(cancel.mock.calls[0][0]).toEqual(new Error("client disconnected"));
+  });
+
+  it("cancels a stalled optimized image when the image request is aborted", async () => {
+    const cancel = vi.fn();
+    const transformImage = async (source: ReadableStream) => {
+      await new Response(source).arrayBuffer();
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(PNG);
+            // Never closes.
+          },
+          cancel,
+        }),
+        { headers: { "Content-Type": "image/png" } },
+      );
+    };
+    const controller = new AbortController();
+    const request = new Request(imageRequest(), { signal: controller.signal });
+    const pending = handleImageOptimization(
+      request,
+      { fetchAsset: async () => routeSource(PNG), transformImage },
+      [64],
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    controller.abort(new Error("client disconnected"));
+
+    const response = await pending;
+    expect(response.status).toBe(500);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(cancel.mock.calls[0][0]).toEqual(new Error("client disconnected"));
+  });
+
+  it("types big-endian TIFF and BigTIFF sources by their bytes", async () => {
+    for (const signature of [
+      [0x4d, 0x4d, 0x00, 0x2a],
+      [0x49, 0x49, 0x2b, 0x00],
+      [0x4d, 0x4d, 0x00, 0x2b],
+    ]) {
+      const tiff = Uint8Array.from([...signature, 0, 0, 0, 8, 0, 0, 0, 0]);
+      const response = await handleImageOptimization(
+        imageRequest(),
+        { fetchAsset: async () => routeSource(tiff, { "Content-Type": "text/plain" }) },
+        [64],
+      );
+      expect(response.status, String(signature)).toBe(200);
+      expect(response.headers.get("content-type")).toBe("image/tiff");
+    }
+  });
+
+  it("types the source by its bytes, whatever its Content-Type says", async () => {
+    // Next.js' imageOptimizerTransform (image-optimizer/transform.ts) refuses
+    // SVG without dangerouslyAllowSVG as a type not allowed, and bytes it
+    // types as no image, or as a non-image such as a PDF, as no valid image.
+    const cases = [
+      ['<svg xmlns="http://www.w3.org/2000/svg"/>', IMAGE_TYPE_NOT_ALLOWED],
+      ["<!DOCTYPE html><html><body>not an image</body></html>", INVALID_IMAGE],
+      ["%PDF-1.7\n", INVALID_IMAGE],
+    ] as const;
+    for (const [body, message] of cases) {
+      const response = await handleImageOptimization(
+        imageRequest(),
+        { fetchAsset: async () => routeSource(body, { "Content-Type": "image/png" }) },
+        [64],
+      );
+      expect(response.status, body).toBe(400);
+      expect(await response.text(), body).toBe(message);
+    }
+    const untyped = await handleImageOptimization(
+      imageRequest(),
+      { fetchAsset: async () => routeSource(PNG, { "Content-Type": "text/html" }) },
+      [64],
+    );
+    expect(untyped.status).toBe(200);
+    expect(untyped.headers.get("content-type")).toBe("image/png");
+  });
+
+  it("types an SVG source with a leading BOM, whitespace or comment as SVG", async () => {
+    // detectContentType's fallback detector finds an <svg ...> element in the
+    // source's first bytes, wherever it starts.
+    const svg =
+      '\uFEFF\n  <!-- a comment --><svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"></svg>';
+    const allowed = await handleImageOptimization(
+      imageRequest(),
+      { fetchAsset: async () => routeSource(svg, { "Content-Type": "text/plain" }) },
+      [64],
+      { dangerouslyAllowSVG: true },
+    );
+    expect(allowed.status).toBe(200);
+    expect(allowed.headers.get("content-type")).toBe("image/svg+xml");
+    expect(new Uint8Array(await allowed.arrayBuffer())).toEqual(new TextEncoder().encode(svg));
+
+    const refused = await handleImageOptimization(
+      imageRequest(),
+      { fetchAsset: async () => routeSource(svg) },
+      [64],
+    );
+    expect(refused.status).toBe(400);
+    expect(await refused.text()).toBe('"url" parameter is valid but image type is not allowed');
+  });
+
+  it("caps a route's max-age at RFC 9111's delta-seconds limit", async () => {
+    // Next.js' getMaxAge clamps the age to 2 ** 31.
+    const response = await handleImageOptimization(
+      imageRequest(),
+      {
+        fetchAsset: async () =>
+          routeSource(PNG, { "Cache-Control": "public, max-age=999999999999" }),
+      },
+      [64],
+    );
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe(
+      "public, max-age=2147483648, must-revalidate",
+    );
+  });
+
+  it("serves a JP2 source, which Next.js accepts", async () => {
+    const jp2 = Uint8Array.from([
+      0x00, 0x00, 0x00, 0x0c, 0x6a, 0x50, 0x20, 0x20, 0x0d, 0x0a, 0x87, 0x0a, 0, 0, 0, 0,
+    ]);
+    const response = await handleImageOptimization(
+      imageRequest(),
+      { fetchAsset: async () => routeSource(jp2) },
+      [64],
+    );
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("image/jp2");
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(jp2);
+  });
+
+  it("serves a TIFF source as-is with an optimizer configured", async () => {
+    // Next.js' BYPASS_TYPES includes TIFF (image-optimizer/transform.ts).
+    const tiff = Uint8Array.from([0x49, 0x49, 0x2a, 0x00, 8, 0, 0, 0, 0, 0, 0, 0]);
+    const transformImage = vi.fn(async () => new Response(PNG));
+    const response = await handleImageOptimization(
+      new Request(imageRequest(), { headers: { Accept: "image/avif,image/webp,*/*" } }),
+      { fetchAsset: async () => routeSource(tiff), transformImage },
+      [64],
+    );
+    expect(response.status).toBe(200);
+    expect(transformImage).not.toHaveBeenCalled();
+    expect(response.headers.get("content-type")).toBe("image/tiff");
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(tiff);
+  });
+
+  it("gives a transformed source the ETag of its optimized bytes and answers it with 304", async () => {
+    // Next.js: etag = getImageEtag(optimizedBuffer) (image-optimizer/transform.ts),
+    // checked by sendEtagResponse.
+    const optimized = new TextEncoder().encode("optimized");
+    const transformImage = async (body: ReadableStream) => {
+      await body.cancel();
+      return new Response(optimized, { headers: { "Content-Type": "image/webp" } });
+    };
+    const expectedEtag = btoa(
+      String.fromCharCode(...new Uint8Array(await crypto.subtle.digest("SHA-256", optimized))),
+    )
+      .replaceAll("+", "-")
+      .replaceAll("/", "_")
+      .replace(/=+$/, "");
+    const first = await handleImageOptimization(
+      imageRequest(),
+      { fetchAsset: async () => routeSource(PNG, { ETag: '"v1"' }), transformImage },
+      [64],
+    );
+    expect(first.status).toBe(200);
+    expect(first.headers.get("etag")).toBe(expectedEtag);
+    expect(first.headers.get("content-length")).toBe(String(optimized.byteLength));
+    expect(new Uint8Array(await first.arrayBuffer())).toEqual(optimized);
+    for (const ifNoneMatch of [expectedEtag, "*"]) {
+      const response = await handleImageOptimization(
+        new Request(imageRequest(), { headers: { "If-None-Match": ifNoneMatch } }),
+        { fetchAsset: async () => routeSource(PNG, { ETag: '"v1"' }), transformImage },
+        [64],
+      );
+      expect(response.status, ifNoneMatch).toBe(304);
+      expect(response.headers.get("etag"), ifNoneMatch).toBe(expectedEtag);
+    }
+  });
+
+  it("revalidates a transformed source after the route's max-age, not a year", async () => {
+    // Next.js: max(images.minimumCacheTTL, upstream max-age), must-revalidate
+    // (image-optimizer/transform.ts, setResponseHeaders in image-optimizer.ts).
+    const transformImage = async () =>
+      new Response(PNG, { headers: { "Content-Type": "image/webp" } });
+    const routeMaxAge = await handleImageOptimization(
+      imageRequest(),
+      {
+        fetchAsset: async () => routeSource(PNG, { "Cache-Control": "public, max-age=86400" }),
+        transformImage,
+      },
+      [64],
+    );
+    expect(routeMaxAge.status).toBe(200);
+    expect(routeMaxAge.headers.get("cache-control")).toBe("public, max-age=86400, must-revalidate");
+    const minimumTtl = await handleImageOptimization(
+      imageRequest(),
+      { fetchAsset: async () => routeSource(PNG, { "Cache-Control": "no-store" }), transformImage },
+      [64],
+      { minimumCacheTTL: 60 },
+    );
+    expect(minimumTtl.headers.get("cache-control")).toBe("public, max-age=60, must-revalidate");
+  });
+
+  it("answers 304 when If-None-Match holds the image's ETag", async () => {
+    // Next.js' sendEtagResponse, which every optimized image goes through.
+    const first = await handleImageOptimization(
+      imageRequest(),
+      { fetchAsset: async () => routeSource(PNG) },
+      [64],
+    );
+    const etag = first.headers.get("etag")!;
+    await first.arrayBuffer();
+    for (const ifNoneMatch of [etag, `W/${etag}`, `"other", ${etag}`]) {
+      const response = await handleImageOptimization(
+        new Request(imageRequest(), { headers: { "If-None-Match": ifNoneMatch } }),
+        { fetchAsset: async () => routeSource(PNG) },
+        [64],
+      );
+      expect(response.status, ifNoneMatch).toBe(304);
+      expect(response.body).toBeNull();
+      expect([...response.headers.keys()].sort()).toEqual(["cache-control", "etag", "vary"]);
+      expect(response.headers.get("etag")).toBe(etag);
+    }
+    const stale = await handleImageOptimization(
+      new Request(imageRequest(), { headers: { "If-None-Match": '"other"' } }),
+      { fetchAsset: async () => routeSource(PNG) },
+      [64],
+    );
+    expect(stale.status).toBe(200);
+    await stale.arrayBuffer();
+  });
+
+  it("replays the source instead of fetching it again after a failed transform", async () => {
+    const fetchAsset = vi.fn(async () => routeSource(PNG));
+    const response = await handleImageOptimization(
+      imageRequest(),
+      {
+        fetchAsset,
+        transformImage: async (body) => {
+          await body.cancel();
+          throw new Error("transform failed");
+        },
+      },
+      [64],
+    );
+    expect(response.status).toBe(200);
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(PNG);
+    expect(fetchAsset).toHaveBeenCalledOnce();
   });
 });
