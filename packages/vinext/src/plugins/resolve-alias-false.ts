@@ -36,13 +36,15 @@ const WINDOWS_PATH_RE = /^[A-Za-z]:[/\\]|^\\\\/;
  * package-internal (`#optional`) or URI (`node:fs`, `//host/x`, `data:…`)
  * request, so such a key matches only exactly, query and hash included.
  * So is a request that starts with `?`, which has no module name
- * (`Request::Unknown`). Otherwise it is the request up to its first `?` or `#`
+ * (`Request::Unknown`), and the empty request (`Request::Empty`, which the
+ * empty key alone matches: `AliasMap::test_empty`,
+ * turbopack-core/src/resolve/alias_map.rs). Otherwise it is the request up to its first `?` or `#`
  * (`split_off_query_fragment`), so the key matches with an optional query or
  * hash after it, unless that suffix makes the request a URI (`some-lib?a:b`),
  * and a key with a `?` or `#` of its own (`some-lib?raw`) matches nothing.
  */
 function falseAliasKeyPattern(key: string): string {
-  if (key.startsWith("#") || key.startsWith("//") || key.startsWith("?")) {
+  if (key === "" || key.startsWith("#") || key.startsWith("//") || key.startsWith("?")) {
     return escapeRegExp(key);
   }
   const isPath =

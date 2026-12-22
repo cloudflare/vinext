@@ -22,6 +22,9 @@ const aliases = {
   // on its path, which ends at its first `?` or `#`, so these match nothing.
   "partly-aliased-lib/sub?query": false,
   "partly-aliased-lib/sub#fragment": false,
+  // The empty key. Turbopack parses the empty request as `Request::Empty`, so
+  // this matches only it: neither `#unaliased` nor `?raw`.
+  "": false,
 };
 
 export default {

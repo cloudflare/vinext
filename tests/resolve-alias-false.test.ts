@@ -39,6 +39,7 @@ import path from "node:path";
 import mdx from "@mdx-js/rollup";
 import { isRunnableDevEnvironment, type ViteDevServer } from "vite-plus";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import { falseAliasFind } from "../packages/vinext/src/plugins/resolve-alias-false.js";
 import { buildAppFixture, fetchHtml, startFixtureServer } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-resolve-alias-false");
@@ -205,6 +206,23 @@ describe("resolve-alias-false (dev)", () => {
       expect(await resolve("#optional")).toBe(EMPTY_ALIAS_MODULE_ID);
       expect(await resolve("#optional?query")).toBeNull();
       expect(await resolve("#optional#fragment")).toBeNull();
+    });
+
+    it("aliases the empty key only exactly", async () => {
+      // Turbopack parses the empty request as `Request::Empty`, a request that
+      // starts with `#` as `Request::PackageInternal` and one that starts with
+      // `?` as `Request::Unknown`, so the empty key matches only the empty
+      // request (`AliasMap::test_empty`, turbopack-core/src/resolve/alias_map.rs).
+      const importer = path.join(FIXTURE_DIR, "app/api/subpath/route.js");
+      const resolve = async (id: string) =>
+        (await server.environments.rsc.pluginContainer.resolveId(id, importer))?.id ?? null;
+      expect(await resolve("")).toBe(EMPTY_ALIAS_MODULE_ID);
+      expect(await resolve("#unaliased")).toBeNull();
+      // Vite's own resolver rejects an unaliased `?raw` request, so check the
+      // alias find for it.
+      expect(falseAliasFind("").test("")).toBe(true);
+      expect(falseAliasFind("").test("?raw")).toBe(false);
+      expect(falseAliasFind("").test("#optional")).toBe(false);
     });
   });
 
