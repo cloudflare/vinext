@@ -10,6 +10,14 @@ export function isBuildDebugLoggingEnabled(): boolean {
 }
 
 /**
+ * Like Next.js's isNextRouterError, which validates the whole digest, a
+ * malformed navigation digest is an ordinary error, not control flow.
+ */
+export function isMalformedNavigationSignalError(error: unknown): boolean {
+  return isNavigationSignalError(error) && !isValidNavigationSignalError(error);
+}
+
+/**
  * Prints an error of a render whose output is discarded, as the final render
  * runs anyway and decides the route's output.
  *
@@ -20,11 +28,10 @@ export function printDebugThrownValueForProspectiveRender(
   thrownValue: unknown,
   route: string,
 ): void {
-  // Like Next.js's isNextRouterError, a malformed navigation digest is an
-  // ordinary error, printed like any other.
-  const isMalformedNavigationSignal =
-    isNavigationSignalError(thrownValue) && !isValidNavigationSignalError(thrownValue);
-  if (getDigestForWellKnownError(thrownValue) !== undefined && !isMalformedNavigationSignal) {
+  if (
+    getDigestForWellKnownError(thrownValue) !== undefined &&
+    !isMalformedNavigationSignalError(thrownValue)
+  ) {
     return;
   }
 

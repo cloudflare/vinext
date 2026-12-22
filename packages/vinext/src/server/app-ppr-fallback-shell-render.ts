@@ -10,6 +10,7 @@ import { getDigestForWellKnownError } from "./app-rsc-errors.js";
 import { isReactLargeShellError } from "./react-large-shell-error.js";
 import {
   isBuildDebugLoggingEnabled,
+  isMalformedNavigationSignalError,
   printDebugThrownValueForProspectiveRender,
 } from "./prospective-render-errors.js";
 
@@ -35,10 +36,13 @@ export type WarmPprFallbackShellCachesOptions = {
  * are ignored, as Next.js retries with the final render anyway.
  *
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/app-render.tsx
+ *
+ * Resolves to whether the warm-up's stream failed, so that the caller can
+ * also discard the fetch state the failed render left behind.
  */
 export async function warmPprFallbackShellCaches(
   options: WarmPprFallbackShellCachesOptions,
-): Promise<void> {
+): Promise<boolean> {
   const route = options.state.routePattern;
   const isExpectedError = (error: unknown): boolean =>
     options.state.abortController.signal.aborted || isPprFallbackShellAbortError(error);
@@ -46,7 +50,7 @@ export async function warmPprFallbackShellCaches(
     signal: options.state.abortController.signal,
     onError(error) {
       const digest = getDigestForWellKnownError(error);
-      if (digest !== undefined) return digest;
+      if (digest !== undefined && !isMalformedNavigationSignalError(error)) return digest;
       // Like Next.js, React's large-document warning is printed in any build.
       if (isReactLargeShellError(error)) {
         console.error(error);
@@ -58,10 +62,11 @@ export async function warmPprFallbackShellCaches(
       return undefined;
     },
   });
+  let streamFailed = false;
   const warmupDrain = readAppPageBinaryStream(warmupStream).catch((error: unknown) => {
-    if (!isExpectedError(error) && isBuildDebugLoggingEnabled()) {
-      printDebugThrownValueForProspectiveRender(error, route);
-    }
+    if (isExpectedError(error)) return;
+    streamFailed = true;
+    if (isBuildDebugLoggingEnabled()) printDebugThrownValueForProspectiveRender(error, route);
   });
 
   try {
@@ -71,4 +76,5 @@ export async function warmPprFallbackShellCaches(
     await warmupDrain;
     preparePprFallbackShellFinalRender(options.state);
   }
+  return streamFailed;
 }

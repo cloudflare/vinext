@@ -3557,6 +3557,8 @@ describe("app page dispatch", () => {
       onRender?: (render: number) => void;
       /** Extra values a render reports to onError, after its own error. */
       extraErrors?: (render: number) => unknown[];
+      /** Renders whose RSC stream fails. */
+      failingStreams?: (render: number) => boolean;
     }) {
       vi.stubEnv("VINEXT_PRERENDER", "1");
       const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -3586,6 +3588,13 @@ describe("app page dispatch", () => {
           }
           for (const extra of options.extraErrors?.(renders) ?? []) {
             renderOptions?.onError?.(extra, undefined, undefined);
+          }
+          if (options.failingStreams?.(renders)) {
+            return new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.error(new Error(`render ${renders} stream failed`));
+              },
+            });
           }
           return createStream(["flight"]);
         },
@@ -3717,6 +3726,44 @@ describe("app page dispatch", () => {
         expect.stringContaining("Route /posts/[slug] errored during the prospective render."),
       ]);
       expect(result.loggedErrors[0].message).toContain("Original Error: broken");
+    });
+
+    it("renders a PPR fallback shell with its own fetch state after its warm-up stream fails", async () => {
+      const revalidateAtRenderStart: Array<number | null> = [];
+      const result = await prerender({
+        failingRenders: () => false,
+        failingStreams: (render) => render === 1,
+        onRender(render) {
+          revalidateAtRenderStart.push(getFetchCacheState().currentFetchRevalidate);
+          addCollectedRequestTags([render === 1 ? "failed-warmup" : "final-render"]);
+          if (render === 1) getFetchCacheState().currentFetchRevalidate = 0;
+        },
+        pprFallbackShell: { fallbackParamNames: ["slug"], routePattern: "/posts/[slug]" },
+      });
+
+      expect(result.renders).toBe(2);
+      expect(result.loggedErrors).toEqual([]);
+      expect(revalidateAtRenderStart[1]).toBe(revalidateAtRenderStart[0]);
+      const tags = result.headers.get("x-next-cache-tags")?.split(",") ?? [];
+      expect(tags).toContain("final-render");
+      expect(tags).not.toContain("failed-warmup");
+    });
+
+    it("prints a PPR fallback shell warm-up's malformed navigation signal when build debugging is on", async () => {
+      vi.stubEnv("NEXT_DEBUG_BUILD", "1");
+      const result = await prerender({
+        extraErrors: (render) =>
+          render === 1
+            ? [Object.assign(new Error("broken"), { digest: "NEXT_REDIRECT;broken" })]
+            : [],
+        failingRenders: () => false,
+        pprFallbackShell: { fallbackParamNames: ["slug"], routePattern: "/posts/[slug]" },
+      });
+
+      expect(result.renders).toBe(2);
+      expect(result.loggedErrors.map((error) => error.message)).toEqual([
+        expect.stringContaining("Route /posts/[slug] errored during the prospective render."),
+      ]);
     });
 
     it("prints a PPR fallback shell warm-up's large-document warning", async () => {

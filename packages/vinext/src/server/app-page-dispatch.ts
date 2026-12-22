@@ -378,7 +378,8 @@ export type AppPagePprRuntime<TRoute extends AppPageDispatchRoute> = {
     isForceStatic: boolean,
     isForceDynamic: boolean,
   ): Promise<Response | null>;
-  warm(options: WarmPprFallbackShellCachesOptions): Promise<void>;
+  /** Resolves to whether the warm-up render's stream failed. */
+  warm(options: WarmPprFallbackShellCachesOptions): Promise<boolean>;
 };
 
 export type AppPagePprState = PprFallbackShellState;
@@ -1862,12 +1863,18 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     if (warmupBuildResult.response) {
       return warmupBuildResult.response;
     }
-    await options.pprRuntime!.warm({
+    const warmupStreamFailed = await options.pprRuntime!.warm({
       element: warmupBuildResult.element,
       renderToReadableStream: options.renderToReadableStream,
       state: fallbackShellState,
     });
     discardAppPageRenderState();
+    if (warmupStreamFailed) {
+      // The final render runs after a failed warm-up too, so it records its
+      // own fetch tags and revalidate.
+      discardCollectedFetchTags();
+      setCurrentFetchRevalidate(currentRevalidateSeconds);
+    }
   }
 
   const navigationParams = resolveAppPageNavigationParams(
