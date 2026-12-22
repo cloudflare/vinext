@@ -36,7 +36,6 @@ import {
   isNonHtmlSubresourceRequest,
   notFoundStaticAssetResponse,
 } from "./http-error-responses.js";
-import { pagesDevCacheControl } from "./pages-dev-cache-control.js";
 import { withRequestStageBypassCacheState } from "./cache-headers.js";
 import { isExternalUrl } from "../utils/external-url.js";
 import { applyMiddlewareResponseHeadersToRequest } from "../utils/middleware-request-headers.js";
@@ -559,7 +558,10 @@ async function handleRequestImpl(
         hasMiddleware ||
         isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))
           ? NEVER_CACHE_CONTROL
-          : pagesDevCacheControl(dataNorm.notFoundResponse, request);
+          : (await import("./pages-dev-cache-control.js")).pagesDevCacheControl(
+              dataNorm.notFoundResponse,
+              request,
+            );
       if (cacheControl) dataNorm.notFoundResponse.headers.set("Cache-Control", cacheControl);
     }
     if (dataNorm.notFoundResponse && !vinextConfig?.skipProxyUrlNormalize) {

@@ -41,7 +41,6 @@ import {
 } from "./request-pipeline.js";
 import { applyConfigHeadersToHeaderRecord } from "./config-headers.js";
 import { NEVER_CACHE_CONTROL } from "./cache-control.js";
-import { pagesDevCacheControl } from "./pages-dev-cache-control.js";
 import type { HeaderRecord } from "./request-pipeline.js";
 import {
   finalizeMissingStaticAssetResponse,
@@ -993,7 +992,7 @@ export async function runPagesRequest(
   // middleware next() headers) on the outside-basePath 404.
   // A subresource (an image, a font...) also gets the plain-text 404, as in
   // Next.js's router-server.ts `isNonHtmlSecFetchDest()` check.
-  const outOfBasePathNotFound = (): PagesPipelineResult => {
+  const outOfBasePathNotFound = async (): Promise<PagesPipelineResult> => {
     if (isMissingBuildAsset()) {
       return {
         type: "response",
@@ -1016,6 +1015,9 @@ export async function runPagesRequest(
     if (deps.isDev) {
       // Next.js's router-server.ts renders /404 here, and the development
       // server sends that render with `no-store` (or the draft-mode policy).
+      // The helper loads only here, so production requests never pull it
+      // (and the preview cookie's node:crypto use) into their path.
+      const { pagesDevCacheControl } = await import("./pages-dev-cache-control.js");
       const cacheControl = pagesDevCacheControl(response, request);
       if (cacheControl !== null) response.headers.set("Cache-Control", cacheControl);
     }
@@ -1242,7 +1244,7 @@ export async function runPagesRequest(
     }
     const prefetchSkipResult = buildMiddlewarePrefetchSkipResult(renderPageMatch);
     if (prefetchSkipResult) return prefetchSkipResult;
-    if (isOutsideBasePathUnclaimed()) return outOfBasePathNotFound();
+    if (isOutsideBasePathUnclaimed()) return await outOfBasePathNotFound();
     // A data request must not defer-render the error page or run fallback rewrites.
     // All adapters normalize real `/_next/data/` URLs before this point.
     const shouldDeferErrorPageOnMiss =
@@ -1495,7 +1497,7 @@ export async function runPagesRequest(
   }
   const prefetchSkipResult = buildMiddlewarePrefetchSkipResult(devPageMatch);
   if (prefetchSkipResult) return prefetchSkipResult;
-  if (isOutsideBasePathUnclaimed()) return outOfBasePathNotFound();
+  if (isOutsideBasePathUnclaimed()) return await outOfBasePathNotFound();
   refreshDataRewriteHeader();
   if (devPageMatch) setFrameworkRequestRoute(matchedPathnameForRoute(devPageMatch.route.pattern));
 
