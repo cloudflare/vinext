@@ -7,7 +7,7 @@
  * https://github.com/vercel/next.js/tree/v16.6.0-canary.26/test/e2e/app-dir/parallel-routes-pruned-matchers
  */
 import { expect, test } from "@playwright/test";
-import { waitForAppRouterHydration } from "../../helpers";
+import { isAppRouterRscRequestForPath, waitForAppRouterHydration } from "../../helpers";
 
 // Served by the app-router project's app-strict-route-matching server.
 const BASE_URL = "http://localhost:4239";
@@ -28,11 +28,19 @@ const prunedRoutes: Array<[pathname: string, layoutId: string]> = [
 test.describe("strict route matching client navigation", () => {
   for (const [pathname, layoutId] of prunedRoutes) {
     test(`renders the same 404 after client navigation to ${pathname}`, async ({ page }) => {
-      const responseStatuses: number[] = [];
-      page.on("response", (response) => {
-        if (new URL(response.url()).pathname === pathname) {
-          responseStatuses.push(response.status());
-        }
+      // Every request for the destination, in order: the click must issue a
+      // router (RSC) request first, as upstream's createRouterAct requires. A
+      // document request may follow it as the 404 fallback, never precede it.
+      const destinationRequests: Array<{ rsc: boolean; status: Promise<number | undefined> }> = [];
+      page.on("request", (request) => {
+        if (new URL(request.url()).pathname !== pathname) return;
+        destinationRequests.push({
+          rsc: isAppRouterRscRequestForPath(request, pathname),
+          status: request
+            .response()
+            .then((response) => response?.status())
+            .catch(() => undefined),
+        });
       });
 
       await page.goto(`${BASE_URL}/`);
@@ -45,7 +53,9 @@ test.describe("strict route matching client navigation", () => {
       expect(new URL(page.url()).pathname).toBe(pathname);
       await expect(page.locator(`#${layoutId}`)).toHaveCount(0);
       await expect(page.locator("#home")).toHaveCount(0);
-      expect(responseStatuses).toContain(404);
+      expect(destinationRequests.length).toBeGreaterThan(0);
+      expect(destinationRequests[0].rsc).toBe(true);
+      expect(await destinationRequests[0].status).toBe(404);
     });
   }
 
