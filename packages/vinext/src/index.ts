@@ -6025,7 +6025,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         // top-level instance's configResolved, so the per-stylesheet config is
         // found through the resolved css.postcss, not this instance's state. A
         // css.postcss that no longer holds its plugin never runs it.
-        const perFilePostcss = findPerFilePostcssConfig(config.css.postcss);
+        const perFilePostcss = findPerFilePostcssConfig(config.css?.postcss);
         if (perFilePostcss) {
           const closeRunners = perFilePostcss.close;
           // A post-enforced plugin after vinext may set css.postcss in a
