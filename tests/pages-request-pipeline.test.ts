@@ -86,6 +86,36 @@ describe("missing static assets after routing", () => {
     expect(result.response.status).toBe(404);
     expect(result.response.headers.get("cache-control")).toContain("no-store");
   });
+  // Next.js's router-server.ts renders /404 for a document outside the
+  // basePath, which the development server sends with `no-store` over a
+  // next.config Cache-Control. A subresource keeps the never-cache policy.
+  it.each([
+    ["the render adapter", true, undefined, "no-store"],
+    ["the dev intent path", false, undefined, "no-store"],
+    ["a subresource", true, "image", "private, no-cache, no-store, max-age=0, must-revalidate"],
+  ])(
+    "sends a development 404 outside basePath with its Cache-Control (%s)",
+    async (_name, render, dest, expected) => {
+      const result = await runPagesRequest(
+        makeRequest("/outside", dest ? { "sec-fetch-dest": dest } : undefined),
+        baseDeps({
+          isDev: true,
+          basePath: "/app",
+          hadBasePath: false,
+          configHeaders: [
+            {
+              source: "/:path*",
+              headers: [{ key: "Cache-Control", value: "public, max-age=3600" }],
+            },
+          ],
+          renderPage: render ? makeRenderPage() : undefined,
+        }),
+      );
+      if (result.type !== "response") throw new Error("expected response");
+      expect(result.response.status).toBe(404);
+      expect(result.response.headers.get("cache-control")).toBe(expected);
+    },
+  );
   it.each([false, true])(
     "preserves terminal middleware 404s (render adapter: %s)",
     async (render) => {
@@ -687,6 +717,36 @@ describe("middleware", () => {
     expect(result.response.headers.get("content-type")).toContain("application/json");
     expect(result.response.headers.get("x-nextjs-matched-path")).toBe("/unknown");
     expect(await result.response.text()).toBe("{}");
+  });
+
+  // Next.js's router-server.ts sets its never-cache 404 policy, then answers
+  // the middleware data soft miss before any page renders, so the development
+  // `no-store` of a rendered page never reaches it.
+  it("sends a development middleware data miss with the never-cache policy", async () => {
+    const result = await runPagesRequest(
+      makeRequest("/unknown"),
+      baseDeps({
+        isDev: true,
+        isDataReq: true,
+        isDataRequest: true,
+        hasMiddleware: true,
+        runMiddleware: makeMiddleware({
+          continue: true,
+          responseHeaders: new Headers({ "cache-control": "public, max-age=3600" }),
+        }),
+        matchPageRoute: vi.fn().mockReturnValue(null),
+        renderPage: vi.fn(
+          async () =>
+            new Response("not found", { status: 404, headers: { "cache-control": "no-store" } }),
+        ),
+      }),
+    );
+
+    if (result.type !== "response") throw new Error("expected response");
+    expect(await result.response.text()).toBe("{}");
+    expect(result.response.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
   });
 
   it("keeps data misses as JSON 404 when generated wiring provides a no-op middleware", async () => {

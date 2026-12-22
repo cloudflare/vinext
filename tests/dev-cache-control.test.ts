@@ -87,6 +87,22 @@ describe("dev Cache-Control (Pages Router)", () => {
     );
   }
 
+  // With middleware, Next.js's router-server.ts sets its never-cache 404
+  // policy, then answers a `_next/data` miss with the `{}` soft miss before
+  // any page renders.
+  it(
+    "sends the never-cache policy for a middleware _next/data soft miss",
+    async () => {
+      const res = await fetch(`${baseUrl}/_next/data/test-build-id/does-not-exist.json`, {
+        headers: { "x-nextjs-data": "1" },
+      });
+      expect(await res.text()).toBe("{}");
+      expect(res.headers.get("x-nextjs-matched-path")).toBe("/does-not-exist");
+      expect(res.headers.get("cache-control")).toBe(PRIVATE_NEVER_CACHE);
+    },
+    TIMEOUT,
+  );
+
   // Next.js renders error documents through the same base-server.ts `pipe()`,
   // whose development branch sends `no-store` over renderError()'s policy.
   for (const [route, status] of [

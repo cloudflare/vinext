@@ -587,6 +587,7 @@ async function handleRequestImpl(
       isDataReq,
       isDataRequest: isDataReq,
       hasMiddleware,
+      isDev: pagesEntry.isDev === true,
       isBuildPrerender,
       ctx,
       recordCacheability: forceCacheBypass,

@@ -40,6 +40,8 @@ import {
   normalizeTrailingSlash,
 } from "./request-pipeline.js";
 import { applyConfigHeadersToHeaderRecord } from "./config-headers.js";
+import { NEVER_CACHE_CONTROL } from "./cache-control.js";
+import { pagesDevCacheControl } from "./pages-dev-cache-control.js";
 import type { HeaderRecord } from "./request-pipeline.js";
 import {
   finalizeMissingStaticAssetResponse,
@@ -306,6 +308,12 @@ export type PagesPipelineDeps = {
   isDataReq: boolean; // true if this was a /_next/data/ request (already normalized by adapter)
   isDataRequest: boolean; // trusted data classification for middleware protocol handling
   hasMiddleware: boolean; // true only when the app defines middleware/proxy
+  /**
+   * The development server: the 404 outside the basePath and the middleware
+   * data soft miss the pipeline answers get the Cache-Control Next.js's
+   * development server sends them.
+   */
+  isDev?: boolean;
   /**
    * The build's own prerender of a page, which the adapter authenticated
    * against the build's prerender secret while prerendering. Like Next.js's
@@ -984,20 +992,34 @@ export async function runPagesRequest(
   // middleware next() headers) on the outside-basePath 404.
   // A subresource (an image, a font...) also gets the plain-text 404, as in
   // Next.js's router-server.ts `isNonHtmlSecFetchDest()` check.
-  const outOfBasePathNotFound = (): PagesPipelineResult => ({
-    type: "response",
-    response: isMissingBuildAsset()
-      ? notFoundStaticAssetResponse(headersFromRecord(middlewareHeaders))
-      : isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))
-        ? notFoundStaticAssetResponse(headersFromRecord(middlewareHeaders), request.method)
-        : mergeHeaders(
-            new Response("This page could not be found", {
-              status: 404,
-              headers: { "Content-Type": "text/html; charset=utf-8" },
-            }),
-            middlewareHeaders,
-          ),
-  });
+  const outOfBasePathNotFound = (): PagesPipelineResult => {
+    if (isMissingBuildAsset()) {
+      return {
+        type: "response",
+        response: notFoundStaticAssetResponse(headersFromRecord(middlewareHeaders)),
+      };
+    }
+    if (isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))) {
+      return {
+        type: "response",
+        response: notFoundStaticAssetResponse(headersFromRecord(middlewareHeaders), request.method),
+      };
+    }
+    const response = mergeHeaders(
+      new Response("This page could not be found", {
+        status: 404,
+        headers: { "Content-Type": "text/html; charset=utf-8" },
+      }),
+      middlewareHeaders,
+    );
+    if (deps.isDev) {
+      // Next.js's router-server.ts renders /404 here, and the development
+      // server sends that render with `no-store` (or the draft-mode policy).
+      const cacheControl = pagesDevCacheControl(response, request);
+      if (cacheControl !== null) response.headers.set("Cache-Control", cacheControl);
+    }
+    return { type: "response", response };
+  };
 
   const handleResolvedApiRoute = async (): Promise<PagesPipelineResult | null> => {
     if (isOutsideBasePathUnclaimed()) return null;
@@ -1405,9 +1427,14 @@ export async function runPagesRequest(
       headers.set("content-type", "application/json");
       headers.set("x-nextjs-matched-path", matchResolvedPathname(pathname));
       const notFoundResponse = new Response("{}", { status: 200, headers });
+      const softMiss = mergeHeaders(notFoundResponse, matchedPathHeaders, undefined);
+      // Next.js's router-server.ts sets its never-cache 404 policy and answers
+      // this soft miss before any page renders, so in development it doesn't
+      // get the `no-store` the page handler gave the speculative 404.
+      if (deps.isDev) softMiss.headers.set("Cache-Control", NEVER_CACHE_CONTROL);
       return {
         type: "response",
-        response: mergeHeaders(notFoundResponse, matchedPathHeaders, undefined),
+        response: softMiss,
         defaultContentType: "application/json",
       };
     }

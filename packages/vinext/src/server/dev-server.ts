@@ -1003,14 +1003,16 @@ export function createSSRHandler(
         // `_next/data` notFound exits for deployment-skew protection. Fixes #1829.
         const deploymentId = process.env.__VINEXT_DEPLOYMENT_ID || process.env.NEXT_DEPLOYMENT_ID;
         const notFoundHeaders: Record<string, string> = { "Content-Type": "application/json" };
+        // Next.js's router-server.ts sets its never-cache 404 policy for this
+        // miss. With middleware it then answers the soft miss before any page
+        // renders; without, it renders /404, which pages-handler.ts sends with
+        // the development `no-store`, or the private draft-mode policy under a
+        // valid preview.
         if (hasMiddleware) {
           notFoundHeaders["x-nextjs-matched-path"] =
             `${locale ? `/${locale}` : ""}${localeStrippedUrl}`;
+          notFoundHeaders["Cache-Control"] = ISR_NEVER_CACHE_CONTROL;
         } else {
-          // Next.js's router-server.ts renders /404 for this miss, and
-          // pages-handler.ts sends it with the development `no-store`, or the
-          // private draft-mode policy under a valid preview. Its middleware
-          // soft miss answers before that, with no Cache-Control.
           notFoundHeaders["Cache-Control"] = devPagesErrorCacheControl(req);
         }
         if (deploymentId) notFoundHeaders[NEXTJS_DEPLOYMENT_ID_HEADER] = deploymentId;
