@@ -52,6 +52,7 @@ import {
   IMAGE_TYPE_NOT_ALLOWED_MESSAGE,
   isSafeImageContentType,
   sourceImageCacheControl,
+  isStaticImageSource,
   readImageOptimizationSignal,
   routeResponseImageSource,
   DEFAULT_DEVICE_SIZES,
@@ -890,28 +891,30 @@ function withoutImageLastModified(
 
 /**
  * Give a Node image passthrough Next.js's image Cache-Control instead of the
- * file's default: a build asset (`publicFileCacheControl` undefined) is
- * immutable for ten years, not the one year a direct request for it gets, and
- * a public file, whatever its path, is revalidated after
- * `images.minimumCacheTTL`, or after the max-age a direct request for it gets
- * (from middleware or `headers()`, else the public-file default) when that is
- * longer.
+ * file's default. A build asset (`publicFileCacheControl` undefined) whose
+ * href Next.js classifies as static is immutable for ten years. Any other
+ * source is revalidated after `images.minimumCacheTTL`, or after the max-age a
+ * direct request for it gets when that is longer: for other build output, the
+ * file's default; for a public file, whatever its path, the Cache-Control from
+ * middleware or `headers()`, else the public-file default.
  */
 function withImageSourceCacheControl(
   headers: Record<string, string>,
+  sourcePath: string,
   publicFileCacheControl: string | null | undefined,
+  isStaticHref: boolean,
   config: ImageConfig | undefined,
 ): Record<string, string> {
+  const isBuildAsset = publicFileCacheControl === undefined;
   return {
     ...headers,
-    "Cache-Control":
-      publicFileCacheControl === undefined
-        ? sourceImageCacheControl(true, null, config)
-        : sourceImageCacheControl(
-            false,
-            publicFileCacheControl ?? staticFileCacheControl(false),
-            config,
-          ),
+    "Cache-Control": sourceImageCacheControl(
+      isBuildAsset && isStaticHref,
+      isBuildAsset
+        ? staticFileCacheControl(sourcePath.includes(`/${ASSET_PREFIX_URL_DIR}/`))
+        : (publicFileCacheControl ?? staticFileCacheControl(false)),
+      config,
+    ),
   };
 }
 
@@ -1043,7 +1046,7 @@ async function tryServeStatic(
     const entry = cache.lookup(lookupPath);
     if (!entry) return false;
     if (req.method !== "GET" && req.method !== "HEAD") {
-      sendStaticMethodNotAllowed(res, extraHeaders);
+      sendStaticMethodNotAllowed(res, methodNotAllowedHeaders(extraHeaders, imageSource));
       return true;
     }
 
@@ -1265,7 +1268,7 @@ async function tryServeStatic(
   const resolved = await resolveStaticFile(staticFile);
   if (!resolved) return false;
   if (req.method !== "GET" && req.method !== "HEAD") {
-    sendStaticMethodNotAllowed(res, extraHeaders);
+    sendStaticMethodNotAllowed(res, methodNotAllowedHeaders(extraHeaders, imageSource));
     return true;
   }
 
@@ -1449,6 +1452,22 @@ async function tryServeStatic(
     }
   });
   return true;
+}
+
+const OMIT_CACHE_CONTROL_HEADERS: ReadonlySet<string> = new Set(["cache-control"]);
+
+/**
+ * The staged headers of a 405 for a file. An image source's carry no image
+ * Cache-Control: Next.js answers the failed source as an ImageError, before it
+ * sets the image's headers.
+ */
+function methodNotAllowedHeaders(
+  extraHeaders: Record<string, string | string[]> | undefined,
+  imageSource: ImageSourceFile | undefined,
+): Record<string, string | string[]> | undefined {
+  return imageSource && extraHeaders
+    ? omitHeadersCaseInsensitive(extraHeaders, OMIT_CACHE_CONTROL_HEADERS)
+    : extraHeaders;
 }
 
 function sendStaticMethodNotAllowed(
@@ -2397,7 +2416,13 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
         sourcePath,
         false,
         staticCache,
-        withImageSourceCacheControl(imageSecurityHeaders, publicFileCacheControl, imageConfig),
+        withImageSourceCacheControl(
+          imageSecurityHeaders,
+          sourcePath,
+          publicFileCacheControl,
+          isStaticImageSource(params.imageUrl, appRouterBasePath),
+          imageConfig,
+        ),
         undefined,
         IMAGE_REPRESENTATION_HEADERS,
         // Middleware's request header overrides, as the Worker host applies them.
@@ -3461,7 +3486,9 @@ async function createPagesRouterRequestHandler(
                 staticCache,
                 withImageSourceCacheControl(
                   imageSecurityHeaders,
+                  sourcePath,
                   publicFileCacheControl,
+                  isStaticImageSource(params.imageUrl, basePath),
                   pagesImageConfig,
                 ),
                 undefined,

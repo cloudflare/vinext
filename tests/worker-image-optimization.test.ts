@@ -4,7 +4,7 @@ import {
   IMAGE_TYPE_NOT_ALLOWED_MESSAGE as IMAGE_TYPE_NOT_ALLOWED,
   type ImageHandlers,
   INVALID_IMAGE_SOURCE_MESSAGE as INVALID_IMAGE,
-  markImageBuildAsset,
+  markImageStaticSource,
   routeResponseImageSource,
 } from "../packages/vinext/src/server/image-optimization.js";
 import { createStaticFileSignal } from "../packages/vinext/src/server/static-file-signal.js";
@@ -241,6 +241,46 @@ describe("Worker image source Cache-Control", () => {
     const { options } = sourceOptions({ assets: { fetch: async () => icon() } });
     const response = await serve("/_next/static/media/a.ico", options);
     expect(response.headers.get("Cache-Control")).toBe("public, max-age=315360000, immutable");
+  });
+
+  // Next.js's `isStatic` is an href under `${basePath}/_next/static/media` or
+  // `${basePath}/_next/static/immutable/media`.
+  it("keeps a static media href under basePath immutable", async () => {
+    const { options } = sourceOptions({ basePath: "/docs", assets: { fetch: async () => icon() } });
+    for (const source of [
+      "/docs/_next/static/media/a.ico",
+      "/docs/_next/static/immutable/media/a.ico",
+    ]) {
+      const response = await serve(source, options);
+      expect(response.headers.get("Cache-Control"), source).toBe(
+        "public, max-age=315360000, immutable",
+      );
+    }
+  });
+
+  it("revalidates build output outside _next/static/media", async () => {
+    const { options } = sourceOptions({
+      assets: { fetch: async () => icon("public, max-age=31536000, immutable") },
+    });
+    const response = await serve("/_next/static/chunks/a.ico", options);
+    expect(response.headers.get("Cache-Control")).toBe("public, max-age=31536000, must-revalidate");
+  });
+
+  it("revalidates build output under a path assetPrefix", async () => {
+    const fetchAsset = vi.fn(async () => icon("public, max-age=31536000, immutable"));
+    const { options } = sourceOptions({ assetPathPrefix: "/cdn", assets: { fetch: fetchAsset } });
+    const response = await serve("/cdn/_next/static/media/a.ico", options);
+    expect(fetchAsset).toHaveBeenCalledOnce();
+    expect(response.headers.get("Cache-Control")).toBe("public, max-age=31536000, must-revalidate");
+  });
+
+  it("revalidates a client build file", async () => {
+    const { options } = sourceOptions({
+      clientBuildFiles: new Set(["/client-build.ico"]),
+      assets: { fetch: async () => icon("public, max-age=0") },
+    });
+    const response = await serve("/client-build.ico", options);
+    expect(response.headers.get("Cache-Control")).toBe("public, max-age=14400, must-revalidate");
   });
 
   it("revalidates a public file under a _next/static folder", async () => {
@@ -838,7 +878,7 @@ describe("public-file image sources", () => {
   it("keeps a transformed build asset immutable", async () => {
     const response = await handleImageOptimization(
       imageRequest(),
-      { fetchAsset: async () => markImageBuildAsset(publicFile()), transformImage },
+      { fetchAsset: async () => markImageStaticSource(publicFile()), transformImage },
       [64],
     );
     expect(response.headers.get("cache-control")).toBe("public, max-age=315360000, immutable");

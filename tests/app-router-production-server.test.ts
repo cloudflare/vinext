@@ -584,6 +584,15 @@ describe("App Router Production server (startProdServer)", () => {
                 fileName: "vinext-test-literal%2Fname.js",
                 source: "export const encodedDelimiter = true;\n",
               });
+              // Build output outside _next/static/media, which Next.js's image
+              // optimizer does not classify as static.
+              this.emitFile({
+                type: "asset",
+                fileName: "_next/static/chunks/vinext-test-non-media.png",
+                source: fs.readFileSync(
+                  path.resolve(import.meta.dirname, "fixtures/images/test-4x3.png"),
+                ),
+              });
             },
           },
         ],
@@ -2900,6 +2909,38 @@ describe("App Router Production server (startProdServer)", () => {
     const notModified = await rawHttpRequest(imageUrl, { headers: { "If-None-Match": etag! } });
     expect(notModified.status).toBe(304);
     expect(notModified.headers["cache-control"]).toBe("public, max-age=315360000, immutable");
+  });
+
+  // Only a `${basePath}/_next/static/media` (or `/_next/static/immutable/media`)
+  // href is static in Next.js (`isStatic` in image-optimizer.ts). Other build
+  // output keeps the larger of minimumCacheTTL and the max-age a direct
+  // request for it gets.
+  it("revalidates a /_next/image source from build output outside _next/static/media", async () => {
+    const source = "/_next/static/chunks/vinext-test-non-media.png";
+    const direct = await fetch(`${baseUrl}${source}`);
+    expect(direct.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+    await direct.arrayBuffer();
+
+    const res = await fetch(`${baseUrl}/_next/image?url=${encodeURIComponent(source)}&w=64&q=75`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("image/png");
+    expect(res.headers.get("cache-control")).toBe("public, max-age=31536000, must-revalidate");
+    await res.arrayBuffer();
+  });
+
+  // Next.js answers a source its static handler refuses as an ImageError,
+  // before it sets the image's Cache-Control.
+  it("sends no image Cache-Control with a static /_next/image source's 405", async () => {
+    const html = await (await fetch(`${baseUrl}/image-static-source`)).text();
+    const src = html
+      .match(/<img[^>]*id="static-source"[^>]*>/)?.[0]
+      .match(/\ssrc="([^"]+)"/)?.[1]
+      .replaceAll("&amp;", "&");
+    expect(src).toBeDefined();
+    const res = await fetch(new URL(src!, baseUrl), { method: "POST", body: "ignored" });
+    expect(res.status).toBe(405);
+    expect(res.headers.get("cache-control")).toBeNull();
+    await res.arrayBuffer();
   });
 
   it("sends no x-nextjs-cache or x-vinext-cache on a 304 or an error from /_next/image", async () => {

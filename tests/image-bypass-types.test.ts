@@ -3,7 +3,7 @@ import { isAnimatedImage } from "../packages/vinext/src/server/image-animation.j
 import { ImageSourceReader } from "../packages/vinext/src/server/image-source-reader.js";
 import {
   handleImageOptimization,
-  markImageBuildAsset,
+  markImageStaticSource,
   sniffImageContentType,
 } from "../packages/vinext/src/server/image-optimization.js";
 
@@ -215,7 +215,7 @@ describe("handleImageOptimization formats Next.js does not optimize", () => {
       imageRequest("/_next/static/media/favicon.0a1b2c3d.ico"),
       {
         ...imageHandlers,
-        fetchAsset: async () => markImageBuildAsset(await imageHandlers.fetchAsset()),
+        fetchAsset: async () => markImageStaticSource(await imageHandlers.fetchAsset()),
       },
     );
     expect(buildAsset.headers.get("Cache-Control")).toBe("public, max-age=315360000, immutable");
