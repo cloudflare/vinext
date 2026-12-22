@@ -6039,21 +6039,12 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           const closeRunners = perFilePostcss.close;
           // A post-enforced plugin after vinext may set css.postcss in a
           // post-ordered config hook of its own, after the per-stylesheet
-          // plugin went in: Vite merges the two, or the plugin's replaces it.
-          // An explicit PostCSS config, plugins or any other option, turns
-          // per-stylesheet selection off, as it does set before vinext's hook.
-          const postcss: unknown = config.css.postcss;
-          const resolvedPlugins = isRecord(postcss) ? postcss.plugins : undefined;
-          const ownPlugins = perFilePostcss.config.plugins;
-          if (
-            !isRecord(postcss) ||
-            Object.keys(postcss).some((key) => key !== "plugins") ||
-            !Array.isArray(resolvedPlugins) ||
-            resolvedPlugins.length !== ownPlugins.length ||
-            resolvedPlugins.some((plugin, index) => plugin !== ownPlugins[index])
-          ) {
-            perFilePostcss.deactivate();
-          }
+          // plugin went in. An explicit PostCSS config, even an empty one,
+          // turns per-stylesheet selection off, as it does set before vinext's
+          // hook. Vite's mergeConfig keeps vinext's object as it is unless a
+          // later hook merges into it, which makes a new one, or replaces it,
+          // and resolving the CSS options keeps it too.
+          if (config.css.postcss !== perFilePostcss.config) perFilePostcss.deactivate();
           if (config.command === "serve") {
             let openEnvironments = Object.keys(config.environments).length;
             closePostcssConfigRunners.set(config, {

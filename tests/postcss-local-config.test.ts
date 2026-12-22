@@ -282,6 +282,8 @@ describe.each([
   // Any inline css.postcss object makes Vite load no config file, so no
   // config runs, as when the user's own config sets it.
   { label: "only a non-plugin option", postcss: { map: false }, color: "red" },
+  { label: "an empty object", postcss: {}, color: "red" },
+  { label: "no plugins", postcss: { plugins: [] }, color: "red" },
 ])(
   "experimental.turbopackLocalPostcssConfig: true, css.postcss with $label set by a later plugin",
   ({ postcss, color }) => {
