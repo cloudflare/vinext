@@ -134,7 +134,7 @@ type BrowserNavigationControllerDeps = {
 };
 
 /** The router state, and its URL, that a Server Action starting now runs against. */
-export type ActionInitiationState = {
+type ActionInitiationState = {
   href: string;
   /** The state was dispatched (by a navigation or an action) but React hasn't committed it yet. */
   uncommitted: boolean;
