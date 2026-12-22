@@ -2478,15 +2478,22 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // and waits for an in-flight write. A restart creates the new server before
   // closing the old one, so a single plugin-level slot would mix them up.
   const stopDevRouteTypeGeneration = new WeakMap<object, () => Promise<void>>();
-  // Closes the module runners a dev server's TypeScript PostCSS configs were
-  // loaded through, when the server closes. Keyed by its resolved config, for
-  // the same reason. Every environment calls it from closeBundle, and Vite
-  // closes environments concurrently, each after only its own transforms, so
-  // it closes the runners on the last environment's call: another environment
-  // may still be running a config's plugins until then. The post-ordered
+  // Closes the module runners per-directory PostCSS configs were loaded
+  // through, and drops the loaded configs, once no environment compiles CSS
+  // with a resolved config any more: when a dev server closes, or when a
+  // build's last environment using it has built. Keyed by the resolved
+  // config, for the same reason. Every environment calls `end` from
+  // closeBundle. Vite closes a dev server's environments concurrently, each
+  // after only its own transforms, so it closes on the last environment's
+  // call: another environment may still be running a config's plugins until
+  // then. A build environment uses the config from its buildStart, which
+  // calls `start`, to its closeBundle. The post-ordered
   // `vinext:postcss-config` config hook leaves the closer pending until
   // configResolved.
-  const closePostcssConfigRunners = new WeakMap<ResolvedConfig, () => Promise<void>>();
+  const closePostcssConfigRunners = new WeakMap<
+    ResolvedConfig,
+    { start: (environment: object) => void; end: (environment: object) => Promise<void> }
+  >();
   let pendingPostcssConfigRunnersClose: (() => Promise<void>) | undefined;
   // Workers must keep this module inside their deployable output directory.
   // An App Router ssr output nested inside the rsc output (the default
@@ -6012,11 +6019,26 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       async configResolved(config) {
         if (pendingPostcssConfigRunnersClose) {
           const closeRunners = pendingPostcssConfigRunnersClose;
-          let openEnvironments = Object.keys(config.environments).length;
-          closePostcssConfigRunners.set(config, async () => {
-            openEnvironments -= 1;
-            if (openEnvironments === 0) await closeRunners();
-          });
+          if (config.command === "serve") {
+            let openEnvironments = Object.keys(config.environments).length;
+            closePostcssConfigRunners.set(config, {
+              start: () => {},
+              end: async () => {
+                openEnvironments -= 1;
+                if (openEnvironments === 0) await closeRunners();
+              },
+            });
+          } else {
+            const building = new Set<object>();
+            closePostcssConfigRunners.set(config, {
+              start: (environment) => {
+                building.add(environment);
+              },
+              end: async (environment) => {
+                if (building.delete(environment) && building.size === 0) await closeRunners();
+              },
+            });
+          }
           pendingPostcssConfigRunnersClose = undefined;
         }
         rscResolveConditions = config.environments.rsc?.resolve.conditions ?? [];
@@ -9465,12 +9487,21 @@ export const loadServerActionClient = ${
         };
       },
 
-      // Vite runs closeBundle for each dev environment on server.close().
+      buildStart() {
+        if (this.environment?.mode !== "build") return;
+        closePostcssConfigRunners
+          .get(this.environment.getTopLevelConfig())
+          ?.start(this.environment);
+      },
+
+      // Vite runs closeBundle for each dev environment on server.close(), and
+      // for each build environment once it has built.
       async closeBundle() {
         await stopDevRouteTypeGeneration.get(this.environment)?.();
-        if (this.environment?.mode === "dev") {
-          await closePostcssConfigRunners.get(this.environment.getTopLevelConfig())?.();
-        }
+        if (!this.environment) return;
+        await closePostcssConfigRunners
+          .get(this.environment.getTopLevelConfig())
+          ?.end(this.environment);
       },
     },
     createAppSegmentConfigPlugin("pre"),

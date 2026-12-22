@@ -368,25 +368,30 @@ describe("experimental.turbopackLocalPostcssConfig: true, source maps", () => {
 
 describe("experimental.turbopackLocalPostcssConfig: true, production build", () => {
   let dir: string;
-  let outDir: string | undefined;
+  const outDirs: string[] = [];
   let css: string;
+
+  async function buildCss(): Promise<string> {
+    const serverEntry = await buildAppFixture(dir);
+    const outDir = path.dirname(path.dirname(serverEntry));
+    outDirs.push(outDir);
+    const cssDir = path.join(outDir, "client/_next/static/css");
+    const cssFiles = (await fs.readdir(cssDir)).filter((file) => file.endsWith(".css"));
+    return (
+      await Promise.all(cssFiles.map((file) => fs.readFile(path.join(cssDir, file), "utf8")))
+    ).join("\n");
+  }
 
   beforeAll(async () => {
     dir = await createIsolatedFixture(
       path.resolve(import.meta.dirname, "./fixtures/app-postcss-local-configs"),
       "vinext-app-postcss-local-configs-build-",
     );
-    const serverEntry = await buildAppFixture(dir);
-    outDir = path.dirname(path.dirname(serverEntry));
-    const cssDir = path.join(outDir, "client/_next/static/css");
-    const cssFiles = (await fs.readdir(cssDir)).filter((file) => file.endsWith(".css"));
-    css = (
-      await Promise.all(cssFiles.map((file) => fs.readFile(path.join(cssDir, file), "utf8")))
-    ).join("\n");
+    css = await buildCss();
   }, 120_000);
 
   afterAll(async () => {
-    if (outDir) await fs.rm(outDir, { recursive: true, force: true });
+    for (const outDir of outDirs) await fs.rm(outDir, { recursive: true, force: true });
     if (dir) removeIsolatedFixtureSync(dir);
   });
 
@@ -397,6 +402,18 @@ describe("experimental.turbopackLocalPostcssConfig: true, production build", () 
     expect(css).toMatch(/background-color\s*:\s*red/);
     expect(css).toMatch(/color\s*:\s*orange/);
   });
+
+  it("loads an edited config again in a later build in the same process", async () => {
+    // Programmatic builds don't have to exit after buildApp(). The configs a
+    // build loaded are dropped once its last environment has built, so the
+    // next build reads styles/dir1's config from its file again.
+    const configPath = path.join(dir, "styles/dir1/postcss.config.js");
+    const source = await fs.readFile(configPath, "utf8");
+    await fs.writeFile(configPath, source.replace('color: "blue"', 'color: "lime"'));
+    const rebuilt = await buildCss();
+    expect(rebuilt).toMatch(/color\s*:\s*(lime|#0f0)/);
+    expect(rebuilt).not.toMatch(/color\s*:\s*(blue|#00f)/);
+  }, 120_000);
 });
 
 describe("TypeScript per-directory config, loaded by published vinext", () => {
