@@ -3,7 +3,9 @@ import { waitForAppRouterHydration } from "../helpers";
 
 const BASE = `${process.env.VINEXT_E2E_BASE_URL ?? "http://localhost:4174"}/parallel-selected-unmatched`;
 
-test("preserves an unmatched slot without default.tsx and its selected segment", async ({
+// @status/default.tsx only renders on a hard navigation: a soft navigation to
+// a URL @status has no page for keeps its active state.
+test("preserves an unmatched slot and its selected segment on a soft navigation", async ({
   page,
 }) => {
   await page.goto(`${BASE}/source`);

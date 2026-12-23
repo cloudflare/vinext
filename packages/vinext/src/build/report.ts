@@ -948,6 +948,8 @@ export function formatBuildReport(rows: RouteRow[], routerLabel = "app"): string
 export async function printBuildReport(options: {
   root: string;
   pageExtensions: string[];
+  /** Defaults to `true`, as `ResolvedNextConfig.strictRouteMatching` does. */
+  strictRouteMatching?: boolean;
   prerenderResult?: PrerenderResult;
 }): Promise<void> {
   const { root } = options;
@@ -960,7 +962,9 @@ export async function printBuildReport(options: {
   if (appDir) {
     // Dynamic import to avoid loading routing code unless needed
     const { appRouter } = await import("../routing/app-router.js");
-    const routes = await appRouter(appDir, options.pageExtensions);
+    const routes = await appRouter(appDir, options.pageExtensions, undefined, {
+      strictRouteMatching: options.strictRouteMatching,
+    });
     const rows = buildReportRows({ appRoutes: routes, prerenderResult: options.prerenderResult });
     if (rows.length > 0) {
       console.log("\n" + formatBuildReport(rows, "app"));

@@ -2698,6 +2698,20 @@ describe("resolveNextConfig globalNotFound", () => {
   });
 });
 
+// Next.js: packages/next/src/server/config.ts sets
+// experimental.strictRouteMatching to !deprecated.looseRouteMatching.
+describe("resolveNextConfig strictRouteMatching", () => {
+  it("enables strict route matching by default", async () => {
+    expect((await resolveNextConfig(null)).strictRouteMatching).toBe(true);
+    expect((await resolveNextConfig({})).strictRouteMatching).toBe(true);
+  });
+
+  it("turns it off with deprecated.looseRouteMatching", async () => {
+    const resolved = await resolveNextConfig({ deprecated: { looseRouteMatching: true } });
+    expect(resolved.strictRouteMatching).toBe(false);
+  });
+});
+
 // Next.js reads `adapterPath` (moved out of `experimental`) and defaults it to
 // NEXT_ADAPTER_PATH (packages/next/src/server/config-shared.ts, server/config.ts).
 // vinext doesn't run Deployment Adapters, so it warns once and carries on.
@@ -3152,6 +3166,7 @@ describe("detectNextIntlConfig", () => {
       typescript: {},
       output: "",
       pageExtensions: ["tsx", "ts", "jsx", "js"],
+      strictRouteMatching: true,
       resolveExtensions: null,
       serverResolveExtensions: null,
       cacheComponents: false,
