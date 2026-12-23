@@ -3016,6 +3016,7 @@ if (!isServer) {
         getNavigationRuntime()?.functions.commitAppOwnedHistoryStateWrite?.(
           "push",
           previousHistoryState,
+          Boolean(url),
         );
         return;
       }
@@ -3062,6 +3063,7 @@ if (!isServer) {
         getNavigationRuntime()?.functions.commitAppOwnedHistoryStateWrite?.(
           "replace",
           previousHistoryState,
+          Boolean(url),
         );
         return;
       }
