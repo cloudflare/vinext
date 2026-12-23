@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import { decode as decodeQueryString } from "node:querystring";
 import { Readable, Writable, Stream } from "node:stream";
 import { parseCookieHeader } from "../utils/parse-cookie.js";
@@ -12,6 +13,7 @@ import {
 import { fromFetchRequestMethod } from "./fetch-forbidden-method.js";
 import { performOnDemandRevalidate, type RevalidateOptions } from "./pages-revalidate.js";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
+import { ResponseAborted } from "./node-response-signal.js";
 import {
   clearPagesPreviewData,
   getPagesPreviewState,
@@ -33,6 +35,10 @@ export { PagesBodyParseError as PagesApiBodyParseError };
 
 export type PagesRequestQuery = Record<string, string | string[]>;
 
+export type PagesReqResSocket = EventEmitter & {
+  destroyed: boolean;
+};
+
 export type PagesReqResRequest = Readable & {
   method: string;
   url: string;
@@ -40,6 +46,8 @@ export type PagesReqResRequest = Readable & {
   query: PagesRequestQuery;
   body: unknown;
   cookies: Record<string, string>;
+  aborted: boolean;
+  socket: PagesReqResSocket;
   preview?: true;
   draftMode?: true;
   previewData: PagesPreviewData | false;
@@ -87,6 +95,7 @@ function validateAppendedHeader(name: string, value: string | readonly string[])
 export type PagesReqResResponse = Writable & {
   statusCode: number;
   readonly headersSent: boolean;
+  readonly socket: PagesReqResSocket;
   writeHead: (code: number, headers?: PagesReqResHeaders) => PagesReqResResponse;
   setHeader: (name: string, value: PagesReqResHeaderValue) => PagesReqResResponse;
   appendHeader: (name: string, value: string | readonly string[]) => PagesReqResResponse;
@@ -320,12 +329,42 @@ export function attachPagesPreviewApi(req: PagesReqResRequest, res: PagesReqResR
   if (preview.shouldClear) clearPagesPreviewData(res);
 }
 
+type WriteCallback = (error: Error | null | undefined) => void;
+type EndCallback = () => void;
+
+/**
+ * The response for a client that disconnected before the handler wrote
+ * anything. Nobody reads it, but every layer above must still handle it
+ * safely: its status and `no-store` keep caches from admitting it, and its
+ * body errors so no consumer treats it as a complete, empty response. The
+ * handler's own status cannot be kept, because a 204 or 304 has no body to
+ * error.
+ */
+function clientAbortedResponse(reason: Error): Response {
+  const body = new ReadableStream({
+    start(controller) {
+      controller.error(reason);
+    },
+  });
+  return new Response(body, { status: 500, headers: { "cache-control": "no-store" } });
+}
+
 class PagesResponseStream extends Writable {
   private resStatusCode = 200;
   // Null-prototype like Node's header map, so names such as `constructor` or
   // `__proto__` are ordinary headers.
   private readonly resHeaders: PagesReqResHeaders = Object.create(null);
   private resolved = false;
+  // Track whether headers were actually committed by a write/end (as opposed
+  // to teardown from a premature client disconnect before any write).
+  private headersCommitted = false;
+  // Set when the client disconnects before the response finished. The Fetch
+  // body errors with it, so no consumer (a shared cache fill above all)
+  // mistakes a truncated response for a complete one.
+  private clientAbortReason: Error | null = null;
+  // Node still marks a disconnected response finished when the handler ends
+  // it, and page rendering reads that to know user code answered.
+  private endedAfterClientAbort = false;
   // Node's ServerResponse commits its head on writeHead(), not only on the
   // first body write.
   private headWritten = false;
@@ -338,6 +377,7 @@ class PagesResponseStream extends Writable {
   constructor(
     private readonly resolveResponse: (value: Response) => void,
     private readonly rejectResponse: (error: Error) => void,
+    readonly socket: PagesReqResSocket,
   ) {
     super();
     this.once("error", (err) => {
@@ -357,7 +397,79 @@ class PagesResponseStream extends Writable {
   }
 
   get headersSent(): boolean {
-    return this.writableEnded || this.resolved;
+    return this.writableEnded || this.headersCommitted || this.endedAfterClientAbort;
+  }
+
+  /**
+   * Tear down the response after a client disconnect (`request.signal` abort).
+   * Like Node's `http.ServerResponse` on a closed socket, `res` emits `close`
+   * but no `error`, and later writes and ends from a handler that ignores the
+   * disconnect do nothing. The Fetch body errors with `reason` instead of
+   * ending cleanly.
+   */
+  abortFromClient(reason: Error): void {
+    if (this.writableFinished || this.clientAbortReason) return;
+    this.clientAbortReason = reason;
+    if (!this.destroyed) {
+      this.destroy();
+    }
+  }
+
+  // Node's overloads move the callback into the encoding's place, and end's
+  // into the chunk's. Normalize the arguments as Writable does so every form
+  // reaches the stream, and a disconnected one can still answer the callback.
+  override write(
+    chunk: unknown,
+    encoding?: BufferEncoding | WriteCallback,
+    callback?: WriteCallback,
+  ): boolean {
+    if (typeof encoding === "function") {
+      callback = encoding;
+      encoding = undefined;
+    }
+    if (this.clientAbortReason) {
+      // Node fails a write to a destroyed socket through its callback, on a
+      // later tick, without emitting `error`.
+      if (callback) {
+        const onWritten = callback;
+        const error = Object.assign(new Error("Cannot call write after a stream was destroyed"), {
+          code: "ERR_STREAM_DESTROYED",
+        });
+        queueMicrotask(() => onWritten(error));
+      }
+      return false;
+    }
+    return encoding === undefined
+      ? super.write(chunk, callback)
+      : super.write(chunk, encoding, callback);
+  }
+
+  override end(
+    chunk?: unknown,
+    encoding?: BufferEncoding | EndCallback,
+    callback?: EndCallback,
+  ): this {
+    if (typeof chunk === "function") {
+      callback = chunk as EndCallback;
+      chunk = undefined;
+    } else if (typeof encoding === "function") {
+      callback = encoding;
+    }
+    const chunkEncoding = typeof encoding === "string" ? encoding : undefined;
+    if (this.clientAbortReason) {
+      this.endedAfterClientAbort = true;
+      // Node never calls it, which strands a handler awaiting `res.end(cb)`.
+      if (callback) queueMicrotask(callback);
+      return this;
+    }
+    if (chunk === undefined || chunk === null) {
+      super.end(callback);
+    } else if (chunkEncoding === undefined) {
+      super.end(chunk, callback);
+    } else {
+      super.end(chunk, chunkEncoding, callback);
+    }
+    return this;
   }
 
   writeHead(code: number, headers?: PagesReqResHeaders): PagesReqResResponse {
@@ -545,18 +657,23 @@ class PagesResponseStream extends Writable {
     // A write parked for backpressure would otherwise never complete; release
     // it so piped sources unwind instead of waiting on a dead stream.
     this.releasePendingWrite(error);
+    const clientAbortReason = this.clientAbortReason;
     if (!this.resolved) {
       if (error) {
         this.resolved = true;
         this.rejectResponse(error);
+      } else if (clientAbortReason) {
+        this.resolved = true;
+        this.resolveResponse(clientAbortedResponse(clientAbortReason));
       } else {
         this.resolveOnce();
       }
     }
     if (this.controller) {
       try {
-        if (error) {
-          this.controller.error(error);
+        const bodyError = error ?? clientAbortReason;
+        if (bodyError) {
+          this.controller.error(bodyError);
         } else {
           this.controller.close();
         }
@@ -598,6 +715,7 @@ class PagesResponseStream extends Writable {
       return;
     }
     this.resolved = true;
+    this.headersCommitted = true;
 
     const headers = new Headers();
     for (const [key, value] of Object.entries(this.resHeaders)) {
@@ -684,6 +802,14 @@ export function createPagesReqRes(options: CreatePagesReqResOptions): CreatePage
   const setCookies = options.request.headers.getSetCookie();
   if (setCookies.length > 1) headersObj["set-cookie"] = setCookies;
 
+  const signal = options.request.signal;
+  // Expose a minimal Node-compatible socket shim so handlers checking
+  // `req.socket.destroyed` or `req.socket.once("close", ...)` behave like
+  // Node's `IncomingMessage` / `ServerResponse` instead of throwing TypeError.
+  const socket: PagesReqResSocket = Object.assign(new EventEmitter(), {
+    destroyed: signal.aborted,
+  });
+
   // Next.js Pages API routes receive Node IncomingMessage/ServerResponse
   // objects. The Workers/prod adapter starts from a Fetch Request, so expose a
   // real Readable here instead of a plain object. That keeps both documented
@@ -694,6 +820,8 @@ export function createPagesReqRes(options: CreatePagesReqResOptions): CreatePage
     headers: headersObj,
     query: options.query,
     body: options.body,
+    aborted: false,
+    socket,
   }) as PagesReqResRequest;
   attachPagesRequestCookies(req);
 
@@ -703,10 +831,8 @@ export function createPagesReqRes(options: CreatePagesReqResOptions): CreatePage
     resolveResponse = resolve;
     rejectResponse = reject;
   });
-  const res: PagesReqResResponse = new PagesResponseStream(
-    resolveResponse,
-    rejectResponse,
-  ) as PagesReqResResponse;
+  const responseStream = new PagesResponseStream(resolveResponse, rejectResponse, socket);
+  const res: PagesReqResResponse = responseStream as PagesReqResResponse;
   for (const [name, value] of options.initialResponseHeaders ?? []) {
     if (name.toLowerCase() === "set-cookie") continue;
     res.setHeader(name, value);
@@ -714,6 +840,40 @@ export function createPagesReqRes(options: CreatePagesReqResOptions): CreatePage
   const initialCookies = options.initialResponseHeaders?.getSetCookie() ?? [];
   if (initialCookies.length > 0) res.setHeader("Set-Cookie", initialCookies);
   attachPagesPreviewApi(req, res);
+
+  const onAbort = () => {
+    if (res.writableFinished) return;
+    const wasDestroyed = socket.destroyed;
+    socket.destroyed = true;
+    if (!req.readableEnded && !req.destroyed) {
+      req.aborted = true;
+      req.emit("aborted");
+      req.destroy();
+    }
+    responseStream.abortFromClient(
+      signal.reason instanceof Error ? signal.reason : new ResponseAborted(),
+    );
+    if (!wasDestroyed) {
+      socket.emit("close", true);
+    }
+  };
+
+  if (signal.aborted) {
+    onAbort();
+  } else {
+    const detachSignal = () => {
+      signal.removeEventListener("abort", onAbort);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    res.once("finish", detachSignal);
+    res.once("close", () => {
+      detachSignal();
+      if (!res.writableFinished && !socket.destroyed) {
+        socket.destroyed = true;
+        socket.emit("close", Boolean(res.errored));
+      }
+    });
+  }
 
   return { req, res, responsePromise };
 }
