@@ -238,6 +238,34 @@ describe("Form SSR rendering", () => {
     expect(html).toContain("</form>");
   });
 
+  // Next.js passes the action through addBasePath(), which also applies trailingSlash:
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/client/form.tsx
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/client/add-base-path.ts
+  it.each([
+    { trailingSlash: true, basePath: "", action: "/search", expected: "/search/" },
+    { trailingSlash: true, basePath: "/app", action: "/search", expected: "/app/search/" },
+    { trailingSlash: false, basePath: "", action: "/search/", expected: "/search" },
+    { trailingSlash: false, basePath: "/app", action: "/", expected: "/app" },
+    {
+      trailingSlash: true,
+      basePath: "/app",
+      action: "https://example.com/search",
+      expected: "https://example.com/search",
+    },
+  ])(
+    "renders action $action as $expected (trailingSlash: $trailingSlash, basePath: '$basePath')",
+    async ({ trailingSlash, basePath, action, expected }) => {
+      vi.stubEnv("__VINEXT_TRAILING_SLASH", String(trailingSlash));
+      vi.stubEnv("__NEXT_ROUTER_BASEPATH", basePath);
+      vi.resetModules();
+      const { default: ConfiguredForm } = await import("../packages/vinext/src/shims/form.js");
+
+      const html = ReactDOMServer.renderToString(React.createElement(ConfiguredForm, { action }));
+
+      expect(html).toContain(`action="${expected}"`);
+    },
+  );
+
   it("renders with function action (server action)", () => {
     const serverAction = async (_formData: FormData) => {
       "use server";
