@@ -1703,7 +1703,7 @@ describe("i18n domain routing with basePath (Pages Router)", () => {
     const res = await requestNodeServerWithHost(domainPort, "/app/about/", "example.com");
 
     expect(res.status).toBe(200);
-    expect(res.body).toContain('href="http://example.fr/app/about" id="switch-locale"');
+    expect(res.body).toContain('href="http://example.fr/app/about/" id="switch-locale"');
   });
 
   // Next.js renders the shared getStaticProps /404 for "/404", keeping the
@@ -6275,6 +6275,45 @@ describe("applyNavigationLocale", () => {
       vi.resetModules();
     }
   });
+
+  // Next.js normalizes the path before it adds the locale's domain:
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/client/add-base-path.ts
+  it.each([
+    { trailingSlash: true, basePath: "", href: "/about", expected: "/about/" },
+    { trailingSlash: true, basePath: "", href: "/about?a=1#b", expected: "/about/?a=1#b" },
+    { trailingSlash: true, basePath: "", href: "/logo.png", expected: "/logo.png" },
+    { trailingSlash: true, basePath: "/app", href: "/about", expected: "/app/about/" },
+    { trailingSlash: false, basePath: "", href: "/about/", expected: "/about" },
+    { trailingSlash: false, basePath: "/app", href: "/", expected: "/app" },
+  ])(
+    "normalizes the cross-domain locale navigation to $href with trailingSlash $trailingSlash and basePath '$basePath'",
+    async ({ trailingSlash, basePath, href, expected }) => {
+      vi.stubEnv("__VINEXT_TRAILING_SLASH", String(trailingSlash));
+      vi.stubEnv("__NEXT_ROUTER_BASEPATH", basePath);
+      vi.resetModules();
+
+      try {
+        (globalThis as any).window = {
+          __VINEXT_DEFAULT_LOCALE__: "en",
+          __NEXT_DATA__: {
+            domainLocales: [
+              { domain: "example.com", defaultLocale: "en" },
+              { domain: "example.fr", defaultLocale: "fr", http: true },
+            ],
+          },
+          location: { hostname: "example.com", pathname: `${basePath}/`, search: "" },
+          addEventListener() {},
+          removeEventListener() {},
+        };
+        const mod = await import("../packages/vinext/src/shims/router.js");
+
+        expect(mod.applyNavigationLocale(href, "fr")).toBe(`http://example.fr${expected}`);
+      } finally {
+        vi.unstubAllEnvs();
+        vi.resetModules();
+      }
+    },
+  );
 });
 
 // ---------------------------------------------------------------------------
