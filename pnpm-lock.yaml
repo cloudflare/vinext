@@ -1570,6 +1570,8 @@ importers:
 
   tests/fixtures/app-layout-error: {}
 
+  tests/fixtures/app-legacy-parallel-children: {}
+
   tests/fixtures/app-metadata-image-prerender: {}
 
   tests/fixtures/app-metadata-invalid-image-file: {}

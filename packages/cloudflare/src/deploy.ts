@@ -2728,6 +2728,7 @@ export async function deploy(options: DeployOptions): Promise<void> {
       root: info.root,
       pageExtensions: nextConfig.pageExtensions,
       strictRouteMatching: nextConfig.strictRouteMatching,
+      explicitParallelRouteChildren: nextConfig.explicitParallelRouteChildren,
       prerenderResult: prerenderResult ?? undefined,
     });
     console.log("\n  Build complete.\n");

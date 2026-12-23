@@ -191,6 +191,12 @@ export type AppRoute = {
   pageIsDefault?: true;
   /** Absolute file path to the route handler (route.ts) */
   routePath: string | null;
+  /**
+   * The route has no page of its own, and with the legacy
+   * `experimental.explicitParallelRouteChildren: false` its children slot
+   * renders Next.js's built-in parallel route default, which calls notFound().
+   */
+  usesBuiltinChildrenDefault?: true;
   /** Ordered list of layout files from root to leaf */
   layouts: string[];
   /** Ordered list of all discovered template files from root to leaf (not necessarily aligned 1:1 with layouts) */
@@ -1014,6 +1020,12 @@ export type AppRouteGraphOptions = {
    * `deprecated.looseRouteMatching` (see `ResolvedNextConfig`).
    */
   strictRouteMatching?: boolean;
+  /**
+   * Next.js `experimental.explicitParallelRouteChildren` (default `true`).
+   * `false` restores the legacy synthetic children slot on every layout with
+   * parallel slots, and turns strict route matching off.
+   */
+  explicitParallelRouteChildren?: boolean;
 };
 
 /**
@@ -1223,15 +1235,29 @@ export async function scanAppRouteGraph(
 }
 
 /**
- * Build a route graph from a scan, with strict or loose route matching. The
- * scan is left as it was, so it can serve the other mode too.
+ * Build a route graph from a scan, with strict or loose route matching, and
+ * with or without the legacy synthetic children slot. The scan is left as it
+ * was, so it can serve the other modes too.
  */
 export async function finishAppRouteGraph(
   scan: AppRouteScan,
   options: AppRouteGraphOptions = {},
 ): Promise<BuiltAppRouteGraph> {
-  const { routes, routeMatchingIssues } =
-    (options.strictRouteMatching ?? true)
+  const explicitParallelRouteChildren = options.explicitParallelRouteChildren ?? true;
+  const { routes, routeMatchingIssues } = !explicitParallelRouteChildren
+    ? {
+        // A route without a page exists only through its named slots. The
+        // legacy children slot of its layout is still there, and nothing fills
+        // it, so it renders the built-in default (next-app-loader
+        // resolveParallelSegments). The legacy flag turns strict matching off.
+        routes: scan.routes.map((route) =>
+          !route.pagePath && !route.routePath && route.parallelSlots.length > 0
+            ? { ...route, usesBuiltinChildrenDefault: true as const }
+            : route,
+        ),
+        routeMatchingIssues: emptyRouteMatchingIssues(),
+      }
+    : (options.strictRouteMatching ?? true)
       ? await applyStrictRouteMatching(scan)
       : { routes: [...scan.routes], routeMatchingIssues: emptyRouteMatchingIssues() };
 

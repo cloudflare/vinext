@@ -278,6 +278,7 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
     if (appDir) {
       const routes = await appRouter(appDir, config.pageExtensions, undefined, {
         strictRouteMatching: config.strictRouteMatching,
+        explicitParallelRouteChildren: config.explicitParallelRouteChildren,
       });
       const metadataRoutes = scanMetadataFiles(appDir, config.pageExtensions);
 

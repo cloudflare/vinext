@@ -939,6 +939,47 @@ describe("App Router route graph builder", () => {
       );
     });
 
+    // Ported from Next.js:
+    // test/e2e/app-dir/explicit-parallel-route-children-legacy
+    // https://github.com/vercel/next.js/tree/v16.6.0-canary.26/test/e2e/app-dir/explicit-parallel-route-children-legacy
+    it("restores the legacy children slot and loose matching with explicitParallelRouteChildren: false", async () => {
+      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher(), {
+        explicitParallelRouteChildren: false,
+      });
+      const route = (pattern: string) => findRoute(graph.routes, pattern);
+
+      // Next.js turns strict route matching off with the legacy slot.
+      expect(graph.routes.map((candidate) => candidate.pattern)).toEqual(
+        expect.arrayContaining([...retained, ...omitted]),
+      );
+      // Routes without a page of their own render the built-in default.
+      expect(route("/named-only-catchalls/:slug+").usesBuiltinChildrenDefault).toBe(true);
+      expect(route("/split-matcher/:parts+").usesBuiltinChildrenDefault).toBe(true);
+      // A children page, default or catch-all fills the slot.
+      expect(route("/split-matcher/foo").usesBuiltinChildrenDefault).toBeUndefined();
+      expect(route("/children-default/:slug+").usesBuiltinChildrenDefault).toBeUndefined();
+      expect(route("/complete-catchalls/:slug+").usesBuiltinChildrenDefault).toBeUndefined();
+
+      // Nor does it report strict route matching's errors.
+      expect(graph.routeMatchingIssues).toEqual({
+        unmatchedAppPages: [],
+        incompatibleParallelRouteSlots: [],
+      });
+
+      const explicit = await buildAppRouteGraph(appDir, createValidFileMatcher());
+      expect(explicit.routes.some((candidate) => candidate.usesBuiltinChildrenDefault)).toBe(false);
+
+      // The cached graphs of both modes share one scan, which the legacy
+      // graph mustn't change.
+      invalidateAppRouteCache();
+      await appRouteGraph(appDir, undefined, undefined, { explicitParallelRouteChildren: false });
+      const cached = await appRouteGraph(appDir, undefined, undefined, {
+        strictRouteMatching: false,
+      });
+      expect(cached.routes.some((candidate) => candidate.usesBuiltinChildrenDefault)).toBe(false);
+      invalidateAppRouteCache();
+    });
+
     // Ported from Next.js test/e2e/app-dir/unmatched-app-pages: the
     // production build's error lists every page file no complete matcher
     // keeps, and the dev error the layout whose slots can't render the same URLs.

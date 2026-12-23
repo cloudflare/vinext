@@ -950,6 +950,8 @@ export async function printBuildReport(options: {
   pageExtensions: string[];
   /** Defaults to `true`, as `ResolvedNextConfig.strictRouteMatching` does. */
   strictRouteMatching?: boolean;
+  /** Defaults to `true`, as `ResolvedNextConfig.explicitParallelRouteChildren` does. */
+  explicitParallelRouteChildren?: boolean;
   prerenderResult?: PrerenderResult;
 }): Promise<void> {
   const { root } = options;
@@ -964,6 +966,7 @@ export async function printBuildReport(options: {
     const { appRouter } = await import("../routing/app-router.js");
     const routes = await appRouter(appDir, options.pageExtensions, undefined, {
       strictRouteMatching: options.strictRouteMatching,
+      explicitParallelRouteChildren: options.explicitParallelRouteChildren,
     });
     const rows = buildReportRows({ appRoutes: routes, prerenderResult: options.prerenderResult });
     if (rows.length > 0) {

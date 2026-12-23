@@ -44,7 +44,8 @@ type AppRouteCacheEntry = {
   appDir: string;
   pageExtensionsKey: string;
   scan: Promise<AppRouteScan>;
-  graphs: Map<boolean, Promise<AppRouteGraph>>;
+  /** Graphs by `strictRouteMatching:explicitParallelRouteChildren`. */
+  graphs: Map<string, Promise<AppRouteGraph>>;
 };
 
 let cachedEntry: AppRouteCacheEntry | null = null;
@@ -71,6 +72,7 @@ export async function appRouteGraph(
   matcher ??= createValidFileMatcher(pageExtensions);
   const pageExtensionsKey = JSON.stringify(matcher.extensions);
   const strictRouteMatching = options.strictRouteMatching ?? true;
+  const explicitParallelRouteChildren = options.explicitParallelRouteChildren ?? true;
   while (true) {
     const scanGeneration = cacheGeneration;
     let entry = cachedEntry;
@@ -83,10 +85,13 @@ export async function appRouteGraph(
       };
       cachedEntry = entry;
     }
-    let pending = entry.graphs.get(strictRouteMatching);
+    const graphKey = `${strictRouteMatching}:${explicitParallelRouteChildren}`;
+    let pending = entry.graphs.get(graphKey);
     if (!pending) {
-      pending = entry.scan.then((scan) => finishAppRouteGraph(scan, { strictRouteMatching }));
-      entry.graphs.set(strictRouteMatching, pending);
+      pending = entry.scan.then((scan) =>
+        finishAppRouteGraph(scan, { strictRouteMatching, explicitParallelRouteChildren }),
+      );
+      entry.graphs.set(graphKey, pending);
     }
 
     let graph: AppRouteGraph;
