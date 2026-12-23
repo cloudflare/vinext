@@ -1538,7 +1538,8 @@ export async function prerenderPages({
 
     // ── Render 404 page ───────────────────────────────────────────────────
     const hasCustom404 = findRouteFileWithExts(pagesDir, "404", fileMatcher) !== null;
-    const hasErrorPage = findRouteFileWithExts(pagesDir, "_error", fileMatcher) !== null;
+    const errorPageFile = findRouteFileWithExts(pagesDir, "_error", fileMatcher);
+    const hasErrorPage = errorPageFile !== null;
     for (const locale of config.i18n?.locales ?? [undefined]) {
       if (!hasCustom404 && !hasErrorPage) break;
       if (custom404Rejected) break;
@@ -1619,6 +1620,35 @@ export async function prerenderPages({
         // failure here is still captured by assertHealthy() below so a crashed
         // worker cannot silently skip an existing custom 404.
         recordRenderError(e);
+      }
+    }
+
+    // With a custom `/404`, the block above never renders `_error`, but
+    // `next build` still checks a custom `_error`'s data methods:
+    // - while it collects page data, whatever the app's `/404` and `/500`
+    //   (build/index.ts `errorPageStaticResult`, build/utils.ts
+    //   `isPageStatic`), which rejects `getStaticPaths` beside `getStaticProps`;
+    // - when it prerenders `_error` as the static `/500`, which it does without
+    //   a `pages/500` (build/index.ts `useDefaultStatic500`), where render.tsx
+    //   rejects `getStaticPaths` alone.
+    // The static-paths endpoint runs both checks, and leaves out the `_error`
+    // `next build` doesn't prerender (its own or `_app`'s getInitialProps,
+    // getServerSideProps). Without a custom `/404`, the block above already
+    // checked `_error`.
+    if (errorPageFile !== null && hasCustom404) {
+      const hasCustom500 = findRouteFileWithExts(pagesDir, "500", fileMatcher) !== null;
+      if (!hasCustom500 || classifyPagesRoute(errorPageFile).hasStaticProps) {
+        try {
+          await assertShadowedPageDataMethods("/_error");
+        } catch (e) {
+          recordRenderError(e);
+          results.push({
+            route: "/_error",
+            status: "error",
+            error: (e as Error).message,
+            ...(e instanceof PrerenderUserFunctionError ? { fatal: true as const } : {}),
+          });
+        }
       }
     }
     // Close the workers before the final check, so one that exited on its own
