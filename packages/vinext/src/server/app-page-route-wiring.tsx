@@ -1,4 +1,12 @@
-import { Fragment, Suspense, type ComponentType, type ReactNode } from "react";
+import {
+  cloneElement,
+  Fragment,
+  isValidElement,
+  Suspense,
+  type ComponentType,
+  type ReactElement,
+  type ReactNode,
+} from "react";
 import {
   AppElementsWire,
   APP_LAYOUT_IDS_KEY,
@@ -33,13 +41,7 @@ import DefaultUnauthorized from "vinext/shims/default-unauthorized";
 import type { AppRouteSemanticIds } from "../routing/app-route-graph.js";
 import { LayoutSegmentProvider } from "vinext/shims/layout-segment-context";
 import { withUseCacheLayoutMarker } from "vinext/shims/internal/app-page-props-cache-key";
-import {
-  MetadataHead,
-  ViewportHead,
-  renderMetadataToHtml,
-  type Metadata,
-  type Viewport,
-} from "vinext/shims/metadata";
+import { MetadataHead, ViewportHead, type Metadata, type Viewport } from "vinext/shims/metadata";
 import {
   BfcacheChildrenBoundary,
   BfcacheSegmentBoundary,
@@ -50,11 +52,11 @@ import {
   Slot,
 } from "vinext/shims/slot";
 import { slotSegmentElementKey } from "./app-client-reference-preloader.js";
-import { StreamedIconsInsertion } from "vinext/shims/streamed-icons";
+import { StreamedMetadata } from "vinext/shims/streamed-icons";
+import { renderMetadataElementsToHtml } from "vinext/shims/metadata-html";
 import { RouteFontsInsertion, type AppRouteFonts } from "vinext/shims/route-fonts";
 import { fnv1a64 } from "vinext/internal/utils/hash";
 import { createBfcacheChildSegmentStateKey } from "./bfcache-identity.js";
-import { createInlineScriptTag, escapeHtmlAttr } from "./html.js";
 import type { AppPageParams } from "./app-page-boundary.js";
 import {
   createAppRenderDependency,
@@ -916,8 +918,12 @@ function createStreamedIconKey(pathname: string, metadataHtml: string): string {
 }
 
 const STREAMED_ICON_KEY_PLACEHOLDER = "vinext-pending-streamed-icon-key";
+const STREAMED_ICON_ATTRIBUTE = "data-vinext-streamed-icon";
 
-const REINSERT_STREAMED_ICONS_SCRIPT = `document.querySelectorAll('body link[rel="icon"], body link[rel="apple-touch-icon"]').forEach(el => document.head.appendChild(el));const a='data-vinext-streamed-icon',o=el=>{const m=el.getAttribute(a),i=m.lastIndexOf(':');return Number(m.slice(i+1))};[...document.querySelectorAll('link['+a+']')].sort((l,r)=>o(l)-o(r)).forEach(el=>document.head.appendChild(el))`;
+function getMetadataTags(head: ReactElement): ReactElement[] {
+  const children: unknown = Reflect.get(head.props as object, "children");
+  return Array.isArray(children) ? children.filter((child) => isValidElement(child)) : [];
+}
 
 export function createAppPageRouteBodyMetadata(
   metadata: Metadata | null,
@@ -927,29 +933,24 @@ export function createAppPageRouteBodyMetadata(
 ): ReactNode {
   if (!metadata || metadataPlacement !== "body") return null;
   const streamedIconKey = hasStreamedIcons(metadata) ? STREAMED_ICON_KEY_PLACEHOLDER : undefined;
-  const renderedMetadataHtml = renderMetadataToHtml(metadata, { streamedIconKey });
-  const metadataKey = streamedIconKey ? createStreamedIconKey(pathname, renderedMetadataHtml) : "";
-  const metadataHtml = streamedIconKey
-    ? renderedMetadataHtml.replaceAll(
-        `<link data-vinext-streamed-icon="${STREAMED_ICON_KEY_PLACEHOLDER}:`,
-        // A replacer function keeps `$` sequences in the key literal.
-        () => `<link data-vinext-streamed-icon="${escapeHtmlAttr(metadataKey)}:`,
-      )
-    : renderedMetadataHtml;
-  const parserInsertedMetadataHtml =
-    metadataHtml + createInlineScriptTag(REINSERT_STREAMED_ICONS_SCRIPT, scriptNonce);
-  return (
-    <>
-      <div
-        hidden
-        suppressHydrationWarning
-        dangerouslySetInnerHTML={{
-          __html: parserInsertedMetadataHtml,
-        }}
-      />
-      <StreamedIconsInsertion metadataKey={metadataKey} />
-    </>
-  );
+  const head = MetadataHead({ metadata, streamedIconKey });
+  let tags = getMetadataTags(head);
+  let metadataKey = "";
+  if (streamedIconKey) {
+    metadataKey = createStreamedIconKey(pathname, renderMetadataElementsToHtml(head));
+    const markerPrefix = `${STREAMED_ICON_KEY_PLACEHOLDER}:`;
+    tags = tags.map((tag) => {
+      const marker: unknown = Reflect.get(tag.props as object, STREAMED_ICON_ATTRIBUTE);
+      return typeof marker === "string" && marker.startsWith(markerPrefix)
+        ? cloneElement(tag, {
+            [STREAMED_ICON_ATTRIBUTE]: `${metadataKey}:${marker.slice(markerPrefix.length)}`,
+          } as Record<string, string>)
+        : tag;
+    });
+  }
+  // The tags are sent as elements and serialized where they render, so the
+  // inline Flight payload doesn't repeat their markup.
+  return <StreamedMetadata tags={tags} metadataKey={metadataKey} scriptNonce={scriptNonce} />;
 }
 
 async function AppPageStreamingMetadata(props: {
@@ -1447,21 +1448,41 @@ export function buildAppPageElements<
   }
   // A loading-shell prefetch with no loading boundary is the counterpart of
   // Next.js's pre-PPR no-loading prefetch, which sends only the router state
-  // and a [null, null] head (walkTreeWithFlightRouterState() in
+  // (walkTreeWithFlightRouterState() in
   // server/app-render/walk-tree-with-flight-router-state.tsx). The client only
-  // learns the route from it, so no layout, template, slot or head renders.
+  // learns the route from it, so no layout, template, slot or page renders.
   // A static route's shell does the same, as it's learning-only too, where
   // Next.js serves the route's prerendered payload. With PPR, Next.js renders
   // the layouts.
+  //
+  // The head comes in the same request: Next.js's scheduler adds the head to
+  // the request tree of the loading-boundary prefetch whenever it's pending
+  // (scheduler.ts), so its streamed tags arrive beside the route. A
+  // navigation shows them until its own metadata streams in.
   if (
     isPrefetchLoadingShell &&
     !shouldRenderPrefetchLoadingShell &&
     options.routeTreeOnlyPrefetchShell === true
   ) {
+    const headBodyId =
+      headRef && metadataPlacement === "body"
+        ? `${APP_STREAMING_METADATA_BODY_ID_PREFIX}${routeId}`
+        : null;
     return {
       ...metadataEntries,
       ...(options.route.staticSiblings && options.route.staticSiblings.length > 0
         ? { [APP_STATIC_SIBLINGS_KEY]: options.route.staticSiblings }
+        : {}),
+      ...(headRef && headBodyId
+        ? {
+            [headBodyId]: (
+              <AppPageStreamingMetadata
+                head={headRef}
+                pathname={options.resolvedMetadataPathname ?? options.routePath}
+                scriptNonce={options.scriptNonce}
+              />
+            ),
+          }
         : {}),
       [pageElementId]: null,
       [routeId]: null,

@@ -1523,6 +1523,21 @@ describe("App Router integration", () => {
     expect(location).toContain("/about");
   });
 
+  // Next.js: packages/next/src/client/components/redirect.ts getRedirectError()
+  // throws `new Error(REDIRECT_ERROR_CODE)` ("NEXT_REDIRECT") and keeps the URL
+  // in the digest only. Code that rethrows on that message must still redirect.
+  it.each([
+    ["redirect()", "/redirect-message-test", 307],
+    ["permanentRedirect()", "/redirect-message-test/permanent", 308],
+  ])("%s throws an error whose message is exactly NEXT_REDIRECT", async (_, pathname, status) => {
+    const res = await fetch(`${baseUrl}${pathname}`, { redirect: "manual" });
+    const body = await res.text();
+    // The page renders the caught message when it isn't "NEXT_REDIRECT".
+    expect(body.match(/id="redirect-message">([^<]*)</)?.[1] ?? null).toBeNull();
+    expect(res.status).toBe(status);
+    expect(new URL(res.headers.get("location") ?? "", baseUrl).pathname).toBe("/about");
+  });
+
   // Issue #1529: an RSC client navigation that hits a next.config.js redirect
   // must keep the cache-busting `_rsc` query on the redirect Location so the
   // browser's auto-followed request to the destination is still treated as an
@@ -1575,9 +1590,9 @@ describe("App Router integration", () => {
     const text = await res.text();
     // The redirect must be embedded in the flight payload so the client router
     // can detect it and navigate. Match Next.js's encoding: the NEXT_REDIRECT
-    // digest is serialized as part of the React error chunk.
-    expect(text).toContain("NEXT_REDIRECT");
-    expect(text).toContain("/about");
+    // digest is serialized as part of the React error chunk. The URL is only
+    // in the digest: the error's message is exactly "NEXT_REDIRECT".
+    expect(text).toContain("NEXT_REDIRECT;;%2Fabout");
   });
 
   it("permanentRedirect() from Server Component returns 200 + flight payload for RSC navigations", async () => {
@@ -1588,12 +1603,10 @@ describe("App Router integration", () => {
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toContain("text/x-component");
     const text = await res.text();
-    expect(text).toContain("NEXT_REDIRECT");
-    expect(text).toContain("/about");
     // The digest preserves the 308 status code so the client knows it's a
     // permanent redirect. Mirrors Next.js's `redirect()` vs
     // `permanentRedirect()` distinction in the flight payload encoding.
-    expect(text).toContain("308");
+    expect(text).toContain("NEXT_REDIRECT;replace;%2Fabout;308");
   });
 
   // Ported from Next.js:
@@ -1611,8 +1624,7 @@ describe("App Router integration", () => {
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toContain("text/x-component");
     const text = await res.text();
-    expect(text).toContain("NEXT_REDIRECT");
-    expect(text).toContain("/about");
+    expect(text).toContain("NEXT_REDIRECT;;%2Fabout");
   });
 
   it("redirect() from generateMetadata returns an HTML refresh for SSR document requests", async () => {
@@ -2821,10 +2833,15 @@ describe("App Router integration", () => {
   // Ported from Next.js:
   // test/e2e/app-dir/actions-unrecognized/actions-unrecognized.test.ts
   // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/actions-unrecognized/actions-unrecognized.test.ts
+  // test/e2e/app-dir/no-server-actions/no-server-actions.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/no-server-actions/no-server-actions.test.ts
   // A malformed action id is a 400; a well-formed id that isn't in the current
-  // deployment is a 409. Dev ids are `<module URL>#<export>`.
+  // deployment is a 409. Dev ids are `<module URL>#<export>`, and any
+  // 42-character id (Next.js' own format, `'0'.repeat(42)` in those tests) is
+  // well-formed too.
   describe("unrecognized Server Action ids", () => {
     const unavailableActionId = "/app/actions/does-not-exist.ts#missingAction";
+    const nextjsFormatActionId = "0".repeat(42);
     const malformedActionId = "123";
 
     it.each([
@@ -2838,6 +2855,14 @@ describe("App Router integration", () => {
         status: 400,
       },
       { idType: "well-formed but unavailable", actionId: unavailableActionId, status: 409 },
+      { idType: "Next.js-format but unavailable", actionId: nextjsFormatActionId, status: 409 },
+      // 42 characters, so plausible as in Next.js, but plugin-rsc would load
+      // it as `/app/actions/actions.ts#incrementLikes`: it must not run.
+      {
+        idType: "Next.js-length extra-separator",
+        actionId: "/app/actions/actions.ts#incrementLikes#xyz",
+        status: 409,
+      },
     ])("rejects a fetch action with a $idType id", async ({ actionId, status }) => {
       for (const request of [
         { contentType: "text/plain;charset=UTF-8", body: "[]" as BodyInit },
@@ -2863,6 +2888,7 @@ describe("App Router integration", () => {
     it.each([
       { idType: "malformed", actionId: malformedActionId, status: 400 },
       { idType: "well-formed but unavailable", actionId: unavailableActionId, status: 409 },
+      { idType: "Next.js-format but unavailable", actionId: nextjsFormatActionId, status: 409 },
     ])("rejects an MPA action with a $idType id", async ({ actionId, status }) => {
       const form = new FormData();
       form.append(`$ACTION_ID_${actionId}`, "");
@@ -2882,6 +2908,7 @@ describe("App Router integration", () => {
     it.each([
       { idType: "malformed", actionId: malformedActionId, status: 400 },
       { idType: "well-formed but unavailable", actionId: unavailableActionId, status: 409 },
+      { idType: "Next.js-format but unavailable", actionId: nextjsFormatActionId, status: 409 },
       // The module exists, but doesn't export the named action.
       {
         idType: "missing-export",

@@ -36,6 +36,7 @@ import {
   VINEXT_EXPECTED_WORKER_VERSION_HEADER,
   VINEXT_PAGES_NO_FALLBACK_HEADER,
   VINEXT_PRERENDER_SECRET_HEADER,
+  VINEXT_ROUTE_MISS_HEADER,
   VINEXT_REVALIDATE_HOST_HEADER,
   RSC_HEADER,
 } from "./headers.js";
@@ -59,10 +60,6 @@ type AppRequestStageContext = ExecutionContextLike & VinextRequestStageContext;
 
 const clientBuildFiles: ReadonlySet<string> = new Set(__clientBuildFiles);
 const assetPathPrefix = assetPrefixPathname(__assetPrefix);
-
-// An image source is served only as a public file, so it never renders a page.
-const rejectResponseStage: DispatchAppWorkerResponseStage = () =>
-  Promise.resolve(new Response(null, { status: 404 }));
 
 export function handleRequestStage(
   request: Request,
@@ -197,12 +194,23 @@ async function handleRequest(
     options,
   ) => {
     const response = dispatchResponseStage(stageRequest, props, options);
-    // A Pages `fallback: false` rejection is internal transport: routing
-    // resumes and something else answers, which may never reach the response
-    // stage.
+    // A Pages `fallback: false` or App dynamicParams = false rejection is
+    // internal transport: routing resumes and something else answers, which
+    // may never reach the response stage.
     if (props.kind === "hybrid-pages" && props.noFallbackRoutes) {
       return response.then((rendered) => {
         if (!(rendered.status === 404 && rendered.headers.has(VINEXT_PAGES_NO_FALLBACK_HEADER))) {
+          responseStageDispatched = true;
+        }
+        return rendered;
+      });
+    }
+    if (
+      (props.kind === "app-page" || props.kind === "app-route-handler") &&
+      props.reportRouteMiss
+    ) {
+      return response.then((rendered) => {
+        if (!(rendered.status === 404 && rendered.headers.has(VINEXT_ROUTE_MISS_HEADER))) {
           responseStageDispatched = true;
         }
         return rendered;
@@ -231,7 +239,7 @@ async function handleRequest(
   // Pages Router Worker and the Node server do.
   const imageSignal = assets ? readImageOptimizationSignal(response) : null;
   if (imageSignal && assets) {
-    const { fetchSignalledPublicFile, serveWorkerImageOptimization } =
+    const { resolvePipelineImageSource, serveWorkerImageOptimization } =
       await import("./worker-image-optimization.js");
     response = await serveWorkerImageOptimization(
       request,
@@ -243,11 +251,19 @@ async function handleRequest(
         basePath: __basePath,
         assetPathPrefix,
         clientBuildFiles,
-        // The source runs outside this request's cacheability probe.
-        fetchPublicFile: async (sourceRequest) =>
-          fetchSignalledPublicFile(
+        // The source runs outside this request's cacheability probe, and a
+        // Route Handler or page that serves it renders in the response stage.
+        fetchPipelineSource: async (sourceRequest) =>
+          resolvePipelineImageSource(
             await runWithExecutionContext(requestCtx, () =>
-              requestRscHandler(sourceRequest, requestCtx, rejectResponseStage, null, false, null),
+              requestRscHandler(
+                sourceRequest,
+                requestCtx,
+                dispatchResponseStage,
+                null,
+                false,
+                null,
+              ),
             ),
             sourceRequest,
             assets,

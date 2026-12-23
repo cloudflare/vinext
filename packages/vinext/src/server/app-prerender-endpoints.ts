@@ -6,6 +6,12 @@ import {
 } from "./headers.js";
 import { notFoundResponse } from "./http-error-responses.js";
 import {
+  callPagesStaticPaths,
+  shouldCallPagesStaticPathsForBuild,
+} from "./pages-static-paths-usage.js";
+import { patternToNextFormat } from "../routing/route-validation.js";
+import { PrerenderPageDataError, prerenderEndpointErrorBody } from "./prerender-error-log.js";
+import {
   paramsFromJson,
   staticParamsToJson,
   staticPathsToJson,
@@ -27,8 +33,12 @@ export type AppPrerenderRootParamNamesMap = Record<string, readonly string[] | u
 
 type AppPrerenderPageRoute = {
   pattern: string;
+  isDynamic?: boolean;
   module?: {
-    getStaticPaths?: (opts: { locales: string[]; defaultLocale: string }) => unknown;
+    default?: { getInitialProps?: unknown };
+    getServerSideProps?: unknown;
+    getStaticPaths?: unknown;
+    getStaticProps?: unknown;
   };
 };
 
@@ -42,6 +52,10 @@ type HandleAppPrerenderEndpointOptions = {
   isPrerenderEnabled?: () => boolean;
   getMetadataRoutePaths?: (request: AppPrerenderMetadataRoutePathsRequest) => Promise<unknown>;
   loadPagesRoutes?: () => Promise<unknown>;
+  /** The Pages Router's custom `_app` component, or null without one. */
+  loadPagesAppComponent?: () => Promise<unknown>;
+  /** The Pages Router's `_error` route, which isn't among the page routes. */
+  loadPagesErrorPageRoute?: () => Promise<unknown>;
   pathname: string;
   rootParamNamesByPattern?: AppPrerenderRootParamNamesMap;
   staticParamsMap: AppPrerenderStaticParamsMap;
@@ -97,7 +111,12 @@ async function handleMetadataRoutesEndpoint(
       : [];
     return jsonResponse(paths);
   } catch (error) {
-    return jsonResponse({ error: String(error) }, 500);
+    // A route's generator failed: name its page, which the build reports as
+    // `next build` does (`Failed to collect page data for <page>`).
+    if (error instanceof PrerenderPageDataError) {
+      return jsonResponse(prerenderEndpointErrorBody(error.error, error.page), 500);
+    }
+    return jsonResponse(prerenderEndpointErrorBody(error), 500);
   }
 }
 
@@ -134,7 +153,7 @@ async function handleStaticParamsEndpoint(
     if (result === null) return jsonNullResponse();
     return jsonResponse(staticParamsToJson(result));
   } catch (error) {
-    return jsonResponse({ error: String(error) }, 500);
+    return jsonResponse(prerenderEndpointErrorBody(error), 500);
   }
 }
 
@@ -151,19 +170,39 @@ async function handlePagesStaticPathsEndpoint(
   if (!pattern) return new Response("missing pattern", { headers: NO_STORE_HEADERS, status: 400 });
 
   try {
-    const pageRoutes = await options.loadPagesRoutes?.();
-    const route = findPageRoute(pageRoutes, pattern);
+    const route =
+      pattern === "/_error"
+        ? findPageRoute([await options.loadPagesErrorPageRoute?.()], pattern)
+        : findPageRoute(await options.loadPagesRoutes?.(), pattern);
+    // Next.js never calls getStaticPaths for a page it refuses to render. When
+    // `next build` fails for the page, fail the route's prerender with its
+    // error; otherwise the page has no static paths.
+    if (
+      route?.module &&
+      !shouldCallPagesStaticPathsForBuild(
+        route.module,
+        await options.loadPagesAppComponent?.(),
+        patternToNextFormat(route.pattern),
+        route.isDynamic !== false,
+      )
+    ) {
+      return jsonNullResponse();
+    }
+    // Without the export the page has no static paths. Any other value is
+    // called, as `next build` does, so one that isn't a function fails.
     const getStaticPaths = route?.module?.getStaticPaths;
-    if (typeof getStaticPaths !== "function") {
+    if (!getStaticPaths) {
       return jsonNullResponse();
     }
 
     const locales = parseLocales(url.searchParams.get("locales"));
     const defaultLocale = url.searchParams.get("defaultLocale") ?? "";
-    const result = await runOutsideWorkStoreScope(() => getStaticPaths({ locales, defaultLocale }));
+    const result = await runOutsideWorkStoreScope(() =>
+      callPagesStaticPaths(getStaticPaths, { locales, defaultLocale }),
+    );
     return jsonResponse(staticPathsToJson(result));
   } catch (error) {
-    return jsonResponse({ error: String(error) }, 500);
+    return jsonResponse(prerenderEndpointErrorBody(error), 500);
   }
 }
 
@@ -218,12 +257,9 @@ function findPageRoute(value: unknown, pattern: string): AppPrerenderPageRoute |
 
 function isPageRoute(value: unknown): value is AppPrerenderPageRoute {
   if (!isPlainObject(value) || typeof value.pattern !== "string") return false;
-  if (value.module === undefined) return true;
-  if (!isPlainObject(value.module)) return false;
-
-  return (
-    value.module.getStaticPaths === undefined || typeof value.module.getStaticPaths === "function"
-  );
+  // Keep the module whatever its exports are: the endpoint validates them as
+  // `next build` does, and fails the route for an invalid `getStaticPaths`.
+  return value.module === undefined || isPlainObject(value.module);
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {

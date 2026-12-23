@@ -1,10 +1,11 @@
 /**
  * /compatibility — the vinext ↔ Next.js compatibility dashboard for the
- * public Next.js version. `?version=<ref>` is rewritten (next.config.ts) to
- * the unlisted ./version/[version] route, which shows another stored version.
+ * public Next.js versions, with a toggle between them. `?version=<ref>` is
+ * rewritten (next.config.ts) to the unlisted ./version/[version] route, which
+ * selects that version first, or shows another stored version on its own.
  */
 import type { Metadata } from "next";
-import { PUBLIC_NEXT_REF } from "@/app/lib/compat-version";
+import { PUBLIC_NEXT_REF, PUBLIC_NEXT_REFS } from "@/app/lib/compat-version";
 import { CompatibilityDashboard } from "./compatibility-dashboard";
 
 // ISR: rebuild this page at most every 5 minutes. Compat data only changes
@@ -33,5 +34,5 @@ export const metadata: Metadata = {
 };
 
 export default function CompatibilityPage() {
-  return <CompatibilityDashboard nextRef={PUBLIC_NEXT_REF} />;
+  return <CompatibilityDashboard nextRefs={PUBLIC_NEXT_REFS} selected={PUBLIC_NEXT_REF} />;
 }

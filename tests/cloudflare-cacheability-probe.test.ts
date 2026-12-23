@@ -261,51 +261,58 @@ describe("staged Worker cacheability probes", () => {
     expect(result.failures).toEqual(["/broken: probe returned HTTP 500"]);
   });
 
-  it("drops an unlisted path whose render fails, but fails the deploy for a listed one", async () => {
-    const root = createProbeRoot();
-    const route = optimizableRoute("/posts/:slug");
-    const pickedRoute = {
-      ...route,
-      cacheabilityProbe: { ...route.cacheabilityProbe, unlisted: true },
-    };
-    const probe = (brokenPathname: string) =>
-      probeStagedWorkerCacheability({
-        buildId: "application-build",
-        fetchImpl: async (input) => {
-          const pathname = new URL(input instanceof Request ? input.url : String(input)).pathname;
-          return pathname === brokenPathname
-            ? Response.json({
-                kind: "app-page",
-                pattern: route.pattern,
-                reason: "route returned HTTP 500",
-                state: "probe-failed",
-                status: 500,
-                version: 1,
-              })
-            : staticProbeResponse(route.pattern);
-        },
-        retries: 0,
-        root,
-        targetUrl: "https://example.com",
-        targets: [
-          { ...target("/posts/listed"), route },
-          { ...target("/posts/picked"), route: pickedRoute },
-        ],
-      });
+  // A render error after the shell streamed with a 200 is judged as a 5xx is.
+  it.each([
+    { reason: "route returned HTTP 500", status: 500 },
+    { reason: "render reported an error", status: 200 },
+  ])(
+    "drops an unlisted path whose render fails, but fails the deploy for a listed one ($reason)",
+    async ({ reason, status }) => {
+      const root = createProbeRoot();
+      const route = optimizableRoute("/posts/:slug");
+      const pickedRoute = {
+        ...route,
+        cacheabilityProbe: { ...route.cacheabilityProbe, unlisted: true },
+      };
+      const probe = (brokenPathname: string) =>
+        probeStagedWorkerCacheability({
+          buildId: "application-build",
+          fetchImpl: async (input) => {
+            const pathname = new URL(input instanceof Request ? input.url : String(input)).pathname;
+            return pathname === brokenPathname
+              ? Response.json({
+                  kind: "app-page",
+                  pattern: route.pattern,
+                  reason,
+                  state: "probe-failed",
+                  status,
+                  version: 1,
+                })
+              : staticProbeResponse(route.pattern);
+          },
+          retries: 0,
+          root,
+          targetUrl: "https://example.com",
+          targets: [
+            { ...target("/posts/listed"), route },
+            { ...target("/posts/picked"), route: pickedRoute },
+          ],
+        });
 
-    const dropped = await probe("/posts/picked");
-    expect(dropped).toMatchObject({ failures: [], skipped: 0 });
-    expect(dropped.cacheableTargets.map((warm) => warm.pathname)).toEqual(["/posts/listed"]);
-    const routeRecord =
-      dropped.manifest.routes[cacheabilityManifestRouteKey("app-page", route.pattern)];
-    expect(routeRecord?.runtimePaths).toBeUndefined();
-    expect(cacheabilityManifestRouteState(routeRecord!, "/posts/picked", "html")).not.toBe(
-      "runtime-check",
-    );
+      const dropped = await probe("/posts/picked");
+      expect(dropped).toMatchObject({ failures: [], skipped: 0 });
+      expect(dropped.cacheableTargets.map((warm) => warm.pathname)).toEqual(["/posts/listed"]);
+      const routeRecord =
+        dropped.manifest.routes[cacheabilityManifestRouteKey("app-page", route.pattern)];
+      expect(routeRecord?.runtimePaths).toBeUndefined();
+      expect(cacheabilityManifestRouteState(routeRecord!, "/posts/picked", "html")).not.toBe(
+        "runtime-check",
+      );
 
-    const failed = await probe("/posts/listed");
-    expect(failed.failures).toEqual(["/posts/listed: route returned HTTP 500"]);
-  });
+      const failed = await probe("/posts/listed");
+      expect(failed.failures).toEqual([`/posts/listed: ${reason}`]);
+    },
+  );
 
   it("keeps discovery's unlisted state for a literal App page route's own path", async () => {
     // A literal force-dynamic or edge-runtime page isn't build-rendered, so
