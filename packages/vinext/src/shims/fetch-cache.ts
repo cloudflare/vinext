@@ -1771,7 +1771,12 @@ function createPatchedFetch(): typeof globalThis.fetch {
         // Background refetch — deduped so only one in-flight refetch runs
         // per cache key, preventing thundering herd on popular endpoints.
         if (!pendingRefetches.has(cacheKey)) {
-          const refetchPromise = originalFetch(input, toRuntimeFetchInit(fetchInit))
+          // Call the origin fetch inside a promise callback, as Next.js does,
+          // so a synchronous throw takes the rejection path below instead of
+          // escaping into the cache-read catch and turning this stale hit
+          // into a blocking foreground fetch.
+          const refetchPromise = Promise.resolve()
+            .then(() => originalFetch(input, toRuntimeFetchInit(fetchInit)))
             .then(async (freshResp) => {
               await writeFetchCacheResponse(handler, cacheKey, freshResp, tags, revalidateSeconds, {
                 cloneForReturn: false,
