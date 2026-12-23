@@ -347,9 +347,9 @@ function headChildToHTML(tag: string, props: Record<string, unknown>): string {
       continue;
     } else if (key === "className") {
       attrs.push(`class="${escapeAttr(String(value))}"`);
-    } else if (typeof value === "string") {
+    } else if (typeof value === "string" || typeof value === "number") {
       if (!isSafeAttrName(key)) continue;
-      attrs.push(`${jsxAttrToHtml(key)}="${escapeAttr(value)}"`);
+      attrs.push(`${jsxAttrToHtml(key)}="${escapeAttr(String(value))}"`);
     } else if (typeof value === "boolean" && value) {
       if (!isSafeAttrName(key)) continue;
       attrs.push(jsxAttrToHtml(key));
@@ -445,9 +445,9 @@ export function _applyHeadPropsToElement(
       // a hydration mismatch. The shared mapping in jsxAttrToHtml keeps both
       // paths in lockstep.
       domEl.setAttribute(jsxAttrToHtml(key), "");
-    } else if (typeof value === "string") {
+    } else if (typeof value === "string" || typeof value === "number") {
       if (!isSafeAttrName(key)) continue;
-      domEl.setAttribute(jsxAttrToHtml(key), value);
+      domEl.setAttribute(jsxAttrToHtml(key), String(value));
     }
   }
 }
