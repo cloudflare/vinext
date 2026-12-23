@@ -96,6 +96,7 @@ fi
 node "${SCRIPT_DIR}/patch-nextjs-react-errors.mjs" "${NEXTJS_DIR}" "${VINEXT_DIR:-${REPO_DIR}}"
 node "${SCRIPT_DIR}/patch-nextjs-skip-deployment.mjs" "${NEXTJS_DIR}"
 node "${SCRIPT_DIR}/patch-nextjs-vercel-cdn-expectations.mjs" "${NEXTJS_DIR}"
+node "${SCRIPT_DIR}/patch-nextjs-vercel-only-failures.mjs" "${NEXTJS_DIR}"
 
 if [ "${NEXTJS_PREPARE_ONLY:-0}" = "1" ]; then
   exit 0
