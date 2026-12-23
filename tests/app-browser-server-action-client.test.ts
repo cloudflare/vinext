@@ -13,6 +13,7 @@ import {
   ACTION_REDIRECT_HEADER,
   ACTION_REDIRECT_STATUS_HEADER,
   ACTION_REVALIDATED_HEADER,
+  VINEXT_PARAMS_HEADER,
   VINEXT_RENDERED_PATH_AND_SEARCH_HEADER,
 } from "../packages/vinext/src/server/headers.js";
 import { navigationPlanner } from "../packages/vinext/src/server/navigation-planner.js";
@@ -77,6 +78,7 @@ describe("app browser server action client", () => {
               [ACTION_REDIRECT_HEADER]: target,
               // The target's render, rewritten from /target to /page?q=rewritten.
               [VINEXT_RENDERED_PATH_AND_SEARCH_HEADER]: encodeURIComponent("/page?q=rewritten"),
+              [VINEXT_PARAMS_HEADER]: encodeURIComponent(JSON.stringify({ id: "123" })),
               "content-type": "text/x-component",
             },
           }),
@@ -116,6 +118,7 @@ describe("app browser server action client", () => {
         expect.objectContaining({
           href,
           renderedPathAndSearch: "/page?q=rewritten",
+          paramsHeader: encodeURIComponent(JSON.stringify({ id: "123" })),
         }),
         expect.any(Object),
         "none",

@@ -29,6 +29,7 @@ import { throwOnServerActionNotFound } from "./server-action-not-found.js";
 import {
   ACTION_REDIRECT_HEADER,
   ACTION_REDIRECT_TYPE_HEADER,
+  VINEXT_PARAMS_HEADER,
   VINEXT_RENDERED_PATH_AND_SEARCH_HEADER,
 } from "./headers.js";
 import { hasBasePath, stripBasePath } from "../utils/base-path.js";
@@ -47,6 +48,8 @@ type ActionRedirectTarget = {
   type: string;
   /** The path and query the server rendered the target with, when known. */
   renderedPathAndSearch: string | null;
+  /** The target render's encoded `X-Vinext-Params`, absent when it has none. */
+  paramsHeader: string | null;
 };
 
 export type ClientServerActionDeps = {
@@ -127,6 +130,7 @@ function resolveActionRedirectTarget(
     renderedPathAndSearch: parseRenderedPathAndSearchHeader(
       response.headers.get(VINEXT_RENDERED_PATH_AND_SEARCH_HEADER),
     ),
+    paramsHeader: response.headers.get(VINEXT_PARAMS_HEADER),
   };
 }
 
