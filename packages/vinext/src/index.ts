@@ -59,7 +59,10 @@ import {
   findFileWithExts,
   findRouteFileWithExts,
 } from "./routing/file-matcher.js";
-import { createSSRHandler } from "./server/dev-server.js";
+import {
+  assertPagesDevNotFoundPageGlobalCssImports,
+  createSSRHandler,
+} from "./server/dev-server.js";
 import { handleApiRoute } from "./server/api-handler.js";
 import { signalFromNodeResponse } from "./server/node-response-signal.js";
 import {
@@ -492,6 +495,7 @@ import { hasMdxFiles, loadMdxEsmReader, pageExtensionsIncludeMdx } from "./utils
 import { scanPublicFileRoutes, scanPublicFiles } from "./utils/public-routes.js";
 import { publicFileRouteKey } from "./utils/public-file-path.js";
 import {
+  isNonHtmlSubresourceRequest,
   methodNotAllowedResponse,
   notFoundStaticAssetResponse,
 } from "./server/http-error-responses.js";
@@ -8765,6 +8769,20 @@ export const loadServerActionClient = ${
                   // instead of trying to parse Vite's HTML 404 as JSON. Its
                   // x-nextjs-deployment-id header protects against deployment
                   // skew (#1829); a subresource gets the plain-text 404.
+                  // Without middleware, Next.js answers it by rendering /404
+                  // (base-server.ts `handleNextDataRequest()`), which
+                  // `next dev` compiles first, so the 404 page's css-global
+                  // error answers it, except for a subresource, which gets
+                  // the plain-text 404 before /404 renders.
+                  if (!isNonHtmlSubresourceRequest(req.method, req.headers["sec-fetch-dest"])) {
+                    await assertPagesDevNotFoundPageGlobalCssImports(
+                      server,
+                      pagesDir,
+                      fileMatcher,
+                      capturedMiddlewarePath !== null,
+                      pagesDevGlobalCssImportCheck,
+                    );
+                  }
                   const notFound = buildStaleNextDataNotFoundResponse(
                     req.method,
                     req.headers["sec-fetch-dest"],

@@ -340,11 +340,22 @@ describe("Invalid Global CSS in the custom 404 page (vinext dev)", () => {
       );
       expect(page.html).toContain("Location: pages/404.js");
 
-      // A path no page matches, and a path a `fallback: false` page doesn't
-      // list (Next.js's NoFallbackError, which routes on to /404).
+      // `next dev` answers an unmatched /favicon.ico with an empty 404 without
+      // compiling /404 (router-server.ts).
+      const favicon = await fetchPage(baseUrl, "/favicon.ico");
+      expect(favicon.status).toBe(404);
+      expect(favicon.html).toBe("");
+
+      // A path no page matches, a path a `fallback: false` page doesn't list
+      // (Next.js's NoFallbackError, which routes on to /404), and a stale
+      // build ID (base-server.ts `handleNextDataRequest()` renders /404).
       expect((await fetchPage(baseUrl, "/posts/1")).status).toBe(200);
-      for (const dataPath of ["missing.json", "posts/2.json"]) {
-        const data = await fetch(`${baseUrl}/_next/data/test-build-id/${dataPath}`, {
+      for (const dataPath of [
+        "test-build-id/missing.json",
+        "test-build-id/posts/2.json",
+        "stale-build-id/missing.json",
+      ]) {
+        const data = await fetch(`${baseUrl}/_next/data/${dataPath}`, {
           headers: { "x-nextjs-data": "1" },
         });
         const body = await data.text();

@@ -783,13 +783,14 @@ function sendSubresourceNotFound(res: ServerResponse): void {
 
 /**
  * Check the client graph of the page that answers a 404 (`404`, else
- * `_error`), for a `_next/data` miss that answers without rendering it. Next.js
- * answers such a miss without middleware by rendering /404 (router-server.ts
- * `invokeRender`), which `next dev` compiles first, so its css-global error
- * answers the request, as renderErrorPage() checks for a page miss. With
- * middleware, Next.js answers `{}` before rendering /404.
+ * `_error`), for a `_next/data` miss that answers without rendering it: no
+ * page matches, or the build ID is stale. Next.js answers such a miss without
+ * middleware by rendering /404 (router-server.ts `invokeRender`, base-server.ts
+ * `handleNextDataRequest()`), which `next dev` compiles first, so its
+ * css-global error answers the request, as renderErrorPage() checks for a page
+ * miss. With middleware, Next.js answers `{}` before rendering /404.
  */
-async function assertPagesDevNotFoundPageGlobalCssImports(
+export async function assertPagesDevNotFoundPageGlobalCssImports(
   server: ViteDevServer,
   pagesDir: string,
   matcher: ValidFileMatcher,
@@ -1036,6 +1037,20 @@ export function createSSRHandler(
         if (deploymentId) notFoundHeaders[NEXTJS_DEPLOYMENT_ID_HEADER] = deploymentId;
         res.writeHead(hasMiddleware ? 200 : 404, notFoundHeaders);
         res.end("{}");
+        return;
+      }
+      // `next dev` answers an unmatched /favicon.ico, which browsers request
+      // on every page load, with an empty 404 instead of building the 404
+      // page (router-server.ts). Its pathname there keeps the basePath and
+      // the i18n locale prefix, so only a bare /favicon.ico matches.
+      if (
+        !basePath &&
+        !i18nConfig &&
+        new URL(url, "http://vinext.local").pathname === "/favicon.ico"
+      ) {
+        res.setHeader("Cache-Control", ISR_NEVER_CACHE_CONTROL);
+        res.statusCode = 404;
+        res.end("");
         return;
       }
       // No route matched — try to render custom 404 page
