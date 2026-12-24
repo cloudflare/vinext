@@ -33,12 +33,17 @@ type SyncPlatformIOState = {
 // which tracks the reads against its own work unit storage.
 const STATE_KEY = Symbol.for("vinext.syncPlatformIO");
 
+// Ported from Next.js: `isPrerenderInterruptedError` in
+// packages/next/src/server/app-render/dynamic-rendering.ts.
 export function isPrerenderInterruptedError(error: unknown): boolean {
   return (
     typeof error === "object" &&
     error !== null &&
     "digest" in error &&
-    error.digest === NEXT_PRERENDER_INTERRUPTED
+    error.digest === NEXT_PRERENDER_INTERRUPTED &&
+    "name" in error &&
+    "message" in error &&
+    error instanceof Error
   );
 }
 
@@ -144,10 +149,14 @@ function createDate(
 ): DateConstructor {
   const properties = Object.getOwnPropertyDescriptors(originalConstructor);
   const originalNow = originalConstructor.now;
-  properties.now.value = function now(): number {
-    io("`Date.now()`");
-    return originalNow();
-  };
+  // Bound, as Next.js's `createNow` is, so it has no own `prototype` and
+  // doesn't show its source, like the native `Date.now`.
+  properties.now.value = {
+    now: function now(): number {
+      io("`Date.now()`");
+      return originalNow();
+    },
+  }["now".slice() as "now"].bind(null);
 
   const newConstructor = Object.defineProperties(function Date(this: unknown, ...args: unknown[]) {
     if (new.target === undefined) {

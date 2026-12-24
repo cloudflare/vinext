@@ -98,6 +98,15 @@ it("leaves a Client Component that reads the time or waits on io() out of the pr
     const unusedHtml = readPrerenderedHtml(root, files, "unused-async-module");
     expect(unusedHtml).toContain('<div id="page">static page</div>');
     expect(unusedHtml).not.toContain('id="hang"');
+    // Nor is an import such a module starts at its top level.
+    const unusedImportHtml = readPrerenderedHtml(root, files, "unused-async-import");
+    expect(unusedImportHtml).toContain('<div id="page">static page</div>');
+    expect(unusedImportHtml).not.toContain('id="importer"');
+
+    // A module loaded through an import.meta.glob() loader is waited for.
+    const globHtml = readPrerenderedHtml(root, files, "glob-lazy");
+    expect(globHtml).toContain('<div id="glob-slow">glob slow content</div>');
+    expect(globHtml).not.toContain('"BAILOUT_TO_CLIENT_SIDE_RENDERING"');
 
     // A next/dynamic() whose loader is declared apart from the call, and a
     // React.lazy(), have their slow modules waited for too.

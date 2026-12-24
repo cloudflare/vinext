@@ -2,7 +2,6 @@ import type { ESTree, Plugin } from "vite";
 import MagicString from "magic-string";
 import {
   DYNAMIC_IMPORT_PRESCAN,
-  SCRIPT_MODULE_ID_RE,
   mayContainDynamicImport,
   parseProgram,
   walkAst,
@@ -12,13 +11,18 @@ import { magicStringTransformResult, type MagicStringTransformResult } from "./t
 const TRACK_SOURCE = "vinext/shims/internal/track-dynamic-import";
 
 /**
- * A local name for the helper that appears nowhere in `code`, so it can't
+ * A local name for the helper that no identifier of the module uses, decoded
+ * (an escaped `\u0074` spells the same name) or as written, so it can't
  * collide with or be shadowed by any of the module's own bindings (Next.js
  * uses a private identifier).
  */
-function uniqueTrackLocal(code: string): string {
+function uniqueTrackLocal(code: string, ast: ESTree.Program): string {
+  const names = new Set<string>();
+  walkAst(ast, (node) => {
+    if (node.type === "Identifier") names.add(node.name);
+  });
   let local = "__vinext_trackDynamicImport__";
-  for (let suffix = 1; code.includes(local); suffix++) {
+  for (let suffix = 1; names.has(local) || code.includes(local); suffix++) {
     local = `__vinext_trackDynamicImport${suffix}__`;
   }
   return local;
@@ -43,14 +47,14 @@ export function transformTrackDynamicImports(
 
   let ast: ESTree.Program;
   try {
-    // A script module arrives after Vite's JSX/TS strip; compiled MDX may
+    // A script module arrives transformed to JavaScript; compiled MDX may
     // still hold JSX.
     ast = parseProgram(code, lang ? { lang } : undefined);
   } catch {
     return null;
   }
 
-  const local = uniqueTrackLocal(code);
+  const local = uniqueTrackLocal(code, ast);
   const output = new MagicString(code);
   let changed = false;
   walkAst(ast, (node) => {
@@ -76,51 +80,36 @@ export function transformTrackDynamicImports(
 // CommonJS modules by extension, which Rolldown rejects ESM syntax in, so the
 // helper's import can't go into them.
 const COMMONJS_MODULE_ID_RE = /\.c[jt]s(?:[?#].*)?$/i;
-// MDX reaches this pass compiled to JavaScript (see the `:mdx` plugin below).
 const MDX_ID_RE = /\.mdx(?:[?#].*)?$/i;
+const TRACKED_MODULE_ID_RE = /\.(?:[cm]?[jt]s|[jt]sx|mdx)(?:[?#].*)?$/i;
 
 /**
  * Applies `transformTrackDynamicImports` to SSR modules of a `cacheComponents`
  * app, dependencies and compiled MDX included, as Next.js does. Other apps and
  * environments are never transformed.
  */
-export function createTrackDynamicImportsPlugins(getCacheComponents: () => boolean): Plugin[] {
-  const applyToEnvironment = (environment: { name: string }) => environment.name === "ssr";
-  return [
-    {
-      name: "vinext:track-dynamic-imports",
-      // Not `enforce: "pre"`: `parseProgram` needs the code after the JSX/TS strip.
-      applyToEnvironment,
-      transform: {
-        filter: {
-          id: SCRIPT_MODULE_ID_RE,
-          code: DYNAMIC_IMPORT_PRESCAN,
-        },
-        handler(code, id) {
-          if (id.startsWith("\0") || COMMONJS_MODULE_ID_RE.test(id) || !getCacheComponents()) {
-            return null;
-          }
-          return transformTrackDynamicImports(code);
-        },
+export function createTrackDynamicImportsPlugin(getCacheComponents: () => boolean): Plugin {
+  return {
+    name: "vinext:track-dynamic-imports",
+    // `post`, after Vite's `vite:import-glob` and `vite:dynamic-import-vars`,
+    // whose generated `import()` calls are tracked too, and after any MDX
+    // compiler (vinext's own `pre` proxy, or an `@mdx-js/rollup` the app
+    // registers anywhere in the plugin list).
+    enforce: "post",
+    applyToEnvironment(environment) {
+      return environment.name === "ssr";
+    },
+    transform: {
+      filter: {
+        id: TRACKED_MODULE_ID_RE,
+        code: DYNAMIC_IMPORT_PRESCAN,
+      },
+      handler(code, id) {
+        if (id.startsWith("\0") || COMMONJS_MODULE_ID_RE.test(id) || !getCacheComponents()) {
+          return null;
+        }
+        return transformTrackDynamicImports(code, MDX_ID_RE.test(id) ? "jsx" : undefined);
       },
     },
-    {
-      // The MDX compiler is vinext's own `pre` proxy or an `@mdx-js/rollup`
-      // the app registers anywhere in the plugin list, so this runs `post`,
-      // after any of them, as `vinext:relay:mdx` does.
-      name: "vinext:track-dynamic-imports:mdx",
-      enforce: "post",
-      applyToEnvironment,
-      transform: {
-        filter: {
-          id: MDX_ID_RE,
-          code: DYNAMIC_IMPORT_PRESCAN,
-        },
-        handler(code, id) {
-          if (id.startsWith("\0") || !getCacheComponents()) return null;
-          return transformTrackDynamicImports(code, "jsx");
-        },
-      },
-    },
-  ];
+  };
 }

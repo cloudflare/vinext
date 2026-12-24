@@ -16,6 +16,8 @@
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/module-loading/track-dynamic-import.ts
  */
 
+import { workUnitAsyncStorage } from "./work-unit-async-storage.js";
+
 // Read by server/app-ssr-client-prerender.ts; keep the key in sync.
 const PENDING_SERVER_LOADS_KEY = Symbol.for("vinext.pendingServerDynamicLoads");
 // Installed by server/isolate-shared-promise.ts; keep the key in sync.
@@ -24,6 +26,14 @@ const SHARE_ISOLATE_PROMISE_KEY = Symbol.for("vinext.shareIsolatePromise");
 type ShareLoad = <T>(load: Promise<T>) => Promise<T>;
 
 export function trackDynamicImport<T>(load: Promise<T>): Promise<T> {
+  // Only imports a client prerender's render starts. Next.js tracks every
+  // import, whatever started it, but it loads a client module only once its
+  // Flight client asks for it. vinext starts loading every route client
+  // reference before the render, including ones the render never uses, so an
+  // import such a module starts at its top level, which may never settle,
+  // isn't one the render waits for. A module the render does use is waited
+  // for through its own load (see `trackPendingServerLoad`).
+  if (workUnitAsyncStorage.getStore()?.type !== "prerender-client") return load;
   // Every concurrent client prerender in the isolate awaits the tracked
   // promises, so track one that is safe for any request to await, never the
   // raw import (see server/isolate-shared-promise.ts).
