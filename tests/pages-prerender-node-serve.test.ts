@@ -15,7 +15,9 @@ import type {
   CacheHandlerValue,
   IncrementalCacheValue,
 } from "../packages/vinext/src/shims/cache-handler.js";
-import { createIsolatedFixture, removeIsolatedFixture } from "./helpers.js";
+import { readPrerenderSecret } from "../packages/vinext/src/build/server-manifest.js";
+import { VINEXT_PRERENDER_SECRET_HEADER } from "../packages/vinext/src/server/headers.js";
+import { buildPagesFixture, createIsolatedFixture, removeIsolatedFixture } from "./helpers.js";
 
 const MARKER = "<!--VINEXT_PRERENDER_MARKER-->";
 const FR_DOMAIN = "fr.example.test";
@@ -354,3 +356,78 @@ describe.each<Setup>([
     });
   },
 );
+
+// A Pages-only build's Node server answers the prerender's getStaticPaths
+// requests with the handler App, hybrid and Workers builds use
+// (app-prerender-endpoints.ts), so the build reads one set of answers.
+describe("Pages-only Node prerender server: getStaticPaths endpoint", () => {
+  let server: http.Server | undefined;
+  let restorePrerenderPhase: (() => void) | undefined;
+  let baseUrl: string;
+  let secret: string;
+
+  beforeAll(async () => {
+    const pagesBundlePath = await buildPagesFixture(
+      path.resolve(import.meta.dirname, "fixtures", "pages-prerender-error-output"),
+    );
+    const serverDir = path.dirname(pagesBundlePath);
+    secret = readPrerenderSecret(serverDir) ?? "";
+    expect(secret).not.toBe("");
+    const { enterPrerenderPhase } = await import("../packages/vinext/src/build/prerender-phase.js");
+    restorePrerenderPhase = enterPrerenderPhase();
+    // The server the build's prerender starts when it renders without a pool.
+    const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
+    const started = await startProdServer({
+      host: "127.0.0.1",
+      port: 0,
+      outDir: path.dirname(serverDir),
+      serverDir,
+      serverEntryPath: pagesBundlePath,
+      noCompression: true,
+      purpose: "prerender",
+    });
+    server = started.server;
+    baseUrl = `http://127.0.0.1:${started.port}`;
+  }, 120_000);
+
+  afterAll(async () => {
+    if (server) await new Promise<void>((resolve) => server!.close(() => resolve()));
+    restorePrerenderPhase?.();
+  });
+
+  function staticPaths(query: string, headers = { [VINEXT_PRERENDER_SECRET_HEADER]: secret }) {
+    return fetch(`${baseUrl}/__vinext/prerender/pages-static-paths${query}`, { headers });
+  }
+
+  it("refuses a request without the build's secret", async () => {
+    const response = await staticPaths("?pattern=%2Fpaths%2F%3Aslug", {
+      [VINEXT_PRERENDER_SECRET_HEADER]: "wrong",
+    });
+    expect(response.status).toBe(403);
+  });
+
+  it("sends a throwing getStaticPaths as the JSON error with its stack", async () => {
+    const response = await staticPaths("?pattern=%2Fpaths%2F%3Aslug&locales=%5B%5D");
+    expect(response.status).toBe(500);
+    expect(response.headers.get("content-type")).toBe("application/json");
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    await expect(response.json()).resolves.toEqual({
+      error: "Error: boom from getStaticPaths",
+      stack: expect.stringMatching(/^Error: boom from getStaticPaths\n\s+at /),
+    });
+  });
+
+  it("answers no content for a page without getStaticPaths", async () => {
+    const response = await staticPaths("?pattern=%2F");
+    expect(response.status).toBe(204);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    await expect(response.text()).resolves.toBe("");
+  });
+
+  it("rejects a request without a pattern", async () => {
+    const response = await staticPaths("");
+    expect(response.status).toBe(400);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    await expect(response.text()).resolves.toBe("missing pattern");
+  });
+});
