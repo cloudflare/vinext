@@ -2,7 +2,8 @@ import fs from "node:fs";
 import path from "pathslash";
 import type { ESTree, Plugin } from "vite";
 import { packageNameFromSpecifier } from "../utils/package-name.js";
-import { isIdentifierNamed, parseProgram, staticStringValue, walkAst } from "./ast-utils.js";
+import { parseProgram, staticStringValue, walkAst } from "./ast-utils.js";
+import { collectLiteralRequires } from "./require-condition-resolution.js";
 
 /**
  * vinext:server-externals-manifest
@@ -89,8 +90,16 @@ function importKey(importer: string, specifier: string): string {
 }
 
 /** Whether the module's own import, export, `import()` or `require()` names `specifier`. */
-function importsSpecifier(code: string | null | undefined, specifier: string): boolean {
+function importsSpecifier(
+  code: string | null | undefined,
+  moduleId: string,
+  specifier: string,
+): boolean {
   if (code == null || !code.includes(specifier)) return false;
+  // A call of a local `require` binding isn't an import.
+  if (collectLiteralRequires(code, moduleId).some((call) => call.specifier === specifier)) {
+    return true;
+  }
   let program: ESTree.Program;
   try {
     program = parseProgram(code);
@@ -108,18 +117,15 @@ function importsSpecifier(code: string | null | undefined, specifier: string): b
   let found = false;
   walkAst(program, (node) => {
     if (found) return false;
-    let source: ESTree.Node | null | undefined;
     if (
-      node.type === "ImportDeclaration" ||
-      node.type === "ExportNamedDeclaration" ||
-      node.type === "ExportAllDeclaration" ||
-      node.type === "ImportExpression"
+      (node.type === "ImportDeclaration" ||
+        node.type === "ExportNamedDeclaration" ||
+        node.type === "ExportAllDeclaration" ||
+        node.type === "ImportExpression") &&
+      staticStringValue(node.source) === specifier
     ) {
-      source = node.source;
-    } else if (node.type === "CallExpression" && isIdentifierNamed(node.callee, "require")) {
-      source = node.arguments[0];
+      found = true;
     }
-    if (staticStringValue(source) === specifier) found = true;
   });
   return found;
 }
@@ -259,7 +265,7 @@ export function createServerExternalsManifestPlugins(): [Plugin, Plugin] {
           // counts when the module's own import, export, `import()` or
           // `require()` names it.
           const unresolvedImport =
-            imports.has(importKey(moduleId, imported)) && importsSpecifier(info.code, imported);
+            imports.has(importKey(moduleId, imported)) && importsSpecifier(info.code, moduleId, imported);
           if (!unresolvedImport) packages.add(pkg);
         }
       }

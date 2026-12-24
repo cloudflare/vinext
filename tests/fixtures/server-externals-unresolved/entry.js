@@ -21,6 +21,9 @@ export default [
 
 // Names the rewritten import's target without importing it.
 export const rewrittenTarget = "rewritten-target-missing";
+export function callLocalRequire(require) {
+  return require("rewritten-target-missing");
+}
 
 // Guarded imports the bundler can't resolve, like sharp's
 // `require("@img/sharp-libvips-dev/include")`.
