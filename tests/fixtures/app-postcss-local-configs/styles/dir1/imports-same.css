@@ -1,0 +1,6 @@
+@import "./imported.css";
+
+.dir1-imports-same {
+  color: red;
+  background-color: red;
+}

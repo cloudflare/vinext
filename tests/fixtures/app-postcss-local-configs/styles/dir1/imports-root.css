@@ -1,0 +1,6 @@
+@import "../root/plain.css";
+
+.dir1-imports-root {
+  color: red;
+  background-color: red;
+}

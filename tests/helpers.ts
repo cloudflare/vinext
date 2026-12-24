@@ -683,20 +683,7 @@ export async function buildAppFixture(
   fixtureDir: string,
   nextConfig?: NextConfigInput,
 ): Promise<string> {
-  const outDir = await fs.mkdtemp(path.join(os.tmpdir(), "vinext-app-build-"));
-
-  const rscOutDir = path.join(outDir, "server");
-  const ssrOutDir = path.join(outDir, "server", "ssr");
-  const clientOutDir = path.join(outDir, "client");
-
-  const { createBuilder } = await import("vite");
-  const builder = await createBuilder({
-    root: fixtureDir,
-    cacheDir: testCacheDir(fixtureDir),
-    configFile: false,
-    plugins: [vinext({ appDir: fixtureDir, rscOutDir, ssrOutDir, clientOutDir, nextConfig })],
-    logLevel: "silent",
-  });
+  const { builder, outDir } = await createAppFixtureBuilder(fixtureDir, nextConfig);
   await builder.buildApp();
 
   // The SSR bundle externalizes React packages (react, react-dom) so that
@@ -707,6 +694,59 @@ export async function buildAppFixture(
   await fs.symlink(projectNodeModules, path.join(outDir, "node_modules"));
 
   return path.join(outDir, "server", "index.js");
+}
+
+/**
+ * The Vite builder `buildAppFixture` builds an App Router fixture with, and
+ * the isolated output directory it writes to (`client/` and `server/`).
+ */
+export async function createAppFixtureBuilder(
+  fixtureDir: string,
+  nextConfig?: NextConfigInput,
+  { sharedPlugins = false }: { sharedPlugins?: boolean } = {},
+) {
+  const outDir = await fs.mkdtemp(path.join(os.tmpdir(), "vinext-app-build-"));
+
+  const rscOutDir = path.join(outDir, "server");
+  const ssrOutDir = path.join(outDir, "server", "ssr");
+  const clientOutDir = path.join(outDir, "client");
+
+  const createPlugins = () =>
+    vinext({ appDir: fixtureDir, rscOutDir, ssrOutDir, clientOutDir, nextConfig });
+  const { createBuilder } = await import("vite");
+  const builder = await createBuilder({
+    root: fixtureDir,
+    cacheDir: testCacheDir(fixtureDir),
+    configFile: false,
+    // With `sharedPlugins`, a later plugin turns `sharedConfigBuild` off over
+    // @vitejs/plugin-rsc's default, so Vite resolves a config per environment.
+    // Each config gets plugin instances of its own, as when Vite loads them
+    // from a config file: it awaits the thenable again for each one. The
+    // builder then swaps in the top-level instances before configResolved.
+    plugins: sharedPlugins
+      ? [
+          {
+            // oxlint-disable-next-line unicorn/no-thenable -- Vite awaits it on each resolveConfig
+            then: (resolve: (plugins: PluginOption) => void) =>
+              resolve([
+                createPlugins(),
+                {
+                  name: "test:shared-plugins-builder",
+                  enforce: "post",
+                  config: {
+                    order: "post",
+                    handler: () => ({
+                      builder: { sharedPlugins: true, sharedConfigBuild: false },
+                    }),
+                  },
+                },
+              ]),
+          } as unknown as PluginOption,
+        ]
+      : [createPlugins()],
+    logLevel: "silent",
+  });
+  return { builder, outDir };
 }
 
 /**

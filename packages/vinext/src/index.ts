@@ -397,7 +397,11 @@ import {
   ModuleDependencyStore,
   type ModuleDependencyEntry,
 } from "./build/module-dependency-cache.js";
-import { resolvePostcssStringPlugins } from "./plugins/postcss.js";
+import {
+  findPerFilePostcssConfig,
+  resolvePerFilePostcssConfig,
+  resolvePostcssStringPlugins,
+} from "./plugins/postcss.js";
 import {
   buildSassPreprocessorOptions,
   createSassCssUrlAssetImporter,
@@ -2512,6 +2516,26 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // and waits for an in-flight write. A restart creates the new server before
   // closing the old one, so a single plugin-level slot would mix them up.
   const stopDevRouteTypeGeneration = new WeakMap<object, () => Promise<void>>();
+  // Closes the module runners per-directory PostCSS configs were loaded
+  // through, and drops the loaded configs, once no environment compiles CSS
+  // with a resolved config any more: when a dev server closes, or when a
+  // build is done with it. Keyed by the resolved config, for the same reason.
+  // Every environment calls `end` from closeBundle. Vite closes a dev
+  // server's environments concurrently, each after only its own transforms,
+  // so it closes on the last environment's call: another environment may
+  // still be running a config's plugins until then. A build environment uses
+  // the config from its buildStart, which calls `start`, to its closeBundle,
+  // and the configs are dropped when no environment is building: Rolldown
+  // runs closeBundle after a failed build too.
+  // The post-ordered `vinext:postcss-config` config hook returns the
+  // per-stylesheet config; configResolved finds it in the resolved css.postcss.
+  const closePostcssConfigRunners = new WeakMap<
+    ResolvedConfig,
+    {
+      start: (environment: object) => Promise<void>;
+      end: (environment: object) => Promise<void>;
+    }
+  >();
   // Workers must keep this module inside their deployable output directory.
   // An App Router ssr output nested inside the rsc output (the default
   // dist/server/ssr, and Cloudflare's child ssr environment) ships with it,
@@ -3493,6 +3517,18 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           postcssConfigFailure = undefined;
           if (config.css?.transformer === "lightningcss") return;
           const userPostcss = config.css?.postcss;
+          // Like Turbopack, pick a PostCSS config per stylesheet when one can
+          // differ from the project root's: per-directory configs with
+          // `experimental.turbopackLocalPostcssConfig`, or a stylesheet
+          // directory's config when the root has none.
+          if (userPostcss == null) {
+            const perFilePostcss = resolvePerFilePostcssConfig(
+              root,
+              nextConfig.turbopackLocalPostcssConfig,
+              nextConfig.turbopackTranspilePackages,
+            );
+            if (perFilePostcss) return { css: { postcss: perFilePostcss.config } };
+          }
           // Like Vite, any string is a search path, even an empty one.
           const searchPath = typeof userPostcss === "string" ? userPostcss : undefined;
           if (userPostcss != null && searchPath === undefined) return;
@@ -6043,6 +6079,51 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       },
 
       async configResolved(config) {
+        // With `builder.sharedPlugins`, Vite runs each environment's config
+        // hooks on a plugin instance of its own, then hands this config to the
+        // top-level instance's configResolved, so the per-stylesheet config is
+        // found through the resolved css.postcss, not this instance's state. A
+        // css.postcss that no longer holds its plugin never runs it.
+        const perFilePostcss = findPerFilePostcssConfig(config.css?.postcss);
+        if (perFilePostcss) {
+          const closeRunners = perFilePostcss.close;
+          // A post-enforced plugin after vinext may set css.postcss in a
+          // post-ordered config hook of its own, after the per-stylesheet
+          // plugin went in. An explicit PostCSS config, even an empty one,
+          // turns per-stylesheet selection off, as it does set before vinext's
+          // hook. Vite's mergeConfig keeps vinext's object as it is unless a
+          // later hook merges into it, which makes a new one, or replaces it;
+          // a hook may also change the object in place. Resolving the CSS
+          // options keeps it.
+          if (!perFilePostcss.isUnchanged(config.css.postcss)) perFilePostcss.deactivate();
+          if (config.command === "serve") {
+            let openEnvironments = Object.keys(config.environments).length;
+            closePostcssConfigRunners.set(config, {
+              start: async () => {},
+              end: async () => {
+                openEnvironments -= 1;
+                if (openEnvironments === 0) await closeRunners();
+              },
+            });
+          } else {
+            // Environments may build concurrently, so the configs are dropped
+            // once none of them is building. Builds one after another, as in
+            // buildApp(), each load the configs again, as webpack's
+            // postcss-loader does in each compilation.
+            const building = new Set<object>();
+            closePostcssConfigRunners.set(config, {
+              start: async (environment) => {
+                // An environment never builds twice at once: its earlier
+                // build failed before its closeBundle.
+                if (building.delete(environment) && building.size === 0) await closeRunners();
+                building.add(environment);
+              },
+              end: async (environment) => {
+                if (building.delete(environment) && building.size === 0) await closeRunners();
+              },
+            });
+          }
+        }
         rscResolveConditions = config.environments.rsc?.resolve.conditions ?? [];
         // Config-loaded plugins claim only after Vite identifies the loaded
         // file. An unused vinext() or a nested server with its own bundled
@@ -9508,9 +9589,21 @@ export const loadServerActionClient = ${
         };
       },
 
-      // Vite runs closeBundle for each dev environment on server.close().
+      async buildStart() {
+        if (this.environment?.mode !== "build") return;
+        await closePostcssConfigRunners
+          .get(this.environment.getTopLevelConfig())
+          ?.start(this.environment);
+      },
+
+      // Vite runs closeBundle for each dev environment on server.close(), and
+      // for each build environment once it has built.
       async closeBundle() {
         await stopDevRouteTypeGeneration.get(this.environment)?.();
+        if (!this.environment) return;
+        await closePostcssConfigRunners
+          .get(this.environment.getTopLevelConfig())
+          ?.end(this.environment);
       },
     },
     createAppSegmentConfigPlugin("pre"),

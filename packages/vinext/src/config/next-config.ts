@@ -894,6 +894,12 @@ export type ResolvedNextConfig = {
    */
   useLightningcss: boolean;
   /**
+   * Mirrors Next.js `experimental.turbopackLocalPostcssConfig`. When `true`,
+   * the PostCSS config nearest to a stylesheet wins over the project root's,
+   * as Turbopack's `PostCssConfigLocation::LocalPathOrProjectPath` does.
+   */
+  turbopackLocalPostcssConfig: boolean;
+  /**
    * Resolved `experimental.lightningCssFeatures` from next.config, converted
    * from dash-case feature names into the numeric bitmask form expected by
    * the lightningcss `transform()` API (`include` / `exclude` options). When
@@ -2416,6 +2422,7 @@ export async function resolveNextConfig(
       ),
       useLightningcss: false,
       lightningCssFeatures: { include: 0, exclude: 0 },
+      turbopackLocalPostcssConfig: false,
     };
     detectNextIntlConfig(root, resolved);
     return resolved;
@@ -2912,6 +2919,7 @@ export async function resolveNextConfig(
     ),
     useLightningcss,
     lightningCssFeatures,
+    turbopackLocalPostcssConfig: experimental?.turbopackLocalPostcssConfig === true,
   };
 
   // Auto-detect next-intl (lowest priority — explicit aliases from
