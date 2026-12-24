@@ -170,9 +170,11 @@ describe("ESM externals", () => {
     expect(clientCode).not.toContain("process.browser");
     expect(clientCode).not.toContain("Browser only");
 
-    const externals = JSON.parse(
-      fs.readFileSync(path.join(root, "dist", "server", "vinext-externals.json"), "utf8"),
-    ) as string[];
+    const externals = (
+      JSON.parse(
+        fs.readFileSync(path.join(root, "dist", "server", "vinext-externals.json"), "utf8"),
+      ) as { packages: string[] }
+    ).packages;
     expect(externals).toEqual(
       expect.arrayContaining([
         "esm-package1",

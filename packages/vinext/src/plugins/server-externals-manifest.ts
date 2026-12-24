@@ -17,18 +17,82 @@ import { packageNameFromSpecifier } from "../utils/package-name.js";
  * Using the bundler's own import graph (`chunk.imports` + `chunk.dynamicImports`)
  * is authoritative: no text parsing, no regex, no guessing.
  *
- * The written JSON is an array of package-name strings, e.g.:
- *   ["react", "react-dom", "react-dom/server"]
+ * The written JSON lists the external package names, and which of them the
+ * config externalizes explicitly (`resolve.external`, which carries
+ * `ssr.external` and `serverExternalPackages`, or `build.rolldownOptions.external`):
+ *   { "packages": ["react", "react-dom", "@img/sharp-libvips-dev"],
+ *     "explicit": ["react", "react-dom"] }
+ *
+ * The bundler also leaves external a `require()` it can't resolve inside a
+ * try/catch, such as sharp's `require("@img/sharp-libvips-dev/include")`. An
+ * unguarded import it can't resolve fails the build, so an external that is
+ * neither explicit nor installed is one of those guarded requires.
  *
  * `emitStandaloneOutput` reads this file and uses it as the seed list for the
  * BFS `node_modules/` copy, replacing the old regex-scan approach.
  */
+export type ServerExternalsManifest = {
+  packages: string[];
+  explicit: string[];
+};
+
+type ExternalOption =
+  | boolean
+  | string
+  | RegExp
+  | readonly (string | RegExp)[]
+  | ((id: string, parentId: string | undefined, isResolved: boolean) => unknown)
+  | undefined;
+
+type ExternalsConfig = {
+  resolve?: { external?: unknown };
+  build?: { rolldownOptions?: { external?: unknown }; rollupOptions?: { external?: unknown } };
+};
+
+function matchesExternalOption(option: unknown, specifier: string, packageName: string): boolean {
+  const external = option as ExternalOption;
+  if (external === true) return true;
+  if (typeof external === "string") {
+    return external === specifier || packageNameFromSpecifier(external) === packageName;
+  }
+  if (external instanceof RegExp) return external.test(specifier);
+  if (Array.isArray(external)) {
+    return external.some((entry) => matchesExternalOption(entry, specifier, packageName));
+  }
+  if (typeof external === "function") {
+    try {
+      return Boolean(external(specifier, undefined, false));
+    } catch {
+      // A user external function that throws on this call shape decides
+      // nothing about the specifier; treat it as not explicit.
+      return false;
+    }
+  }
+  return false;
+}
+
+function isExplicitExternal(
+  config: ExternalsConfig | undefined,
+  specifier: string,
+  packageName: string,
+): boolean {
+  if (!config) return false;
+  return (
+    matchesExternalOption(config.resolve?.external, specifier, packageName) ||
+    matchesExternalOption(
+      config.build?.rolldownOptions?.external ?? config.build?.rollupOptions?.external,
+      specifier,
+      packageName,
+    )
+  );
+}
 export function createServerExternalsManifestPlugin(): Plugin {
   // Accumulate external specifiers across all server environments (rsc + ssr).
   // Both environments run writeBundle; we merge their results so Pages Router
   // builds (ssr only) and App Router builds (rsc + ssr) both produce a
   // complete manifest.
   const externals = new Set<string>();
+  const explicit = new Set<string>();
   let outDir: string | null = null;
 
   return {
@@ -80,7 +144,10 @@ export function createServerExternalsManifestPlugin(): Plugin {
               continue;
             }
             const pkg = packageNameFromSpecifier(specifier);
-            if (pkg) externals.add(pkg);
+            if (!pkg) continue;
+            externals.add(pkg);
+            const config = (this.environment as { config?: ExternalsConfig } | undefined)?.config;
+            if (isExplicitExternal(config, specifier, pkg)) explicit.add(pkg);
           }
         }
 
@@ -89,7 +156,11 @@ export function createServerExternalsManifestPlugin(): Plugin {
         // environments will fire — overwriting with the accumulated set is safe.
         if (outDir && fs.existsSync(outDir)) {
           const manifestPath = path.join(outDir, "vinext-externals.json");
-          fs.writeFileSync(manifestPath, JSON.stringify([...externals], null, 2) + "\n", "utf-8");
+          const manifest: ServerExternalsManifest = {
+            packages: [...externals],
+            explicit: [...explicit],
+          };
+          fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n", "utf-8");
         }
       },
     },
