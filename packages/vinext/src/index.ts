@@ -6726,6 +6726,16 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
               ? findFileWithExts(appDir, "global-not-found", fileMatcher)
               : null;
             const appNotFoundPath = findFileWithExts(appDir, "not-found", fileMatcher);
+            // The app directory's own layout and boundary files, which the
+            // /_not-found page's root segment holds even when no page route
+            // lists them.
+            const appRootSegmentPaths = {
+              layout: findFileWithExts(appDir, "layout", fileMatcher),
+              error: findFileWithExts(appDir, "error", fileMatcher),
+              loading: findFileWithExts(appDir, "loading", fileMatcher),
+              forbidden: findFileWithExts(appDir, "forbidden", fileMatcher),
+              unauthorized: findFileWithExts(appDir, "unauthorized", fileMatcher),
+            };
             if (id !== RESOLVED_APP_REQUEST_ENTRY) {
               rscActionOwnerRoutes =
                 this.environment.config.command === "build" && hasServerActions ? routes : null;
@@ -6788,6 +6798,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                 cacheMaxMemorySize: nextConfig?.cacheMaxMemorySize,
                 inlineCss: nextConfig?.inlineCss,
                 globalNotFound: nextConfig?.globalNotFound,
+                authInterrupts: nextConfig?.authInterrupts,
                 cacheComponents: nextConfig?.cacheComponents,
                 readMdxEsm:
                   !nextConfig?.cacheComponents &&
@@ -6824,6 +6835,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                       ),
                 globalNotFoundPath,
                 appNotFoundPath,
+                appRootSegmentPaths,
                 // Dev-only, and never emitted into a client-environment copy.
                 devForwardedMiddlewareContextKey:
                   isServeCommand && this.environment.config.consumer === "server"
