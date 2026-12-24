@@ -13,7 +13,10 @@
  * live in `fixtures/prerender-native-module/node_modules`, shared by its
  * Pages Router and App Router apps; the "binary" is a JSON stub. As in the
  * Next.js fixture, `native-addon` requires `bindings` without declaring it:
- * only the app depends on it, so standalone output must still ship it.
+ * only the app depends on it, so standalone output must still ship it. The
+ * Pages Router app also has its own `bindings`, which its root resolves but
+ * `native-addon` doesn't: standalone output must ship the one Node loads for
+ * the addon.
  */
 import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
@@ -156,6 +159,16 @@ describe.each([
       child?.kill();
       await exited;
       if (standaloneDir) await fs.rm(standaloneDir, { recursive: true, force: true });
+    });
+
+    it("ships the bindings native-addon resolves", async () => {
+      const pkg = JSON.parse(
+        await fs.readFile(
+          path.join(standaloneDir, "node_modules", "bindings", "package.json"),
+          "utf-8",
+        ),
+      );
+      expect(pkg.version).toBe("1.0.0");
     });
 
     it("should render /blog/first correctly", async () => {

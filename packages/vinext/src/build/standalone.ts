@@ -195,13 +195,18 @@ function copyPackageAndRuntimeDeps(
     // traces standalone files with @vercel/nft (collect-build-traces.ts),
     // which follows that require; this copier only follows declared
     // dependencies, so it copies the app's own loaders for such a package.
+    // Node resolves that require from the addon's location, which can reach
+    // a different copy than the app root does, so resolve it from there too.
     if (
       fs.existsSync(path.join(packageRoot, "binding.gyp")) &&
       !NATIVE_ADDON_LOADERS.some((loader) => deps.includes(loader))
     ) {
       for (const loader of NATIVE_ADDON_LOADERS) {
         if (rootDeps.has(loader) && !copied.has(loader)) {
-          queue.push({ packageName: loader, resolver: rootResolver, optional: true });
+          const resolver = resolvePackageJsonPath(loader, packageResolver)
+            ? packageResolver
+            : rootResolver;
+          queue.push({ packageName: loader, resolver, optional: true });
         }
       }
     }
