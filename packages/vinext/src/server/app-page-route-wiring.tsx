@@ -358,9 +358,12 @@ function createNestedSlotLayoutProps<TModule extends AppPageModule>(input: {
     // default export answers as one (see hasNestedSlotPageWithoutDefaultExport).
     const pageComponent = getDefaultExport(nestedSlot.page);
     const component = nestedSlot.page ? pageComponent : getDefaultExport(nestedSlot.default);
-    if (!component) continue;
-    const nestedSegments = pageComponent ? (nestedSlot.routeSegments ?? []) : [];
-    const params = pageComponent
+    // A loading shell renders neither, so a matched page module without a
+    // component still gets its slot's fallback, as Next.js's
+    // createComponentTree stops at the loading boundary before reading it.
+    if (!component && !(input.renderLoadingShell && nestedSlot.page)) continue;
+    const nestedSegments = nestedSlot.page ? (nestedSlot.routeSegments ?? []) : [];
+    const params = nestedSlot.page
       ? resolveNestedSlotParams(nestedSlot, nestedSegments, ownerParams, input.branchParams)
       : ownerParams;
     const pageProps: Record<string, unknown> = {
@@ -378,6 +381,7 @@ function createNestedSlotLayoutProps<TModule extends AppPageModule>(input: {
       result.segmentMap[nestedSlot.name] = segments;
       continue;
     }
+    if (!component) continue;
     const branchSegments = [...input.ownerSegments, ...nestedSegments];
     // Each page and layout is keyed by the segments above it, so a changed
     // dynamic segment remounts what sits below it and keeps what is above, as

@@ -3703,6 +3703,14 @@ describe("app page route wiring helpers", () => {
                 routeSegments: ["specific"],
               },
               { name: "aux", ownerTreePosition: 0, default: { default: AuxDefault } },
+              // The shell doesn't read a page below its boundary, so one
+              // without a component still gets the fallback.
+              {
+                name: "broken",
+                ownerTreePosition: 0,
+                page: {},
+                routeSegments: ["specific"],
+              },
             ],
             page: { default: SlotPage },
             routeSegments: ["specific"],
@@ -3719,7 +3727,7 @@ describe("app page route wiring helpers", () => {
     const slot = elements[AppElementsWire.encodeSlotId("outer", "/")];
     const layout = findElement(slot, (element) => element.type === OuterLayout);
     if (!layout) throw new Error("expected @outer's layout");
-    for (const prop of ["children", "inner", "aux"]) {
+    for (const prop of ["children", "inner", "aux", "broken"]) {
       expect(
         findElement(layout.props[prop], (element) => element.type === OuterLoading),
       ).not.toBeNull();
