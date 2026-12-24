@@ -104,6 +104,16 @@ describe("the work unit the SSR of Client Components runs under", () => {
     expect(html).not.toContain("BAILOUT_TO_CLIENT_SIDE_RENDERING");
   });
 
+  it("renders a React.lazy component the client prerender imports into the static output", () => {
+    const route = prerenderResult?.routes.find((entry) => entry.route === "/client-lazy");
+    expect(route?.status).toBe("rendered");
+    const html = readPrerendered(root, "client-lazy");
+    // Next.js tracks each import() of its SSR layer (`trackDynamicImport`) and
+    // waits for them before its final client prerender.
+    expect(html).toContain('<p id="client-lazy-content">client lazy content</p>');
+    expect(html).not.toContain("BAILOUT_TO_CLIENT_SIDE_RENDERING");
+  });
+
   it("resolves navigation() and prefetch() in the SSR of a request", async () => {
     const res = await fetch(`${baseUrl}/client-stages-request/1`);
     expect(res.status).toBe(200);
