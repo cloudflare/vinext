@@ -87,10 +87,13 @@ async function runWithPrerenderWorkUnitOwner(
   let onBailoutWon: (() => void) | undefined;
   let bailoutSignaled = false;
   // Set when a Route Handler answers after a request API read already
-  // signaled the bailout: it completed despite the read.
+  // signaled the bailout: it completed despite the read, so the bailout waits
+  // for the response it is still building (a probe for its deadline at most).
   let answeredAfterBailout = false;
   const markPrerenderAnswer = () => {
-    if (bailoutSignaled) answeredAfterBailout = true;
+    if (!bailoutSignaled || answeredAfterBailout) return;
+    answeredAfterBailout = true;
+    holdPrerenderBailout(render);
   };
   // Set once the owner hands back a response that isn't a failure.
   let lateReadsRecordDynamic = false;

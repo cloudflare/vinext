@@ -761,6 +761,30 @@ describe("app route handler execution helpers", () => {
     expect(reported).toHaveLength(1);
   });
 
+  it("keeps a handler's 500 over a headers() read next to its error while its revalidations drain", async () => {
+    const previousHandler = getDataCacheHandler();
+    setDataCacheHandler({
+      get: previousHandler.get.bind(previousHandler),
+      set: previousHandler.set.bind(previousHandler),
+      async revalidateTag() {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      },
+    });
+    try {
+      const { response } = await runRouteInOwner(
+        async () => {
+          revalidateTag("drained", { expire: 0 });
+          await Promise.all([headers(), Promise.reject(new Error("route-boom"))]);
+          return new Response("unreachable");
+        },
+        () => {},
+      );
+      expect(response.status).toBe(500);
+    } finally {
+      setDataCacheHandler(previousHandler);
+    }
+  });
+
   it("stops a probe at its deadline while onRequestError never finishes reporting", async () => {
     const { probe } = await runRouteInOwner(
       async () => {
