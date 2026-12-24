@@ -636,3 +636,57 @@ describe("precomputed shared chunks", () => {
     expect(scanned).toContain('src="/framework-custom.js"');
   });
 });
+
+describe("DynamicPreloadChunks stylesheets", () => {
+  afterEach(async () => {
+    (await import("../packages/vinext/dist/server/pages-client-assets.js")).setPagesClientAssets(
+      undefined,
+    );
+    delete process.env.__VINEXT_DEPLOYMENT_ID;
+    delete process.env.__VINEXT_UNVERSIONED_STYLESHEETS;
+  });
+
+  async function renderStyles(): Promise<string> {
+    const React = await import("react");
+    const { renderToString } = await import("react-dom/server");
+    const { DynamicPreloadChunks } =
+      await import("../packages/vinext/src/shims/dynamic-preload-chunks.js");
+    // The shim reads its assets through `vinext/server/pages-client-assets`,
+    // which the package exports resolve to the built module.
+    const clientAssets = await import("../packages/vinext/dist/server/pages-client-assets.js");
+    clientAssets.setPagesClientAssets({
+      dynamicPreloads: { "components/widget.tsx": ["_next/static/css/widget.css"] },
+    });
+    // React hoists a stylesheet with a precedence into the document's head.
+    return renderToString(
+      React.createElement(
+        "html",
+        null,
+        React.createElement("head"),
+        React.createElement(
+          "body",
+          null,
+          React.createElement(DynamicPreloadChunks, {
+            moduleIds: ["components/widget.tsx"],
+            assets: "styles",
+          }),
+        ),
+      ),
+    );
+  }
+
+  it("versions a next/dynamic stylesheet with the deployment ID", async () => {
+    process.env.__VINEXT_DEPLOYMENT_ID = "dpl_123";
+    expect(await renderStyles()).toContain('href="/_next/static/css/widget.css?dpl=dpl_123"');
+  });
+
+  it("leaves a next/dynamic stylesheet unversioned before Vite 8.3.2", async () => {
+    // Every other stylesheet href is unversioned there, so this one matches
+    // the page's links and `__vite__mapDeps`.
+    process.env.__VINEXT_DEPLOYMENT_ID = "dpl_123";
+    process.env.__VINEXT_UNVERSIONED_STYLESHEETS = "1";
+    const html = await renderStyles();
+    expect(html).toContain('href="/_next/static/css/widget.css"');
+    expect(html).not.toContain("dpl=");
+  });
+});
