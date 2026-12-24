@@ -811,6 +811,26 @@ export async function assertPagesDevNotFoundPageGlobalCssImports(
 }
 
 /**
+ * Check the client graph of `_app` and the page at `pageFilePath`. `next dev`
+ * fails the page's compilation on a css-global error, so none of its code
+ * runs and no response of its own answers it.
+ */
+export async function assertPagesDevPageGlobalCssImports(
+  server: ViteDevServer,
+  pagesDir: string,
+  matcher: ValidFileMatcher,
+  pageFilePath: string,
+  checkGlobalCssImport: PagesDevGlobalCssImportCheck | undefined,
+): Promise<void> {
+  if (!checkGlobalCssImport) return;
+  await assertPagesDevGlobalCssImports(
+    server,
+    [findRouteFileWithExts(pagesDir, "_app", matcher), pageFilePath],
+    checkGlobalCssImport,
+  );
+}
+
+/**
  * Create an SSR request handler for the Pages Router.
  *
  * For each request:
@@ -1156,10 +1176,12 @@ export function createSSRHandler(
         // answers it: check the page's client graph before loading it. With
         // middleware, a `_next/data` request for /404 gets `{}` before
         // `next dev` compiles /404 (router-server.ts `invokeRender`).
-        if (checkGlobalCssImport && !(isDataReq && hasMiddleware && route.pattern === "/404")) {
-          await assertPagesDevGlobalCssImports(
+        if (!(isDataReq && hasMiddleware && route.pattern === "/404")) {
+          await assertPagesDevPageGlobalCssImports(
             server,
-            [findRouteFileWithExts(pagesDir, "_app", matcher), route.filePath],
+            pagesDir,
+            matcher,
+            route.filePath,
             checkGlobalCssImport,
           );
         }

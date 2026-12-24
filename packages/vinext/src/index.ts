@@ -61,6 +61,7 @@ import {
 } from "./routing/file-matcher.js";
 import {
   assertPagesDevNotFoundPageGlobalCssImports,
+  assertPagesDevPageGlobalCssImports,
   createSSRHandler,
 } from "./server/dev-server.js";
 import { handleApiRoute } from "./server/api-handler.js";
@@ -8999,6 +9000,19 @@ export const loadServerActionClient = ${
                         pagesDevGlobalCssImportCheck,
                       )
                   : null,
+                // `next dev` loads (and so compiles) the page before a
+                // middleware prefetch's skip response (base-server.ts).
+                beforeMiddlewarePrefetchSkip: async (routePattern) => {
+                  const route = devPageRoutes.find((r) => r.pattern === routePattern);
+                  if (!route) return;
+                  await assertPagesDevPageGlobalCssImports(
+                    server,
+                    pagesDir,
+                    fileMatcher,
+                    route.filePath,
+                    pagesDevGlobalCssImportCheck,
+                  );
+                },
                 // Raw query so redirect Locations aren't re-encoded by URL parsing.
                 rawSearch: url.includes("?") ? url.slice(url.indexOf("?")) : "",
                 configMatchPathname,

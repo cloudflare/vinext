@@ -480,6 +480,22 @@ describe("Invalid Global CSS in an app with middleware and instrumentation (vine
     });
   }, 60_000);
 
+  // `next dev` loads a page (findPageComponents(), which compiles it) before
+  // base-server.ts answers a middleware prefetch of a getServerSideProps page
+  // with `x-middleware-skip`, so the page's css-global error answers it.
+  it("answers a middleware prefetch of a getServerSideProps page with the error", async () => {
+    await withIsolatedDevServer("pages-invalid-global-css-middleware", async (_server, baseUrl) => {
+      const data = await fetch(`${baseUrl}/_next/data/test-build-id/invalid.json`, {
+        headers: { "x-nextjs-data": "1", "x-middleware-prefetch": "1" },
+      });
+      const body = await data.text();
+      expect(data.headers.get("x-middleware-skip")).toBeNull();
+      expect(data.status).toBe(500);
+      expect(body).toContain("Global CSS cannot be imported from files other than your Custom");
+      expect(body).toContain("Location: pages/invalid.js");
+    });
+  }, 60_000);
+
   // With i18n, `next dev`'s favicon short-circuit reads the final pathname,
   // which a middleware rewrite to a bare /favicon.ico leaves unprefixed, so it
   // answers with an empty 404 without building /404. vinext can't tell that

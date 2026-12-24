@@ -393,6 +393,14 @@ export type PagesPipelineDeps = {
    * Next.js renders /404 for that request. A throw answers the request.
    */
   beforeDataNotFoundResponse?: (() => Promise<void>) | null;
+  /**
+   * Runs before a middleware prefetch of a `getServerSideProps` page gets its
+   * `x-middleware-skip` response, with the matched route's pattern: the dev
+   * server checks the page's client graph there, as Next.js loads the page
+   * (`findPageComponents()`, which `next dev` compiles) before that bailout.
+   * A throw answers the request.
+   */
+  beforeMiddlewarePrefetchSkip?: ((routePattern: string | undefined) => Promise<void>) | null;
   renderPage?:
     | ((
         request: Request,
@@ -910,9 +918,9 @@ export async function runPagesRequest(
     }
     return matchResolvedPathname(matchedPathname);
   };
-  const buildMiddlewarePrefetchSkipResult = (
+  const buildMiddlewarePrefetchSkipResult = async (
     match: PageRouteMatch | null,
-  ): PagesPipelineResult | null => {
+  ): Promise<PagesPipelineResult | null> => {
     if (!match) return null;
 
     const dataKind = match.route.dataKind;
@@ -925,6 +933,7 @@ export async function runPagesRequest(
       return null;
     }
 
+    await deps.beforeMiddlewarePrefetchSkip?.(match.route.pattern);
     return {
       type: "response",
       response: mergeHeaders(
@@ -1268,7 +1277,7 @@ export async function runPagesRequest(
       if (outcome && "result" in outcome) return outcome.result;
       if (outcome) renderPageMatch = outcome.match;
     }
-    const prefetchSkipResult = buildMiddlewarePrefetchSkipResult(renderPageMatch);
+    const prefetchSkipResult = await buildMiddlewarePrefetchSkipResult(renderPageMatch);
     if (prefetchSkipResult) return prefetchSkipResult;
     if (isOutsideBasePathUnclaimed()) return outOfBasePathNotFound();
     // A data request must not defer-render the error page or run fallback rewrites.
@@ -1386,7 +1395,7 @@ export async function runPagesRequest(
       if (resumed) {
         // Next.js's retried request reaches the final route's prefetch guard.
         // A rewrite to no route leaves a route miss (`match: null`).
-        const resumedPrefetchSkip = buildMiddlewarePrefetchSkipResult(resumed.match);
+        const resumedPrefetchSkip = await buildMiddlewarePrefetchSkipResult(resumed.match);
         if (resumedPrefetchSkip) return resumedPrefetchSkip;
         renderPageMatch = resumed.match;
         resumedPastNoFallback = true;
@@ -1546,7 +1555,7 @@ export async function runPagesRequest(
     if (outcome && "result" in outcome) return outcome.result;
     if (outcome) devPageMatch = outcome.match;
   }
-  const prefetchSkipResult = buildMiddlewarePrefetchSkipResult(devPageMatch);
+  const prefetchSkipResult = await buildMiddlewarePrefetchSkipResult(devPageMatch);
   if (prefetchSkipResult) return prefetchSkipResult;
   if (isOutsideBasePathUnclaimed()) return outOfBasePathNotFound();
   refreshDataRewriteHeader();
@@ -1571,7 +1580,7 @@ export async function runPagesRequest(
       const resumed = await resumePastNoFallback(pattern);
       if (!resumed) return null;
       if ("result" in resumed) return resumed.result;
-      return buildMiddlewarePrefetchSkipResult(resumed.match) ?? devRenderIntent();
+      return (await buildMiddlewarePrefetchSkipResult(resumed.match)) ?? devRenderIntent();
     },
   });
   return devRenderIntent();
