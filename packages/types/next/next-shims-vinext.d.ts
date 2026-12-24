@@ -12,7 +12,7 @@
 declare module "next/web-vitals" {
   export function useReportWebVitals(
     reportWebVitalsFn: (metric: {
-      name: "CLS" | "FCP" | "FID" | "INP" | "LCP" | "TTFB";
+      name: "CLS" | "FCP" | "INP" | "LCP" | "TTFB";
       value: number;
       rating: "good" | "needs-improvement" | "poor";
       delta: number;
@@ -24,7 +24,12 @@ declare module "next/web-vitals" {
         | "back-forward"
         | "back-forward-cache"
         | "prerender"
-        | "restore";
+        | "restore"
+        | "soft-navigation";
+      navigationId: number;
+      navigationInteractionId?: number;
+      navigationStartTime?: number;
+      navigationURL?: string;
     }) => void,
   ): void;
 }
