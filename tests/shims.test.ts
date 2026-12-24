@@ -5324,7 +5324,7 @@ describe("request APIs in a Cache Components prerender", () => {
   async function callInWorkUnit(
     api: RequestApi,
     type: WorkUnitType,
-    options: { probe?: object; middleware?: boolean } = {},
+    options: { probe?: object; middleware?: boolean; fallbackShell?: object } = {},
   ) {
     const headersShim = await import("../packages/vinext/src/shims/headers.js");
     const { connection } = await import("../packages/vinext/src/shims/server.js");
@@ -5338,6 +5338,8 @@ describe("request APIs in a Cache Components prerender", () => {
       await import("../packages/vinext/src/shims/internal/middleware-request-headers-scope.js");
     const { workUnitAsyncStorage } =
       await import("../packages/vinext/src/shims/internal/work-unit-async-storage.js");
+    const { runWithPprFallbackShellState } =
+      await import("../packages/vinext/src/shims/ppr-fallback-shell.js");
 
     const controller = new AbortController();
     const bailouts: string[] = [];
@@ -5375,7 +5377,12 @@ describe("request APIs in a Cache Components prerender", () => {
                     : connection();
               const pending = options.middleware
                 ? runWithMiddlewareRequestHeaders(requestHeaders, call)
-                : call();
+                : options.fallbackShell
+                  ? runWithPprFallbackShellState(
+                      options.fallbackShell as Parameters<typeof runWithPprFallbackShellState>[0],
+                      call,
+                    )
+                  : call();
               void Promise.resolve(pending).then(
                 () => {
                   settled = true;
@@ -5437,6 +5444,23 @@ describe("request APIs in a Cache Components prerender", () => {
         bailouts: [],
         settled: true,
       });
+    },
+  );
+
+  it.each(["cookies", "headers", "connection"] as const)(
+    "%s() suspends into a fallback shell's Suspense fallbacks",
+    async (api) => {
+      const { createPprFallbackShellState } =
+        await import("../packages/vinext/src/shims/ppr-fallback-shell.js");
+      const fallbackShell = createPprFallbackShellState({
+        fallbackParamNames: ["slug"],
+        routePattern: "/blog/:slug",
+      });
+      expect(await callInWorkUnit(api, "prerender", { fallbackShell })).toMatchObject({
+        bailouts: [],
+        settled: false,
+      });
+      expect(fallbackShell.hasDynamicBoundary).toBe(true);
     },
   );
 

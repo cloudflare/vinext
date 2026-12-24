@@ -331,8 +331,8 @@ export function suspendConnectionProbe(): Promise<never> | null {
  * `"use cache: private"` boundary, the call ends the whole prerender as
  * dynamic before any code after it runs. Middleware runs with a request store
  * of its own in Next.js, so its calls never hang. A fallback shell's render
- * keeps its own handling: `cookies()` and `headers()` suspend into its
- * Suspense fallbacks before this runs.
+ * keeps its own handling: `cookies()`, `headers()` and `connection()` suspend
+ * into its Suspense fallbacks before this runs.
  */
 export function suspendPrerenderRequestApi(
   kind: "connection" | "cookies" | "headers",

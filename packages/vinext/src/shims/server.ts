@@ -1484,14 +1484,17 @@ export function connection(): Promise<void> {
 }
 
 async function connectionImpl(): Promise<void> {
-  const {
-    getHeadersContext,
-    markDynamicUsage,
-    markRenderRequestApiUsage,
-    suspendConnectionProbe,
-    suspendPrerenderRequestApi,
-    throwIfInsideCacheScope,
-  } = await import("./headers.js");
+  const [
+    {
+      getHeadersContext,
+      markDynamicUsage,
+      markRenderRequestApiUsage,
+      suspendConnectionProbe,
+      suspendPrerenderRequestApi,
+      throwIfInsideCacheScope,
+    },
+    { createPprFallbackShellSuspensePromise },
+  ] = await Promise.all([import("./headers.js"), import("./ppr-fallback-shell.js")]);
   const headersContext = getHeadersContext();
   if (headersContext?.staticParamsRoute !== undefined && headersContext.accessError) {
     // A cache scope still fails to store what it computed after the error.
@@ -1504,7 +1507,12 @@ async function connectionImpl(): Promise<void> {
   markRenderRequestApiUsage("connection");
   throwIfInsideCacheScope("connection()");
   markDynamicUsage();
-  const pendingProbe = suspendConnectionProbe() ?? suspendPrerenderRequestApi("connection");
+  // Like `cookies()` and `headers()`, it suspends into a fallback shell's
+  // Suspense fallbacks, so code after it stays out of the static shell.
+  const pendingProbe =
+    suspendConnectionProbe() ??
+    createPprFallbackShellSuspensePromise<never>("`connection()`") ??
+    suspendPrerenderRequestApi("connection");
   if (pendingProbe) {
     await pendingProbe;
   }
