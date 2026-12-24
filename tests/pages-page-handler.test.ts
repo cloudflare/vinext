@@ -712,6 +712,41 @@ describe("createPagesPageHandler — on-demand terminal responses", () => {
     expect(rendered.status).toBe(404);
     expect(rendered.headers.get("cache-control")).toBe("no-store");
   });
+
+  // A custom /404 whose getStaticProps returns a redirect leaves
+  // pages-handler.ts before its development `no-store`, whether a route miss
+  // or a source page's `notFound` result rendered it.
+  it("keeps a custom 404 redirect's own policy in development", async () => {
+    const notFoundRoute = makeRoute(
+      "/404",
+      makePageModule({
+        getStaticProps: async () => ({ redirect: { destination: "/target", permanent: false } }),
+      }),
+    );
+    const source = makeRoute(
+      "/dev-gssp-not-found",
+      makePageModule({ getServerSideProps: async () => ({ notFound: true }) }),
+    );
+    const handler = createPagesPageHandler(
+      makeOpts({ isDev: true, pageRoutes: [source, notFoundRoute] }),
+    );
+
+    for (const pathname of ["/dev-route-miss", "/dev-gssp-not-found"]) {
+      const response = await handler(
+        new Request(`http://localhost${pathname}`),
+        pathname,
+        null,
+        null,
+        null,
+      );
+      await response.text();
+      expect(response.status).toBe(307);
+      expect(response.headers.get("location")).toBe("/target");
+      expect(response.headers.get("cache-control")).toBe(
+        "private, no-cache, no-store, max-age=0, must-revalidate",
+      );
+    }
+  });
 });
 
 describe("createPagesPageHandler — percent-encoded pathname cache tags", () => {

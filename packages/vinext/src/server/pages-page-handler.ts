@@ -589,10 +589,11 @@ export function createPagesPageHandler(
 
   // The handler's own `fallback: false` rejections (see the returned wrapper).
   const noFallbackRejections = new WeakSet<Response>();
-  // Development: responses user code sent on a page's `res`. Next.js's
-  // pages-handler.ts never reaches its development `no-store` once the
-  // response has ended, so they keep their own Cache-Control.
-  const endedResponses = new WeakSet<Response>();
+  // Development: responses that leave Next.js's pages-handler.ts before its
+  // development `no-store` and keep their own Cache-Control: one user code
+  // sent on a page's `res`, a redirect result, a `notFound` data response.
+  // The caller of a recursive 404 render reads it off the response it gets.
+  const ownPolicyResponses = new WeakSet<Response>();
 
   // The recursive render function — defined inside so it can self-call for
   // fallback/error renders without leaking the `opts` closure to callers.
@@ -608,13 +609,13 @@ export function createPagesPageHandler(
     const requestUrl = new URL(request.url);
     // Development: a page or error page this call rendered, or the /404
     // router-server.ts renders for a miss, gets pages-handler.ts's `no-store`.
-    // A response user code ended (`source`, before the handler's own finishing
-    // steps) keeps its own, and stays marked for a recursive 404 render's
-    // caller.
+    // A response that keeps its own policy (`source`, before the handler's
+    // own finishing steps) is left as it is, and stays marked for a recursive
+    // 404 render's caller.
     const withDevCacheControl = (response: Response, source: Response = response): Response => {
       if (!isDev) return response;
-      if (!endedResponses.has(source)) return applyPagesDevCacheControl(response, request);
-      endedResponses.add(response);
+      if (!ownPolicyResponses.has(source)) return applyPagesDevCacheControl(response, request);
+      ownPolicyResponses.add(response);
       return response;
     };
     const rawOriginalUrl =
@@ -1170,7 +1171,7 @@ export function createPagesPageHandler(
             // Next.js's pages-handler.ts never reaches its development
             // `no-store` once the response has ended.
             reqRes.responsePromise = reqRes.responsePromise.then((response) => {
-              endedResponses.add(response);
+              ownPolicyResponses.add(response);
               return response;
             });
           }
@@ -1530,22 +1531,20 @@ export function createPagesPageHandler(
             );
           }
           response = finalizePagesPreviewResponse(withBrowserPolicy(response), preview);
-          if (isDev && isDataReq && hasMiddleware && pageDataResult.noFallback) {
+          if (!isDev) return response;
+          if (isDataReq && hasMiddleware && pageDataResult.noFallback) {
             // Next.js routes a `fallback: false` miss to router-server.ts's 404
             // case, which sets its never-cache policy and, with middleware,
             // answers the data request with the soft miss before any render.
             applyCdnResponseHeaders(response.headers, { cacheControl: NEVER_CACHE_CONTROL });
-          } else if (
-            pageDataResult.noFallback ||
-            pageDataResult.cachedPage ||
-            endedResponses.has(pageDataResult.response)
-          ) {
+          } else if (pageDataResult.noFallback || pageDataResult.cachedPage) {
             // Without middleware, the router renders /404 for that miss. A
-            // cached page is sent like a rendered one. Redirect results,
-            // `notFound` data responses and responses user code sent leave
-            // pages-handler.ts before its development `no-store`.
-            response = withDevCacheControl(response, pageDataResult.response);
+            // cached page is sent like a rendered one.
+            return withDevCacheControl(response, pageDataResult.response);
           }
+          // Redirect results, `notFound` data responses and responses user
+          // code sent leave pages-handler.ts before its development `no-store`.
+          ownPolicyResponses.add(response);
           return response;
         }
 
@@ -1769,10 +1768,10 @@ export function createPagesPageHandler(
         );
       }
     });
-    // A recursive 404 render's caller reads whether user code ended it.
+    // A recursive 404 render's caller reads whether it keeps its own policy.
     const closeResponse = (response: Response): Response => {
       const closed = closeAfterResponseWithBody(response, uCtx);
-      if (endedResponses.has(response)) endedResponses.add(closed);
+      if (ownPolicyResponses.has(response)) ownPolicyResponses.add(closed);
       return closed;
     };
     if (!sendsEarly) return closeResponse(await rendering);
