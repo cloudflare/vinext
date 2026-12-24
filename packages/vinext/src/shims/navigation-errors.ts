@@ -59,14 +59,18 @@ export function isThrownNavigationError(error: unknown): boolean {
   );
 }
 
+// As in Next.js, a redirect error's message is exactly "NEXT_REDIRECT" and the
+// URL is only in its digest: libraries compare the message to rethrow it.
+const REDIRECT_ERROR_CODE = "NEXT_REDIRECT";
+
 /**
  * The omitted redirect type is resolved by the catch site: push for Server
  * Actions and replace for ordinary SSR/RSC rendering.
  */
 export function redirect(url: string, type?: "replace" | "push" | RedirectType): never {
   throw new VinextNavigationError(
-    `NEXT_REDIRECT:${url}`,
-    `NEXT_REDIRECT;${type ?? ""};${encodeURIComponent(url)}`,
+    REDIRECT_ERROR_CODE,
+    `${REDIRECT_ERROR_CODE};${type ?? ""};${encodeURIComponent(url)}`,
   );
 }
 
@@ -75,8 +79,8 @@ export function permanentRedirect(
   type: "replace" | "push" | RedirectType = "replace",
 ): never {
   throw new VinextNavigationError(
-    `NEXT_REDIRECT:${url}`,
-    `NEXT_REDIRECT;${type};${encodeURIComponent(url)};308`,
+    REDIRECT_ERROR_CODE,
+    `${REDIRECT_ERROR_CODE};${type};${encodeURIComponent(url)};308`,
   );
 }
 

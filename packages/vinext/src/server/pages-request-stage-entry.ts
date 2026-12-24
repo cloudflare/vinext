@@ -15,6 +15,7 @@ import {
   DEFAULT_DEVICE_SIZES,
   DEFAULT_IMAGE_SIZES,
   handleConfiguredImageOptimization,
+  internalResponseStatusOnly,
   isImageOptimizationPath,
   isImageSourceBodyStatus,
   isRouteImageSourceStatus,
@@ -228,6 +229,7 @@ const imageConfig: ImageConfig | undefined = vinextConfig?.images
       contentSecurityPolicy: vinextConfig.images.contentSecurityPolicy,
       minimumCacheTTL: vinextConfig.images.minimumCacheTTL,
       maximumResponseBody: vinextConfig.images.maximumResponseBody,
+      maximumRedirects: vinextConfig.images.maximumRedirects,
     }
   : undefined;
 
@@ -880,7 +882,8 @@ async function handleRequestImpl(
     // Run an image source through the pipeline as a direct request without the
     // caller's headers, like Next.js' fetchInternalImage, so middleware admits
     // it. What it serves with a 2xx outcome is the source: the public file it
-    // selects, or what an API route or page sends.
+    // selects, or what an API route or page sends. A status outside 200-299 is
+    // returned for the image handler to report, or follow when it redirects.
     const resolvePipelineImageSource = async (
       sourceRequest: Request,
       sourceAssets: AssetFetcher,
@@ -1011,20 +1014,30 @@ async function handleRequestImpl(
           return new Response(null);
         },
       });
-      if (sourceResult.type !== "response") return null;
+      if (sourceResult.type !== "response") {
+        await sourceAsset?.body?.cancel().catch(() => {});
+        return null;
+      }
       // What an API route or page sends with any 2xx is the source, and an
       // empty one is refused as an invalid internal response, as Next.js does.
       if (isRouteImageSourceStatus(sourceResult.response.status) && sourceAsset === null) {
         return routeResponseImageSource(sourceResult.response);
       }
       await sourceResult.response.body?.cancel().catch(() => {});
-      if (isImageSourceBodyStatus(sourceResult.response.status) && sourceAsset !== null) {
-        // The pipeline staged middleware and `headers()` values on its response.
-        const { withStagedCacheControl } = await import("./worker-image-optimization.js");
-        return withStagedCacheControl(
-          sourceAsset,
-          sourceResult.response.headers.get("Cache-Control"),
+      const sourceStatus = sourceResult.response.status;
+      if (sourceStatus < 200 || sourceStatus > 299) {
+        await sourceAsset?.body?.cancel().catch(() => {});
+        // The image handler reports a status outside 200-299 as the source's,
+        // or follows a redirect's Location.
+        return internalResponseStatusOnly(
+          sourceStatus,
+          sourceResult.response.headers.get("Location"),
         );
+      }
+      if (isImageSourceBodyStatus(sourceStatus) && sourceAsset !== null) {
+        // The pipeline staged middleware and `headers()` values on its response.
+        const { withStagedSourceHeaders } = await import("./worker-image-optimization.js");
+        return withStagedSourceHeaders(sourceAsset, sourceResult.response.headers);
       }
       await sourceAsset?.body?.cancel().catch(() => {});
       return null;
@@ -1033,7 +1046,9 @@ async function handleRequestImpl(
     const result = await runPagesRequest(request, deps);
     if (result.type === "response") {
       let response = result.response;
-      if (sharedResponseHeaders && sharedOuterPolicyHeaders) {
+      // Next.js sets the plain-text 404's no-store Cache-Control after
+      // middleware's (base-server.ts), so middleware's policy stays off it.
+      if (sharedResponseHeaders && sharedOuterPolicyHeaders && !result.cacheControlFinal) {
         reconcileCdnResponseHeadersAfterOuterPolicy(response.headers, sharedOuterPolicyHeaders);
       }
       // Middleware or a next.config redirect or external rewrite answered in
