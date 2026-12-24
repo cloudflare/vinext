@@ -46,6 +46,7 @@ import {
 import {
   createTrackedAppRouteRequest,
   markKnownDynamicAppRoute,
+  recordAppRouteResponsePrivacy,
 } from "./app-route-handler-runtime.js";
 import {
   getRouteCacheabilityCaptureOptions,
@@ -474,6 +475,14 @@ async function executeAppRouteHandlerImpl(
     const browserCacheControl = response.headers.get("Cache-Control") ?? undefined;
     const handlerSetCachePolicy = hasCdnResponsePolicy(response.headers);
     if (handlerSetCachePolicy) markRouteCacheabilityExplicitResponsePolicy();
+    // Neither input depends on bypassSharedCache, so a bypassed request
+    // records what a shared one would have.
+    recordAppRouteResponsePrivacy(
+      options.routePattern,
+      handlerSetCachePolicy
+        ? hasExplicitNonCacheableResponsePolicy(response.headers)
+        : dynamicUsedInHandler,
+    );
 
     const requestCacheabilityVeto = getRouteCacheabilityDynamicReason();
     const responseMustStayPrivate = Boolean(

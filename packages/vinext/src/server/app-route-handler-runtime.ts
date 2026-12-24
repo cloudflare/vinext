@@ -79,6 +79,26 @@ export function markKnownDynamicAppRoute(pattern: string): void {
   knownDynamicAppRouteHandlers.add(pattern);
 }
 
+const _PRIVATE_APP_ROUTE_HANDLERS_KEY = Symbol.for("vinext.appRouteHandlerRuntime.privateHandlers");
+
+// Route Handlers whose last response in this isolate no shared cache could
+// keep: it read the request and set no cache policy of its own, or its own
+// policy opts out of shared storage. The request stage skips the shared
+// response stage for them, whose lookup could only miss. Unlike the
+// known-dynamic set it follows every response, so a handler whose policy
+// depends on the request is shared again after a response that allows it.
+const privateAppRouteHandlers = (_g[_PRIVATE_APP_ROUTE_HANDLERS_KEY] ??=
+  new Set<string>()) as Set<string>;
+
+export function isPrivateAppRoute(pattern: string): boolean {
+  return privateAppRouteHandlers.has(pattern);
+}
+
+export function recordAppRouteResponsePrivacy(pattern: string, isPrivate: boolean): void {
+  if (isPrivate) privateAppRouteHandlers.add(pattern);
+  else privateAppRouteHandlers.delete(pattern);
+}
+
 type RequestDynamicAccess =
   | "request.headers"
   | "request.cookies"
