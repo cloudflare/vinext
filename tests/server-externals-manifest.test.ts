@@ -82,6 +82,11 @@ describe("createServerExternalsManifestPlugins", () => {
               name: "test:plugin-external",
               async resolveId(id, importer) {
                 if (id === "plugin-external-missing") return { id, external: true };
+                // Probes another package, then resolves the import to it.
+                if (id === "rewritten-source-missing") {
+                  await this.resolve("rewritten-target-missing", importer, { skipSelf: true });
+                  return { id: "rewritten-target-missing", external: true };
+                }
                 // Resolves the import itself first, then externalizes it anyway.
                 if (id === "probed-external-missing" || id === "probed-dynamic-external-missing") {
                   await this.resolve(id, importer, { skipSelf: true });
@@ -157,6 +162,7 @@ describe("createServerExternalsManifestPlugins", () => {
     "probed-dynamic-external-missing",
     "probed-external-missing",
     "resolved-only-external-missing",
+    "rewritten-target-missing",
   ];
 
   it("lists only externals the bundler left unresolved as unresolved", async () => {

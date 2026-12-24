@@ -91,6 +91,10 @@ function importKey(importer: string, specifier: string): string {
  * `[resolveStart, manifest]`: `resolveStart` has to come before any plugin
  * that resolves bare imports; `manifest` writes the file.
  */
+function namesSpecifier(code: string | null | undefined, specifier: string): boolean {
+  return code != null && (code.includes(`"${specifier}"`) || code.includes(`'${specifier}'`));
+}
+
 export function createServerExternalsManifestPlugins(): [Plugin, Plugin] {
   // Accumulate external specifiers across all server environments (rsc + ssr).
   // Both environments run writeBundle; we merge their results so Pages Router
@@ -216,7 +220,14 @@ export function createServerExternalsManifestPlugins(): [Plugin, Plugin] {
         if (!info) continue;
         for (const imported of [...info.importedIds, ...info.dynamicallyImportedIds]) {
           const pkg = packageNameFromSpecifier(imported);
-          if (pkg && !imports.has(importKey(moduleId, imported))) packages.add(pkg);
+          if (!pkg) continue;
+          // A plugin can probe a package with `this.resolve()`, then resolve
+          // another import to it, so an unresolved resolution of the id only
+          // counts when the module itself names it in a string literal, as
+          // its import or `require()` does.
+          const unresolvedImport =
+            imports.has(importKey(moduleId, imported)) && namesSpecifier(info.code, imported);
+          if (!unresolvedImport) packages.add(pkg);
         }
       }
       resolvedImportPackages.set(envName, packages);
