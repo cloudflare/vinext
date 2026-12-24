@@ -12,7 +12,10 @@
  */
 import { workUnitAsyncStorage } from "vinext/shims/internal/work-unit-async-storage";
 import { runInWorkStoreScope } from "vinext/shims/internal/work-store-scope";
-import { isRouteCacheabilityProbe } from "vinext/shims/cacheability-classification";
+import {
+  getRouteCacheabilityCaptureOptions,
+  isRouteCacheabilityProbe,
+} from "vinext/shims/cacheability-classification";
 import { NO_STORE_CACHE_CONTROL } from "./cache-control.js";
 import { applyPrerenderCacheLifeHeader } from "./prerender-cache-life-header.js";
 import { VINEXT_PRERENDER_RENDER_ERROR_HEADER } from "./headers.js";
@@ -73,11 +76,22 @@ async function runWithPrerenderWorkUnitOwner(
   let signalBailout!: (expression: string, onBailout?: () => void) => void;
   let onBailoutWon: (() => void) | undefined;
   let bailoutSignaled = false;
+  // Set once the owner hands back a response that isn't a failure.
+  let lateReadsRecordDynamic = false;
   const bailout = new Promise<{ kind: "bailout" }>((resolve) => {
     // A task later, so an error the render already has under way (such as a
     // sibling rejection next to the request API in a `Promise.all`) still
     // fails the render first, as it fails Next.js's prerender.
     signalBailout = (_expression, onBailout) => {
+      // A read after the owner handed back a whole response, from a body that
+      // still streams (such as a Route Handler's past its bounded completion),
+      // can't end the prerender any more. The read stays suspended, and a
+      // probe records the route dynamic, which it reports once the body's
+      // read reaches its deadline.
+      if (lateReadsRecordDynamic) {
+        onBailout?.();
+        return;
+      }
       if (bailoutSignaled) return;
       bailoutSignaled = true;
       onBailoutWon = onBailout;
@@ -141,12 +155,37 @@ async function runWithPrerenderWorkUnitOwner(
     },
     fn,
   );
+  // A probe waits for the whole render (see app-page-render.ts), so it stops
+  // at its capture deadline: a Suspense child that never settles must not
+  // hold it open.
+  const probeDeadlineAt = isRouteCacheabilityProbe()
+    ? getRouteCacheabilityCaptureOptions()?.captureDeadlineAt
+    : undefined;
+  let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+  const deadline =
+    probeDeadlineAt === undefined
+      ? null
+      : new Promise<{ kind: "deadline" }>((resolve) => {
+          deadlineTimer = setTimeout(
+            () => resolve({ kind: "deadline" }),
+            Math.max(0, probeDeadlineAt - Date.now()),
+          );
+        });
   try {
     let result = await Promise.race([
       render.then((response) => ({ kind: "response" as const, response })),
       bailout,
       failure,
+      ...(deadline ? [deadline] : []),
     ]);
+    if (result.kind === "deadline") {
+      void render.then((response) => response.body?.cancel()).catch(() => {});
+      // A body that never ends: the probe's read of it fails at the deadline,
+      // as a streamed render's did, with a retryable result.
+      return new Response(new ReadableStream<Uint8Array>(), {
+        headers: { "Cache-Control": NO_STORE_CACHE_CONTROL },
+      });
+    }
     if (result.kind === "response") {
       // Like Next.js, which awaits `cacheSignal.cacheReady()` before it
       // accepts a prerender, wait for the cache calls still running, such as
@@ -167,7 +206,13 @@ async function runWithPrerenderWorkUnitOwner(
         await Promise.race([waitForImmediateThenTimer(), failure, bailout]);
         if (pendingReads.size === 0) break;
       }
-      if (!failedWith && !bailoutSignaled) return result.response;
+      // A render that already answered a failure with a server error, such as
+      // a Route Handler whose body caught a rejection next to the request API,
+      // keeps it: the bailout must not hide a broken route.
+      if (!failedWith && (!bailoutSignaled || result.response.status >= 500)) {
+        lateReadsRecordDynamic = !bailoutSignaled && result.response.status < 500;
+        return result.response;
+      }
       const response = result.response;
       void response.body?.cancel().catch(() => {});
       // A bailout waits its task, so a render error under way still wins.
@@ -201,6 +246,7 @@ async function runWithPrerenderWorkUnitOwner(
     }
     return new Response(null, { headers });
   } finally {
+    if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
     controller.abort();
   }
 }

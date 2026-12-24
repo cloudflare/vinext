@@ -5822,6 +5822,93 @@ describe("request APIs in a Cache Components prerender", () => {
     }
   }
 
+  async function probeInOwner(
+    deadlineMs: number,
+    render: (
+      headersShim: typeof import("../packages/vinext/src/shims/headers.js"),
+    ) => Promise<Response>,
+  ): Promise<{ owned: Response; result: Record<string, unknown> }> {
+    const { runWithPrerenderWorkUnit } =
+      await import("../packages/vinext/src/server/prerender-work-unit-setup.js");
+    const headersShim = await import("../packages/vinext/src/shims/headers.js");
+    const { createRequestContext, runWithRequestContext } =
+      await import("../packages/vinext/src/shims/unified-request-context.js");
+    const { runWithExecutionContext } =
+      await import("../packages/vinext/src/shims/request-context.js");
+    const { CACHEABILITY_REQUEST_STATE } =
+      await import("../packages/vinext/src/shims/cacheability-classification.js");
+    const { finalizeWorkerCacheabilityResponse } =
+      await import("../packages/vinext/src/server/cacheability-request.js");
+    const probe = {
+      captureDeadlineAt: Date.now() + deadlineMs,
+      mode: "probe" as const,
+      route: { kind: "app-page" as const, pattern: "/page" },
+    };
+    const ctx = { [CACHEABILITY_REQUEST_STATE]: probe, waitUntil() {} };
+    return runWithExecutionContext(ctx, () =>
+      runWithRequestContext(
+        createRequestContext({
+          headersContext: headersShim.headersContextFromRequest(
+            new Request("http://localhost/page", { headers: { "x-test": "header-value" } }),
+          ),
+        }),
+        async () => {
+          const owned = await runWithPrerenderWorkUnit(() => render(headersShim), {
+            cacheComponents: true,
+            route: "/page",
+          });
+          const finalized = await finalizeWorkerCacheabilityResponse(owned, ctx);
+          return { owned, result: (await finalized.json()) as Record<string, unknown> };
+        },
+      ),
+    );
+  }
+
+  it("a probe stops waiting for a render that never settles at its deadline", async () => {
+    const { owned, result } = await probeInOwner(50, () => new Promise<Response>(() => {}));
+    expect(owned.headers.get("cache-control")).toContain("no-store");
+    expect(result).toMatchObject({
+      reason: "response body did not complete before the probe deadline",
+      retryable: true,
+      state: "probe-failed",
+    });
+  });
+
+  it("a render that answers a caught failure with a 500 keeps it over a read headers()", async () => {
+    const { owned, result } = await probeInOwner(1_000, async ({ headers }) =>
+      Promise.all([headers(), Promise.reject(new Error("body-boom"))]).then(
+        () => new Response("unreachable"),
+        () => new Response("failed", { status: 500 }),
+      ),
+    );
+    expect(owned.status).toBe(500);
+    expect(result).toMatchObject({ reason: "route returned HTTP 500", state: "probe-failed" });
+  });
+
+  it("a headers() read from a body after the owner returns stays suspended and makes the probe dynamic", async () => {
+    let ranPast = false;
+    const { result } = await probeInOwner(
+      200,
+      async ({ headers }) =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            async start(controller) {
+              controller.enqueue(new TextEncoder().encode("start"));
+              await new Promise((resolve) => setTimeout(resolve, 50));
+              await headers();
+              ranPast = true;
+              controller.close();
+            },
+          }),
+        ),
+    );
+    expect(ranPast).toBe(false);
+    expect(result).toMatchObject({
+      reason: "`headers()` requires request-time execution",
+      state: "dynamic",
+    });
+  });
+
   it.each(["connection", "cookies", "headers"] as const)(
     "a %s() read after the response starts but before the owner returns still ends the prerender",
     async (kind) => {

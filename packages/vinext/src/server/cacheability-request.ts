@@ -972,6 +972,11 @@ async function finalizeWorkerCacheabilityAdmission(
   );
 }
 
+/** Read again after an await: the body's read can record it meanwhile. */
+function readProbeBailout(state: RouteCacheabilityState): RouteCacheabilityState["probeBailout"] {
+  return state.probeBailout;
+}
+
 export async function finalizeWorkerCacheabilityResponse(
   response: Response,
   ctx: ExecutionContextLike,
@@ -1042,6 +1047,13 @@ export async function finalizeWorkerCacheabilityResponse(
   }
 
   const drainFailure = await drainProbeBody(response, state.captureDeadlineAt);
+  // A request API the body read after the render handed its response back
+  // (such as a Route Handler's past its bounded completion) stays suspended,
+  // so the body never ends, but it still makes the route dynamic.
+  const lateBailout = drainFailure ? readProbeBailout(state) : undefined;
+  if (lateBailout) {
+    return probeResponse(state, "dynamic", lateBailout.outcome, response.status);
+  }
   if (drainFailure) {
     return probeResponse(
       state,
