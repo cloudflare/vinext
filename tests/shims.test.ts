@@ -5359,6 +5359,7 @@ describe("request APIs in a Cache Components prerender", () => {
             signalPrerenderBailout(expression: string, onBailout?: () => void) {
               bailouts.push(expression);
               onBailout?.();
+              return true;
             },
           }
         : { type };
@@ -5545,7 +5546,7 @@ describe("request APIs in a Cache Components prerender", () => {
         type: "prerender" as const,
         renderSignal: controller.signal,
         route: "/page",
-        signalPrerenderBailout() {},
+        signalPrerenderBailout: () => true,
       });
 
       const calls: unknown[] = [];
@@ -5774,6 +5775,96 @@ describe("request APIs in a Cache Components prerender", () => {
       else process.env.VINEXT_PRERENDER = previous;
     }
   });
+
+  async function readInOwner(
+    kind: "connection" | "cookies" | "headers",
+    schedule: (read: () => void) => void,
+    body: (read: () => Promise<string>) => BodyInit,
+  ): Promise<{ ranPast: boolean; response: Response }> {
+    const { runWithPrerenderWorkUnit } =
+      await import("../packages/vinext/src/server/prerender-work-unit-setup.js");
+    const headersShim = await import("../packages/vinext/src/shims/headers.js");
+    const { connection } = await import("../packages/vinext/src/shims/server.js");
+    const { createRequestContext, runWithRequestContext } =
+      await import("../packages/vinext/src/shims/unified-request-context.js");
+    let ranPast = false;
+    const read = async (): Promise<string> => {
+      let value: string;
+      if (kind === "headers") value = (await headersShim.headers()).get("x-test") ?? "";
+      else if (kind === "cookies") value = (await headersShim.cookies()).get("test")?.value ?? "";
+      else value = String(await connection());
+      ranPast = true;
+      return value;
+    };
+    const previous = process.env.VINEXT_PRERENDER;
+    process.env.VINEXT_PRERENDER = "1";
+    try {
+      const response = await runWithRequestContext(
+        createRequestContext({
+          headersContext: headersShim.headersContextFromRequest(
+            new Request("http://localhost/page", {
+              headers: { cookie: "test=cookie-value", "x-test": "header-value" },
+            }),
+          ),
+        }),
+        () =>
+          runWithPrerenderWorkUnit(
+            async () => {
+              schedule(() => void read());
+              return new Response(body(read));
+            },
+            { cacheComponents: true, route: "/page" },
+          ),
+      );
+      return { ranPast, response };
+    } finally {
+      if (previous === undefined) delete process.env.VINEXT_PRERENDER;
+      else process.env.VINEXT_PRERENDER = previous;
+    }
+  }
+
+  it.each(["connection", "cookies", "headers"] as const)(
+    "a %s() read after the response starts but before the owner returns still ends the prerender",
+    async (kind) => {
+      // setImmediate runs inside the owner's cache-ready wait.
+      const { ranPast, response } = await readInOwner(
+        kind,
+        (read) => setImmediate(read),
+        () => "x",
+      );
+      expect(ranPast).toBe(false);
+      expect(response.headers.get("cache-control")).toContain("no-store");
+      expect(await response.text()).toBe("");
+    },
+  );
+
+  it.each([
+    ["connection", "undefined"],
+    ["cookies", "cookie-value"],
+    ["headers", "header-value"],
+  ] as const)(
+    "a %s() read from a stream after the owner returns resolves instead of hanging",
+    async (kind, expected) => {
+      const { response } = await readInOwner(
+        kind,
+        () => {},
+        (read) =>
+          new ReadableStream<Uint8Array>({
+            async start(controller) {
+              await new Promise((resolve) => setTimeout(resolve, 50));
+              controller.enqueue(new TextEncoder().encode(await read()));
+              controller.close();
+            },
+          }),
+      );
+      expect(response.headers.get("cache-control") ?? "").not.toContain("no-store");
+      const text = await Promise.race([
+        response.text(),
+        new Promise<string>((resolve) => setTimeout(() => resolve("timed out"), 1_000)),
+      ]);
+      expect(text).toBe(expected);
+    },
+  );
 });
 
 describe("next/headers phase-aware cookies", () => {
@@ -10075,6 +10166,7 @@ describe('"use cache" runtime', () => {
           route: "/private",
           signalPrerenderBailout(expression) {
             bailoutExpression = expression;
+            return true;
           },
         },
         () => cached(),
@@ -10137,6 +10229,7 @@ describe('"use cache" runtime', () => {
             route: "/private",
             signalPrerenderBailout(expression) {
               bailoutExpression = expression;
+              return true;
             },
           },
           () => cached(),

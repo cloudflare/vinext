@@ -70,15 +70,25 @@ async function runWithPrerenderWorkUnitOwner(
 ): Promise<Response> {
   const controller = new AbortController();
   const route = typeof options?.route === "function" ? options.route() : options?.route;
-  let signalBailout!: (expression: string, onBailout?: () => void) => void;
+  let signalBailout!: (expression: string, onBailout?: () => void) => boolean;
   let onBailoutWon: (() => void) | undefined;
+  let bailoutSignaled = false;
+  // Set once the response is handed back, while its body may still stream.
+  let responded = false;
   const bailout = new Promise<{ kind: "bailout" }>((resolve) => {
     // A task later, so an error the render already has under way (such as a
     // sibling rejection next to the request API in a `Promise.all`) still
     // fails the render first, as it fails Next.js's prerender.
     signalBailout = (_expression, onBailout) => {
-      if (onBailoutWon === undefined) onBailoutWon = onBailout;
-      setTimeout(() => resolve({ kind: "bailout" }), 0);
+      // The response's headers are already out: the bailout can no longer
+      // end the prerender, so the caller must not hang.
+      if (responded) return false;
+      if (!bailoutSignaled) {
+        bailoutSignaled = true;
+        onBailoutWon = onBailout;
+        setTimeout(() => resolve({ kind: "bailout" }), 0);
+      }
+      return true;
     };
   });
   let signalError!: (error: Error) => void;
@@ -153,18 +163,24 @@ async function runWithPrerenderWorkUnitOwner(
       // and then a timer once no read is pending, a call started by the work
       // a settled one resumes, or by rendering React schedules with
       // `setImmediate`, still counts.
-      while (!failedWith) {
+      // A request API read while the response's first bytes were produced,
+      // such as in a Suspense child that streams after the shell, still ends
+      // the prerender until the response is handed back.
+      while (!failedWith && !bailoutSignaled) {
         if (pendingReads.size > 0) {
-          await Promise.race([Promise.all(pendingReads), failure]);
+          await Promise.race([Promise.all(pendingReads), failure, bailout]);
           continue;
         }
-        await Promise.race([waitForImmediateThenTimer(), failure]);
+        await Promise.race([waitForImmediateThenTimer(), failure, bailout]);
         if (pendingReads.size === 0) break;
       }
-      if (!failedWith) return result.response;
+      if (!failedWith && !bailoutSignaled) {
+        responded = true;
+        return result.response;
+      }
       const response = result.response;
       void response.body?.cancel().catch(() => {});
-      result = failedWith;
+      result = failedWith ?? (await Promise.race([bailout, failure]));
     }
 
     if (result.kind === "error") {
