@@ -239,7 +239,15 @@ async function collectTransformedStylesheetAssets(
     });
   }
   async function visitModule(moduleUrl: string, collect: boolean, isRoot: boolean): Promise<void> {
-    if (seenModules.has(moduleUrl)) return;
+    if (seenModules.has(moduleUrl)) {
+      // An earlier root's walk can reach a root through an edge that isn't a
+      // real import (a watched file): it is still a root.
+      if (isRoot) {
+        const moduleNode = await clientEnvironment.moduleGraph.getModuleByUrl(moduleUrl);
+        if (moduleNode) roots.add(moduleNode);
+      }
+      return;
+    }
     seenModules.add(moduleUrl);
     try {
       const transformResult = await clientEnvironment.transformRequest(moduleUrl);

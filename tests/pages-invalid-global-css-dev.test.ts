@@ -323,6 +323,40 @@ describe("A page invalidated while the check transforms it (vinext dev)", () => 
   }, 60_000);
 });
 
+describe("A page that _app's graph reaches only as a watched file (vinext dev)", () => {
+  it("still checks the page as a root", async () => {
+    const root = await createIsolatedFixture(
+      fixturePath("pages-invalid-global-css-with-app"),
+      "vinext-pages-invalid-global-css-with-app-dev-",
+    );
+    const appFile = path.join(root, "pages", "_app.js");
+    const pageFile = path.join(root, "pages", "index.js");
+    // Records the page as an imported module of _app, which doesn't import
+    // it, so the walk from _app reaches the page before its own root does.
+    const watchPagePlugin: Plugin = {
+      name: "test:watch-page-from-app",
+      transform(_code, id) {
+        if (this.environment.name !== "client") return;
+        if (path.resolve(id.split("?")[0]) === appFile) this.addWatchFile(pageFile);
+      },
+    };
+    const { server, baseUrl } = await startFixtureServer(root, {
+      nextConfig: NEXT_CONFIG,
+      appendPlugins: [watchPagePlugin],
+    });
+    try {
+      const { status, html } = await fetchPage(baseUrl);
+      const message = reportedError(html);
+      expect(status).toBe(500);
+      expect(message).toContain(CSS_GLOBAL_TEXT);
+      expect(message).toContain("Location: pages/index.js");
+    } finally {
+      await server.close();
+      await removeIsolatedFixture(root);
+    }
+  }, 60_000);
+});
+
 // Without middleware, `next dev` answers a `_next/data` request no page
 // matches by rendering /404 (router-server.ts `invokeRender`), so it compiles
 // the 404 page first, and the 404 page's css-global error answers it.
