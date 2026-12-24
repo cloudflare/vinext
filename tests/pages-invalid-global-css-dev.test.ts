@@ -242,6 +242,31 @@ describe("A global CSS import added after a page was checked (vinext dev)", () =
   }, 60_000);
 });
 
+// Turbopack only validates Pages CSS imports when the project has no App
+// Router. Creating or removing an empty app/ directory changes no module, so a
+// page checked before it must follow the current layout.
+describe("An app/ directory added or removed after a page was checked (vinext dev)", () => {
+  it("follows the current project layout", async () => {
+    await withIsolatedDevServer("pages-invalid-global-css", async (server, baseUrl) => {
+      // No watcher events: chokidar reports an empty directory only with
+      // addDir/unlinkDir, which change no module.
+      await server.watcher.close();
+      expect((await fetchPage(baseUrl)).status).toBe(500);
+
+      const appDir = path.join(server.config.root, "app");
+      await fs.mkdir(appDir);
+      const withApp = await fetchPage(baseUrl);
+      expect(renderedErrorMessage(withApp.html)).toBe("");
+      expect(withApp.status).toBe(200);
+
+      await fs.rmdir(appDir);
+      const withoutApp = await fetchPage(baseUrl);
+      expect(withoutApp.status).toBe(500);
+      expect(reportedError(withoutApp.html)).toContain(CSS_GLOBAL_TEXT);
+    });
+  }, 60_000);
+});
+
 describe("Pages Router global CSS imports that Next.js accepts (vinext dev)", () => {
   it("serves global CSS from pages/_app, from node_modules, from a path containing node_modules, @imported by a CSS Module and ?inline", async () => {
     // Served in place: the fixture's own node_modules holds the stylesheet

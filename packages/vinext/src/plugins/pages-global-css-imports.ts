@@ -206,8 +206,16 @@ export type PagesDevGlobalCssImportCheck = {
   /**
    * Returns the css-global error for an edge, from the importer's id to the
    * resolved id of a stylesheet it imports, or null when Next.js accepts it.
+   * It doesn't read the project layout: an error only applies while
+   * {@link isEnabled} holds.
    */
   check: (root: string, importer: string, resolvedId: string) => string | null;
+  /**
+   * Whether the check applies now (a Pages-only project, no `app/`). Read when
+   * an error is reported, not when a walk is cached: creating or removing an
+   * empty `app/` directory changes no module.
+   */
+  isEnabled: () => boolean;
   /**
    * The ids of the client modules every page loads besides `_app` and the
    * page: the client instrumentation (the instrumentation-client file, or the
@@ -229,11 +237,9 @@ export function createPagesDevGlobalCssImportCheck(
     // skip `?direct` either: the dev server injects no stylesheet for it but
     // can't render the page (its SSR fails to parse the stylesheet), and the
     // build rejects it, so dev reports the build's error.
-    check: (root, importer, resolvedId) => {
-      const error = checkGlobalCssImport(options, root, importer, resolvedId);
-      // Read the project layout only for an edge that would fail.
-      return error !== null && options.isEnabled() ? error : null;
-    },
+    check: (root, importer, resolvedId) =>
+      checkGlobalCssImport(options, root, importer, resolvedId),
+    isEnabled: () => options.isEnabled(),
     runtimeModules: () => {
       const moduleId = getInstrumentationClientModule();
       return moduleId === null ? [] : [moduleId];

@@ -59,7 +59,10 @@ export function isViteInjectedStylesheetModule(
 
 type TransformedStylesheetAssets = {
   assets: readonly PagesDevStylesheetAsset[];
-  /** The css-global error for the walked graph, or null when it has none. */
+  /**
+   * The css-global error for the walked graph, or null when it has none. It
+   * applies only while the check is enabled, which the caller reads.
+   */
   globalCssImportError: string | null;
   /** Each module the walk read, with the transform result it read. */
   visited: readonly (readonly [EnvironmentModuleNode, TransformResult | null])[];
@@ -299,7 +302,11 @@ export async function assertPagesDevGlobalCssImports(
     moduleIds,
     globalCssCheck,
   );
-  if (globalCssImportError !== null) throw new Error(globalCssImportError);
+  // Read the project layout only when the graph has an error, and on every
+  // request: the cached walk stays valid when `app/` comes or goes.
+  if (globalCssImportError !== null && globalCssCheck.isEnabled()) {
+    throw new Error(globalCssImportError);
+  }
 }
 
 function createViteStylesheetHref(moduleUrl: string): string {
