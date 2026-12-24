@@ -483,17 +483,31 @@ describe("Invalid Global CSS in an app with middleware and instrumentation (vine
   // `next dev` loads a page (findPageComponents(), which compiles it) before
   // base-server.ts answers a middleware prefetch of a getServerSideProps page
   // with `x-middleware-skip`, so the page's css-global error answers it.
+  // The error response keeps middleware's and next.config's response headers,
+  // as the page's render does.
   it("answers a middleware prefetch of a getServerSideProps page with the error", async () => {
-    await withIsolatedDevServer("pages-invalid-global-css-middleware", async (_server, baseUrl) => {
-      const data = await fetch(`${baseUrl}/_next/data/test-build-id/invalid.json`, {
-        headers: { "x-nextjs-data": "1", "x-middleware-prefetch": "1" },
-      });
-      const body = await data.text();
-      expect(data.headers.get("x-middleware-skip")).toBeNull();
-      expect(data.status).toBe(500);
-      expect(body).toContain("Global CSS cannot be imported from files other than your Custom");
-      expect(body).toContain("Location: pages/invalid.js");
-    });
+    await withIsolatedDevServer(
+      "pages-invalid-global-css-middleware",
+      async (_server, baseUrl) => {
+        const data = await fetch(`${baseUrl}/_next/data/test-build-id/invalid.json`, {
+          headers: { "x-nextjs-data": "1", "x-middleware-prefetch": "1" },
+        });
+        const body = await data.text();
+        expect(data.headers.get("x-middleware-skip")).toBeNull();
+        expect(data.status).toBe(500);
+        expect(body).toContain("Global CSS cannot be imported from files other than your Custom");
+        expect(body).toContain("Location: pages/invalid.js");
+        expect(data.headers.get("x-from-middleware")).toBe("1");
+        expect(data.headers.get("set-cookie")).toContain("from-middleware=1");
+        expect(data.headers.get("x-from-config")).toBe("1");
+      },
+      {
+        ...NEXT_CONFIG,
+        headers: async () => [
+          { source: "/invalid", headers: [{ key: "x-from-config", value: "1" }] },
+        ],
+      },
+    );
   }, 60_000);
 
   // With i18n, `next dev`'s favicon short-circuit reads the final pathname,

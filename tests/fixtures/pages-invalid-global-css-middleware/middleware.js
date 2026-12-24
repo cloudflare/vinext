@@ -8,4 +8,11 @@ export function middleware(request) {
   if (request.nextUrl.pathname === "/rewrite-to-favicon") {
     return NextResponse.rewrite(new URL("/favicon.ico", request.url));
   }
+  // Response headers that must reach the page's css-global error response.
+  if (request.nextUrl.pathname === "/invalid") {
+    const response = NextResponse.next();
+    response.headers.set("x-from-middleware", "1");
+    response.cookies.set("from-middleware", "1");
+    return response;
+  }
 }

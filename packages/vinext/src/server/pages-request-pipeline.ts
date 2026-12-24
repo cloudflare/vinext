@@ -395,12 +395,15 @@ export type PagesPipelineDeps = {
   beforeDataNotFoundResponse?: (() => Promise<void>) | null;
   /**
    * Runs before a middleware prefetch of a `getServerSideProps` page gets its
-   * `x-middleware-skip` response, with the matched route's pattern: the dev
-   * server checks the page's client graph there, as Next.js loads the page
-   * (`findPageComponents()`, which `next dev` compiles) before that bailout.
-   * A throw answers the request.
+   * `x-middleware-skip` response, with the matched route's pattern. Resolves
+   * true when the page renders instead: the dev server checks the page's
+   * client graph there, as Next.js loads the page (`findPageComponents()`,
+   * which `next dev` compiles) before that bailout, and a failed check is
+   * reported by the page's render, with the staged response headers.
    */
-  beforeMiddlewarePrefetchSkip?: ((routePattern: string | undefined) => Promise<void>) | null;
+  middlewarePrefetchSkipNeedsRender?:
+    | ((routePattern: string | undefined) => Promise<boolean>)
+    | null;
   renderPage?:
     | ((
         request: Request,
@@ -933,7 +936,7 @@ export async function runPagesRequest(
       return null;
     }
 
-    await deps.beforeMiddlewarePrefetchSkip?.(match.route.pattern);
+    if (await deps.middlewarePrefetchSkipNeedsRender?.(match.route.pattern)) return null;
     return {
       type: "response",
       response: mergeHeaders(

@@ -9001,17 +9001,26 @@ export const loadServerActionClient = ${
                       )
                   : null,
                 // `next dev` loads (and so compiles) the page before a
-                // middleware prefetch's skip response (base-server.ts).
-                beforeMiddlewarePrefetchSkip: async (routePattern) => {
+                // middleware prefetch's skip response (base-server.ts). When
+                // the page's check fails, the page renders instead: its render
+                // runs the same (cached) check before any of its code and
+                // answers with the error through the dev error path, after
+                // flushing middleware's and next.config's response headers.
+                middlewarePrefetchSkipNeedsRender: async (routePattern) => {
                   const route = devPageRoutes.find((r) => r.pattern === routePattern);
-                  if (!route) return;
-                  await assertPagesDevPageGlobalCssImports(
-                    server,
-                    pagesDir,
-                    fileMatcher,
-                    route.filePath,
-                    pagesDevGlobalCssImportCheck,
-                  );
+                  if (!route) return false;
+                  try {
+                    await assertPagesDevPageGlobalCssImports(
+                      server,
+                      pagesDir,
+                      fileMatcher,
+                      route.filePath,
+                      pagesDevGlobalCssImportCheck,
+                    );
+                    return false;
+                  } catch {
+                    return true;
+                  }
                 },
                 // Raw query so redirect Locations aren't re-encoded by URL parsing.
                 rawSearch: url.includes("?") ? url.slice(url.indexOf("?")) : "",
