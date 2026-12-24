@@ -4,7 +4,8 @@
  * so its client prerender waits for them. vinext does it in the SSR
  * environment, where its client prerender runs.
  */
-import { describe, expect, it } from "vite-plus/test";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { describe, expect, it, vi } from "vite-plus/test";
 import {
   createTrackDynamicImportsPlugin,
   trackDynamicImports,
@@ -26,7 +27,7 @@ describe("trackDynamicImports", () => {
     expect(output).toContain('import { lazy } from "react";');
     expect(output).toContain('lazy(() => __vinext_trackDynamicImport(import("./a")))');
     expect(output).toContain("lazy(() => __vinext_trackDynamicImport(import(`./${name}`)))");
-    expect(output).toContain('globalThis[Symbol.for("vinext.trackPendingImport")]?.(load)');
+    expect(output).toContain('globalThis[Symbol.for("vinext.dynamicImportTracker")]?.track(load)');
   });
 
   it("keeps the directive prologue first", () => {
@@ -56,5 +57,83 @@ describe("createTrackDynamicImportsPlugin", () => {
     const disabled = createTrackDynamicImportsPlugin(() => false).transform as TransformHook;
     expect(enabled.handler(code, "/app/a.ts")?.code).toContain("__vinext_trackDynamicImport(");
     expect(disabled.handler(code, "/app/a.ts")).toBeNull();
+  });
+});
+
+type AppSsrWorkUnitModule = typeof import("../packages/vinext/src/server/app-ssr-work-unit.js");
+type DynamicImportTracker =
+  import("../packages/vinext/src/server/app-ssr-work-unit.js").DynamicImportTracker;
+
+const DYNAMIC_IMPORT_TRACKER_KEY = Symbol.for("vinext.dynamicImportTracker");
+
+function globalTracker(): DynamicImportTracker {
+  return (globalThis as { [DYNAMIC_IMPORT_TRACKER_KEY]?: DynamicImportTracker })[
+    DYNAMIC_IMPORT_TRACKER_KEY
+  ]!;
+}
+
+async function freshAppSsrWorkUnitModule(): Promise<AppSsrWorkUnitModule> {
+  vi.resetModules();
+  return import("../packages/vinext/src/server/app-ssr-work-unit.js");
+}
+
+// Starts a client prerender whose server payload is already complete, so only
+// the imports in flight hold its abort.
+async function startClientPrerender(
+  mod: AppSsrWorkUnitModule,
+  onAbort: () => void,
+): Promise<AbortSignal> {
+  return mod.runWithAppSsrWorkUnit({ type: "prerender-client" }, async (client) => {
+    client!.signal.addEventListener("abort", onAbort);
+    const payload = new ReadableStream<Uint8Array>({ start: (controller) => controller.close() });
+    await client!.watchServerStream(payload).getReader().read();
+    return client!.signal;
+  });
+}
+
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((settle) => {
+    resolve = settle;
+  });
+  return { promise, resolve };
+}
+
+async function waitTasks(count: number): Promise<void> {
+  for (let i = 0; i < count; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+describe("the client prerender's import tracking", () => {
+  it("shares one tracker between instances of the module", async () => {
+    // HMR re-evaluates the module: imports reported to the tracker the first
+    // instance published still hold the second instance's prerender.
+    await freshAppSsrWorkUnitModule();
+    const reevaluated = await freshAppSsrWorkUnitModule();
+    const load = deferred();
+    globalTracker().track(load.promise);
+    const signal = await startClientPrerender(reevaluated, () => {});
+    await waitTasks(10);
+    expect(signal.aborted).toBe(false);
+    load.resolve();
+    await vi.waitFor(() => expect(signal.aborted).toBe(true));
+  });
+
+  it("resumes a waiting prerender in its own request context", async () => {
+    // workerd runs a request's timers in its own context, as Node's
+    // AsyncLocalStorage follows the code that registers a callback.
+    const requestContext = new AsyncLocalStorage<string>();
+    const mod = await freshAppSsrWorkUnitModule();
+    const load = deferred();
+    requestContext.run("request", () => globalTracker().track(load.promise));
+    let abortedIn: string | undefined;
+    const signal = await requestContext.run("prerender", () =>
+      startClientPrerender(mod, () => {
+        abortedIn = requestContext.getStore();
+      }),
+    );
+    await waitTasks(10);
+    requestContext.run("request", () => load.resolve());
+    await vi.waitFor(() => expect(signal.aborted).toBe(true));
+    expect(abortedIn).toBe("prerender");
   });
 });

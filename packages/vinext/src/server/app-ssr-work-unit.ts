@@ -9,7 +9,7 @@
  *
  * In a `prerender-client` work unit, `io()` hangs. Like Next.js's final client
  * prerender, the render is aborted one task after the server payload is
- * complete and the modules it loads (client references, next/dynamic) are
+ * complete and the modules it loads (client references, dynamic `import()`s) are
  * loaded: React's render first, then the work unit's `renderSignal`, so a
  * hanging promise rejects only once React no longer waits on it. The boundary
  * around it keeps its fallback in the static shell.
@@ -19,6 +19,7 @@
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/app-render.tsx
  */
 import { workUnitAsyncStorage } from "vinext/shims/internal/work-unit-async-storage";
+import { tagPromiseWithRequest } from "./isolate-shared-promise.js";
 
 export type AppSsrWorkUnit =
   | { readonly type: "request" }
@@ -50,38 +51,55 @@ function afterTask(callback: () => void): void {
   }, 0);
 }
 
+export type DynamicImportTracker = {
+  /** Counts `load` as in flight until it settles. */
+  track(load: Promise<unknown>): void;
+  /**
+   * Resolves once no import is in flight, or returns null when none is. The
+   * promise is tagged with the calling request, which resumes in its own
+   * context whichever request's import settles last (isolate-shared-promise.ts).
+   */
+  whenSettled(): Promise<void> | null;
+};
+
 // Like Next.js's module loading signal, the dynamic imports in flight in the
 // isolate, whichever render started them: an import shared across renders
-// delays each render that waits on it. next/dynamic reports its server loads
-// here (shims/dynamic.ts), and with Cache Components every `import()` of the
-// SSR environment does (plugins/track-dynamic-imports.ts), as Next.js's
-// `trackDynamicImport` reports each `import()` of its SSR layer.
+// delays each render that waits on it. With Cache Components, every `import()`
+// of the SSR environment reports here (plugins/track-dynamic-imports.ts), as
+// Next.js's `trackDynamicImport` reports each `import()` of its SSR layer.
 //
 // Ported from Next.js:
 // packages/next/src/server/app-render/module-loading/track-module-loading.instance.ts
-let pendingImports = 0;
-let importsSettledListeners: Array<() => void> = [];
-
-function trackPendingImport(load: Promise<unknown>): void {
-  pendingImports++;
+export function createDynamicImportTracker(): DynamicImportTracker {
+  let pending = 0;
+  let listeners: Array<() => void> = [];
   const settle = (): void => {
-    pendingImports--;
-    if (pendingImports > 0) return;
-    const listeners = importsSettledListeners;
-    importsSettledListeners = [];
-    for (const listener of listeners) listener();
+    pending--;
+    if (pending > 0) return;
+    const settled = listeners;
+    listeners = [];
+    for (const listener of settled) listener();
   };
-  load.then(settle, settle);
+  return {
+    track(load) {
+      pending++;
+      load.then(settle, settle);
+    },
+    whenSettled() {
+      if (pending === 0) return null;
+      return tagPromiseWithRequest(new Promise<void>((resolve) => listeners.push(resolve)));
+    },
+  };
 }
 
-// Shims bundled for the browser too, such as next/dynamic, can't import this
-// module, and neither can the code the import tracking transform writes, so
-// the tracker is published on a global symbol. Keep the key in sync with
-// shims/dynamic.ts and plugins/track-dynamic-imports.ts.
-const TRACK_PENDING_IMPORT_KEY = Symbol.for("vinext.trackPendingImport");
-(globalThis as { [TRACK_PENDING_IMPORT_KEY]?: typeof trackPendingImport })[
-  TRACK_PENDING_IMPORT_KEY
-] ??= trackPendingImport;
+// The code the import tracking transform writes can't import this module, so
+// the tracker is published on a global symbol: one per isolate, whichever
+// instance of this module (re-evaluated by HMR, or another app's build) reads
+// or reports to it. Keep the key in sync with plugins/track-dynamic-imports.ts.
+const DYNAMIC_IMPORT_TRACKER_KEY = Symbol.for("vinext.dynamicImportTracker");
+const dynamicImportTracker = ((
+  globalThis as { [DYNAMIC_IMPORT_TRACKER_KEY]?: DynamicImportTracker }
+)[DYNAMIC_IMPORT_TRACKER_KEY] ??= createDynamicImportTracker());
 
 /**
  * Calls `callback` a task after the render's work settles, and once no dynamic
@@ -91,11 +109,12 @@ const TRACK_PENDING_IMPORT_KEY = Symbol.for("vinext.trackPendingImport");
  */
 function afterRenderWork(callback: () => void): void {
   afterTask(() => {
-    if (pendingImports === 0) {
+    const settled = dynamicImportTracker.whenSettled();
+    if (settled === null) {
       callback();
       return;
     }
-    importsSettledListeners.push(() => afterRenderWork(callback));
+    void settled.then(() => afterRenderWork(callback));
   });
 }
 

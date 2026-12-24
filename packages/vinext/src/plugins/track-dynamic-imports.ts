@@ -28,7 +28,7 @@ const TRACK_HELPER = "__vinext_trackDynamicImport";
 
 // A hoisted declaration, so it can go after the module's code, past any
 // directive prologue. The key is the one server/app-ssr-work-unit.ts installs.
-const TRACK_HELPER_DECLARATION = `\nfunction ${TRACK_HELPER}(load) { globalThis[Symbol.for("vinext.trackPendingImport")]?.(load); return load; }\n`;
+const TRACK_HELPER_DECLARATION = `\nfunction ${TRACK_HELPER}(load) { globalThis[Symbol.for("vinext.dynamicImportTracker")]?.track(load); return load; }\n`;
 
 export function createTrackDynamicImportsPlugin(isCacheComponents: () => boolean): Plugin {
   return {
