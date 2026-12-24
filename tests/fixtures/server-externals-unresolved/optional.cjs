@@ -7,3 +7,5 @@ try {
   // Optional.
 }
 module.exports = guarded;
+// CommonJS, unlike ESM, allows a top-level `return`.
+if (guarded === null) return;

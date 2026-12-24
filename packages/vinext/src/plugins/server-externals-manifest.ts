@@ -95,9 +95,15 @@ function importsSpecifier(code: string | null | undefined, specifier: string): b
   try {
     program = parseProgram(code);
   } catch {
-    // Code that doesn't parse can't show the import, so the package stays
-    // required.
-    return false;
+    // CommonJS grammar admits what a CommonJS file may have and ESM may not,
+    // such as a top-level `return`.
+    try {
+      program = parseProgram(code, { sourceType: "commonjs" });
+    } catch {
+      // Code that doesn't parse can't show the import, so the package stays
+      // required.
+      return false;
+    }
   }
   let found = false;
   walkAst(program, (node) => {
