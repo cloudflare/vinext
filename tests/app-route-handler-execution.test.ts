@@ -785,6 +785,38 @@ describe("app route handler execution helpers", () => {
     }
   });
 
+  it.each([
+    { api: "cookies", read: () => cookies() },
+    { api: "headers", read: () => headers() },
+  ])(
+    "records a probe dynamic when a handler that answered despite a headers() read reads $api() from its body",
+    async ({ api, read }) => {
+      const { probe } = await runRouteInOwner(
+        () =>
+          Promise.all([headers(), Promise.reject(new Error("caught"))]).then(
+            () => new Response("unreachable"),
+            () =>
+              new Response(
+                new ReadableStream<Uint8Array>({
+                  async start(controller) {
+                    controller.enqueue(new TextEncoder().encode("start"));
+                    await new Promise((resolve) => setTimeout(resolve, 10));
+                    await read();
+                    controller.close();
+                  },
+                }),
+              ),
+          ),
+        () => {},
+        200,
+      );
+      expect(probe).toMatchObject({
+        reason: `\`${api}()\` requires request-time execution`,
+        state: "dynamic",
+      });
+    },
+  );
+
   it("stops a probe at its deadline while onRequestError never finishes reporting", async () => {
     const { probe } = await runRouteInOwner(
       async () => {

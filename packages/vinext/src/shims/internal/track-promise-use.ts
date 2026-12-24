@@ -1,7 +1,7 @@
 /**
- * A promise that follows `promise` and calls `onUse` the first time something
+ * A promise that follows `promise` and calls `onUse` each time something
  * reads it: `await`, `then`, `catch` or `finally` (the last two go through
- * `then`). `await` calls a Promise subclass's own `then`, which a patched
+ * `then`), as Next.js's `TrackedPromise` does. `await` calls a Promise subclass's own `then`, which a patched
  * method on a native promise doesn't get. Like Next.js's `trackPromiseUsed`
  * (`packages/next/src/server/dynamic-rendering-utils.ts`), derived promises
  * are plain promises: only the first level is tracked.
@@ -19,11 +19,7 @@ class UseTrackedPromise<T> extends Promise<T> {
     onFulfilled?: ((value: T) => TResult1 | PromiseLike<TResult1>) | null,
     onRejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null,
   ): Promise<TResult1 | TResult2> {
-    const onUse = this.onUse;
-    if (onUse) {
-      this.onUse = null;
-      onUse();
-    }
+    this.onUse?.();
     return super.then(onFulfilled, onRejected);
   }
 }

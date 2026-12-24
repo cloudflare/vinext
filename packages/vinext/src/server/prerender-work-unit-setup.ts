@@ -117,10 +117,11 @@ async function runWithPrerenderWorkUnitOwner(
     signalBailout = (_expression, onBailout) => {
       // A read after the owner handed back a whole response, from a body that
       // still streams (such as a Route Handler's past its bounded completion),
-      // can't end the prerender any more. The read stays suspended, and a
-      // probe records the route dynamic, which it reports once the body's
-      // read reaches its deadline.
-      if (lateReadsRecordDynamic) {
+      // or after a Route Handler answered despite an earlier read, can't end
+      // the prerender any more. The read stays suspended, and a probe records
+      // the route dynamic, which it reports once the body's read reaches its
+      // deadline.
+      if (lateReadsRecordDynamic || answeredAfterBailout) {
         onBailout?.();
         return;
       }

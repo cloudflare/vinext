@@ -388,8 +388,10 @@ async function drainProbeBody(
   let timeout: ReturnType<typeof setTimeout> | undefined;
   try {
     while (true) {
-      const remaining = deadlineAt - Date.now();
-      if (remaining <= 0) return PROBE_BODY_DEADLINE;
+      // Past the deadline, a read still gets one task, so a body that is
+      // already complete (such as a Route Handler's replayed from memory,
+      // whose response arrived just past the deadline) still reaches EOF.
+      const remaining = Math.max(0, deadlineAt - Date.now());
       const result = await Promise.race([
         reader.read(),
         new Promise<null>((resolve) => {
