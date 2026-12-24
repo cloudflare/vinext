@@ -47,6 +47,7 @@ describe("CSS Module import compatibility", () => {
         moduleType: "tsx",
         rawId: id,
         attributes: {},
+        phase: "evaluation",
       }),
     ).toMatchObject({
       code: expect.stringContaining('import classes from "example/index.module.scss";'),
@@ -122,7 +123,7 @@ describe("CSS Module import compatibility", () => {
       {} as never,
       typeof compiled === "string" ? compiled : compiled!.code,
       id,
-      { moduleType: "js", rawId: id, attributes: {} },
+      { moduleType: "js", rawId: id, attributes: {}, phase: "evaluation" },
     );
 
     expect(result && typeof result !== "string" ? result.code : result).toContain(

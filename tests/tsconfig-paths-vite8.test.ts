@@ -70,7 +70,7 @@ function runScanTransform(scanPlugin: Plugin, root: string) {
     } as never,
     `export const browser = typeof window !== "undefined"`,
     id,
-    { moduleType: "js", rawId: id, attributes: {} },
+    { moduleType: "js", rawId: id, attributes: {}, phase: "evaluation" },
   );
 }
 

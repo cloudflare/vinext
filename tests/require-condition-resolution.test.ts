@@ -49,6 +49,7 @@ function getTransform(plugin: ReturnType<typeof createPlugin>) {
       moduleType,
       rawId: id,
       attributes: {},
+      phase: "evaluation",
     });
     if (typeof result === "string") throw new Error("expected transform result with code");
     return result;
@@ -58,7 +59,11 @@ function getTransform(plugin: ReturnType<typeof createPlugin>) {
 function loadTarget(plugin: ReturnType<typeof createPlugin>, id: string, addWatchFile = vi.fn()) {
   const load = plugin.load;
   if (typeof load !== "function") throw new Error("expected function load hook");
-  return load.call({ addWatchFile } as never, id, { rawId: id, attributes: {} });
+  return load.call({ addWatchFile } as never, id, {
+    rawId: id,
+    attributes: {},
+    phase: "evaluation",
+  });
 }
 
 function createTransform(resolve: TestResolve, filter?: TestFilter) {
