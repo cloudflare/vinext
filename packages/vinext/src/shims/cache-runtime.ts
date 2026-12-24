@@ -29,14 +29,18 @@
 
 import { cache as reactCache } from "react";
 import {
+  cacheHandlerRevalidationCount,
   getUseCacheHandler,
+  holdsCacheEntry,
   type CachedFetchValue,
   type CacheControlMetadata,
   type CacheHandlerValue,
 } from "./cache-handler.js";
 import {
   cacheLifeProfiles,
-  _hasPendingRevalidatedTag,
+  _beginRequestCacheFill,
+  _getRequestCacheFill,
+  _isRevalidatedAfter,
   _isOnDemandRevalidate,
   _setRequestScopedCacheLife,
   _registerCacheContextAccessor,
@@ -1371,6 +1375,44 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       // including a dev private entry, which is the only private one here.
       const excludesShortStale = !isDevPrivate;
 
+      // Pass soft tags so that revalidatePath() / revalidateTag() invalidation
+      // applies to "use cache" entries even when the entry carries no hard tags.
+      // The soft tags are path-derived implicit tags set by the enclosing route
+      // handler or page dispatch — see setCurrentFetchSoftTags in fetch-cache.ts.
+      const softTags = getCurrentFetchSoftTags();
+
+      // An entry this request stored after revalidating one of its tags, which
+      // later reads reuse by order rather than by date (see
+      // `_beginRequestCacheFill`). Like a completed invocation in Next.js, it
+      // is reused without joining or leading a shared fill, so it neither
+      // waits on another fill's write nor reaches another request.
+      let requestFill: CacheHandlerValue | undefined;
+      if (!_isOnDemandRevalidate() && !forceRevalidateDevPrivate && !isDevPrivate) {
+        const fill = _getRequestCacheFill(cacheKey, softTags);
+        // The fill only orders the entry after the revalidations before it: a
+        // built-in handler must still hold it fresh, so the request reuses no
+        // more than the handler would serve (nothing at `cacheMaxMemorySize:
+        // 0`, nor once it expires or another request invalidates its tags).
+        // Otherwise the read goes through the handler. A handler an app
+        // supplied can't be asked, so its fill is reused, as Next.js reuses a
+        // completed invocation.
+        if (
+          fill &&
+          !(
+            fill.entry.value &&
+            holdsCacheEntry(
+              handler,
+              cacheKey,
+              fill.entry.value,
+              fill.handlerRevalidations,
+              softTags,
+            ) === false
+          )
+        ) {
+          requestFill = fill.entry;
+        }
+      }
+
       // Like Next.js, join a concurrent request's pending lookup and fill for
       // the same key, or lead one. Production private caches and draft mode
       // requests (Next.js's `skipCrossRequestDedupe`) never reach this point.
@@ -1380,7 +1422,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       // rewrite the entry. Joining could also wait on the very request whose
       // lookup is waiting on this regeneration.
       for (;;) {
-        if (replay) break;
+        if (replay || requestFill) break;
         const pendingFill = getPendingCacheFills().get(cacheKey);
         if (!pendingFill) break;
         // Like Next.js, which shares a failed entry with its metadata, a
@@ -1460,15 +1502,10 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           ? excludeUnprefetchableEntry(fill.cacheControl?.stale, result)
           : result;
       }
-      const fillLeader = replay ? undefined : leadCacheFill(cacheKey);
+      const fillLeader = replay || requestFill ? undefined : leadCacheFill(cacheKey);
       registeredFillLeader = fillLeader;
 
       // Check cache — deserialize via RSC stream when available, JSON otherwise.
-      // Pass soft tags so that revalidatePath() / revalidateTag() invalidation
-      // applies to "use cache" entries even when the entry carries no hard tags.
-      // The soft tags are path-derived implicit tags set by the enclosing route
-      // handler or page dispatch — see setCurrentFetchSoftTags in fetch-cache.ts.
-      const softTags = getCurrentFetchSoftTags();
       // A handler failure (e.g. a transient KV error, or a key the store
       // rejects) must not surface as a render error: fall through to fresh
       // execution so control-flow signals like notFound()/redirect() thrown by
@@ -1478,6 +1515,10 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       // Like Next.js's `shouldForceRevalidate`, an on-demand revalidation
       // (`res.revalidate()`) ignores the existing entry but still executes and
       // stores the fresh result below.
+      //
+      // A tag revalidated earlier in this request is checked once the entry is
+      // read, against the entry's date: it discards only an entry that
+      // predates the revalidation (Next.js's `shouldDiscardCacheEntry`).
       let existing: CacheHandlerValue | null = null;
       // Passed to these reads and the writes below, so a handler can tell a write
       // filling what a read missed.
@@ -1486,21 +1527,24 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       // recorded first: it may finish, and leave the map, before a slow read returns the
       // entry it was refreshing, which must not start another.
       let observedRevalidation: Promise<void> | undefined;
-      if (
-        !_hasPendingRevalidatedTag(softTags) &&
-        !_isOnDemandRevalidate() &&
-        !forceRevalidateDevPrivate
-      ) {
-        try {
-          observedRevalidation = backgroundRevalidations.get(cacheKey);
-          existing = await handler.get(cacheKey, {
-            kind: "FETCH",
-            softTags,
-            cacheRead,
-            ...missPastRevalidateCtx,
-          });
-        } catch (error) {
-          console.error("[vinext] use cache: handler.get failed; treating as a cache miss:", error);
+      if (!_isOnDemandRevalidate() && !forceRevalidateDevPrivate) {
+        if (requestFill) {
+          existing = requestFill;
+        } else {
+          try {
+            observedRevalidation = backgroundRevalidations.get(cacheKey);
+            existing = await handler.get(cacheKey, {
+              kind: "FETCH",
+              softTags,
+              cacheRead,
+              ...missPastRevalidateCtx,
+            });
+          } catch (error) {
+            console.error(
+              "[vinext] use cache: handler.get failed; treating as a cache miss:",
+              error,
+            );
+          }
         }
       }
       const redirectValue = existing?.value;
@@ -1511,7 +1555,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         isServableCacheState(existing?.cacheState) &&
         rootParams &&
         redirectValue?.kind === "FETCH" &&
-        !_hasPendingRevalidatedTag([...(redirectValue.tags ?? []), ...softTags])
+        !_isRevalidatedAfter([...(redirectValue.tags ?? []), ...softTags], existing?.lastModified)
       ) {
         const redirectNames = rootParamNamesFromTags(redirectValue.tags);
         const combinedNames = addKnownRootParamNames(id, redirectNames);
@@ -1539,6 +1583,11 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         // Like Next.js, an entry is dated from when its generation started, so a tag
         // invalidated while it ran still covers it.
         const timestamp = Date.now();
+        // A built-in handler's revalidations so far are ordered before this fill.
+        const handlerRevalidations =
+          propagate && !isDevPrivate ? cacheHandlerRevalidationCount(handler) : undefined;
+        const recordRequestFill =
+          propagate && !isDevPrivate ? _beginRequestCacheFill(handlerRevalidations) : undefined;
         const run = (onRejected?: (life: CacheLifeConfig) => void) => {
           let rejected = false;
           let settledCacheControl: CacheControlMetadata | undefined;
@@ -1742,6 +1791,41 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
                 );
               });
             }
+            // Kept from when the write starts, not when it settles: a call in a
+            // request returns before a remote write lands, and a later call
+            // must reuse the entry rather than read the handler while it is
+            // still missing or stale there. A failed write keeps it too. Like
+            // Next.js, which retains the invocation while its write is pending
+            // and keeps its metadata when the write fails (`pendingCompletion`
+            // in use-cache-wrapper.ts). With a handler an app supplied, kept
+            // whatever it stores, as Next.js retains completed invocations for
+            // every handler that isn't built in (`holdsCacheEntry` can't tell).
+            // With a built-in handler, only what it keeps: it stores no
+            // `revalidate: 0` or "use cache" `expire: 0` entry, and it may keep
+            // nothing, drop an oversized entry (its `set()` has stored it, or
+            // not, by now) or have applied a revalidation of its tags since
+            // the fill began.
+            const held = holdsCacheEntry(
+              handler,
+              cacheValue.data.url,
+              cacheValue,
+              handlerRevalidations,
+              softTags,
+            );
+            if (
+              held === undefined ||
+              (held && revalidateSeconds !== 0 && effectiveLife.expire !== 0)
+            ) {
+              recordRequestFill?.(
+                cacheValue.data.url,
+                {
+                  lastModified: timestamp,
+                  value: cacheValue,
+                  cacheControl: cacheContext.cacheControl,
+                },
+                ctx.tags,
+              );
+            }
             const stored = write.then(
               () => undefined,
               () => {
@@ -1800,7 +1884,11 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         existing.value.kind === "FETCH" &&
         existing.value.data.headers[VINEXT_RSC_MARKER_HEADER] === "1" &&
         isServableCacheState(existing.cacheState) &&
-        !_hasPendingRevalidatedTag([...(existing.value.tags ?? []), ...softTags])
+        (existing === requestFill ||
+          !_isRevalidatedAfter(
+            [...(existing.value.tags ?? []), ...softTags],
+            existing.lastModified,
+          ))
       ) {
         try {
           propagateRootParamNamesToParent(knownRootParamsByFunctionId.get(id));
