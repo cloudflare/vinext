@@ -3581,6 +3581,81 @@ describe("fallback: false resumption", () => {
     }
   });
 
+  it("drops a build prerender render-error marker middleware or config headers stage", async () => {
+    // The prerender fails the build for a page response carrying it, so a
+    // healthy page must never get it from middleware or next.config.
+    const renderPage = vi.fn(
+      async (_req: Request, _url: string, _manifest: unknown, staged?: Headers | null) => {
+        const response = new Response("user page");
+        staged?.forEach((value, key) => response.headers.set(key, value));
+        return response;
+      },
+    );
+    const result = await runPagesRequest(
+      makeRequest("/listed"),
+      baseDeps({
+        hasMiddleware: true,
+        runMiddleware: makeMiddleware({
+          continue: true,
+          responseHeaders: new Headers({ "x-vinext-prerender-render-error": "page-render" }),
+        }),
+        configHeaders: [
+          {
+            source: "/:path*",
+            headers: [{ key: "X-Vinext-Prerender-Render-Error", value: "page-render" }],
+          },
+        ],
+        matchPageRoute: () => SLUG,
+        renderPage,
+      }),
+    );
+
+    expect(result.type).toBe("response");
+    if (result.type !== "response") return;
+    await expect(result.response.text()).resolves.toBe("user page");
+    expect(result.response.headers.has("x-vinext-prerender-render-error")).toBe(false);
+    expect(renderPage).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the pipeline's rewritten marker over one a config header stages", async () => {
+    // The page response's own headers win the final merge, so a staged config
+    // copy of the marker would make the build skip a failed page as dynamic.
+    const renderPage = vi.fn(
+      async (_req: Request, _url: string, _manifest: unknown, staged?: Headers | null) => {
+        const response = new Response("page failed", {
+          status: 500,
+          headers: { "x-vinext-prerender-render-error": "page-render" },
+        });
+        staged?.forEach((value, key) => response.headers.set(key, value));
+        return response;
+      },
+    );
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    try {
+      const result = await runPagesRequest(
+        makeRequest("/listed"),
+        baseDeps({
+          configHeaders: [
+            {
+              source: "/:path*",
+              headers: [{ key: "X-Vinext-Prerender-Rewritten", value: "1" }],
+            },
+          ],
+          matchPageRoute: () => SLUG,
+          renderPage,
+        }),
+      );
+
+      expect(result.type).toBe("response");
+      if (result.type !== "response") return;
+      await result.response.body?.cancel();
+      expect(result.response.headers.get("x-vinext-prerender-rewritten")).toBe("0");
+      expect(result.response.headers.get("x-vinext-prerender-render-error")).toBe("page-render");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("does not reroute a successful page that sets the marker to its own pattern", async () => {
     const renderPage = vi.fn(
       async () =>

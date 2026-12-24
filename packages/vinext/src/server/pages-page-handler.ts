@@ -116,6 +116,7 @@ import {
   VINEXT_CACHE_HEADER,
   VINEXT_PAGES_NO_FALLBACK_HEADER,
   VINEXT_PAGES_NOT_FOUND_RENDER_HEADER,
+  VINEXT_PRERENDER_PAGE_RENDER_ERROR,
   VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_REVALIDATED_CACHE_TAG_HEADER,
@@ -209,11 +210,14 @@ function withPagesCacheState(
   } else {
     setCacheStateHeaders(headers, state);
   }
-  return new Response(response.body, {
-    headers,
-    status: response.status,
-    statusText: response.statusText,
-  });
+  return preservePagesBodyMetadata(
+    response,
+    new Response(response.body, {
+      headers,
+      status: response.status,
+      statusText: response.statusText,
+    }),
+  );
 }
 
 function stripPagesNotFoundFramingHeaders(response: Response): Response {
@@ -223,11 +227,14 @@ function stripPagesNotFoundFramingHeaders(response: Response): Response {
   const headers = new Headers(response.headers);
   headers.delete("Content-Length");
   headers.delete("Transfer-Encoding");
-  return new Response(response.body, {
-    headers,
-    status: response.status,
-    statusText: response.statusText,
-  });
+  return preservePagesBodyMetadata(
+    response,
+    new Response(response.body, {
+      headers,
+      status: response.status,
+      statusText: response.statusText,
+    }),
+  );
 }
 
 type PagesNotFoundResHeaders = Record<string, string | number | boolean | string[]>;
@@ -278,11 +285,16 @@ function applyPagesErrorCachePolicy(
       tags: [pagesPathCacheTag(cacheTagPathname)],
     });
   }
-  return new Response(response.body, {
-    headers,
-    status: response.status,
-    statusText: response.statusText,
-  });
+  // Keeps a streamed error page streamed, so a render-error mark added later
+  // goes out with the headers, before the body completes.
+  return preservePagesBodyMetadata(
+    response,
+    new Response(response.body, {
+      headers,
+      status: response.status,
+      statusText: response.statusText,
+    }),
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -333,20 +345,32 @@ function renderErrorResponse(body: string): Response {
 }
 
 /**
- * Marks the error page rendered for a page whose data methods `next build`
- * rejects, so the prerender fails the build for it.
+ * Marks whatever answers a page whose render threw, so the prerender fails the
+ * build for it: the error page's response, or the plain 500 when none renders.
+ * `kind` is `VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR` for data methods that
+ * `next build` rejects, and `VINEXT_PRERENDER_PAGE_RENDER_ERROR` for any other
+ * error, which `next build` also fails on (export/worker.ts).
  */
-function markPagesPrerenderDataMethodsError(response: Response): Response {
+function markPagesPrerenderPageError(
+  response: Response,
+  kind:
+    | typeof VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR
+    | typeof VINEXT_PRERENDER_PAGE_RENDER_ERROR,
+): Response {
   if (typeof process === "undefined" || !process.env || process.env.VINEXT_PRERENDER !== "1") {
     return response;
   }
   const headers = new Headers(response.headers);
-  headers.set(VINEXT_PRERENDER_RENDER_ERROR_HEADER, VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR);
-  return new Response(response.body, {
-    headers,
-    status: response.status,
-    statusText: response.statusText,
-  });
+  headers.set(VINEXT_PRERENDER_RENDER_ERROR_HEADER, kind);
+  // Keeps a streamed error page streamed, so the marked headers go out first.
+  return preservePagesBodyMetadata(
+    response,
+    new Response(response.body, {
+      headers,
+      status: response.status,
+      statusText: response.statusText,
+    }),
+  );
 }
 
 export function shouldEmitPagesClientTraceMetadata(
@@ -483,6 +507,11 @@ type RenderPageOptions = {
   reportNoFallback?: boolean;
   /** Pattern of a `fallback: false` route already known to reject this path. */
   noFallbackRejected?: string;
+  /**
+   * The build's own prerender of this page, as the request pipeline's adapter
+   * authenticated it against the build's prerender secret.
+   */
+  isBuildPrerender?: boolean;
   /** The request's RSC classification before middleware, when its override removed `RSC`. */
   isRscRequest?: boolean;
   err?: unknown;
@@ -945,6 +974,13 @@ export function createPagesPageHandler(
     const sendsEarly =
       isStaticPropsRoute &&
       !isOnDemandRevalidateRequest(request.headers.get(PRERENDER_REVALIDATE_HEADER));
+    // Only an authenticated build prerender: the process flag alone isn't
+    // proof, since next.config `env` or Worker vars can set it in a
+    // deployment. The request pipeline passes its adapter's authenticated
+    // flag; a Pages page an App Router request renders has it on the
+    // request's execution context.
+    const isBuildPrerender =
+      options?.isBuildPrerender === true || getRequestExecutionContext()?.isBuildPrerender === true;
     let resolveSentResponse: (response: Response) => void = () => {};
     const sentResponse = new Promise<Response>((resolve) => {
       resolveSentResponse = resolve;
@@ -1075,7 +1111,12 @@ export function createPagesPageHandler(
 
         const PageComponent = pageModule.default as ComponentType | undefined;
         if (!PageComponent) {
-          return renderErrorResponse("Page has no default export");
+          // Next.js throws here (render.tsx: "The default export is not a
+          // React Component in page"), which fails `next build`.
+          return markPagesPrerenderPageError(
+            renderErrorResponse("Page has no default export"),
+            VINEXT_PRERENDER_PAGE_RENDER_ERROR,
+          );
         }
 
         // Next.js answers 405 only for a getStaticProps page (base-server.ts
@@ -1524,6 +1565,7 @@ export function createPagesPageHandler(
                 __notFoundExpireSeconds: pageDataResult.expireSeconds,
                 __notFoundCachePathname: isrCachePathname,
                 __notFoundSourceHeaders: pageDataResult.responseHeaders,
+                isBuildPrerender,
               },
               initialResponseHeaders,
             );
@@ -1739,17 +1781,24 @@ export function createPagesPageHandler(
       } catch (e) {
         await reportSsrError(e);
 
-        // Next.js keeps a response `_app` or `_document` already sent for a
-        // getStaticProps page and only reports the error.
-        if (sendsEarly && pageResponseSent()) return sentResponse;
-
-        // A data-method error that fails `next build` for this page marks
-        // whatever answers it, so the prerender fails the build for it.
-        const markDataMethodsError =
+        // A render error marks whatever answers it, so the prerender fails
+        // the build for this page. A data-method error that `next build`
+        // rejects keeps its own mark, which fails a static export too.
+        const pageErrorKind =
           e instanceof PagesStaticPathsUsageError &&
           pagesStaticPathsUsageFailsBuild(pageModule, AppComponent, isEdgeRuntime)
-            ? markPagesPrerenderDataMethodsError
-            : (response: Response) => response;
+            ? VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR
+            : VINEXT_PRERENDER_PAGE_RENDER_ERROR;
+        const markPageError = (response: Response) =>
+          markPagesPrerenderPageError(response, pageErrorKind);
+
+        // Next.js keeps a response `_app` or `_document` already sent for a
+        // getStaticProps page and only reports the error. A build prerender
+        // waits for the render (below), so the sent response it gets is
+        // marked, and the build fails as Next.js's export worker does.
+        if (sendsEarly && pageResponseSent()) {
+          return isBuildPrerender ? markPageError(await sentResponse) : sentResponse;
+        }
 
         // Data requests can't render HTML, except `/500`, which renders its
         // HTML document; avoid recursion if already rendering the error page.
@@ -1782,24 +1831,30 @@ export function createPagesPageHandler(
                   __isEdgeRuntime: isEdgeRuntime,
                   __forcedRoute: errorRoute,
                   err: e instanceof Error ? e : new Error(String(e)),
+                  isBuildPrerender,
                 },
                 initialResponseHeaders,
               );
-              return markDataMethodsError(errorResponse);
+              return markPageError(errorResponse);
             } catch (errorPageErr) {
               console.error("[vinext] Error page render failed:", errorPageErr);
             }
           }
         }
-        return markDataMethodsError(renderErrorResponse("Internal Server Error"));
+        return markPageError(renderErrorResponse("Internal Server Error"));
       }
     });
     if (!sendsEarly) return closeAfterResponseWithBody(await rendering, uCtx);
 
-    const settled = await Promise.race([
-      rendering.then((response) => ({ response, rendered: true })),
-      sentResponse.then((response) => ({ response, rendered: false })),
-    ]);
+    // A build prerender has no visitor to answer early: it waits for the
+    // render, so a render that fails after the response was sent still fails
+    // the build.
+    const settled = isBuildPrerender
+      ? { response: await rendering, rendered: true }
+      : await Promise.race([
+          rendering.then((response) => ({ response, rendered: true })),
+          sentResponse.then((response) => ({ response, rendered: false })),
+        ]);
     if (pageResponseSent()) {
       // The ISR entry is stored separately; the sent response itself is
       // request-specific and must not become the shared page response.

@@ -122,6 +122,8 @@ import {
   VINEXT_INTERCEPTION_ID_HEADER,
   VINEXT_MOUNTED_LAYOUTS_HEADER,
   VINEXT_PARAMS_HEADER,
+  VINEXT_PRERENDER_PAGE_RENDER_ERROR,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
 } from "./headers.js";
 import { parseMountedLayoutsHeader } from "./app-mounted-layouts.js";
@@ -805,8 +807,38 @@ export async function dispatchAppPage<TRoute extends AppPageDispatchRoute>(
   } else {
     response = await options.pprRuntime.run(options.pprFallbackShell, dispatch);
   }
+  if (response.status >= 500) {
+    response = markAppPagePrerenderRenderError(response);
+  }
 
   return options.isRscRequest ? response : traceResponseStart(response);
+}
+
+/**
+ * Marks the 5xx a page answers when its own render failed during a build
+ * prerender, so the build fails for it. Next.js throws any render error while
+ * it prerenders at build time (app-render.tsx: `if (renderError !== undefined
+ * && renderOpts.isBuildTimePrerendering) throw renderError.thrownValue`).
+ * The prerender step decides whether the mark is fatal: it skips a failed
+ * speculative prerender, of a page without segment config, whose error may
+ * follow a dynamic API read, which makes the page dynamic in Next.js. The
+ * speculative request header doesn't reach every server entry (a Cloudflare
+ * Workers bundle filters it out), so it isn't read here.
+ */
+function markAppPagePrerenderRenderError(response: Response): Response {
+  if (
+    process.env.VINEXT_PRERENDER !== "1" ||
+    response.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)
+  ) {
+    return response;
+  }
+  const headers = new Headers(response.headers);
+  headers.set(VINEXT_PRERENDER_RENDER_ERROR_HEADER, VINEXT_PRERENDER_PAGE_RENDER_ERROR);
+  return new Response(response.body, {
+    headers,
+    status: response.status,
+    statusText: response.statusText,
+  });
 }
 
 type AppPageInterceptStaticParams = {

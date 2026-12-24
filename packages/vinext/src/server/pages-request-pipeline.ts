@@ -89,6 +89,7 @@ import {
   VINEXT_PAGES_NO_FALLBACK_HEADER,
   VINEXT_PAGES_NOT_FOUND_RENDER_HEADER,
   VINEXT_PRERENDER_NOT_FOUND_HEADER,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_REWRITTEN_HEADER,
 } from "./headers.js";
 import {
@@ -144,6 +145,11 @@ export type PagesRenderOptions = {
    * `getStaticPaths()` again.
    */
   noFallbackRejected?: string;
+  /**
+   * The build's own prerender of the page, from the adapter's authenticated
+   * {@link PagesPipelineDeps.isBuildPrerender}. Set only by the pipeline.
+   */
+  isBuildPrerender?: boolean;
   /**
    * Whether the request was an RSC request (`RSC: 1`) before middleware, set
    * only when middleware's request-header override removed `RSC`. Next.js's
@@ -798,6 +804,9 @@ export async function runPagesRequest(
     // Collect middleware response headers (Set-Cookie as array, same logic as both prod copies)
     if (result.responseHeaders) {
       for (const [key, value] of result.responseHeaders) {
+        // vinext's build-prerender render-error marker, which middleware can't
+        // forge onto a page response.
+        if (key === VINEXT_PRERENDER_RENDER_ERROR_HEADER) continue;
         if (key === "set-cookie") {
           const existing = middlewareHeaders[key];
           if (Array.isArray(existing)) {
@@ -1239,13 +1248,23 @@ export async function runPagesRequest(
   // Step 13: Render + fallback rewrites
   if (typeof deps.renderPage === "function") {
     const depsRenderPage = deps.renderPage;
+    // Every render of this request carries its RSC classification and, for
+    // the build's own prerender the adapter authenticated, tells the page
+    // handler so.
     const renderPage = (
       renderRequest: Request,
       renderUrl: string,
       options: PagesRenderOptions | undefined,
       headers: Headers,
-    ): Promise<Response> =>
-      depsRenderPage(renderRequest, renderUrl, withRscClassification(options), headers);
+    ): Promise<Response> => {
+      const classified = withRscClassification(options);
+      return depsRenderPage(
+        renderRequest,
+        renderUrl,
+        deps.isBuildPrerender === true ? { ...classified, isBuildPrerender: true } : classified,
+        headers,
+      );
+    };
     // Reuse the Step 12 match unless afterFiles changed the pathname.
     let renderPageMatch = pageMatch;
     if (
