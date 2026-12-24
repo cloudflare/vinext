@@ -3711,6 +3711,8 @@ describe("app page route wiring helpers", () => {
                 page: {},
                 routeSegments: ["specific"],
               },
+              // Nor a default.
+              { name: "brokenDefault", ownerTreePosition: 0, default: {} },
             ],
             page: { default: SlotPage },
             routeSegments: ["specific"],
@@ -3727,7 +3729,7 @@ describe("app page route wiring helpers", () => {
     const slot = elements[AppElementsWire.encodeSlotId("outer", "/")];
     const layout = findElement(slot, (element) => element.type === OuterLayout);
     if (!layout) throw new Error("expected @outer's layout");
-    for (const prop of ["children", "inner", "aux", "broken"]) {
+    for (const prop of ["children", "inner", "aux", "broken", "brokenDefault"]) {
       expect(
         findElement(layout.props[prop], (element) => element.type === OuterLoading),
       ).not.toBeNull();

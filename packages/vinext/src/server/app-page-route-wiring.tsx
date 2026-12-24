@@ -368,10 +368,10 @@ export function createNestedSlotLayoutProps<TModule extends AppPageModule>(input
     // default export answers as one (see hasNestedSlotPageWithoutDefaultExport).
     const pageComponent = getDefaultExport(nestedSlot.page);
     const component = nestedSlot.page ? pageComponent : getDefaultExport(nestedSlot.default);
-    // A loading shell renders neither, so a matched page module without a
+    // A loading shell renders neither, so a page or default module without a
     // component still gets its slot's fallback, as Next.js's
     // createComponentTree stops at the loading boundary before reading it.
-    if (!component && !(input.renderLoadingShell && nestedSlot.page)) continue;
+    if (!component && !input.renderLoadingShell) continue;
     const nestedSegments = nestedSlot.page ? (nestedSlot.routeSegments ?? []) : [];
     const params = nestedSlot.page
       ? resolveNestedSlotParams(nestedSlot, nestedSegments, ownerParams, input.branchParams)
