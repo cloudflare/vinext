@@ -773,6 +773,47 @@ describe("resolveAppPageSegmentConfig", () => {
     });
   });
 
+  it("reduces a slot's subtree in the loader tree's breadth-first order", () => {
+    // `@outer/section/@beta/page` and `@outer/@alpha/section/page` are both
+    // three levels below @outer's root. Breadth-first, children before slots,
+    // @outer/section's @beta is reached before @alpha's section folder, so
+    // @alpha's page is visited last and its values win.
+    const options = {
+      page: {},
+      parallelBranches: [
+        {
+          configLayouts: [{}],
+          configLayoutTreePositions: [1],
+          layout: {},
+          name: "outer",
+          nestedSlots: [
+            {
+              name: "alpha",
+              ownerTreePosition: 0,
+              page: { dynamic: "force-static", runtime: "edge" },
+              pageTreePosition: 1,
+              routeSegments: ["section"],
+            },
+            {
+              name: "beta",
+              ownerTreePosition: 1,
+              page: { dynamic: "auto", runtime: "nodejs" },
+              pageTreePosition: 0,
+              routeSegments: [],
+            },
+          ],
+          page: {},
+          pageTreePosition: 1,
+          routeSegments: ["section"],
+        },
+      ],
+    };
+    expect(resolveAppPageSegmentConfig(options)).toMatchObject({
+      dynamicConfig: "force-static",
+      runtime: "edge",
+    });
+  });
+
   it("counts a slot page's route-group folders when ordering its subtree", () => {
     // `@outer/(a)/(b)/page` sets auto on Node.js, and `@outer/@inner/page`
     // force-static on the edge. The groups are loader-tree segments, so the

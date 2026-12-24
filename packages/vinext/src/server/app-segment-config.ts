@@ -232,26 +232,76 @@ function reduceBranchWithNestedSlotsOverrideConfig(
 }
 
 /**
- * A slot's modules in loader-tree depth order, outermost first: its root
- * layout, its other layouts, its page or default, and its nested slots,
- * recursively.
+ * A slot's modules in the order Next.js's collectAppPageSegments visits its
+ * loader tree: breadth-first from the slot's root, each segment's `children`
+ * before its parallel routes, and those by folder name. Its root layout, its
+ * other layouts, its page or default, and its nested slots, recursively.
  */
 function collectBranchModulesByDepth(
   branch: ParallelAppPageSegmentConfigBranch,
 ): (AppRouteSegmentConfigModule | null | undefined)[] {
-  return collectNestedSlotModulesByDepth(
-    {
+  const queue = [
+    buildNestedSlotSegmentTree({
       layouts: [branch.layout, ...(branch.configLayouts ?? [])],
       layoutTreePositions: [0, ...(branch.configLayoutTreePositions ?? [])],
       nestedSlots: branch.nestedSlots,
       page: branch.page,
       pageTreePosition: branch.pageTreePosition,
       routeSegments: branch.routeSegments,
-    },
-    0,
-  )
-    .sort((left, right) => left.depth - right.depth)
-    .map(({ segment }) => segment);
+    }),
+  ];
+  const modules: (AppRouteSegmentConfigModule | null | undefined)[] = [];
+  for (let index = 0; index < queue.length; index++) {
+    const node = queue[index];
+    modules.push(...node.modules);
+    queue.push(...node.children);
+  }
+  return modules;
+}
+
+type SegmentTreeNode = {
+  modules: (AppRouteSegmentConfigModule | null | undefined)[];
+  /** `children` first, then the segment's parallel routes. */
+  children: SegmentTreeNode[];
+};
+
+/**
+ * A nested slot's loader tree: a folder segment for each level from its root
+ * down to its page's folder (`pageTreePosition`, which counts route groups),
+ * holding that folder's layouts, with the page below the last one. Each
+ * folder's own slots follow its `children`, by folder name. A default is a
+ * lone segment, or, when its root layout's slots match, that layout's child.
+ */
+function buildNestedSlotSegmentTree(nestedSlot: NestedSlotSegmentModules): SegmentTreeNode {
+  const layouts = nestedSlot.layouts ?? [];
+  const layoutTreePositions = nestedSlot.layoutTreePositions ?? [];
+  const leaf: SegmentTreeNode = {
+    modules: [nestedSlot.page ?? nestedSlot.default],
+    children: [],
+  };
+  if (!nestedSlot.page && layouts.length === 0) return leaf;
+  const leafFolder = nestedSlot.page
+    ? (nestedSlot.pageTreePosition ??
+      Math.max((nestedSlot.routeSegments ?? []).length, ...layoutTreePositions))
+    : 0;
+  const ownedSlots = new Map<number, NestedSlotSegmentModules[]>();
+  for (const child of nestedSlot.nestedSlots ?? []) {
+    const owner = child.ownerTreePosition ?? 0;
+    ownedSlots.set(owner, [...(ownedSlots.get(owner) ?? []), child]);
+  }
+  let node = leaf;
+  for (let position = leafFolder; position >= 0; position--) {
+    node = {
+      modules: layouts.filter((_, index) => (layoutTreePositions[index] ?? 0) === position),
+      children: [
+        node,
+        ...[...(ownedSlots.get(position) ?? [])]
+          .sort((a, b) => compareFolderNames(a.name ?? "", b.name ?? ""))
+          .map(buildNestedSlotSegmentTree),
+      ],
+    };
+  }
+  return node;
 }
 
 type ParallelFetchCacheGroup = {
@@ -285,40 +335,6 @@ function getParallelFetchCacheGroups(
           ]
       : [],
   );
-}
-
-/**
- * A nested slot's modules with their loader-tree depths, from `depth`, the
- * slot's root: each layout at its folder, the page below its own folder
- * (`pageTreePosition`, which counts route groups, as the loader tree does; a
- * default below the root layout around it, or at the root), and each of its
- * own nested slots one level below the folder that owns it, as its
- * `children` is (see collectNestedSlotSegments).
- */
-function collectNestedSlotModulesByDepth(
-  nestedSlot: NestedSlotSegmentModules,
-  depth: number,
-): { depth: number; segment: AppRouteSegmentConfigModule | null | undefined }[] {
-  const layouts = nestedSlot.layouts ?? [];
-  const layoutTreePositions = nestedSlot.layoutTreePositions ?? [];
-  const leafDepth = nestedSlot.page
-    ? depth +
-      (nestedSlot.pageTreePosition ??
-        Math.max((nestedSlot.routeSegments ?? []).length, ...layoutTreePositions)) +
-      1
-    : layouts.length > 0
-      ? depth + 1
-      : depth;
-  return [
-    ...layouts.map((segment, index) => ({
-      depth: depth + (layoutTreePositions[index] ?? 0),
-      segment,
-    })),
-    { depth: leafDepth, segment: nestedSlot.page ?? nestedSlot.default },
-    ...(nestedSlot.nestedSlots ?? []).flatMap((child) =>
-      collectNestedSlotModulesByDepth(child, depth + (child.ownerTreePosition ?? 0) + 1),
-    ),
-  ];
 }
 
 /**
