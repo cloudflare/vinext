@@ -3303,6 +3303,7 @@ describe("detectNextIntlConfig", () => {
       typedRoutes: false,
       compress: true,
       skipProxyUrlNormalize: false,
+      looseRouteMatching: false,
       typescript: {},
       output: "",
       pageExtensions: ["tsx", "ts", "jsx", "js"],
