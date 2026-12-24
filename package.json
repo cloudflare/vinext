@@ -28,6 +28,7 @@
     "@mdx-js/rollup": "catalog:"
   },
   "devDependencies": {
+    "@babel/core": "catalog:",
     "@changesets/cli": "2.31.0",
     "@mswjs/interceptors": "catalog:",
     "@playwright/test": "catalog:",

@@ -41,6 +41,18 @@ describe("middleware/proxy static export validation", () => {
     ).toBe(false);
   });
 
+  it("leaves a module it can't parse unchecked, as Next's parseModule does", () => {
+    // getPageStaticInfo gets no AST back from a failed parse and skips the
+    // check; a Flow-typed middleware reaches it before the project's Babel config.
+    expect(
+      hasValidMiddlewareModuleExport(
+        "export function middleware(request: {| url: string |}) {}",
+        "/app/middleware.js",
+        false,
+      ),
+    ).toBe(true);
+  });
+
   it("throws the canonical Next.js diagnostic", () => {
     expect(() =>
       validateMiddlewareModuleExports(

@@ -51,6 +51,8 @@ export default {
         // Loaded dynamically by @vitejs/plugin-react when the React Compiler
         // integration test enables `react: { compiler: true }`.
         "oxc-transform-react",
+        // vinext resolves it from the project root when the Babel config fixture runs.
+        "@babel/core",
         // OG tests resolve these from vinext's @vercel/og install, not the root workspace.
         "@vercel/og",
         // The CommonJS syntax tests resolve this from vinext's install, not the root workspace.

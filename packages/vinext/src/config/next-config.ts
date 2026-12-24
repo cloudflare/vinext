@@ -530,6 +530,8 @@ export type NextConfig = {
     prefetchInlining?: boolean | { maxBundleSize?: number; maxSize?: number };
     /** Header names forwarded by Pages Router `res.revalidate()` internal requests. */
     allowedRevalidateHeaderKeys?: string[];
+    /** `false` ignores a Babel config file in the project root. */
+    turbopackUseBuiltinBabel?: boolean;
     /**
      * Enables `"use cache"`. Defaults to the `cacheComponents` value.
      * Deprecated in Next.js in favour of `cacheComponents`.
@@ -902,6 +904,12 @@ export type ResolvedNextConfig = {
    * @see https://nextjs.org/docs/app/api-reference/config/next-config-js/lightningCssFeatures
    */
   lightningCssFeatures: { include: number; exclude: number };
+  /**
+   * Mirrors Next.js `experimental.turbopackUseBuiltinBabel`. Unless it is
+   * `false`, a Babel config file in the project root runs over the app's own
+   * files, as Turbopack does.
+   */
+  turbopackUseBuiltinBabel: boolean;
 };
 
 // Mirrors Next.js's accepted set in packages/next/src/shared/lib/constants.ts
@@ -2416,6 +2424,7 @@ export async function resolveNextConfig(
       ),
       useLightningcss: false,
       lightningCssFeatures: { include: 0, exclude: 0 },
+      turbopackUseBuiltinBabel: true,
     };
     detectNextIntlConfig(root, resolved);
     return resolved;
@@ -2912,6 +2921,7 @@ export async function resolveNextConfig(
     ),
     useLightningcss,
     lightningCssFeatures,
+    turbopackUseBuiltinBabel: experimental?.turbopackUseBuiltinBabel !== false,
   };
 
   // Auto-detect next-intl (lowest priority — explicit aliases from

@@ -1,0 +1,3 @@
+{
+  "presets": ["next/babel", "../pages-babel-flow/babel-preset-flow.cjs"]
+}

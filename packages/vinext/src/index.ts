@@ -448,6 +448,7 @@ import {
   stripServerExports,
   validatePageExports,
 } from "./plugins/strip-server-exports.js";
+import { createBabelConfigPlugin } from "./plugins/babel.js";
 import { removeConsoleCalls } from "./plugins/remove-console.js";
 import { createRelayPlugins } from "./plugins/relay.js";
 import {
@@ -2395,7 +2396,6 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // server checks again when the first TypeScript file or tsconfig appears.
   let typeScriptVersionCheck: TypeScriptVersionCheck | null = null;
   let middlewarePath: string | null = null;
-  let canonicalMiddlewarePath: string | null = null;
   let instrumentationPath: string | null = null;
   let instrumentationClientPath: string | null = null;
   let clientInjectModule: string | null = null;
@@ -2715,10 +2715,14 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     };
     const addEntry = (filePath: string | null | undefined, metadata = false): string | null => {
       if (!filePath) return null;
+      // A route file linked in from outside app/ has a canonical path outside
+      // it, so its page comes from the path route discovery found it at.
+      const canonicalPath = canonicalizePageTransformPath(filePath);
+      const relativePath = canonicalPath.startsWith(`${canonicalAppDir}/`)
+        ? canonicalPath.slice(canonicalAppDir.length)
+        : toSlash(filePath).slice(toSlash(appDir).length);
       // Next's createPagesMapping decodes `%5F` to `_` in the page key.
-      const page = fileMatcher
-        .stripExtension(canonicalizePageTransformPath(filePath).slice(canonicalAppDir.length))
-        .replace(/%5F/g, "_");
+      const page = fileMatcher.stripExtension(relativePath).replace(/%5F/g, "_");
       add(filePath, page, { metadata });
       return page;
     };
@@ -2774,6 +2778,46 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     appSegmentConfigFilesCache = { metadataRoutes, routes, files };
     return files;
   };
+  let babelPageRouteFilesCache: {
+    routes: Awaited<ReturnType<typeof pagesRouter>>;
+    files: ReadonlySet<string>;
+  } | null = null;
+  // A route or middleware file's logical path can point at another real file
+  // once it changes in dev (a symlink retargeted, which the watcher may report
+  // as a change rather than unlink/add), so the dev watcher forgets the
+  // memoized real paths, and the route identities built from them, on any
+  // event for such a file.
+  const invalidateRouteFileIdentities = (): void => {
+    pageTransformCanonicalPaths.clear();
+    babelPageRouteFilesCache = null;
+    appSegmentConfigFilesCache = undefined;
+  };
+  const babelConfigPlugin = createBabelConfigPlugin({
+    getNextConfig: () => nextConfig,
+    vinextRuntimeDir: __dirname,
+    // Only the route files route discovery found, which are what vinext reads
+    // exports and segment configs from: not pages/api, _app or _document, nor
+    // a page-named module in a private app/ folder. Module ids are real paths,
+    // so compare canonical paths, which also matches a symlinked file whose
+    // target is outside pages/ or app/.
+    isRouteFile: async (file) => {
+      const canonicalFile = canonicalizePageTransformPath(file);
+      if (middlewarePath && canonicalizePageTransformPath(middlewarePath) === canonicalFile) {
+        return true;
+      }
+      if (hasPagesDir) {
+        const routes = await pagesRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher);
+        if (babelPageRouteFilesCache?.routes !== routes) {
+          babelPageRouteFilesCache = {
+            routes,
+            files: new Set(routes.map((route) => canonicalizePageTransformPath(route.filePath))),
+          };
+        }
+        if (babelPageRouteFilesCache.files.has(canonicalFile)) return true;
+      }
+      return hasAppDir && (await getAppSegmentConfigFiles()).has(canonicalFile);
+    },
+  });
   // Next.js statically checks the `instant`, `prefetch` and `ensureStatic`
   // route segment configs of App pages and layouts: the `prefetch` value,
   // that the module is a Server Component, and that cacheComponents is
@@ -2785,10 +2829,14 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // compiled it to the module Next loads. Next checks that module's value
   // after compiling it, so the "post" check runs after the RSC transform's
   // segment config check (vinext:validate-cache-components-compiled-entries).
+  // It is also a post-ordered hook, so it runs after the unordered transforms
+  // of `enforce: "post"` plugins registered after vinext() too, and sees the
+  // final compiled module.
   const createAppSegmentConfigPlugin = (stage: "pre" | "post"): Plugin => ({
     name: "vinext:validate-app-segment-config",
     enforce: stage,
     transform: {
+      order: stage === "post" ? "post" : undefined,
       filter: {
         id: { exclude: VIRTUAL_MODULE_ID_RE },
         code: APP_SEGMENT_CONFIG_CANDIDATE_RE,
@@ -2797,9 +2845,16 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         if (!hasAppDir || this.environment?.name !== "rsc") return null;
         const modulePath = stripViteModuleQuery(id);
         const scriptSource = isAppSegmentScriptSource(modulePath);
-        if (scriptSource !== (stage === "pre")) return null;
+        // A script source is checked as written, and, when the project's
+        // Babel config compiled it, its compiled value too, as a Next build
+        // parses each route's loaded modules after its loaders ran.
+        const compiledScript =
+          stage === "post" && scriptSource && babelConfigPlugin.api!.isActive();
+        if (scriptSource !== (stage === "pre") && !compiledScript) return null;
         const canonicalId = canonicalizePageTransformPath(modulePath);
-        if (!canonicalId.startsWith(`${canonicalAppDir}/`)) return null;
+        // The compiled check goes by route discovery alone, which also keys a
+        // route file linked in from outside app/ by its real path.
+        if (!compiledScript && !canonicalId.startsWith(`${canonicalAppDir}/`)) return null;
         // Only the segment files route discovery found: an ordinary module
         // named like one (`app/_components/page.tsx`) is never analysed.
         const segmentFile = (await getAppSegmentConfigFiles()).get(canonicalId);
@@ -2807,7 +2862,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         // Defaults, and sources Next.js doesn't statically analyse (MDX),
         // are checked only by Next's parse of each route's loaded modules:
         // in every build, and in dev only for dynamic routes.
-        const valueOnly = segmentFile.valueOnly === true || !scriptSource;
+        const valueOnly = segmentFile.valueOnly === true || !scriptSource || compiledScript;
         if (valueOnly && isServeCommand && !segmentFile.dynamic) return null;
         validateAppSegmentConfig(code, {
           cacheComponents: !segmentFile.metadata && nextConfig?.cacheComponents === true,
@@ -3705,6 +3760,39 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       },
     },
     createNitroDevDepsOptimizerGatePlugin(() => hasNitroPlugin),
+    // Next.js reads route segment configs and middleware exports from each
+    // file's source on disk (getPageStaticInfo), not from what a loader
+    // compiled: check them before the project's Babel config transforms it.
+    createAppSegmentConfigPlugin("pre"),
+    {
+      name: "vinext:validate-middleware-exports",
+      enforce: "pre",
+      transform: {
+        filter: { id: { exclude: VIRTUAL_MODULE_ID_RE } },
+        handler(code, id) {
+          if (!middlewarePath) return null;
+          const modulePath = stripViteModuleQuery(id);
+          if (
+            canonicalizePageTransformPath(modulePath) !==
+            canonicalizePageTransformPath(middlewarePath)
+          ) {
+            return null;
+          }
+          validateMiddlewareModuleExports(
+            code,
+            modulePath,
+            middlewarePath,
+            isProxyFile(middlewarePath),
+            this.environment?.config?.command === "build",
+          );
+          return null;
+        },
+      },
+    },
+    // A project Babel config runs before every compilation transform, as
+    // Turbopack's Babel loader does ahead of SWC, so syntax only it
+    // understands (Flow, a plugin's output) reaches them as plain JS/TS.
+    babelConfigPlugin,
     // Resolve tsconfig paths/baseUrl aliases so real-world Next.js repos
     // that use @/*, #/*, or baseUrl imports work out of the box.
     // Vite 8+ supports this natively via resolve.tsconfigPaths; from Vite 8.3
@@ -4328,7 +4416,6 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         // With resolve.preserveSymlinks the module id stays the logical path,
         // so a realpath memoized before a restart can be stale.
         pageTransformCanonicalPaths.clear();
-        canonicalMiddlewarePath = middlewarePath ? canonicalize(middlewarePath) : null;
         if (middlewarePath) {
           const staticMatcher = extractMiddlewareMatcherConfigValue(middlewarePath);
           if (staticMatcher !== undefined) {
@@ -5092,6 +5179,8 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             // factories and legacy plugin arrays, so return only vinext's
             // plugin here rather than copying user plugins and duplicating them.
             plugins: () => [
+              // The project's Babel config, first, as in the main pipeline.
+              babelConfigPlugin.api!.createWorkerPlugin(),
               createWorkerImageImportsPlugin({ deploymentId: nextConfig.deploymentId }),
               createWorkerServerOnlyImportsPlugin(),
               ...(rscPluginModulePromise && resolvedRscPath
@@ -8121,7 +8210,19 @@ export const loadServerActionClient = ${
           server.ws.send({ type: "full-reload" });
         }
 
+        const invalidateRouteFileIdentitiesFor = (filePath: string): void => {
+          const file = toSlash(filePath);
+          if (
+            (middlewarePath !== null && file === middlewarePath) ||
+            (hasPagesDir && file.startsWith(pagesDir) && pageExtensions.test(filePath)) ||
+            (hasAppDir && shouldInvalidateAppRouteFile(appDir, filePath, fileMatcher))
+          ) {
+            invalidateRouteFileIdentities();
+          }
+        };
+
         server.watcher.on("add", (filePath: string) => {
+          invalidateRouteFileIdentitiesFor(filePath);
           if (typeScriptVersionCheck && isTypeScriptIntentFile(filePath, typeScriptVersionCheck)) {
             const typeScriptWarning = getTypeScriptVersionWarning(typeScriptVersionCheck);
             if (typeScriptWarning) {
@@ -8167,6 +8268,7 @@ export const loadServerActionClient = ${
           }
         });
         server.watcher.on("change", (filePath: string) => {
+          invalidateRouteFileIdentitiesFor(filePath);
           invalidatePagesModuleDependencies(filePath, "update");
           invalidatePagesMiddlewareMatcher(filePath);
           if (
@@ -8195,6 +8297,7 @@ export const loadServerActionClient = ${
           }
         });
         server.watcher.on("unlink", (filePath: string) => {
+          invalidateRouteFileIdentitiesFor(filePath);
           invalidatePagesModuleDependencies(filePath, "delete");
           invalidatePagesMiddlewareMatcher(filePath);
           updatePublicFileRoute(filePath, false);
@@ -9511,27 +9614,6 @@ export const loadServerActionClient = ${
       // Vite runs closeBundle for each dev environment on server.close().
       async closeBundle() {
         await stopDevRouteTypeGeneration.get(this.environment)?.();
-      },
-    },
-    createAppSegmentConfigPlugin("pre"),
-    {
-      name: "vinext:validate-middleware-exports",
-      enforce: "pre",
-      transform: {
-        filter: { id: { exclude: VIRTUAL_MODULE_ID_RE } },
-        handler(code, id) {
-          if (!middlewarePath) return null;
-          const modulePath = stripViteModuleQuery(id);
-          if (canonicalizePageTransformPath(modulePath) !== canonicalMiddlewarePath) return null;
-          validateMiddlewareModuleExports(
-            code,
-            modulePath,
-            middlewarePath,
-            isProxyFile(middlewarePath),
-            this.environment?.config?.command === "build",
-          );
-          return null;
-        },
       },
     },
     // Next.js's RSC transform checks the route segment configs of every App

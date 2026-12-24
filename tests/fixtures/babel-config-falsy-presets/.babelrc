@@ -1,0 +1,4 @@
+{
+  "presets": false,
+  "plugins": ["./babel-plugin-caller-target.cjs"]
+}
