@@ -3493,6 +3493,7 @@ async function createPagesRouterRequestHandler(
         basePath,
         trailingSlash,
         skipTrailingSlashRedirect,
+        skipProxyUrlNormalize,
         i18nConfig,
         configRedirects,
         configRewrites,

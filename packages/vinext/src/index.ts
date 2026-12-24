@@ -8954,6 +8954,7 @@ export const loadServerActionClient = ${
                 basePath: bp,
                 trailingSlash: nextConfig?.trailingSlash ?? false,
                 skipTrailingSlashRedirect: nextConfig?.skipTrailingSlashRedirect ?? false,
+                skipProxyUrlNormalize: nextConfig?.skipProxyUrlNormalize ?? false,
                 i18nConfig: nextConfig?.i18n ?? null,
                 configRedirects: nextConfig?.redirects ?? [],
                 configRewrites: nextConfig?.rewrites ?? {
