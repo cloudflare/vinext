@@ -85,6 +85,66 @@ describe("createNodeImageSourceHost", () => {
     expect(response?.headers.get("etag")).toBe('"x"');
   });
 
+  // Like Node's and Next.js' MockedRequest, the request lists each header's
+  // values in headersDistinct.
+  it("exposes the request's headers as headersDistinct", async () => {
+    const response = await fetchSource((req, res) => {
+      res.writeHead(200, { "X-Host": req.headersDistinct.host?.join(",") ?? "" });
+      res.end(PNG);
+    });
+    expect(response?.headers.get("x-host")).toBe("localhost");
+  });
+
+  // As Node's ServerResponse, write() calls back after it returns, so a
+  // writer that writes its next chunk from the callback doesn't recurse.
+  it("calls write's callback after write returns", async () => {
+    const order: string[] = [];
+    const response = await fetchSource((_req, res) => {
+      res.writeHead(200);
+      res.write(PNG, () => order.push("callback"));
+      order.push("returned");
+    });
+    expect(response?.status).toBe(200);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(order).toEqual(["returned", "callback"]);
+  });
+
+  it("lets a writer pump its chunks from write's callback", async () => {
+    const chunks = 50_000;
+    const response = await fetchSource((_req, res) => {
+      res.writeHead(200);
+      let written = 0;
+      const pump = (error?: Error | null) => {
+        if (error) return;
+        if (written === chunks) {
+          res.end();
+          return;
+        }
+        written++;
+        res.write("x", pump);
+      };
+      pump();
+    });
+    const body = await response!.text();
+    expect(body.length).toBe(chunks);
+  });
+
+  it("calls write's callback with an error once the response is destroyed", async () => {
+    let callbackError: NodeJS.ErrnoException | null | undefined;
+    let returned: boolean | undefined;
+    const response = await fetchSource((_req, res) => {
+      res.writeHead(200);
+      // Past maximumResponseBody, which destroys the response.
+      returned = res.write(Buffer.alloc(200), (error) => {
+        callbackError = error as NodeJS.ErrnoException | null | undefined;
+      });
+    }, 100);
+    await response!.arrayBuffer();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(returned).toBe(false);
+    expect(callbackError?.code).toBe("ERR_STREAM_DESTROYED");
+  });
+
   // Like Next.js' check of `mocked.res.buffers.length`, a source that writes an
   // empty chunk goes on to type checking, unlike one that writes nothing.
   it("passes an empty write on as a chunk", async () => {
