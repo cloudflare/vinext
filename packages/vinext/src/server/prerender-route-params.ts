@@ -42,7 +42,9 @@ function isPrerenderRouteParams(value: unknown): value is PrerenderRouteParams {
   return true;
 }
 
-function isPrerenderRouteParamsPayload(value: unknown): value is PrerenderRouteParamsPayload {
+export function isPrerenderRouteParamsPayload(
+  value: unknown,
+): value is PrerenderRouteParamsPayload {
   if (!isUnknownRecord(value)) return false;
   const keys = Object.keys(value);
   if (keys.length !== 2 && keys.length !== 3) return false;
@@ -76,15 +78,14 @@ export function isTrustedPrerenderState(value: unknown): value is TrustedPrerend
   );
 }
 
-// A payload with no dynamic params serializes to `null`, which is
-// indistinguishable from an absent header on the read side. This is intentional:
-// the only producer, `encodePrerenderRouteParams`, already returns `null` for
-// param-less patterns, so an empty-params payload never carries information worth
-// propagating. Routes with no dynamic segments need no encoded-render override.
+// A payload with no params is kept: the Pages prerender names only the dynamic
+// page of a listed path, whose params come from the URL. The App prerender's
+// `encodePrerenderRouteParams` returns `null` instead, so App renders never
+// receive one.
 export function serializePrerenderRouteParamsHeader(
   payload: PrerenderRouteParamsPayload | null,
 ): string | null {
-  if (payload === null || Object.keys(payload.params).length === 0) return null;
+  if (payload === null) return null;
   return encodeURIComponent(JSON.stringify(payload));
 }
 

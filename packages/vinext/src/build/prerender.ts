@@ -772,6 +772,27 @@ function patternToNextPage(pattern: string): string {
     .join("/");
 }
 
+/**
+ * Whether a getStaticPaths `{ params }` entry names every dynamic param of the
+ * page with a valid value, as the render's fallback gate requires
+ * (`matchesPagesStaticPath`, after Next.js's build/static-paths/pages.ts): its
+ * own key, a string, or an array that only an optional catch-all may leave
+ * empty, where `null`, `undefined` and `false` stand for `[]`.
+ */
+function isListedStaticPathsParams(params: Record<string, unknown>, pattern: string): boolean {
+  return getDynamicPatternParams(pattern).every(({ name, optional, repeat }) => {
+    if (!Object.hasOwn(params, name)) return false;
+    let value = params[name];
+    if (optional && (value === null || value === undefined || value === false)) value = [];
+    if (!repeat) return typeof value === "string";
+    return (
+      Array.isArray(value) &&
+      (optional || value.length > 0) &&
+      value.every((entry) => typeof entry === "string")
+    );
+  });
+}
+
 export function validateDiscoveredParams(
   value: unknown,
   pattern: string,
@@ -1149,6 +1170,8 @@ export async function prerenderPages({
       revalidate: number | false;
       hasStaticProps: boolean;
       locale?: string;
+      /** A dynamic page's path its getStaticPaths listed, which the render admits. */
+      listed?: boolean;
     };
     const pagesToRender: PageToRender[] = [];
 
@@ -1326,7 +1349,18 @@ export async function prerenderPages({
             assertNormalizedPagePath(urlPath);
             if (!seenPaths.has(urlPath)) {
               seenPaths.add(urlPath);
-              pagesToRender.push({ route, urlPath, params, revalidate, hasStaticProps, locale });
+              pagesToRender.push({
+                route,
+                urlPath,
+                params,
+                revalidate,
+                hasStaticProps,
+                locale,
+                // A string path matched the pattern. An object entry is listed
+                // only when the render's fallback gate would find it listed.
+                listed:
+                  typeof pathEntry === "string" || isListedStaticPathsParams(params, route.pattern),
+              });
             }
           } catch (e) {
             entryError = (e as Error).message;
@@ -1382,10 +1416,27 @@ export async function prerenderPages({
     const pageResults = await runWithConcurrency(
       pagesToRender,
       concurrency,
-      async ({ route, urlPath, revalidate, hasStaticProps, locale }) => {
+      async ({ route, urlPath, revalidate, hasStaticProps, locale, listed }) => {
         let result: PrerenderRouteResult;
         try {
-          const response = await renderPage(urlPath);
+          // A dynamic page's path came from its getStaticPaths, called once
+          // above. Name the page so its render admits the path without calling
+          // getStaticPaths again, as Next.js's export worker renders the listed
+          // paths (build/utils.ts `buildPagesStaticPaths` is its only call).
+          // Only the page: its params come from this URL (the render ignores
+          // the name when a rewrite moves it, and middleware doesn't run for
+          // it), and repeating them could push a long catch-all path past the
+          // server's header limit.
+          const routeParamsHeader =
+            route.isDynamic && listed === true
+              ? serializePrerenderRouteParamsHeader({ routePattern: route.pattern, params: {} })
+              : null;
+          const response = await renderPage(
+            urlPath,
+            routeParamsHeader === null
+              ? undefined
+              : { [VINEXT_PRERENDER_ROUTE_PARAMS_HEADER]: routeParamsHeader },
+          );
           // Checked before any status handling: whatever answers a marked
           // render (an error page's 3xx, a `/500` page's 500) fails the build.
           // Only the page render for this exact URL counts, not a proxied one.

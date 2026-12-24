@@ -1,5 +1,9 @@
 import type { PagesRenderOptions } from "./pages-request-pipeline.js";
 import {
+  isPrerenderRouteParamsPayload,
+  type PrerenderRouteParamsPayload,
+} from "./prerender-route-params.js";
+import {
   withCacheIdentityOrigin,
   type VinextResponseStageCacheability,
   type VinextResponseStageDispatchOptions,
@@ -24,6 +28,12 @@ type PagesResponseStageEnvelope = {
 /** Serializable Pages page render delegated to a cacheable Worker stage. */
 export type PagesPageResponseStageProps = PagesResponseStageEnvelope & {
   kind: "pages-page";
+  /**
+   * The page and params the build's prerender names for a getStaticPaths path,
+   * which the request stage verified against the build's prerender secret. The
+   * response stage restores them on the render request.
+   */
+  prerenderRouteParams?: PrerenderRouteParamsPayload;
   renderOptions: PagesRenderOptions | null;
   resolvedUrl: string;
   /**
@@ -143,7 +153,9 @@ export function isPagesResponseStageProps(value: unknown): value is WorkerRespon
   if (
     props.kind !== "pages-page" ||
     typeof props.resolvedUrl !== "string" ||
-    typeof props.sharedAcrossHosts !== "boolean"
+    typeof props.sharedAcrossHosts !== "boolean" ||
+    (props.prerenderRouteParams !== undefined &&
+      !isPrerenderRouteParamsPayload(props.prerenderRouteParams))
   ) {
     return false;
   }
