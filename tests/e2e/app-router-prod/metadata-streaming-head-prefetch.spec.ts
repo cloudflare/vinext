@@ -76,8 +76,8 @@ test("shows the head of a settled loading-shell prefetch on navigation while the
   const shellPayload = await (
     await page.request.get(shellResponse.url(), { headers: shellRequestHeaders })
   ).text();
-  // The streamed metadata goes out as elements.
-  expect(shellPayload).toMatch(/\["\$","title",[^,]*,\{"children":"slow page"\}\]/);
+  // The streamed metadata goes out as plain data, which Flight never defers.
+  expect(shellPayload).toContain('{"type":"title","props":{"children":"slow page"}}');
   expect(shellPayload).not.toContain('"id":"slow"');
   // The head came with the shell: no request of its own followed.
   await page.waitForTimeout(500);
