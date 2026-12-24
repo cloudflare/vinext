@@ -2427,6 +2427,8 @@ importers:
 
   tests/fixtures/pages-global-css-instrumentation-client: {}
 
+  tests/fixtures/pages-global-css-instrumentation-inject: {}
+
   tests/fixtures/pages-global-css-new-url: {}
 
   tests/fixtures/pages-global-css-outside-root: {}

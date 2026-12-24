@@ -272,7 +272,12 @@ async function collectTransformedStylesheetAssets(
     await visitModule(createPagesDevModuleUrl(server.config.root, moduleId, "/"), true);
   }
   for (const moduleId of checkedIds) {
-    await visitModule(createPagesDevModuleUrl(server.config.root, moduleId, "/"), false);
+    // Vite's module graph keeps a virtual module under its id, the URL its
+    // transform middleware gets once it unwraps `/@id/__x00__`.
+    const moduleUrl = moduleId.startsWith("\0")
+      ? moduleId
+      : createPagesDevModuleUrl(server.config.root, moduleId, "/");
+    await visitModule(moduleUrl, false);
   }
   const result = { assets, globalCssImportError, visited };
   cache.set(cacheKey, result);

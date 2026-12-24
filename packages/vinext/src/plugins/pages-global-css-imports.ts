@@ -209,16 +209,18 @@ export type PagesDevGlobalCssImportCheck = {
    */
   check: (root: string, importer: string, resolvedId: string) => string | null;
   /**
-   * The client modules every page loads besides `_app` and the page: the
-   * instrumentation-client file. Turbopack's dev traversal starts from every
-   * module of the page's chunk group, the client runtime among them.
+   * The ids of the client modules every page loads besides `_app` and the
+   * page: the client instrumentation (the instrumentation-client file, or the
+   * module composing it with `instrumentationClientInject`). Turbopack's dev
+   * traversal starts from every module of the page's chunk group, the client
+   * runtime among them.
    */
   runtimeModules: () => readonly string[];
 };
 
 export function createPagesDevGlobalCssImportCheck(
   options: PagesGlobalCssImportsOptions,
-  getInstrumentationClientFile: () => string | null,
+  getInstrumentationClientModule: () => string | null,
 ): PagesDevGlobalCssImportCheck {
   return {
     // Unlike the build, the dev check doesn't skip `?transform-only`: Vite's
@@ -230,8 +232,8 @@ export function createPagesDevGlobalCssImportCheck(
       return error !== null && options.isEnabled() ? error : null;
     },
     runtimeModules: () => {
-      const file = getInstrumentationClientFile();
-      return file === null ? [] : [file];
+      const moduleId = getInstrumentationClientModule();
+      return moduleId === null ? [] : [moduleId];
     },
   };
 }

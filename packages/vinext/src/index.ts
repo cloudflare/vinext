@@ -3428,7 +3428,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   };
   const pagesDevGlobalCssImportCheck = createPagesDevGlobalCssImportCheck(
     pagesGlobalCssImportsOptions,
-    () => instrumentationClientPath,
+    // The module `private-next-instrumentation-client` resolves to: with
+    // `instrumentationClientInject`, the virtual module importing each inject
+    // and the instrumentation-client file.
+    () =>
+      clientInjectModule !== null ? RESOLVED_INSTRUMENTATION_CLIENT : instrumentationClientPath,
   );
 
   const plugins: PluginOption[] = [

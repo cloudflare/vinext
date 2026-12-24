@@ -17,6 +17,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { ViteDevServer } from "vite";
+import type { NextConfigInput } from "../packages/vinext/src/config/next-config.js";
 import { describe, expect, it } from "vite-plus/test";
 import { createIsolatedFixture, removeIsolatedFixture, startFixtureServer } from "./helpers.js";
 
@@ -50,8 +51,9 @@ const NEXT_CONFIG = { generateBuildId: () => "test-build-id" };
 async function withDevServer<T>(
   root: string,
   run: (server: ViteDevServer, baseUrl: string) => Promise<T>,
+  nextConfig: NextConfigInput = NEXT_CONFIG,
 ): Promise<T> {
-  const { server, baseUrl } = await startFixtureServer(root, { nextConfig: NEXT_CONFIG });
+  const { server, baseUrl } = await startFixtureServer(root, { nextConfig });
   try {
     return await run(server, baseUrl);
   } finally {
@@ -62,10 +64,11 @@ async function withDevServer<T>(
 async function withIsolatedDevServer<T>(
   fixtureName: string,
   run: (server: ViteDevServer, baseUrl: string) => Promise<T>,
+  nextConfig?: NextConfigInput,
 ): Promise<T> {
   const root = await createIsolatedFixture(fixturePath(fixtureName), `vinext-${fixtureName}-dev-`);
   try {
-    return await withDevServer(root, run);
+    return await withDevServer(root, run, nextConfig);
   } finally {
     await removeIsolatedFixture(root);
   }
@@ -134,6 +137,26 @@ describe.each([
       expect(message).toContain(`Location: ${location}`);
       expect(message).toContain(`Import path: ${importPath}`);
     });
+  }, 60_000);
+});
+
+// Turbopack's client runtime loads the `instrumentationClientInject` modules
+// through the same module as instrumentation-client.
+describe("Invalid Global CSS imported from an instrumentationClientInject module (vinext dev)", () => {
+  it("should show a build error", async () => {
+    await withIsolatedDevServer(
+      "pages-global-css-instrumentation-inject",
+      async (_server, baseUrl) => {
+        const { status, html } = await fetchPage(baseUrl);
+        const message = reportedError(html);
+
+        expect(status).toBe(500);
+        expect(message).toContain(CSS_GLOBAL_TEXT);
+        expect(message).toContain("Location: lib/client-setup.js");
+        expect(message).toContain("Import path: ../styles/global.css");
+      },
+      { ...NEXT_CONFIG, instrumentationClientInject: ["./lib/client-setup.js"] },
+    );
   }, 60_000);
 });
 
