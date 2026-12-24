@@ -1599,6 +1599,8 @@ importers:
 
   tests/fixtures/app-ppr-fallback-shell: {}
 
+  tests/fixtures/app-prefetch-no-default-export: {}
+
   tests/fixtures/app-prerender-error-output: {}
 
   tests/fixtures/app-prerender-metadata-error-output: {}
