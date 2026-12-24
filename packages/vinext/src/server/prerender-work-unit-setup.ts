@@ -12,7 +12,10 @@
  */
 import { workUnitAsyncStorage } from "vinext/shims/internal/work-unit-async-storage";
 import { runInWorkStoreScope } from "vinext/shims/internal/work-store-scope";
-import { isRouteCacheabilityProbe } from "vinext/shims/cacheability-classification";
+import {
+  getRouteCacheabilityCaptureOptions,
+  isRouteCacheabilityProbe,
+} from "vinext/shims/cacheability-classification";
 import { NO_STORE_CACHE_CONTROL } from "./cache-control.js";
 import { applyPrerenderCacheLifeHeader } from "./prerender-cache-life-header.js";
 import { VINEXT_PRERENDER_RENDER_ERROR_HEADER } from "./headers.js";
@@ -48,6 +51,38 @@ function nextTick(callback: () => void): void {
   }
 }
 
+/**
+ * Reads `body` to its end, or until `stop` settles, the stream errors or the
+ * deadline passes, whichever comes first.
+ */
+async function drainBody(
+  body: ReadableStream<Uint8Array>,
+  stop: Promise<unknown>,
+  deadlineAt: number | undefined,
+): Promise<void> {
+  const reader = body.getReader();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline =
+    deadlineAt === undefined
+      ? null
+      : new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, Math.max(0, deadlineAt - Date.now()));
+        });
+  const stopped = Promise.race(deadline ? [stop, deadline] : [stop]).then(() => true);
+  try {
+    while (true) {
+      const next = await Promise.race([reader.read().then((read) => read.done), stopped]);
+      if (next) return;
+    }
+  } catch {
+    // The response's own branch of the stream carries the same error to its
+    // consumer, which handles it as without this read.
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    void reader.cancel().catch(() => {});
+  }
+}
+
 function runWithWorkUnit(
   fn: () => Promise<Response>,
   options?: { cacheComponents?: boolean; route?: string | (() => string) },
@@ -70,25 +105,18 @@ async function runWithPrerenderWorkUnitOwner(
 ): Promise<Response> {
   const controller = new AbortController();
   const route = typeof options?.route === "function" ? options.route() : options?.route;
-  let signalBailout!: (expression: string, onBailout?: () => void) => boolean;
+  let signalBailout!: (expression: string, onBailout?: () => void) => void;
   let onBailoutWon: (() => void) | undefined;
   let bailoutSignaled = false;
-  // Set once the response is handed back, while its body may still stream.
-  let responded = false;
   const bailout = new Promise<{ kind: "bailout" }>((resolve) => {
     // A task later, so an error the render already has under way (such as a
     // sibling rejection next to the request API in a `Promise.all`) still
     // fails the render first, as it fails Next.js's prerender.
     signalBailout = (_expression, onBailout) => {
-      // The response's headers are already out: the bailout can no longer
-      // end the prerender, so the caller must not hang.
-      if (responded) return false;
-      if (!bailoutSignaled) {
-        bailoutSignaled = true;
-        onBailoutWon = onBailout;
-        setTimeout(() => resolve({ kind: "bailout" }), 0);
-      }
-      return true;
+      if (bailoutSignaled) return;
+      bailoutSignaled = true;
+      onBailoutWon = onBailout;
+      setTimeout(() => resolve({ kind: "bailout" }), 0);
     };
   });
   let signalError!: (error: Error) => void;
@@ -155,6 +183,23 @@ async function runWithPrerenderWorkUnitOwner(
       failure,
     ]);
     if (result.kind === "response") {
+      // A response resolves once its body starts streaming, while the render
+      // goes on, such as in a Suspense child that streams after the shell.
+      // Like Next.js, which prerenders a whole page and buffers a route
+      // handler's body inside its prerender store (app-route/module.ts), read
+      // the whole body before handing the response back, so a request API read
+      // anywhere in it still ends the prerender. The read goes through a clone,
+      // so the response keeps its identity and its own branch of the body. A
+      // probe stops reading at its deadline: its own read of the body fails
+      // there too.
+      const replay = result.response.body ? result.response.clone().body : null;
+      if (replay) {
+        await drainBody(
+          replay,
+          Promise.race([failure, bailout]),
+          getRouteCacheabilityCaptureOptions()?.captureDeadlineAt,
+        );
+      }
       // Like Next.js, which awaits `cacheSignal.cacheReady()` before it
       // accepts a prerender, wait for the cache calls still running, such as
       // one the page started without awaiting it, even while its lookup runs:
@@ -163,9 +208,6 @@ async function runWithPrerenderWorkUnitOwner(
       // and then a timer once no read is pending, a call started by the work
       // a settled one resumes, or by rendering React schedules with
       // `setImmediate`, still counts.
-      // A request API read while the response's first bytes were produced,
-      // such as in a Suspense child that streams after the shell, still ends
-      // the prerender until the response is handed back.
       while (!failedWith && !bailoutSignaled) {
         if (pendingReads.size > 0) {
           await Promise.race([Promise.all(pendingReads), failure, bailout]);
@@ -174,12 +216,10 @@ async function runWithPrerenderWorkUnitOwner(
         await Promise.race([waitForImmediateThenTimer(), failure, bailout]);
         if (pendingReads.size === 0) break;
       }
-      if (!failedWith && !bailoutSignaled) {
-        responded = true;
-        return result.response;
-      }
+      if (!failedWith && !bailoutSignaled) return result.response;
       const response = result.response;
       void response.body?.cancel().catch(() => {});
+      // A bailout waits its task, so a render error under way still wins.
       result = failedWith ?? (await Promise.race([bailout, failure]));
     }
 

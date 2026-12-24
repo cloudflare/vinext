@@ -1545,12 +1545,8 @@ async function connectionImpl(use: ConnectionUse): Promise<void> {
   }
   const bailout = preparePrerenderRequestApiBailout("connection");
   if (bailout) {
-    // Resolves only for a read after the owner handed its response back.
-    await new Promise<void>((resolve) => {
-      onConnectionRead(use, () => {
-        if (!bailout()) resolve();
-      });
-    });
+    onConnectionRead(use, bailout);
+    await new Promise<never>(() => {});
   }
 }
 

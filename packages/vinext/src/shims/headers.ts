@@ -336,15 +336,10 @@ export function suspendConnectionProbe(): Promise<never> | null {
  * with a request store of its own in Next.js, so its calls never hang. A
  * fallback shell's render keeps its own handling: `cookies()`, `headers()` and
  * `connection()` suspend into its Suspense fallbacks before this runs.
- *
- * The returned function returns false when the read comes after the owner
- * handed its response back, as from a stream that reads the API late: nothing
- * can end the prerender then, so the API resolves as at request time instead
- * of hanging the response (its dynamic usage is already marked).
  */
 export function preparePrerenderRequestApiBailout(
   kind: "connection" | "cookies" | "headers",
-): (() => boolean) | null {
+): (() => void) | null {
   const workUnit = workUnitAsyncStorage.getStore();
   if (workUnit === undefined) return null;
   // `cookies()` and `headers()` hang only in a `prerender`, `connection()` in
@@ -368,14 +363,12 @@ export function preparePrerenderRequestApiBailout(
     suppressHangingPromiseAbortRejections(workUnit.renderSignal);
     // A probe classifies the route dynamic only if the bailout ends the
     // prerender: a render error that wins instead must still fail the probe.
-    return (
-      workUnit.signalPrerenderBailout?.(expression, () =>
-        recordRouteCacheabilityProbeBailout("request-api", {
-          cacheable: false,
-          dynamicUsage: true,
-          reason: `${expression} requires request-time execution`,
-        }),
-      ) ?? true
+    workUnit.signalPrerenderBailout?.(expression, () =>
+      recordRouteCacheabilityProbeBailout("request-api", {
+        cacheable: false,
+        dynamicUsage: true,
+        reason: `${expression} requires request-time execution`,
+      }),
     );
   };
 }
@@ -386,7 +379,6 @@ const prerenderRequestApiPromises = new WeakMap<object, Map<string, unknown>>();
 
 function suspendPrerenderRequestApi<T extends object>(
   kind: "cookies" | "headers",
-  read: () => T,
 ): (Promise<T> & T) | null {
   const bailout = preparePrerenderRequestApiBailout(kind);
   const workUnit = workUnitAsyncStorage.getStore();
@@ -395,14 +387,8 @@ function suspendPrerenderRequestApi<T extends object>(
   if (!promises) prerenderRequestApiPromises.set(workUnit, (promises = new Map()));
   const cached = promises.get(kind) as (Promise<T> & T) | undefined;
   if (cached) return cached;
-  let resolveLate!: (value: T) => void;
-  const pending = new Promise<T>((resolve) => {
-    resolveLate = resolve;
-  });
   const promise = _decorateSuspendingRequestApiPromise(
-    trackPromiseUse(pending, () => {
-      if (!bailout()) resolveLate(read());
-    }),
+    trackPromiseUse(new Promise<T>(() => {}), bailout),
   );
   promises.set(kind, promise);
   return promise;
@@ -1158,16 +1144,15 @@ export function headers(): Promise<Headers> & Headers {
   if (fallbackShellPromise) {
     return _decorateSuspendingRequestApiPromise(fallbackShellPromise);
   }
-  const readHeaders = () =>
-    readsPrivateScope
-      ? _getPrivateScopeHeaders(headersContext, privateScope!)
-      : middlewareRequestHeaders
-        ? _getMiddlewareReadonlyHeaders(middlewareRequestHeaders)
-        : _getReadonlyHeaders(headersContext!);
-  const prerenderPromise = suspendPrerenderRequestApi<Headers>("headers", readHeaders);
+  const prerenderPromise = suspendPrerenderRequestApi<Headers>("headers");
   if (prerenderPromise) return prerenderPromise;
 
-  return _getOrCreateDecoratedRequestApiPromise(_decoratedHeadersPromises, readHeaders());
+  const readonlyHeaders = readsPrivateScope
+    ? _getPrivateScopeHeaders(headersContext, privateScope!)
+    : middlewareRequestHeaders
+      ? _getMiddlewareReadonlyHeaders(middlewareRequestHeaders)
+      : _getReadonlyHeaders(headersContext!);
+  return _getOrCreateDecoratedRequestApiPromise(_decoratedHeadersPromises, readonlyHeaders);
 }
 
 /**
@@ -1205,19 +1190,19 @@ function cookiesImpl(): Promise<RequestCookies> & RequestCookies {
   if (fallbackShellPromise) {
     return _decorateSuspendingRequestApiPromise(fallbackShellPromise);
   }
+  const prerenderPromise = suspendPrerenderRequestApi<RequestCookies>("cookies");
+  if (prerenderPromise) return prerenderPromise;
+
   // Like Next.js, a "use cache: private" scope reads the request's cookies
   // read-only, even in a Server Action or Route Handler: development's
   // persisted private entries are keyed by these same cookies.
-  const readCookies = () =>
-    privateScope
-      ? _getPrivateScopeCookies(headersContext, privateScope)
-      : _areCookiesMutableInCurrentPhase()
-        ? _getMutableCookies(headersContext!)
-        : _getReadonlyCookies(headersContext!);
-  const prerenderPromise = suspendPrerenderRequestApi<RequestCookies>("cookies", readCookies);
-  if (prerenderPromise) return prerenderPromise;
+  const cookieStore = privateScope
+    ? _getPrivateScopeCookies(headersContext, privateScope)
+    : _areCookiesMutableInCurrentPhase()
+      ? _getMutableCookies(headersContext!)
+      : _getReadonlyCookies(headersContext!);
 
-  return _getOrCreateDecoratedRequestApiPromise(_decoratedCookiesPromises, readCookies());
+  return _getOrCreateDecoratedRequestApiPromise(_decoratedCookiesPromises, cookieStore);
 }
 
 type VinextReadonlyRequestCookies = Omit<ReadonlyRequestCookies, keyof RequestCookies> &

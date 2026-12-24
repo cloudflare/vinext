@@ -5359,7 +5359,6 @@ describe("request APIs in a Cache Components prerender", () => {
             signalPrerenderBailout(expression: string, onBailout?: () => void) {
               bailouts.push(expression);
               onBailout?.();
-              return true;
             },
           }
         : { type };
@@ -5546,7 +5545,7 @@ describe("request APIs in a Cache Components prerender", () => {
         type: "prerender" as const,
         renderSignal: controller.signal,
         route: "/page",
-        signalPrerenderBailout: () => true,
+        signalPrerenderBailout() {},
       });
 
       const calls: unknown[] = [];
@@ -5838,33 +5837,77 @@ describe("request APIs in a Cache Components prerender", () => {
     },
   );
 
-  it.each([
-    ["connection", "undefined"],
-    ["cookies", "cookie-value"],
-    ["headers", "header-value"],
-  ] as const)(
-    "a %s() read from a stream after the owner returns resolves instead of hanging",
-    async (kind, expected) => {
-      const { response } = await readInOwner(
+  it.each(["connection", "cookies", "headers"] as const)(
+    "a %s() read from a body that streams after the response starts still ends the prerender",
+    async (kind) => {
+      const { ranPast, response } = await readInOwner(
         kind,
         () => {},
         (read) =>
           new ReadableStream<Uint8Array>({
             async start(controller) {
+              controller.enqueue(new TextEncoder().encode("shell"));
               await new Promise((resolve) => setTimeout(resolve, 50));
               controller.enqueue(new TextEncoder().encode(await read()));
               controller.close();
             },
           }),
       );
-      expect(response.headers.get("cache-control") ?? "").not.toContain("no-store");
-      const text = await Promise.race([
-        response.text(),
-        new Promise<string>((resolve) => setTimeout(() => resolve("timed out"), 1_000)),
-      ]);
-      expect(text).toBe(expected);
+      expect(ranPast).toBe(false);
+      expect(response.headers.get("cache-control")).toContain("no-store");
+      expect(await response.text()).toBe("");
     },
   );
+
+  it("hands back the render's own response with its whole body", async () => {
+    const { runWithPrerenderWorkUnit } =
+      await import("../packages/vinext/src/server/prerender-work-unit-setup.js");
+    const rendered = new Response(
+      new ReadableStream<Uint8Array>({
+        async start(controller) {
+          controller.enqueue(new TextEncoder().encode("shell "));
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          controller.enqueue(new TextEncoder().encode("streamed"));
+          controller.close();
+        },
+      }),
+    );
+    const previous = process.env.VINEXT_PRERENDER;
+    process.env.VINEXT_PRERENDER = "1";
+    try {
+      const response = await runWithPrerenderWorkUnit(async () => rendered, {
+        cacheComponents: true,
+        route: "/page",
+      });
+      expect(response).toBe(rendered);
+      expect(await response.text()).toBe("shell streamed");
+    } finally {
+      if (previous === undefined) delete process.env.VINEXT_PRERENDER;
+      else process.env.VINEXT_PRERENDER = previous;
+    }
+  });
+
+  it("a probe stops reading a body that never ends at its deadline", async () => {
+    const { runWithPrerenderWorkUnit } =
+      await import("../packages/vinext/src/server/prerender-work-unit-setup.js");
+    const { runWithExecutionContext } =
+      await import("../packages/vinext/src/shims/request-context.js");
+    const { CACHEABILITY_REQUEST_STATE } =
+      await import("../packages/vinext/src/shims/cacheability-classification.js");
+    const probe = {
+      captureDeadlineAt: Date.now() + 50,
+      mode: "probe" as const,
+      route: { kind: "app-page" as const, pattern: "/page" },
+    };
+    const rendered = new Response(new ReadableStream<Uint8Array>({ pull() {} }));
+    const response = await runWithExecutionContext(
+      { [CACHEABILITY_REQUEST_STATE]: probe, waitUntil() {} },
+      () =>
+        runWithPrerenderWorkUnit(async () => rendered, { cacheComponents: true, route: "/page" }),
+    );
+    expect(response).toBe(rendered);
+    await response.body?.cancel();
+  });
 });
 
 describe("next/headers phase-aware cookies", () => {
@@ -10166,7 +10209,6 @@ describe('"use cache" runtime', () => {
           route: "/private",
           signalPrerenderBailout(expression) {
             bailoutExpression = expression;
-            return true;
           },
         },
         () => cached(),
@@ -10229,7 +10271,6 @@ describe('"use cache" runtime', () => {
             route: "/private",
             signalPrerenderBailout(expression) {
               bailoutExpression = expression;
-              return true;
             },
           },
           () => cached(),
