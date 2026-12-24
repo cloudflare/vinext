@@ -45,17 +45,26 @@ import {
   IMAGE_OPTIMIZATION_PATH,
   imageSourceMethod,
   IMAGE_RESPONSE_CACHE_STATE,
+  markImageStaticSource,
+  INTERNAL_RESPONSE_INVALID_MESSAGE,
   INVALID_IMAGE_SOURCE_MESSAGE,
+  internalResponseErrorStatus,
   parseImageParams,
   isImageSourceBodyStatus,
   isRouteImageSourceStatus,
-  IMAGE_TYPE_NOT_ALLOWED_MESSAGE,
+  refusedImageSourceMessage,
+  refusedImageSourceMessageForBytes,
+  REFUSED_IMAGE_SOURCE_PROBE_LENGTH,
   isSafeImageContentType,
   sourceImageCacheControl,
+  isStaticImageSource,
   readImageOptimizationSignal,
   routeResponseImageSource,
   DEFAULT_DEVICE_SIZES,
   DEFAULT_IMAGE_SIZES,
+  DEFAULT_MAXIMUM_REDIRECTS,
+  resolveImageSourceRedirect,
+  encodeUpstreamEtag,
   type ImageConfig,
   type ImageOptimizationSignal,
 } from "./image-optimization.js";
@@ -96,11 +105,6 @@ import {
 import { computeClientRuntimeMetadata } from "../utils/client-runtime-metadata.js";
 import { setPagesClientAssets, type AssetCrossOrigin } from "./pages-client-assets.js";
 import { normalizePathnameForRouteMatchStrict } from "../routing/utils.js";
-import { patternToNextFormat } from "../routing/route-validation.js";
-import {
-  callPagesStaticPaths,
-  shouldCallPagesStaticPathsForBuild,
-} from "./pages-static-paths-usage.js";
 import { isUnknownRecord } from "../utils/record.js";
 import type {
   ExecutionContextLike,
@@ -143,15 +147,13 @@ import {
   resolveResponseCompression,
 } from "./response-compression.js";
 import { ifRangeAllowsRange, parseByteRange, type ByteRange } from "./http-range.js";
-import { evaluateStaticPreconditions } from "./http-conditional.js";
+import { evaluateStaticPreconditions, isFreshForEtag } from "./http-conditional.js";
 import { parseHttpDate } from "./http-date.js";
 import type { NextI18nConfig } from "../config/next-config.js";
 import { readTrustedRevalidationHostname } from "./revalidation-host.js";
 import { readStaticFileSignal, type NodeStaticFileHost } from "./static-file-signal.js";
 import { traceFrameworkRequest } from "./request-tracing.js";
 import { shouldRestoreLocaleRootTrailingSlash } from "./pages-i18n.js";
-import { prerenderEndpointErrorBody } from "./prerender-error-log.js";
-import { staticPathsToJson } from "./prerender-static-params-json.js";
 
 /**
  * The build each bare (query-less) server-entry URL was first imported from
@@ -876,24 +878,102 @@ function staticCacheLookupPath(pathname: string): string | null {
   return lookupPath;
 }
 
+/** Whether tryServeStatic, given this cache, finds a file for the pathname. */
+function hasStaticFile(cache: StaticFileCache, pathname: string): boolean {
+  if (pathname === "/") return false;
+  const lookupPath = staticCacheLookupPath(pathname);
+  return lookupPath !== null && cache.lookup(lookupPath) !== undefined;
+}
+
+/**
+ * The 400 body `/_next/image` sends for a file it refuses by its extension.
+ * Next.js types a source by its bytes, so a file the cache holds is typed by
+ * its first bytes, which only this error path reads: an SVG named `.txt` is a
+ * type not allowed, and a text file named `.svg` is not a valid image. A file
+ * the cache doesn't hold, or can't be read, is typed by its extension.
+ */
+async function refusedStaticImageSourceMessage(
+  cache: StaticFileCache,
+  pathname: string | null,
+  extensionContentType: string,
+): Promise<string> {
+  const lookupPath = pathname === null ? null : staticCacheLookupPath(pathname);
+  const file = lookupPath === null ? undefined : cache.lookup(lookupPath)?.original;
+  if (!file) return refusedImageSourceMessage(extensionContentType);
+  const length = Math.min(file.size, REFUSED_IMAGE_SOURCE_PROBE_LENGTH);
+  let head: Uint8Array;
+  if (file.buffer) {
+    head = file.buffer.subarray(0, length);
+  } else {
+    try {
+      const handle = await fsp.open(file.path, "r");
+      try {
+        const buffer = Buffer.alloc(length);
+        // A read may return fewer bytes than asked before EOF, so read on
+        // until the probe is full or the file ends.
+        let filled = 0;
+        while (filled < length) {
+          const { bytesRead } = await handle.read(buffer, filled, length - filled, filled);
+          if (bytesRead === 0) break;
+          filled += bytesRead;
+        }
+        head = buffer.subarray(0, filled);
+      } finally {
+        await handle.close().catch(() => {});
+      }
+    } catch {
+      return refusedImageSourceMessage(extensionContentType);
+    }
+  }
+  return refusedImageSourceMessageForBytes(head, file.size);
+}
+
+/**
+ * A file `/_next/image` serves as-is. `etag` is the ETag the source's pipeline
+ * staged (middleware or `headers()`), which replaces the file's own as `send`
+ * keeps a preset ETag; `requestHeaders` are the image request's headers after
+ * middleware's overrides.
+ */
+type ImageSourceFile = { etag: string | null; requestHeaders: Headers };
+
+const OMIT_LAST_MODIFIED_HEADERS: ReadonlySet<string> = new Set(["last-modified"]);
+
+/** A file's headers without Last-Modified when `/_next/image` serves it, as Next.js sends none. */
+function withoutImageLastModified(
+  headersRecord: Record<string, string | string[]>,
+  imageSource: ImageSourceFile | undefined,
+): Record<string, string | string[]> {
+  return imageSource
+    ? omitHeadersCaseInsensitive(headersRecord, OMIT_LAST_MODIFIED_HEADERS)
+    : headersRecord;
+}
+
 /**
  * Give a Node image passthrough Next.js's image Cache-Control instead of the
- * public-file default: a build asset keeps its immutable default, and a public
- * file, whatever its path, is revalidated after `images.minimumCacheTTL`, or
- * after the max-age a direct request for it gets (from middleware or
- * `headers()`, else the public-file default) when that is longer.
+ * file's default. A source whose requested href Next.js classifies as static
+ * (`isStatic`, read before any rewrite or redirect) is immutable for ten
+ * years, whatever file is served for it. Any other source is revalidated after
+ * `images.minimumCacheTTL`, or after the max-age a direct request for it gets
+ * when that is longer: for build output (`publicFileCacheControl` undefined),
+ * the file's default, also when a redirect reached it; for a public file,
+ * whatever its path, the Cache-Control from middleware or `headers()`, else
+ * the public-file default.
  */
 function withImageSourceCacheControl(
   headers: Record<string, string>,
+  sourcePath: string,
   publicFileCacheControl: string | null | undefined,
+  isStaticHref: boolean,
   config: ImageConfig | undefined,
 ): Record<string, string> {
-  if (publicFileCacheControl === undefined) return headers;
+  const isBuildAsset = publicFileCacheControl === undefined;
   return {
     ...headers,
     "Cache-Control": sourceImageCacheControl(
-      false,
-      publicFileCacheControl ?? staticFileCacheControl(false),
+      isStaticHref,
+      isBuildAsset
+        ? staticFileCacheControl(sourcePath.includes(`/${ASSET_PREFIX_URL_DIR}/`))
+        : (publicFileCacheControl ?? staticFileCacheControl(false)),
       config,
     ),
   };
@@ -920,8 +1000,12 @@ async function serveRouteImageSource(
   imageConfig: ImageConfig | undefined,
   signal: AbortSignal,
   sendError: (status: number, body: string) => void,
+  isStatic = false,
 ): Promise<void> {
   const source = routeResponseImageSource(sourceResponse);
+  // A route a static media URL reaches is served immutably, as Next.js reads
+  // `isStatic` from the requested URL.
+  if (isStatic) markImageStaticSource(source);
   // Only the headers Next.js' ETag check reads, so the response is the one a
   // Worker without an optimizer sends.
   const conditionalHeaders = new Headers();
@@ -986,6 +1070,11 @@ function withNoBodyStatusFraming(
  * `stagedHeaders` go on every response for the file. `representationHeaders` go
  * only on responses that carry the file's bytes (200 and 206), never on a 304,
  * 412, 416 or 405.
+ *
+ * `imageSource` serves the file as Next.js's image optimizer serves a source
+ * as-is: with the source's ETag base64url-encoded (`extractEtag`), no
+ * Last-Modified, and a 304 decided as `sendEtagResponse` decides it (see
+ * `imageSourcePrecondition`).
  */
 async function tryServeStatic(
   req: IncomingMessage,
@@ -997,12 +1086,13 @@ async function tryServeStatic(
   stagedHeaders?: Record<string, string | string[]>,
   statusCode?: number,
   representationHeaders?: Record<string, string>,
+  imageSource?: ImageSourceFile,
 ): Promise<boolean> {
   if (pathname === "/") return false;
   // A Cache-Control from middleware or config headers replaces the file's
   // default, as Next.js's `send` only sets one when none is present. Staged
   // names arrive lowercased, so match the default's casing for the spreads.
-  const extraHeaders = stagedHeaders && withHeaderName(stagedHeaders, "Cache-Control");
+  let extraHeaders = stagedHeaders && withHeaderName(stagedHeaders, "Cache-Control");
   const responseStatus = statusCode ?? 200;
   const omitBody = isNoBodyResponseStatus(responseStatus);
   // Match Next.js's `send` behavior: HEAD evaluates Range like GET, then omits
@@ -1021,7 +1111,7 @@ async function tryServeStatic(
     const entry = cache.lookup(lookupPath);
     if (!entry) return false;
     if (req.method !== "GET" && req.method !== "HEAD") {
-      sendStaticMethodNotAllowed(res, extraHeaders);
+      sendStaticMethodNotAllowed(res, methodNotAllowedHeaders(extraHeaders, imageSource));
       return true;
     }
 
@@ -1065,14 +1155,29 @@ async function tryServeStatic(
     // The cache adds `Vary: Accept-Encoding` to the identity and 304 headers
     // whenever a precompressed sidecar exists. With compression disabled no
     // representation varies by Accept-Encoding, so drop that token.
-    const notModifiedBaseHeaders = encodingAllowed
-      ? entry.notModifiedHeaders
-      : omitVaryToken(entry.notModifiedHeaders, "Accept-Encoding");
-    const originalHeaders = encodingAllowed
-      ? entry.original.headers
-      : omitVaryToken(entry.original.headers, "Accept-Encoding");
-    const variantHeaders = variant === entry.original ? originalHeaders : variant.headers;
+    const notModifiedBaseHeaders = withoutImageLastModified(
+      encodingAllowed
+        ? entry.notModifiedHeaders
+        : omitVaryToken(entry.notModifiedHeaders, "Accept-Encoding"),
+      imageSource,
+    );
+    const originalHeaders = withoutImageLastModified(
+      encodingAllowed
+        ? entry.original.headers
+        : omitVaryToken(entry.original.headers, "Accept-Encoding"),
+      imageSource,
+    );
+    const variantHeaders =
+      variant === entry.original
+        ? originalHeaders
+        : withoutImageLastModified(variant.headers, imageSource);
 
+    if (imageSource) {
+      extraHeaders = {
+        ...extraHeaders,
+        ETag: encodeUpstreamEtag(imageSource.etag || entry.etag),
+      };
+    }
     const validators = extraHeaders
       ? resolveStaticValidators(entry.etag, entry.mtimeMs, extraHeaders)
       : undefined;
@@ -1080,9 +1185,11 @@ async function tryServeStatic(
     const effectiveMtimeMs = validators ? validators.mtimeMs : entry.mtimeMs;
 
     const preconditionResult =
-      responseStatus === 200
-        ? evaluateRequestPreconditions(req, effectiveEtag, effectiveMtimeMs)
-        : "proceed";
+      responseStatus !== 200
+        ? "proceed"
+        : imageSource
+          ? imageSourcePrecondition(imageSource.requestHeaders, effectiveEtag)
+          : evaluateRequestPreconditions(req, effectiveEtag, effectiveMtimeMs);
 
     if (preconditionResult === "precondition-failed") {
       res.writeHead(412, {
@@ -1091,6 +1198,21 @@ async function tryServeStatic(
         "Content-Type": entry.original.headers["Content-Type"],
         "Accept-Ranges": "bytes",
       });
+      res.end();
+      return true;
+    }
+
+    if (preconditionResult === "not-modified" && imageSource) {
+      res.writeHead(
+        304,
+        imageSourceNotModifiedHeaders(
+          readHeaderCaseInsensitive(
+            { ...notModifiedBaseHeaders, ...extraHeaders },
+            "cache-control",
+          ),
+          effectiveEtag,
+        ),
+      );
       res.end();
       return true;
     }
@@ -1211,7 +1333,7 @@ async function tryServeStatic(
   const resolved = await resolveStaticFile(staticFile);
   if (!resolved) return false;
   if (req.method !== "GET" && req.method !== "HEAD") {
-    sendStaticMethodNotAllowed(res, extraHeaders);
+    sendStaticMethodNotAllowed(res, methodNotAllowedHeaders(extraHeaders, imageSource));
     return true;
   }
 
@@ -1230,11 +1352,18 @@ async function tryServeStatic(
   const etag =
     (isHashed && etagFromFilenameHash(resolved.path, ext)) ||
     `W/"${resolved.size}-${Math.floor(resolved.mtimeMs / 1000)}"`;
+  if (imageSource) {
+    extraHeaders = { ...extraHeaders, ETag: encodeUpstreamEtag(imageSource.etag || etag) };
+  }
+  // Next.js's image response carries no Last-Modified.
+  const lastModifiedHeader: Record<string, string> = imageSource
+    ? {}
+    : { "Last-Modified": new Date(resolved.mtimeMs).toUTCString() };
   const baseHeaders: Record<string, string | string[]> = {
     "Content-Type": ct,
     "Cache-Control": cacheControl,
     ETag: etag,
-    "Last-Modified": new Date(resolved.mtimeMs).toUTCString(),
+    ...lastModifiedHeader,
     "Accept-Ranges": "bytes",
     ...extraHeaders,
   };
@@ -1256,12 +1385,26 @@ async function tryServeStatic(
   const effectiveEtag = validators ? validators.etag : etag;
   const effectiveMtimeMs = validators ? validators.mtimeMs : resolved.mtimeMs;
   const preconditionResult =
-    responseStatus === 200
-      ? evaluateRequestPreconditions(req, effectiveEtag, effectiveMtimeMs)
-      : "proceed";
+    responseStatus !== 200
+      ? "proceed"
+      : imageSource
+        ? imageSourcePrecondition(imageSource.requestHeaders, effectiveEtag)
+        : evaluateRequestPreconditions(req, effectiveEtag, effectiveMtimeMs);
 
   if (preconditionResult === "precondition-failed") {
     res.writeHead(412, baseHeaders);
+    res.end();
+    return true;
+  }
+
+  if (preconditionResult === "not-modified" && imageSource) {
+    res.writeHead(
+      304,
+      imageSourceNotModifiedHeaders(
+        readHeaderCaseInsensitive(baseHeaders, "cache-control"),
+        effectiveEtag,
+      ),
+    );
     res.end();
     return true;
   }
@@ -1270,7 +1413,7 @@ async function tryServeStatic(
     const notModifiedBaseHeaders: Record<string, string | string[]> = {
       "Cache-Control": cacheControl,
       ETag: etag,
-      "Last-Modified": new Date(resolved.mtimeMs).toUTCString(),
+      ...lastModifiedHeader,
       ...omitContentRange(extraHeaders),
     };
     const notModifiedHeaders = isCompressible
@@ -1376,6 +1519,22 @@ async function tryServeStatic(
   return true;
 }
 
+const OMIT_CACHE_CONTROL_HEADERS: ReadonlySet<string> = new Set(["cache-control"]);
+
+/**
+ * The staged headers of a 405 for a file. An image source's carry no image
+ * Cache-Control: Next.js answers the failed source as an ImageError, before it
+ * sets the image's headers.
+ */
+function methodNotAllowedHeaders(
+  extraHeaders: Record<string, string | string[]> | undefined,
+  imageSource: ImageSourceFile | undefined,
+): Record<string, string | string[]> | undefined {
+  return imageSource && extraHeaders
+    ? omitHeadersCaseInsensitive(extraHeaders, OMIT_CACHE_CONTROL_HEADERS)
+    : extraHeaders;
+}
+
 function sendStaticMethodNotAllowed(
   res: ServerResponse,
   extraHeaders?: Record<string, string | string[]>,
@@ -1406,6 +1565,44 @@ function resolveStaticValidators(
     }
   }
   return { etag: effectiveEtag, mtimeMs: effectiveMtimeMs };
+}
+
+/**
+ * Next.js's `sendEtagResponse` for an image its optimizer serves:
+ * `fresh(req.headers, { etag })` picks a 304 or the image, with no If-Match or
+ * If-Unmodified-Since check and no Last-Modified, so If-Modified-Since never
+ * matches (isFreshForEtag). `requestHeaders` are the image request's headers
+ * after middleware's overrides, which Next.js's image handler reads.
+ */
+function imageSourcePrecondition(
+  requestHeaders: Headers,
+  etag: string | undefined,
+): "proceed" | "not-modified" {
+  return etag !== undefined &&
+    isFreshForEtag(
+      {
+        cacheControl: requestHeaders.get("cache-control") ?? undefined,
+        ifModifiedSince: requestHeaders.get("if-modified-since") ?? undefined,
+        ifNoneMatch: requestHeaders.get("if-none-match") ?? undefined,
+      },
+      etag,
+    )
+    ? "not-modified"
+    : "proceed";
+}
+
+/**
+ * The headers of an image source's 304: only the Vary, Cache-Control and ETag
+ * Next.js's image optimizer sets before sendEtagResponse ends the response.
+ */
+function imageSourceNotModifiedHeaders(
+  cacheControl: string | undefined,
+  etag: string | undefined,
+): Record<string, string> {
+  const headers: Record<string, string> = { Vary: "Accept" };
+  if (cacheControl !== undefined) headers["Cache-Control"] = cacheControl;
+  if (etag !== undefined) headers.ETag = etag;
+  return headers;
 }
 
 function evaluateRequestPreconditions(
@@ -2267,11 +2464,18 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
     // of the file actually served, not the `url` text, whose query or hash
     // could carry an image extension. SVG is only allowed when
     // dangerouslyAllowSVG is enabled in next.config.js.
-    const sendUnsafeContentType = () => {
-      sendBadRequest(IMAGE_TYPE_NOT_ALLOWED_MESSAGE);
+    // A refused file is answered as its bytes are typed: a file that is no
+    // image, such as `/robots.txt`, is not a valid image. `filePath` is the
+    // pathname the file is served at, or null when none is.
+    const admitSourcePath = async (
+      sourcePath: string,
+      filePath: string | null,
+    ): Promise<boolean> => {
+      const contentType = contentTypeForPath(sourcePath);
+      if (isSafeImageContentType(contentType, imageConfig?.dangerouslyAllowSVG)) return true;
+      sendBadRequest(await refusedStaticImageSourceMessage(staticCache, filePath, contentType));
+      return false;
     };
-    const isSafeSourcePath = (sourcePath: string) =>
-      isSafeImageContentType(contentTypeForPath(sourcePath), imageConfig?.dangerouslyAllowSVG);
     // Serve the original image with CSP and security headers
     const imageSecurityHeaders: Record<string, string> = {
       "Content-Security-Policy":
@@ -2280,11 +2484,16 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
       "Content-Disposition":
         imageConfig?.contentDispositionType === "attachment" ? "attachment" : "inline",
     };
-    // A public file passes the Cache-Control its pipeline staged, or null; a
-    // build asset passes undefined.
+    // Like Next.js' `isStatic`, read from the requested URL: a source under the
+    // build's media output keeps the image immutable wherever it is rewritten
+    // or redirected to.
+    const requestedStatic = isStaticImageSource(params.imageUrl, appRouterBasePath);
+    // A public file passes the Cache-Control and ETag its pipeline staged, or
+    // null; a build asset passes undefined.
     const serveSource = (
       sourcePath: string,
       publicFileCacheControl?: string | null,
+      stagedEtag: string | null = null,
     ): Promise<boolean> =>
       tryServeStatic(
         req,
@@ -2293,41 +2502,62 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
         sourcePath,
         false,
         staticCache,
-        withImageSourceCacheControl(imageSecurityHeaders, publicFileCacheControl, imageConfig),
+        withImageSourceCacheControl(
+          imageSecurityHeaders,
+          sourcePath,
+          publicFileCacheControl,
+          requestedStatic,
+          imageConfig,
+        ),
         undefined,
         IMAGE_REPRESENTATION_HEADERS,
+        // Middleware's request header overrides, as the Worker host applies them.
+        { etag: stagedEtag, requestHeaders: signal.requestHeaders ?? request.headers },
       );
 
     // Serve the source only as an anonymous direct request would receive it.
-    // Build assets bypass middleware there too.
-    const sourceUrl = new URL(params.imageUrl, request.url);
-    let sourcePathname: string | null = null;
-    try {
-      sourcePathname = normalizePath(normalizePathnameForRouteMatchStrict(sourceUrl.pathname));
-    } catch {
-      // A malformed source is never served.
-    }
-    const assetLookupPath =
-      sourcePathname !== null
-        ? resolveAppRouterAssetPath(sourcePathname, appAssetPathPrefix, appRouterAssetPrefix)
-        : null;
-    // A build asset is a file, typed by its extension. Any other source is
-    // typed by what the application serves for it, below.
-    if (
-      (sourcePathname === null || assetLookupPath !== null) &&
-      !isSafeSourcePath(sourcePathname ?? params.imageUrl)
-    ) {
-      sendUnsafeContentType();
-      return;
-    }
-    if (assetLookupPath && (await serveSource(assetLookupPath))) return;
+    // Build assets bypass middleware there too. A redirect the source answers
+    // with is followed, as Next.js' fetchInternalImage does.
+    let sourceHref = params.imageUrl;
+    let remainingRedirects = imageConfig?.maximumRedirects ?? DEFAULT_MAXIMUM_REDIRECTS;
+    for (;;) {
+      const sourceUrl = new URL(sourceHref, request.url);
+      let sourcePathname: string | null = null;
+      try {
+        sourcePathname = normalizePath(normalizePathnameForRouteMatchStrict(sourceUrl.pathname));
+      } catch {
+        // A malformed source is never served.
+      }
+      if (sourcePathname === null) {
+        if (await admitSourcePath(sourceHref, null)) sendBadRequest(INVALID_IMAGE_SOURCE_MESSAGE);
+        return;
+      }
+      // Only the file served is checked for its type: a route-shaped source,
+      // such as one that redirects, is routed first, as in Next.js.
+      const assetLookupPath = resolveAppRouterAssetPath(
+        sourcePathname,
+        appAssetPathPrefix,
+        appRouterAssetPrefix,
+      );
+      // A missing build asset goes through the pipeline, which answers its
+      // 404 before any type check, as in Next.js.
+      if (assetLookupPath !== null && hasStaticFile(staticCache, assetLookupPath)) {
+        // Next.js serves a static file to GET and HEAD only (router-server.ts
+        // answers any other method with 405), and fetchInternalImage keeps
+        // that status.
+        if (imageSourceMethod(request) !== "GET") {
+          sendImageError(405, INTERNAL_RESPONSE_INVALID_MESSAGE);
+          return;
+        }
+        if (!(await admitSourcePath(assetLookupPath, assetLookupPath))) return;
+        if (await serveSource(assetLookupPath)) return;
+      }
 
-    // Any other source goes through the application pipeline as a GET without
-    // the caller's headers, like Next.js' fetchInternalImage, so middleware
-    // admits it. A public file the pipeline selects is served from disk, and
-    // anything else it serves with a 2xx outcome (a Route Handler or a page)
-    // is the image source.
-    if (sourcePathname !== null) {
+      // Any other source goes through the application pipeline as a GET
+      // without the caller's headers, like Next.js' fetchInternalImage, so
+      // middleware admits it. A public file the pipeline selects is served
+      // from disk, and anything else it serves with a 2xx outcome (a Route
+      // Handler or a page) is the image source.
       const sourceResponse = await rscHandler(
         // Next.js keeps the image request's method, but runs HEAD as GET.
         new Request(sourceUrl, { method: imageSourceMethod(request), signal: request.signal }),
@@ -2351,22 +2581,57 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
           imageConfig,
           request.signal,
           sendImageError,
+          requestedStatic,
         );
         return;
       }
       cancelResponseBody(sourceResponse, request.signal.reason);
       if (request.signal.aborted) return;
+      if (!sourceResponse.ok) {
+        const redirect = resolveImageSourceRedirect(
+          sourceResponse.status,
+          sourceResponse.headers.get("Location"),
+          remainingRedirects,
+        );
+        if (redirect !== null && "url" in redirect) {
+          sourceHref = redirect.url;
+          remainingRedirects--;
+          continue;
+        }
+        if (redirect !== null) {
+          sendImageError(redirect.status, redirect.message);
+          return;
+        }
+        sendImageError(
+          internalResponseErrorStatus(sourceResponse.status),
+          INTERNAL_RESPONSE_INVALID_MESSAGE,
+        );
+        return;
+      }
       if (sourceSignal !== null && isImageSourceBodyStatus(sourceResponse.status)) {
         // Middleware can rewrite the source to a file of another type.
-        if (!isSafeSourcePath(staticCacheLookupPath(sourceSignal) ?? sourceSignal)) {
-          sendUnsafeContentType();
+        if (
+          !(await admitSourcePath(
+            staticCacheLookupPath(sourceSignal) ?? sourceSignal,
+            sourceSignal,
+          ))
+        ) {
           return;
         }
         // The signal is the file's URL pathname, which tryServeStatic decodes.
-        if (await serveSource(sourceSignal, sourceResponse.headers.get("Cache-Control"))) return;
+        if (
+          await serveSource(
+            sourceSignal,
+            sourceResponse.headers.get("Cache-Control"),
+            sourceResponse.headers.get("ETag"),
+          )
+        ) {
+          return;
+        }
       }
+      sendBadRequest(INVALID_IMAGE_SOURCE_MESSAGE);
+      return;
     }
-    sendBadRequest(INVALID_IMAGE_SOURCE_MESSAGE);
   };
 
   // Files the client build emits outside `_next/static`, for example a
@@ -2619,34 +2884,6 @@ type PagesRouterServerOptions = {
   purpose?: ProdServerOptions["purpose"];
 };
 
-type PagesServerEntryPageRoute = {
-  pattern: string;
-  isDynamic?: boolean;
-  module?: {
-    default?: { getInitialProps?: unknown };
-    getServerSideProps?: unknown;
-    getStaticPaths?: unknown;
-    getStaticProps?: unknown;
-  };
-};
-
-function isPagesServerEntryPageRoute(value: unknown): value is PagesServerEntryPageRoute {
-  if (!value || typeof value !== "object" || !("pattern" in value)) return false;
-  if (typeof value.pattern !== "string") return false;
-
-  if (!("module" in value) || value.module === undefined) return true;
-  const pageModule = value.module;
-  if (pageModule === null) return true;
-  // Keep the module whatever its exports are: the prerender endpoint validates
-  // them as `next build` does, and fails the route for an invalid
-  // `getStaticPaths`.
-  return typeof pageModule === "object";
-}
-
-function readPagesServerEntryPageRoutes(value: unknown): PagesServerEntryPageRoute[] | undefined {
-  return Array.isArray(value) && value.every(isPagesServerEntryPageRoute) ? value : undefined;
-}
-
 // The staged headers a page's `res` starts from: its cache policy, and a data
 // request's matched path, which Next.js sets on `res` before the page renders.
 const INITIAL_PAGE_RESPONSE_HEADERS = ["Cache-Control", "x-nextjs-matched-path"] as const;
@@ -2799,7 +3036,6 @@ async function createPagesRouterRequestHandler(
       ? () => serverEntry.__ensureInstrumentation()
       : () => undefined;
   const hasMiddleware = serverEntry.hasMiddleware === true;
-  const pageRoutes = readPagesServerEntryPageRoutes(serverEntry.pageRoutes);
   // The public/ files recorded at build time. The client directory also holds
   // build metadata, so only these and build assets are served from it.
   const publicFiles: ReadonlySet<string> =
@@ -2852,6 +3088,7 @@ async function createPagesRouterRequestHandler(
         contentSecurityPolicy: vinextConfig.images.contentSecurityPolicy,
         minimumCacheTTL: vinextConfig.images.minimumCacheTTL,
         maximumResponseBody: vinextConfig.images.maximumResponseBody,
+        maximumRedirects: vinextConfig.images.maximumRedirects,
       }
     : undefined;
 
@@ -2943,47 +3180,23 @@ async function createPagesRouterRequestHandler(
         res.end("Forbidden");
         return;
       }
-      const parsedUrl = new URL(rawUrl, "http://localhost");
-      const pattern = parsedUrl.searchParams.get("pattern") ?? "";
-      const localesRaw = parsedUrl.searchParams.get("locales");
-      const locales: string[] = localesRaw ? JSON.parse(localesRaw) : [];
-      const defaultLocale = parsedUrl.searchParams.get("defaultLocale") ?? "";
-      const route = pageRoutes?.find((r) => r.pattern === pattern);
-      try {
-        // Next.js never calls getStaticPaths for a page it refuses to render.
-        // When `next build` fails for the page, fail the route's prerender;
-        // otherwise the page has no static paths.
-        const callsStaticPaths =
-          !route?.module ||
-          shouldCallPagesStaticPathsForBuild(
-            route.module,
-            typeof serverEntry.getPagesAppComponent === "function"
-              ? serverEntry.getPagesAppComponent()
-              : null,
-            patternToNextFormat(route.pattern),
-            route.isDynamic !== false,
-          );
-        // Without the export the page has no static paths. Any other value is
-        // called, as `next build` does, so one that isn't a function fails.
-        const getStaticPaths = route?.module?.getStaticPaths;
-        if (!callsStaticPaths || !getStaticPaths) {
-          res.writeHead(204);
-          res.end();
-          return;
-        }
-        const result = await callPagesStaticPaths(getStaticPaths, {
-          locales,
-          defaultLocale,
-        });
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify(staticPathsToJson(result)));
-      } catch (e) {
-        // The build prints the error with its stack, as `next build` does.
-        // Build the body before the head, so nothing can fail in between.
-        const body = JSON.stringify(prerenderEndpointErrorBody(e));
-        res.writeHead(500, { "Content-Type": "application/json" });
-        res.end(body);
-      }
+      // The same handler answers it in App, hybrid and Workers builds.
+      const { handleAppPrerenderEndpoint } = await import("./app-prerender-endpoints.js");
+      const response = await handleAppPrerenderEndpoint(nodeToWebRequest(req, rawUrl), {
+        isPrerenderEnabled: () => true,
+        loadPagesRoutes: async () => serverEntry.pageRoutes,
+        loadPagesAppComponent: async () =>
+          typeof serverEntry.getPagesAppComponent === "function"
+            ? serverEntry.getPagesAppComponent()
+            : null,
+        loadPagesErrorPageRoute: async () =>
+          typeof serverEntry.getPagesErrorPageRoute === "function"
+            ? serverEntry.getPagesErrorPageRoute()
+            : undefined,
+        pathname,
+        staticParamsMap: {},
+      });
+      await sendWebResponse(response ?? notFoundResponse(), req, res, false);
       return;
     }
 
@@ -3174,15 +3387,18 @@ async function createPagesRouterRequestHandler(
               )
           : null;
 
-      // What the pipeline serves with a 2xx outcome for an anonymous GET of an
-      // image source: the public file it selects, with the Cache-Control staged
-      // for it, or what an API route or page sends. Null when middleware, a
-      // redirect, or a non-2xx outcome answers it.
+      // What the pipeline serves for an anonymous GET of an image source: with
+      // a 2xx outcome, the public file it selects, with the Cache-Control and
+      // ETag staged for it, or what an API route or page sends; the status (and
+      // a redirect's Location) the source answers with when that is outside
+      // 200-299, a page or API route it reaches included, as Next.js'
+      // fetchInternalImage keeps it. Null when it serves nothing usable.
       const resolvePipelineImageSource = async (
         sourceUrl: URL,
       ): Promise<
-        | { kind: "file"; path: string; cacheControl: string | null }
+        | { kind: "file"; path: string; cacheControl: string | null; etag: string | null }
         | { kind: "route"; response: Response }
+        | { kind: "status"; status: number; location: string | null }
         | null
       > => {
         const rawSourcePathname = sourceUrl.pathname;
@@ -3198,7 +3414,12 @@ async function createPagesRouterRequestHandler(
         const sourceHadBasePath = !basePath || hasBasePath(sourceRequestPathname, basePath);
         const strippedSourcePathname = stripBasePath(sourceRequestPathname, basePath);
         if (isNextDataPathname(strippedSourcePathname)) return null;
-        let source: { kind: "file"; path: string; cacheControl: string | null } | null = null;
+        let source: {
+          kind: "file";
+          path: string;
+          cacheControl: string | null;
+          etag: string | null;
+        } | null = null;
         const result = await runPagesRequest(
           // Next.js keeps the image request's method, but runs HEAD as GET.
           new Request(new URL(strippedSourcePathname + sourceUrl.search, sourceUrl), {
@@ -3256,12 +3477,14 @@ async function createPagesRouterRequestHandler(
                 kind: "file",
                 path: candidate,
                 cacheControl: readHeaderCaseInsensitive(stagedHeaders, "cache-control") ?? null,
+                etag: readHeaderCaseInsensitive(stagedHeaders, "etag") ?? null,
               };
               // An empty response lets the pipeline apply middleware's status.
               return new Response(null);
             },
           },
         );
+        // With every callback supplied, the pipeline answers with a response.
         if (result.type !== "response") return null;
         // What an API route or page sends with any 2xx is the source, and an
         // empty one is refused as an invalid internal response, as Next.js does.
@@ -3269,7 +3492,11 @@ async function createPagesRouterRequestHandler(
           return { kind: "route", response: result.response };
         }
         cancelResponseBody(result.response);
-        return isImageSourceBodyStatus(result.response.status) ? source : null;
+        const { status } = result.response;
+        if (status < 200 || status > 299) {
+          return { kind: "status", status, location: result.response.headers.get("Location") };
+        }
+        return isImageSourceBodyStatus(status) ? source : null;
       };
 
       // ── Delegate steps 3–11 to the shared Pages Router pipeline ──
@@ -3365,16 +3592,27 @@ async function createPagesRouterRequestHandler(
               return true;
             }
             // Check the extension of the file actually served, not the `url`
-            // text, whose query or hash could carry an image extension.
-            const sendUnsafeContentType = () => {
-              res.writeHead(400);
-              res.end(IMAGE_TYPE_NOT_ALLOWED_MESSAGE);
-            };
-            const isSafeSourcePath = (sourcePath: string) =>
-              isSafeImageContentType(
-                contentTypeForPath(sourcePath),
-                pagesImageConfig?.dangerouslyAllowSVG,
+            // text, whose query or hash could carry an image extension. A
+            // refused file is answered as its bytes are typed: a file that is
+            // no image, such as `/robots.txt`, is not a valid image. `filePath`
+            // is the pathname the file is served at, or null when none is.
+            const admitSourcePath = async (
+              sourcePath: string,
+              filePath: string | null,
+            ): Promise<boolean> => {
+              const contentType = contentTypeForPath(sourcePath);
+              if (isSafeImageContentType(contentType, pagesImageConfig?.dangerouslyAllowSVG)) {
+                return true;
+              }
+              const message = await refusedStaticImageSourceMessage(
+                staticCache,
+                filePath,
+                contentType,
               );
+              res.writeHead(400);
+              res.end(message);
+              return false;
+            };
             const imageSecurityHeaders: Record<string, string> = {
               "Content-Security-Policy":
                 pagesImageConfig?.contentSecurityPolicy ?? IMAGE_CONTENT_SECURITY_POLICY,
@@ -3382,11 +3620,16 @@ async function createPagesRouterRequestHandler(
               "Content-Disposition":
                 pagesImageConfig?.contentDispositionType === "attachment" ? "attachment" : "inline",
             };
-            // A public file passes the Cache-Control its pipeline staged, or
-            // null; a build asset passes undefined.
+            // Like Next.js' `isStatic`, read from the requested URL: a source
+            // under the build's media output keeps the image immutable
+            // wherever it is rewritten or redirected to.
+            const requestedStatic = isStaticImageSource(params.imageUrl, basePath);
+            // A public file passes the Cache-Control and ETag its pipeline
+            // staged, or null; a build asset passes undefined.
             const serveSource = (
               sourcePath: string,
               publicFileCacheControl?: string | null,
+              stagedEtag: string | null = null,
             ): Promise<boolean> =>
               tryServeStatic(
                 req,
@@ -3397,81 +3640,131 @@ async function createPagesRouterRequestHandler(
                 staticCache,
                 withImageSourceCacheControl(
                   imageSecurityHeaders,
+                  sourcePath,
                   publicFileCacheControl,
+                  requestedStatic,
                   pagesImageConfig,
                 ),
                 undefined,
                 IMAGE_REPRESENTATION_HEADERS,
+                // The request headers after middleware's overrides.
+                { etag: stagedEtag, requestHeaders: filesystemRequest.headers },
               );
 
             // Serve the source only as an anonymous direct request would
-            // receive it. Build assets bypass middleware there too.
-            const sourceUrl = new URL(params.imageUrl, webRequest.url);
-            let sourcePathname: string | null = null;
-            try {
-              sourcePathname = normalizePath(
-                normalizePathnameForRouteMatchStrict(sourceUrl.pathname),
-              );
-            } catch {
-              // A malformed source is never served.
-            }
-            const assetLookupPath =
-              sourcePathname !== null
-                ? (resolveAppRouterAssetPath(sourcePathname, pagesAssetPathPrefix, assetPrefix) ??
-                  resolveClientBuildFile(sourceUrl.pathname, basePath, clientBuildFiles))
-                : null;
-            // Build output is a file, typed by its extension. Any other source
-            // is typed by what the pipeline serves for it, below.
-            if (
-              (sourcePathname === null || assetLookupPath !== null) &&
-              !isSafeSourcePath(sourcePathname ?? params.imageUrl)
-            ) {
-              sendUnsafeContentType();
-              return true;
-            }
-            if (assetLookupPath && (await serveSource(assetLookupPath))) return true;
-
-            // Any other source goes through the pipeline as a GET without the
-            // caller's headers, like Next.js' fetchInternalImage, so middleware
-            // admits it. A public file the pipeline selects is served from
-            // disk, and what an API route or page sends is the image source.
-            const source =
-              sourcePathname !== null ? await resolvePipelineImageSource(sourceUrl) : null;
-            if (webRequest.signal.aborted) {
-              if (source?.kind === "route") {
-                cancelResponseBody(source.response, webRequest.signal.reason);
+            // receive it. Build assets bypass middleware there too. A redirect
+            // the source answers with is followed, as Next.js'
+            // fetchInternalImage does.
+            let sourceHref = params.imageUrl;
+            let remainingRedirects =
+              pagesImageConfig?.maximumRedirects ?? DEFAULT_MAXIMUM_REDIRECTS;
+            for (;;) {
+              const sourceUrl = new URL(sourceHref, webRequest.url);
+              let sourcePathname: string | null = null;
+              try {
+                sourcePathname = normalizePath(
+                  normalizePathnameForRouteMatchStrict(sourceUrl.pathname),
+                );
+              } catch {
+                // A malformed source is never served.
               }
-              return true;
-            }
-            if (source?.kind === "route") {
-              await serveRouteImageSource(
-                req,
-                res,
-                source.response,
-                parsedUrl,
-                // The request headers after middleware's overrides.
-                filesystemRequest.headers,
-                allowedImageWidths,
-                pagesImageConfig,
-                webRequest.signal,
-                (status, body) => {
-                  res.writeHead(status);
-                  res.end(body);
-                },
-              );
-              return true;
-            }
-            if (source !== null) {
-              // Middleware can rewrite the source to a file of another type.
-              if (!isSafeSourcePath(staticCacheLookupPath(source.path) ?? source.path)) {
-                sendUnsafeContentType();
+              if (sourcePathname === null) {
+                if (await admitSourcePath(sourceHref, null)) {
+                  res.writeHead(400);
+                  res.end(INVALID_IMAGE_SOURCE_MESSAGE);
+                }
                 return true;
               }
-              if (await serveSource(source.path, source.cacheControl)) return true;
+              // Only the file served is checked for its type: a route-shaped
+              // source, such as one that redirects, is routed first, as in
+              // Next.js.
+              const assetLookupPath =
+                resolveAppRouterAssetPath(sourcePathname, pagesAssetPathPrefix, assetPrefix) ??
+                resolveClientBuildFile(sourceUrl.pathname, basePath, clientBuildFiles);
+              // A missing build asset goes through the pipeline, which answers
+              // its 404 before any type check, as in Next.js.
+              if (assetLookupPath !== null && hasStaticFile(staticCache, assetLookupPath)) {
+                // Next.js serves a static file to GET and HEAD only
+                // (router-server.ts answers any other method with 405), and
+                // fetchInternalImage keeps that status.
+                if (imageSourceMethod(webRequest) !== "GET") {
+                  res.writeHead(405);
+                  res.end(INTERNAL_RESPONSE_INVALID_MESSAGE);
+                  return true;
+                }
+                if (!(await admitSourcePath(assetLookupPath, assetLookupPath))) return true;
+                if (await serveSource(assetLookupPath)) return true;
+              }
+
+              // Any other source goes through the pipeline as a GET without
+              // the caller's headers, like Next.js' fetchInternalImage, so
+              // middleware admits it. A public file the pipeline selects is
+              // served from disk, and what an API route or page sends is the
+              // image source.
+              const source = await resolvePipelineImageSource(sourceUrl);
+              if (webRequest.signal.aborted) {
+                if (source?.kind === "route") {
+                  cancelResponseBody(source.response, webRequest.signal.reason);
+                }
+                return true;
+              }
+              if (source?.kind === "route") {
+                await serveRouteImageSource(
+                  req,
+                  res,
+                  source.response,
+                  parsedUrl,
+                  // The request headers after middleware's overrides.
+                  filesystemRequest.headers,
+                  allowedImageWidths,
+                  pagesImageConfig,
+                  webRequest.signal,
+                  (status, body) => {
+                    res.writeHead(status);
+                    res.end(body);
+                  },
+                  requestedStatic,
+                );
+                return true;
+              }
+              if (source?.kind === "status") {
+                const redirect = resolveImageSourceRedirect(
+                  source.status,
+                  source.location,
+                  remainingRedirects,
+                );
+                if (redirect !== null && "url" in redirect) {
+                  sourceHref = redirect.url;
+                  remainingRedirects--;
+                  continue;
+                }
+                if (redirect !== null) {
+                  res.writeHead(redirect.status);
+                  res.end(redirect.message);
+                  return true;
+                }
+                res.writeHead(internalResponseErrorStatus(source.status));
+                res.end(INTERNAL_RESPONSE_INVALID_MESSAGE);
+                return true;
+              }
+              if (source !== null) {
+                // Middleware can rewrite the source to a file of another type.
+                if (
+                  !(await admitSourcePath(
+                    staticCacheLookupPath(source.path) ?? source.path,
+                    source.path,
+                  ))
+                ) {
+                  return true;
+                }
+                if (await serveSource(source.path, source.cacheControl, source.etag)) {
+                  return true;
+                }
+              }
+              res.writeHead(400);
+              res.end(INVALID_IMAGE_SOURCE_MESSAGE);
+              return true;
             }
-            res.writeHead(400);
-            res.end(INVALID_IMAGE_SOURCE_MESSAGE);
-            return true;
           }
           if (
             !isServableFilesystemRoute(

@@ -652,6 +652,7 @@ export const __imageConfig = ${JSON.stringify({
     contentSecurityPolicy: config?.imageConfig?.contentSecurityPolicy,
     minimumCacheTTL: config?.imageConfig?.minimumCacheTTL,
     maximumResponseBody: config?.imageConfig?.maximumResponseBody,
+    maximumRedirects: config?.imageConfig?.maximumRedirects,
   })};
 export const __clientBuildFiles = __pagesClientAssets.clientBuildFiles ?? [];
 // The matcher reads recorded prerenders, and this stage can run without the
@@ -893,6 +894,7 @@ export function generateRscEntry(
     contentSecurityPolicy: config?.imageConfig?.contentSecurityPolicy,
     minimumCacheTTL: config?.imageConfig?.minimumCacheTTL,
     maximumResponseBody: config?.imageConfig?.maximumResponseBody,
+    maximumRedirects: config?.imageConfig?.maximumRedirects,
   };
   const manifestCode = buildAppRscManifestCode({
     deferEagerImports: Boolean(instrumentationPath),
@@ -937,6 +939,10 @@ async function __loadPrerenderPagesRoutes() {
 async function __loadPrerenderPagesAppComponent() {
   const __gspSsrEntry = await __ensureHybridPagesApplication();
   return __gspSsrEntry.getPagesAppComponent?.() ?? null;
+}
+async function __loadPrerenderPagesErrorPageRoute() {
+  const __gspSsrEntry = await __ensureHybridPagesApplication();
+  return __gspSsrEntry.getPagesErrorPageRoute?.() ?? null;
 }
 `
     : "export function __ensureHybridPagesApplication() {}";
@@ -1180,6 +1186,17 @@ function __getNavigationFontOwners(route, interceptionId) {
     const intercept = interceptionId != null ? owners.intercepts[interceptionId] : undefined;
     return intercept ? [...owners.route, ...intercept] : owners.route;
   });
+}
+// The hrefs of the owners' font stylesheets (see plugins/font-css.ts); null,
+// every font's, those of every owner known so far.
+async function __getFontStylesheets(owners) {
+  if (owners == null) {
+    return import(/* @vite-ignore */ ${JSON.stringify(`/@id/__x00__${DEV_FONT_OWNERS_ID}?stylesheets`)}).then((m) => m.default);
+  }
+  const hrefs = await Promise.all(owners.map((owner) =>
+    import(/* @vite-ignore */ ${JSON.stringify(`/@id/__x00__${DEV_FONT_OWNERS_ID}?stylesheet=`)} + encodeURIComponent(owner)).then((m) => m.default),
+  ));
+  return [...new Set(hrefs.flat())];
 }`
     : `function __getFontOwners(route, render) {
   if (!__vinextFontOwners) return null;
@@ -1192,13 +1209,25 @@ function __getNavigationFontOwners(route, interceptionId) {
   if (!owners) return [];
   const intercept = interceptionId != null ? owners.intercepts?.[interceptionId] : undefined;
   return intercept ? [...(owners.route ?? []), ...intercept] : (owners.route ?? []);
+}
+// The hrefs of the owners' font stylesheets (see plugins/font-css.ts), from
+// the build's manifest, whatever modules this server has run.
+async function __getFontStylesheets(owners) {
+  const stylesheets = __vinextFontOwners?.stylesheets;
+  if (!stylesheets) return [];
+  return [...new Set((owners ?? Object.keys(stylesheets)).flatMap((owner) => stylesheets[owner] ?? []))];
 }`
 }
-function __getRouteFonts(owners) {
+// next.config's crossOrigin for the font stylesheets.
+const __fontCrossOrigin = ${JSON.stringify(crossOrigin ? { crossOrigin } : {})};
+async function __getRouteFonts(owners) {
   const styles = _getSSRFontStyles(owners);
   const preloads = _getSSRFontPreloads(owners);
   const links = _getSSRFontLinks(owners);
-  return styles.length > 0 || preloads.length > 0 || links.length > 0 ? { styles, preloads, links } : null;
+  const stylesheets = await __getFontStylesheets(owners);
+  return styles.length > 0 || preloads.length > 0 || links.length > 0 || stylesheets.length > 0
+    ? { styles, preloads, links, stylesheets, ...__fontCrossOrigin }
+    : null;
 }
 ${
   hasPagesDir
@@ -1474,6 +1503,8 @@ function __createFallbackRenderer() {
     getFontLinks: _getSSRFontLinks,
     getFontPreloads: _getSSRFontPreloads,
     getFontStyles: _getSSRFontStyles,
+    getFontStylesheets: __getFontStylesheets,
+    fontCrossOrigin: __fontCrossOrigin.crossOrigin,
   },
   makeThenableParams,
   sanitizer: __sanitizeErrorForClient,
@@ -1524,7 +1555,7 @@ function hasInterceptionId(interceptionId) {
 async function buildPageElements(route, params, routePath, pageRequest, displayPathname = routePath, scriptNonce) {
   // Hydrate lazy page/route-handler modules before any synchronous read.
   await __ensureRouteLoaded(route, pageRequest.opts);
-  const routeFonts = __getRouteFonts(
+  const routeFonts = await __getRouteFonts(
     await __getNavigationFontOwners(
       route,
       pageRequest?.opts?.interceptPage != null ? (pageRequest.opts.interceptionId ?? null) : null,
@@ -2234,7 +2265,8 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
   ${
     hasPagesDir
       ? `loadPrerenderPagesRoutes: __loadPrerenderPagesRoutes,
-  loadPrerenderPagesAppComponent: __loadPrerenderPagesAppComponent,`
+  loadPrerenderPagesAppComponent: __loadPrerenderPagesAppComponent,
+  loadPrerenderPagesErrorPageRoute: __loadPrerenderPagesErrorPageRoute,`
       : ""
   }
   ${

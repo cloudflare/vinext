@@ -584,6 +584,15 @@ describe("App Router Production server (startProdServer)", () => {
                 fileName: "vinext-test-literal%2Fname.js",
                 source: "export const encodedDelimiter = true;\n",
               });
+              // Build output outside _next/static/media, which Next.js's image
+              // optimizer does not classify as static.
+              this.emitFile({
+                type: "asset",
+                fileName: "_next/static/chunks/vinext-test-non-media.png",
+                source: fs.readFileSync(
+                  path.resolve(import.meta.dirname, "fixtures/images/test-4x3.png"),
+                ),
+              });
             },
           },
         ],
@@ -2875,6 +2884,143 @@ describe("App Router Production server (startProdServer)", () => {
     expect(head.headers.get("x-vinext-cache")).toBe("MISS");
   });
 
+  // Ported from Next.js: fetchInternalImage follows a local source's redirect
+  // up to images.maximumRedirects, then answers 508
+  // (packages/next/src/server/image-optimizer.ts; test/e2e/image-optimizer/util.ts,
+  // "should return 508 after redirecting too many times").
+  it("follows a redirect a local image source answers with, up to images.maximumRedirects", async () => {
+    const imagePath = (source: string) =>
+      `${baseUrl}/_next/image?url=${encodeURIComponent(source)}&w=64&q=75`;
+
+    const redirected = await fetch(imagePath("/image-source-redirect.png"), {
+      headers: { Accept: "image/webp" },
+    });
+    expect(redirected.status).toBe(200);
+    expect(redirected.headers.get("content-type")).toContain("image/png");
+    await redirected.arrayBuffer();
+
+    // A source with no image extension is routed before its type is checked.
+    // Ported from Next.js: test/e2e/image-optimizer-internal-redirect
+    // ("should follow a relative redirect from a relative image src").
+    const routeShaped = await fetch(imagePath("/image-source-redirect"), {
+      headers: { Accept: "image/webp" },
+    });
+    expect(routeShaped.status).toBe(200);
+    expect(routeShaped.headers.get("content-type")).toContain("image/png");
+    await routeShaped.arrayBuffer();
+
+    const loop = await fetch(imagePath("/image-source-redirect-loop.png"));
+    expect(loop.status).toBe(508);
+    expect(await loop.text()).toBe('"url" parameter is valid but internal response is invalid');
+  });
+
+  // Next.js reads `isStatic`, which makes the image immutable, from the
+  // requested URL in validateParams, before fetchInternalImage follows a
+  // redirect (packages/next/src/server/image-optimizer.ts). A URL that
+  // redirects to a build asset keeps a must-revalidate policy.
+  it("serves a build asset an image source redirects to without the immutable policy", async () => {
+    const page = await (await fetch(`${baseUrl}/image-source-redirect-asset`)).text();
+    const asset = page.match(/src="(\/_next\/static\/media\/[^"]+\.png)"/)?.[1];
+    expect(asset).toBeTruthy();
+    const imagePath = (source: string) =>
+      `${baseUrl}/_next/image?url=${encodeURIComponent(source)}&w=64&q=75`;
+
+    const direct = await fetch(imagePath(asset!));
+    expect(direct.status).toBe(200);
+    expect(direct.headers.get("cache-control")).toBe("public, max-age=315360000, immutable");
+    await direct.arrayBuffer();
+
+    // Next.js serves a static file to GET and HEAD only (router-server.ts
+    // answers any other method with 405), and fetchInternalImage keeps that
+    // status, so a POST's build asset source is refused with it.
+    const post = await fetch(imagePath(asset!), { method: "POST" });
+    expect(post.status).toBe(405);
+    expect(post.headers.get("allow")).toBeNull();
+    expect(await post.text()).toBe('"url" parameter is valid but internal response is invalid');
+
+    const redirected = await fetch(imagePath(`/image-source-redirect-to${asset}`));
+    expect(redirected.status).toBe(200);
+    expect(redirected.headers.get("content-type")).toContain("image/png");
+    expect(redirected.headers.get("cache-control")).toBe(
+      "public, max-age=31536000, must-revalidate",
+    );
+    await redirected.arrayBuffer();
+
+    // The inverse: a build asset URL that redirects to a public file stays
+    // immutable, as `isStatic` is read from the URL requested.
+    const alias = await fetch(imagePath("/_next/static/media/image-source-alias.png"));
+    expect(alias.status).toBe(200);
+    expect(alias.headers.get("content-type")).toContain("image/png");
+    expect(alias.headers.get("cache-control")).toBe("public, max-age=315360000, immutable");
+    await alias.arrayBuffer();
+
+    // Next.js' `isStatic` covers the build's media output only, so another
+    // static-shaped URL that redirects keeps the must-revalidate policy.
+    const nonMediaAlias = await fetch(imagePath("/_next/static/image-source-alias.png"));
+    expect(nonMediaAlias.status).toBe(200);
+    expect(nonMediaAlias.headers.get("cache-control")).toMatch(/must-revalidate$/);
+    await nonMediaAlias.arrayBuffer();
+  });
+
+  // Next.js answers a static (`/_next/static/media/*`) source with a ten-year
+  // immutable max-age: setResponseHeaders in
+  // packages/next/src/server/image-optimizer.ts, asserted by
+  // test/e2e/next-image-new/app-dir/app-dir-static.test.ts.
+  it("sends a statically imported /_next/image source a ten-year immutable max-age", async () => {
+    const html = await (await fetch(`${baseUrl}/image-static-source`)).text();
+    const imgTag = html.match(/<img[^>]*id="static-source"[^>]*>/)?.[0];
+    const src = imgTag?.match(/\ssrc="([^"]+)"/)?.[1].replaceAll("&amp;", "&");
+    expect(src).toBeDefined();
+    const imageUrl = new URL(src!, baseUrl);
+    expect(imageUrl.pathname).toBe("/_next/image");
+    expect(imageUrl.searchParams.get("url")).toMatch(/^\/_next\/static\/media\/source\..+\.png$/);
+
+    const res = await fetch(imageUrl);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("image/png");
+    expect(res.headers.get("cache-control")).toBe("public, max-age=315360000, immutable");
+    const etag = res.headers.get("etag");
+    await res.arrayBuffer();
+
+    // fetch() adds `Cache-Control: no-cache` to conditional requests, so
+    // revalidate over raw HTTP like a browser does.
+    const notModified = await rawHttpRequest(imageUrl, { headers: { "If-None-Match": etag! } });
+    expect(notModified.status).toBe(304);
+    expect(notModified.headers["cache-control"]).toBe("public, max-age=315360000, immutable");
+  });
+
+  // Only a `${basePath}/_next/static/media` (or `/_next/static/immutable/media`)
+  // href is static in Next.js (`isStatic` in image-optimizer.ts). Other build
+  // output keeps the larger of minimumCacheTTL and the max-age a direct
+  // request for it gets.
+  it("revalidates a /_next/image source from build output outside _next/static/media", async () => {
+    const source = "/_next/static/chunks/vinext-test-non-media.png";
+    const direct = await fetch(`${baseUrl}${source}`);
+    expect(direct.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+    await direct.arrayBuffer();
+
+    const res = await fetch(`${baseUrl}/_next/image?url=${encodeURIComponent(source)}&w=64&q=75`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("image/png");
+    expect(res.headers.get("cache-control")).toBe("public, max-age=31536000, must-revalidate");
+    await res.arrayBuffer();
+  });
+
+  // Next.js answers a source its static handler refuses as an ImageError,
+  // before it sets the image's Cache-Control.
+  it("sends no image Cache-Control with a static /_next/image source's 405", async () => {
+    const html = await (await fetch(`${baseUrl}/image-static-source`)).text();
+    const src = html
+      .match(/<img[^>]*id="static-source"[^>]*>/)?.[0]
+      .match(/\ssrc="([^"]+)"/)?.[1]
+      .replaceAll("&amp;", "&");
+    expect(src).toBeDefined();
+    const res = await fetch(new URL(src!, baseUrl), { method: "POST", body: "ignored" });
+    expect(res.status).toBe(405);
+    expect(res.headers.get("cache-control")).toBeNull();
+    await res.arrayBuffer();
+  });
+
   it("sends no x-nextjs-cache or x-vinext-cache on a 304 or an error from /_next/image", async () => {
     const imageUrl = `${baseUrl}/_next/image?url=%2Fheart.png&w=64&q=75`;
     const first = await fetch(imageUrl);
@@ -2894,14 +3040,89 @@ describe("App Router Production server (startProdServer)", () => {
     for (const [query, status] of [
       ["url=%2Fheart.png&w=65&q=75", 400],
       ["url=%2Flogo%2Flogo.svg&w=64&q=75", 400],
-      ["url=%2Fmissing.png&w=64&q=75", 400],
+      // Next.js keeps a missing source's 404.
+      ["url=%2Fmissing.png&w=64&q=75", 404],
+      // A missing build asset keeps its 404 too: Next.js' fetchInternalImage
+      // rejects the status before it checks the type.
+      ["url=%2F_next%2Fstatic%2Fmissing.js&w=64&q=75", 404],
     ] as const) {
       const res = await fetch(`${baseUrl}/_next/image?${query}`);
       expect(res.status, query).toBe(status);
       expect(res.headers.get("x-nextjs-cache"), query).toBeNull();
       expect(res.headers.get("x-vinext-cache"), query).toBeNull();
-      await res.arrayBuffer();
+      const body = await res.text();
+      if (status === 404) {
+        expect(body, query).toBe('"url" parameter is valid but internal response is invalid');
+      }
     }
+  });
+
+  // Next.js's optimizer fetches a public file through its static handler and
+  // serves it with that response's ETag base64url-encoded (extractEtag),
+  // unquoted, answering it with a 304 (sendEtagResponse).
+  it("sends a public /_next/image source's ETag encoded and answers it with a 304", async () => {
+    const direct = await fetch(`${baseUrl}/heart.png`);
+    const fileEtag = direct.headers.get("etag");
+    expect(fileEtag).toMatch(/^W\/"/);
+    const fileBody = Buffer.from(await direct.arrayBuffer());
+
+    const imageUrl = new URL(`${baseUrl}/_next/image?url=%2Fheart.png&w=64&q=75`);
+    const first = await fetch(imageUrl);
+    expect(first.status).toBe(200);
+    const etag = first.headers.get("etag");
+    expect(etag).toBe(Buffer.from(fileEtag!).toString("base64url"));
+    await first.arrayBuffer();
+
+    // fetch() adds `Cache-Control: no-cache` to conditional requests, so
+    // revalidate over raw HTTP like a browser does.
+    for (const ifNoneMatch of [etag!, `W/${etag}`, `other, ${etag}`]) {
+      const notModified = await rawHttpRequest(imageUrl, {
+        headers: { "If-None-Match": ifNoneMatch },
+      });
+      expect(notModified.status, ifNoneMatch).toBe(304);
+      expect(notModified.headers.etag).toBe(etag);
+      expect(notModified.body).toHaveLength(0);
+      // Only the headers Next.js sets before sendEtagResponse ends the response.
+      // (The fixture's headers() rule for /_next/image adds its own CSP and
+      // Content-Type to every response of the endpoint, as Next.js does.)
+      expect(notModified.headers.vary).toBe("Accept");
+      expect(notModified.headers["cache-control"]).toBe(first.headers.get("cache-control"));
+      expect(notModified.headers["content-security-policy"]).toBe("config-csp");
+      for (const name of ["content-disposition", "x-content-type-options", "accept-ranges"]) {
+        expect(notModified.headers[name], name).toBeUndefined();
+      }
+    }
+    const rawEtag = await rawHttpRequest(imageUrl, { headers: { "If-None-Match": fileEtag! } });
+    expect(rawEtag.status).toBe(200);
+    expect(rawEtag.headers.etag).toBe(etag);
+    // Next.js's image response has no Last-Modified, so fresh() never matches
+    // If-Modified-Since, even beside a matching If-None-Match.
+    expect(rawEtag.headers["last-modified"]).toBeUndefined();
+    const lastModified = direct.headers.get("last-modified")!;
+    const revalidations: Record<string, string>[] = [
+      { "If-Modified-Since": lastModified },
+      { "If-None-Match": etag!, "If-Modified-Since": lastModified },
+      // The image handler reads the request headers after middleware's overrides.
+      { "If-None-Match": etag!, "x-mw-drop-if-none-match": "1" },
+    ];
+    for (const headers of revalidations) {
+      const revalidated = await rawHttpRequest(imageUrl, { headers });
+      expect(revalidated.status, JSON.stringify(headers)).toBe(200);
+      expect(revalidated.body).toEqual(fileBody);
+    }
+  });
+
+  // Next.js's static handler keeps an ETag `headers()` set, and extractEtag
+  // encodes that one.
+  it("encodes the ETag headers() stages for a public /_next/image source", async () => {
+    const imageUrl = new URL(`${baseUrl}/_next/image?url=%2Fheart.png%3Fetag%3Dstaged&w=64&q=75`);
+    const first = await fetch(imageUrl);
+    expect(first.status).toBe(200);
+    const etag = first.headers.get("etag");
+    expect(etag).toBe(Buffer.from('"staged-source-etag"').toString("base64url"));
+    await first.arrayBuffer();
+    const notModified = await rawHttpRequest(imageUrl, { headers: { "If-None-Match": etag! } });
+    expect(notModified.status).toBe(304);
   });
 
   // Ported from Next.js: test/e2e/og-api/index.test.ts
@@ -3030,6 +3251,31 @@ describe("App Router Production server (startProdServer)", () => {
     expect(await html.text()).toBe("The requested resource isn't a valid image.");
   });
 
+  // Ported from Next.js: test/e2e/image-optimizer/util.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/image-optimizer/util.ts
+  // ("should error if the resource isn't a valid image"). Next.js' imageOptimizerTransform
+  // keeps the type-not-allowed message for SVG without dangerouslyAllowSVG.
+  it("refuses a public file that is no image as an invalid /_next/image source", async () => {
+    const res = await fetch(`${baseUrl}/_next/image?url=%2Ftest1.js&w=64&q=75`);
+    expect(res.status).toBe(400);
+    expect(await res.text()).toBe("The requested resource isn't a valid image.");
+
+    const svg = await fetch(`${baseUrl}/_next/image?url=%2Ftransparent-image.svg&w=64&q=75`);
+    expect(svg.status).toBe(400);
+    expect(await svg.text()).toBe('"url" parameter is valid but image type is not allowed');
+  });
+
+  // Next.js' detectContentType types a source by its bytes, not its name.
+  it("answers a refused public file as its bytes are typed, not its extension", async () => {
+    const svgAsText = await fetch(`${baseUrl}/_next/image?url=%2Fsvg-as-text.txt&w=64&q=75`);
+    expect(svgAsText.status).toBe(400);
+    expect(await svgAsText.text()).toBe('"url" parameter is valid but image type is not allowed');
+
+    const textAsSvg = await fetch(`${baseUrl}/_next/image?url=%2Ftext-as-image.svg&w=64&q=75`);
+    expect(textAsSvg.status).toBe(400);
+    expect(await textAsSvg.text()).toBe("The requested resource isn't a valid image.");
+  });
+
   describe("with basePath", () => {
     const fixtureRoot = useFixtureBuild(() =>
       copyIsolatedFixture(APP_PUBLIC_BASEPATH_FIXTURE_DIR, "vinext-app-public-basepath-"),
@@ -3085,8 +3331,11 @@ describe("App Router Production server (startProdServer)", () => {
       const protectedImageRes = await fetch(
         `${tmpBaseUrl}/app/_next/image?url=%2Fapp%2Fmembers%20only%2Fprivate.png&w=640&q=75`,
       );
-      expect(protectedImageRes.status).toBe(400);
-      expect(await protectedImageRes.text()).toBe("The requested resource isn't a valid image.");
+      // Middleware answers the source with 403, which Next.js keeps.
+      expect(protectedImageRes.status).toBe(403);
+      expect(await protectedImageRes.text()).toBe(
+        '"url" parameter is valid but internal response is invalid',
+      );
     });
   });
 
