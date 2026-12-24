@@ -34502,8 +34502,13 @@ describe("cache scope guards for dynamic APIs", () => {
       await import("../packages/vinext/src/shims/cache-runtime.js");
     const { unstable_cache, setCacheHandler, MemoryCacheHandler } =
       await import("../packages/vinext/src/shims/cache.js");
-    const { headers, consumeInvalidDynamicUsageError } =
-      await import("../packages/vinext/src/shims/headers.js");
+    const {
+      headers,
+      cookies,
+      consumeInvalidDynamicUsageError,
+      consumeRenderRequestApiUsage,
+      consumeDynamicUsage,
+    } = await import("../packages/vinext/src/shims/headers.js");
     const { connection } = await import("../packages/vinext/src/shims/server.js");
     const { createRequestContext, runWithRequestContext } =
       await import("../packages/vinext/src/shims/unified-request-context.js");
@@ -34511,7 +34516,7 @@ describe("cache scope guards for dynamic APIs", () => {
     setCacheHandler(new MemoryCacheHandler());
     const caught: unknown[] = [];
     const readsRequest = unstable_cache(async () => {
-      for (const read of [headers, connection]) {
+      for (const read of [headers, cookies, connection]) {
         try {
           await read();
         } catch (error) {
@@ -34532,9 +34537,14 @@ describe("cache scope guards for dynamic APIs", () => {
     await runWithRequestContext(ctx, async () => {
       await expect(cached()).resolves.toBe("fallback");
       expect(consumeInvalidDynamicUsageError()).toBeNull();
+      // Thrown before dynamic tracking, so the rejected reads don't make the
+      // outer render request-dependent.
+      expect(consumeRenderRequestApiUsage()).toEqual([]);
+      expect(consumeDynamicUsage()).toBe(false);
     });
     expect(caught.map((error) => (error as Error).message)).toEqual([
       expect.stringContaining("`headers()` can't be read inside `unstable_cache()`"),
+      expect.stringContaining("`cookies()` can't be read inside `unstable_cache()`"),
       expect.stringContaining("`connection()` can't be called inside `unstable_cache()`"),
     ]);
 
