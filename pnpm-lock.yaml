@@ -2449,6 +2449,8 @@ importers:
 
   tests/fixtures/pages-invalid-global-css-md-page: {}
 
+  tests/fixtures/pages-invalid-global-css-middleware: {}
+
   tests/fixtures/pages-invalid-global-css-nested: {}
 
   tests/fixtures/pages-invalid-global-css-query: {}

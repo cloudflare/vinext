@@ -367,6 +367,52 @@ describe("Invalid Global CSS in the custom 404 page (vinext dev)", () => {
   }, 60_000);
 });
 
+describe("Invalid Global CSS in an app with middleware and instrumentation (vinext dev)", () => {
+  // With middleware, `next dev` answers a `_next/data` request for /404 with
+  // `{}` before it compiles the 404 page (router-server.ts `invokeRender`).
+  it("doesn't check the 404 page for its data request", async () => {
+    await withIsolatedDevServer("pages-invalid-global-css-middleware", async (_server, baseUrl) => {
+      const page = await fetchPage(baseUrl, "/missing");
+      expect(page.status).toBe(500);
+      expect(page.html).toContain("Location: pages/404.js");
+
+      const data = await fetch(`${baseUrl}/_next/data/test-build-id/404.json`, {
+        headers: { "x-nextjs-data": "1" },
+      });
+      const body = await data.text();
+      expect(body).not.toContain("Global CSS cannot be imported");
+      expect(data.status).not.toBe(500);
+    });
+  }, 60_000);
+
+  // `next dev` reports a compilation error without calling onRequestError
+  // (next-dev-server.ts wraps it in WrappedBuildError), which only the page
+  // handler's own errors reach.
+  it("doesn't report a css-global error to onRequestError", async () => {
+    const errors = ((
+      globalThis as { __vinextGlobalCssRequestErrors?: unknown[] }
+    ).__vinextGlobalCssRequestErrors = []);
+    try {
+      await withIsolatedDevServer(
+        "pages-invalid-global-css-middleware",
+        async (_server, baseUrl) => {
+          const invalid = await fetchPage(baseUrl, "/invalid");
+          expect(invalid.status).toBe(500);
+          expect(reportedError(invalid.html)).toContain(CSS_GLOBAL_TEXT);
+          expect(errors).toEqual([]);
+
+          // The hook itself runs for a render error.
+          expect((await fetchPage(baseUrl, "/throws")).status).toBe(500);
+          expect(errors).toEqual([{ message: "render failed", path: "/throws" }]);
+        },
+      );
+    } finally {
+      delete (globalThis as { __vinextGlobalCssRequestErrors?: unknown[] })
+        .__vinextGlobalCssRequestErrors;
+    }
+  }, 60_000);
+});
+
 // Turbopack only validates Pages CSS imports when the project has no App
 // Router. Creating or removing an empty app/ directory changes no module, so a
 // page checked before it must follow the current layout.
@@ -406,7 +452,9 @@ describe("Pages Router global CSS imports that Next.js accepts (vinext dev)", ()
   }, 60_000);
 
   // Vite records the asset of a `new URL(…, import.meta.url)` reference as an
-  // imported module of the page, but it adds no stylesheet.
+  // imported module of the page, but it adds no stylesheet, and a JavaScript
+  // asset referenced that way (`lib/asset.js`, which imports global CSS) never
+  // runs.
   it("serves a page that references global CSS with new URL(…, import.meta.url)", async () => {
     await withIsolatedDevServer("pages-global-css-new-url", async (_server, baseUrl) => {
       const { status, html } = await fetchPage(baseUrl);

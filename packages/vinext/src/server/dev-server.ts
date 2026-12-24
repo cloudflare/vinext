@@ -93,6 +93,7 @@ import { sanitizeDestination } from "../config/config-matchers.js";
 import {
   assertPagesDevGlobalCssImports,
   collectPagesDevInitialStylesheetHeadHTML,
+  PagesDevGlobalCssImportError,
 } from "./pages-dev-stylesheets.js";
 import {
   assertPagesStaticPathsUsage,
@@ -1145,8 +1146,10 @@ export function createSSRHandler(
 
         // `next dev` fails the page's compilation on a css-global error, so
         // none of its code runs and no data request, redirect or notFound
-        // answers it: check the page's client graph before loading it.
-        if (checkGlobalCssImport) {
+        // answers it: check the page's client graph before loading it. With
+        // middleware, a `_next/data` request for /404 gets `{}` before
+        // `next dev` compiles /404 (router-server.ts `invokeRender`).
+        if (checkGlobalCssImport && !(isDataReq && hasMiddleware && route.pattern === "/404")) {
           await assertPagesDevGlobalCssImports(
             server,
             [findRouteFileWithExts(pagesDir, "_app", matcher), route.filePath],
@@ -2233,34 +2236,37 @@ export function createSSRHandler(
         // ssrFixStacktrace() is specific to ssrLoadModule and is not applicable
         // when using ModuleRunner — no stack trace fixup is needed here.
         logRequestError(e);
-        // Report error via instrumentation hook if registered
-        await reportRequestError(
-          e,
-          {
-            path: url,
-            method: req.method ?? "GET",
-            headers: Object.fromEntries(
-              Object.entries(req.headers)
-                // Exclude HTTP/2 pseudo-headers (RFC 7540 §8.1.2.1) — they are
-                // not real request headers. See: cloudflare/vinext#2013
-                .filter(([k]) => !k.startsWith(":")),
-            ),
-          },
-          {
-            routerKind: "Pages Router",
-            routePath: route.pattern,
-            routeType: "render",
-            revalidateReason: isOnDemandRevalidateRequest(
-              Array.isArray(req.headers[PRERENDER_REVALIDATE_HEADER])
-                ? req.headers[PRERENDER_REVALIDATE_HEADER]?.[0]
-                : req.headers[PRERENDER_REVALIDATE_HEADER],
-            )
-              ? "on-demand"
-              : isStaticPropsRender
-                ? "stale"
-                : undefined,
-          },
-        );
+        // Report error via instrumentation hook if registered. A css-global
+        // error is a compilation error, which `next dev` reports without the
+        // hook (next-dev-server.ts `WrappedBuildError`).
+        if (!(e instanceof PagesDevGlobalCssImportError))
+          await reportRequestError(
+            e,
+            {
+              path: url,
+              method: req.method ?? "GET",
+              headers: Object.fromEntries(
+                Object.entries(req.headers)
+                  // Exclude HTTP/2 pseudo-headers (RFC 7540 §8.1.2.1) — they are
+                  // not real request headers. See: cloudflare/vinext#2013
+                  .filter(([k]) => !k.startsWith(":")),
+              ),
+            },
+            {
+              routerKind: "Pages Router",
+              routePath: route.pattern,
+              routeType: "render",
+              revalidateReason: isOnDemandRevalidateRequest(
+                Array.isArray(req.headers[PRERENDER_REVALIDATE_HEADER])
+                  ? req.headers[PRERENDER_REVALIDATE_HEADER]?.[0]
+                  : req.headers[PRERENDER_REVALIDATE_HEADER],
+              )
+                ? "on-demand"
+                : isStaticPropsRender
+                  ? "stale"
+                  : undefined,
+            },
+          );
         // Try to render custom 500 error page
         try {
           await renderErrorPage(
