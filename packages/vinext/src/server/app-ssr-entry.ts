@@ -31,7 +31,10 @@ import {
 } from "vinext/shims/navigation-server";
 import { runWithNavigationContext } from "vinext/shims/navigation-state";
 import { startCandidateSearchParamsGate } from "./app-ssr-search-params-gate.js";
-import { onRenderDynamicLatched } from "vinext/shims/internal/headers-state";
+import {
+  isRenderDynamicLatched,
+  onRenderDynamicLatched,
+} from "vinext/shims/internal/headers-state";
 import { createClientPageSsrSearchParamsSource } from "./app-page-search-params-observation.js";
 import { runWithRootParamsScope, type RootParams } from "vinext/shims/root-params";
 import { isOpenRedirectShaped, repeatedSlashRedirectResponse } from "./open-redirect.js";
@@ -873,6 +876,18 @@ export async function handleSsr(
               settleFlightComplete = resolve;
             })
           : null;
+        // Calls `listener` once the render uses a dynamic API, at once if it
+        // already has. Such a render is never stored, and its Flight payload
+        // may never end (a "use cache" fill after cookies() is a hole the
+        // prerender never fills), so the client prerender ends then instead
+        // of waiting for it, as `renderToReadableStream` returned at the shell.
+        const watchRenderDynamic = (listener: () => void): (() => void) => {
+          if (isRenderDynamicLatched()) {
+            listener();
+            return () => {};
+          }
+          return onRenderDynamicLatched(listener);
+        };
         const htmlCancellation = createRenderStreamCancellation();
         // React emits a preload `Link` header (capped to `maxHeadersLength`)
         // via `onHeaders`. It fires before the shell resolves, so `linkHeader`
@@ -1151,6 +1166,7 @@ export async function handleSsr(
               renderOptions,
               clientPrerenderRoute,
               flightComplete ?? Promise.resolve(),
+              watchRenderDynamic,
             );
             return Object.assign(document, { allReady: Promise.resolve() });
           };

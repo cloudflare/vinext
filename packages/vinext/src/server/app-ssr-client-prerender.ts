@@ -92,6 +92,8 @@ export function runInClientPrerender<T>(
  *
  * @param flightComplete - Settles once the render's Flight client has been
  *   handed the whole payload.
+ * @param watchRenderDynamic - Calls its listener once the render uses a
+ *   dynamic API, and returns a function that stops watching.
  */
 export async function prerenderClientDocument(
   prerender: StaticPrerender,
@@ -99,7 +101,9 @@ export async function prerenderClientDocument(
   renderOptions: RenderToReadableStreamOptions,
   route: string | undefined,
   flightComplete: Promise<void>,
+  watchRenderDynamic: (listener: () => void) => () => void,
 ): Promise<ReadableStream<Uint8Array>> {
+  let stopWatchingDynamic = (): void => {};
   const controller = new AbortController();
   const renderController = new AbortController();
   const requestSignal = renderOptions.signal;
@@ -132,6 +136,12 @@ export async function prerenderClientDocument(
         // render (Next.js's `runInSequentialTasks` abort).
         void afterFirstTaskWithPayload(flightComplete).then(() => {
           controller.abort();
+        });
+        // A render that turns dynamic is never stored, and its payload may
+        // never end. Aborted in a microtask: the dynamic API may be called
+        // from inside this render.
+        stopWatchingDynamic = watchRenderDynamic(() => {
+          queueMicrotask(() => controller.abort());
         });
         return pending;
       },
@@ -167,6 +177,7 @@ export async function prerenderClientDocument(
       },
     });
   } finally {
+    stopWatchingDynamic();
     requestSignal?.removeEventListener("abort", abortWithRequest);
     renderController.abort();
   }

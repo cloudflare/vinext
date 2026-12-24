@@ -114,6 +114,9 @@ export default {
         // so knip cannot trace the import statically.
         "src/server/prerender-work-unit-setup.ts",
         "src/shims/internal/dev-hmr-generation.ts",
+        // Imported by code the track-dynamic-imports transform injects into
+        // SSR modules, so knip cannot trace the import statically.
+        "src/shims/internal/track-dynamic-import.ts",
         "src/server/app-page-element-builder.ts",
         "src/server/app-page-request.ts",
         "src/server/app-hook-warning-suppression.ts",
