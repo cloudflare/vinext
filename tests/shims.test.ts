@@ -5864,28 +5864,6 @@ describe("request APIs in a Cache Components prerender", () => {
     );
   }
 
-  it("a probe still reads a complete body to its end just past the deadline", async () => {
-    const { runWithExecutionContext } =
-      await import("../packages/vinext/src/shims/request-context.js");
-    const { CACHEABILITY_REQUEST_STATE } =
-      await import("../packages/vinext/src/shims/cacheability-classification.js");
-    const { finalizeWorkerCacheabilityResponse } =
-      await import("../packages/vinext/src/server/cacheability-request.js");
-    const ctx = {
-      [CACHEABILITY_REQUEST_STATE]: {
-        captureDeadlineAt: Date.now() - 1,
-        mode: "probe" as const,
-        route: { kind: "app-route" as const, pattern: "/page" },
-      },
-      waitUntil() {},
-    };
-    const finalized = await runWithExecutionContext(ctx, () =>
-      finalizeWorkerCacheabilityResponse(new Response("done"), ctx),
-    );
-    const result = (await finalized.json()) as Record<string, unknown>;
-    expect(result.reason).not.toBe("response body did not complete before the probe deadline");
-  });
-
   it("a probe stops waiting for a render that never settles at its deadline", async () => {
     const { owned, result } = await probeInOwner(50, () => new Promise<Response>(() => {}));
     expect(owned.headers.get("cache-control")).toContain("no-store");

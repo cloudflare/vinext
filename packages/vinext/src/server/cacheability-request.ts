@@ -388,10 +388,8 @@ async function drainProbeBody(
   let timeout: ReturnType<typeof setTimeout> | undefined;
   try {
     while (true) {
-      // Past the deadline, a read still gets one task, so a body that is
-      // already complete (such as a Route Handler's replayed from memory,
-      // whose response arrived just past the deadline) still reaches EOF.
-      const remaining = Math.max(0, deadlineAt - Date.now());
+      const remaining = deadlineAt - Date.now();
+      if (remaining <= 0) return PROBE_BODY_DEADLINE;
       const result = await Promise.race([
         reader.read(),
         new Promise<null>((resolve) => {
@@ -1028,8 +1026,13 @@ export async function finalizeWorkerCacheabilityResponse(
   // A private-cache boundary, or a request API that hangs in a Cache
   // Components prerender, suspends before request-private user code runs.
   // Only those dedicated framework bailouts may outrank an internal render
-  // status; ordinary dynamic usage must never hide a genuine route 5xx.
-  if (state.probeBailout) {
+  // status; ordinary dynamic usage must never hide a genuine route 5xx. A
+  // request API read that didn't end the render (such as from the body of a
+  // Route Handler that answered with a 500) doesn't hide the 500 either.
+  if (
+    state.probeBailout &&
+    !(state.probeBailout.kind === "request-api" && response.status >= 500)
+  ) {
     await response.body?.cancel().catch(() => {});
     return probeResponse(state, "dynamic", state.probeBailout.outcome, response.status);
   }

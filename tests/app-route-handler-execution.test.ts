@@ -817,6 +817,30 @@ describe("app route handler execution helpers", () => {
     },
   );
 
+  it("keeps a probe's 500 when a handler that answered with it reads headers() again from its body", async () => {
+    const { probe } = await runRouteInOwner(
+      () =>
+        Promise.all([headers(), Promise.reject(new Error("caught"))]).then(
+          () => new Response("unreachable"),
+          () =>
+            new Response(
+              new ReadableStream<Uint8Array>({
+                async start(controller) {
+                  controller.enqueue(new TextEncoder().encode("failed"));
+                  await new Promise((resolve) => setTimeout(resolve, 10));
+                  await headers();
+                  controller.close();
+                },
+              }),
+              { status: 500 },
+            ),
+        ),
+      () => {},
+      200,
+    );
+    expect(probe).toMatchObject({ reason: "route returned HTTP 500", state: "probe-failed" });
+  });
+
   it("stops a probe at its deadline while onRequestError never finishes reporting", async () => {
     const { probe } = await runRouteInOwner(
       async () => {
