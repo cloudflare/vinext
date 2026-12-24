@@ -2350,6 +2350,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   const {
     supportsNativeTypeofWindowFolding: useNativeTypeofWindowFolding,
     supportsTopLevelTsconfig: canPassTsconfigToVite,
+    supportsQueryStylesheetPreload: versionStylesheetsInJs,
   } = assertSupportedViteVersion();
   // Reserve CLI ownership while evaluating the outer config, before an earlier
   // plugin's config hook can create a nested programmatic Vite server.
@@ -5256,6 +5257,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                           nextConfig.deploymentId,
                           context.hostType,
                           context.hostId,
+                          versionStylesheetsInJs,
                         ),
                 },
               }

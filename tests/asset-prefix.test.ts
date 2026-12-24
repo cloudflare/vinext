@@ -40,6 +40,7 @@ import { createWorkerFileNames } from "../packages/vinext/src/build/client-build
 import { resolveAppRouterAssetPath } from "../packages/vinext/src/server/prod-server.js";
 import { normalizeAssetPrefix } from "../packages/vinext/src/config/next-config.js";
 import { renderVinextBuiltUrl } from "../packages/vinext/src/utils/built-asset-url.js";
+import { supportsQueryStylesheetPreload } from "../packages/vinext/src/utils/vite-version.js";
 
 const APP_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-basic");
 const ROOT_NODE_MODULES = path.resolve(import.meta.dirname, "../node_modules");
@@ -148,6 +149,23 @@ describe("renderVinextBuiltUrl", () => {
         "cdn/_next/static/chunks/main.js",
       ),
     ).toBe("/cdn/_next/static/css/app.css?dpl=dpl_123");
+  });
+
+  it("keeps stylesheets in JavaScript unversioned before Vite 8.3.2", () => {
+    // Vite before 8.3.2 (vitejs/vite#23611) modulepreloads a stylesheet URL
+    // with a query instead of applying it.
+    expect(
+      renderVinextBuiltUrl(
+        "_next/static/css/app.css",
+        "",
+        "dpl_123",
+        "js",
+        "_next/static/chunks/main.js",
+        supportsQueryStylesheetPreload("8.3.1"),
+      ),
+    ).toBe("/_next/static/css/app.css");
+    expect(supportsQueryStylesheetPreload("8.3.2")).toBe(true);
+    expect(supportsQueryStylesheetPreload("8.4.0-beta.1")).toBe(true);
   });
 
   it("versions worker entries and worker-owned assets without versioning app chunks", () => {
@@ -668,7 +686,7 @@ describe("assetPrefix end-to-end build", () => {
     const stylesheetUrlsInJs: string[] = [];
     for (const file of builtFiles.filter((file) => /\.[cm]?js$/.test(file))) {
       const code = fs.readFileSync(file, "utf8");
-      expect(code, file).not.toMatch(/\.[cm]?js\?dpl=dpl_123/);
+      expect(code.replaceAll(".css?dpl=dpl_123", ".css"), file).not.toContain("?dpl=dpl_123");
       for (const match of code.matchAll(/\/_next\/static\/[^"'`\s]+\.css(?:\?[^"'`\s]*)?/g)) {
         stylesheetUrlsInJs.push(match[0]);
       }

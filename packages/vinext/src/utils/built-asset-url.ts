@@ -7,6 +7,7 @@ export function renderVinextBuiltUrl(
   deploymentId?: string,
   hostType?: "js" | "css" | "html",
   hostId?: string,
+  versionStylesheetsInJs = true,
 ): string {
   const urlPrefix = resolveAssetUrlPrefix(assetPrefix);
   const onDiskDir = resolveAssetsDir(assetPrefix);
@@ -28,9 +29,11 @@ export function renderVinextBuiltUrl(
   // only skips a stylesheet whose `<link>` already has the same href. Without
   // the query it appends a second link at the end of the head, after the
   // server-rendered styled-jsx `<style>` tags, which then lose the cascade.
+  // Before Vite 8.3.2 the preload helper takes a stylesheet URL with a query
+  // for a script, so there it stays unversioned (`versionStylesheetsInJs`).
   const workerPath = `${ASSET_PREFIX_URL_DIR}/workers/`;
   const belongsToWorkerGraph = filename.includes(workerPath) || hostId?.includes(workerPath);
-  const isStylesheet = filename.endsWith(".css");
+  const isStylesheet = versionStylesheetsInJs && filename.endsWith(".css");
   return hostType === "js" && !belongsToWorkerGraph && !isStylesheet
     ? url
     : appendDeploymentIdQuery(url, deploymentId);
