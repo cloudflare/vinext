@@ -12,6 +12,7 @@ import {
 } from "../packages/vinext/src/server/app-rsc-cache-busting.js";
 import {
   VINEXT_DYNAMIC_STALE_TIME_HEADER,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_RENDERED_PATH_AND_SEARCH_HEADER,
   VINEXT_PRERENDER_RESUMED_ROUTE_HEADER,
   VINEXT_PRERENDER_REWRITTEN_HEADER,
@@ -761,6 +762,18 @@ describe("mergeMiddlewareResponseHeaders", () => {
     );
 
     expect(target.has(VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER)).toBe(false);
+    expect(target.get("X-Custom")).toBe("kept");
+  });
+
+  it("drops vinext's prerender render error marker", () => {
+    const target = new Headers();
+
+    mergeMiddlewareResponseHeaders(
+      target,
+      new Headers({ [VINEXT_PRERENDER_RENDER_ERROR_HEADER]: "not-found", "X-Custom": "kept" }),
+    );
+
+    expect(target.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
     expect(target.get("X-Custom")).toBe("kept");
   });
 

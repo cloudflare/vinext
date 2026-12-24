@@ -61,7 +61,7 @@ describe("use-cache-hanging (build)", () => {
     expect(output).toContain("Prerender failed");
     // The page doesn't wait on its fill, which still fails it.
     expect(output).toContain(expectedTimeoutErrorMessage("/detached"));
-    expect(output).toContain("/detached: RSC handler returned 500");
+    expect(output).toContain('Error occurred prerendering page "/detached"');
     // An argument or a closure capture that never resolves fails the page
     // too, instead of hanging the build while its key is serialized.
     expect(output).toContain(expectedTimeoutErrorMessage("/hanging-input"));
