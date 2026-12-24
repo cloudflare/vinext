@@ -386,10 +386,16 @@ async function drainProbeBody(
   if (!response.body) return null;
   const reader = response.body.getReader();
   let timeout: ReturnType<typeof setTimeout> | undefined;
+  // At the deadline, one more read gets one task, so a body that already
+  // ended or failed still reports that.
+  let lastRead = false;
   try {
     while (true) {
       const remaining = deadlineAt - Date.now();
-      if (remaining <= 0) return PROBE_BODY_DEADLINE;
+      if (remaining <= 0) {
+        if (lastRead) return PROBE_BODY_DEADLINE;
+        lastRead = true;
+      }
       const result = await Promise.race([
         reader.read(),
         new Promise<null>((resolve) => {

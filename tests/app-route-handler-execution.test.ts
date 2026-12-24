@@ -889,6 +889,76 @@ describe("app route handler execution helpers", () => {
     expect(probe).toMatchObject({ reason: "body-boom", state: "probe-failed" });
   });
 
+  it("keeps a probe's 500 when the handler's body reads headers() while the route completes it", async () => {
+    const { probe } = await runRouteInOwner(
+      async () =>
+        new Response(
+          // Pulled only once the route consumes it, after the handler answered.
+          new ReadableStream<Uint8Array>(
+            {
+              async pull(controller) {
+                void headers().then(() => {});
+                await new Promise((resolve) => setTimeout(resolve, 10));
+                controller.enqueue(new TextEncoder().encode("failed"));
+                controller.close();
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+          { status: 500 },
+        ),
+      () => {},
+      200,
+    );
+    expect(probe).toMatchObject({
+      reason: "route returned HTTP 500",
+      state: "probe-failed",
+      status: 500,
+    });
+  });
+
+  it("fails a probe whose handler returned NextResponse.next() after a headers() read while onRequestError never finishes reporting it", async () => {
+    const { probe } = await runRouteInOwner(
+      () =>
+        Promise.all([headers(), Promise.reject(new Error("caught"))]).then(
+          () => new Response("unreachable"),
+          () => new Response(null, { headers: { "x-middleware-next": "1" } }),
+        ),
+      () => new Promise<void>(() => {}),
+      50,
+    );
+    expect(probe).toMatchObject({
+      reason: "response body did not complete before the probe deadline",
+      state: "probe-failed",
+    });
+  });
+
+  it("fails a probe whose body already failed when its deadline passed after a late headers() read", async () => {
+    const ctx = {
+      [CACHEABILITY_REQUEST_STATE]: {
+        captureDeadlineAt: Date.now() - 1,
+        mode: "probe" as const,
+        probeBailout: {
+          kind: "late-request-api" as const,
+          outcome: {
+            cacheable: false,
+            dynamicUsage: true,
+            reason: "`headers()` requires request-time execution",
+          },
+        },
+        route: { kind: "app-route" as const, pattern: "/api/report" },
+      },
+      waitUntil() {},
+    };
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.error(new Error("body-boom"));
+      },
+    });
+    const finalized = await finalizeWorkerCacheabilityResponse(new Response(body), ctx);
+    expect(await finalized.json()).toMatchObject({ reason: "body-boom", state: "probe-failed" });
+  });
+
   it("stops a probe at its deadline while onRequestError never finishes reporting", async () => {
     const { probe } = await runRouteInOwner(
       async () => {

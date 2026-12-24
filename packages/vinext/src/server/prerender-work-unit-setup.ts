@@ -90,8 +90,13 @@ async function runWithPrerenderWorkUnitOwner(
   // signaled the bailout: it completed despite the read, so the bailout waits
   // for the response it is still building (a probe for its deadline at most).
   let answeredAfterBailout = false;
+  // Set once a Route Handler answered: a request API read after that, such as
+  // its body's while the handler completes it, can't end the prerender.
+  let answered = false;
   const markPrerenderAnswer = (answer: "response" | "error") => {
-    if (!bailoutSignaled || answeredAfterBailout) return;
+    if (answered) return;
+    answered = true;
+    if (!bailoutSignaled) return;
     answeredAfterBailout = true;
     // The read still counts if the Response turns out unfinished. An error
     // the handler threw is answered with its own status instead.
@@ -125,7 +130,7 @@ async function runWithPrerenderWorkUnitOwner(
       // the prerender any more. The read stays suspended, and a probe records
       // the route dynamic, which it reports once the body's read reaches its
       // deadline.
-      if (lateReadsRecordDynamic || answeredAfterBailout) {
+      if (lateReadsRecordDynamic || answered) {
         onBailout?.(false);
         return;
       }

@@ -389,6 +389,7 @@ function suspendPrerenderRequestApi<T extends object>(
   if (cached) return cached;
   const promise = _decorateSuspendingRequestApiPromise(
     trackPromiseUse(new Promise<T>(() => {}), bailout),
+    bailout,
   );
   promises.set(kind, promise);
   return promise;
@@ -776,7 +777,13 @@ function _decorateRejectedRequestApiPromise<T extends object>(error: unknown): P
 
 function _decorateSuspendingRequestApiPromise<T extends object>(
   promise: Promise<T>,
+  onSyncAccess?: () => void,
 ): Promise<T> & T {
+  // A synchronous read uses the request API as much as `await` does.
+  const suspend = (): never => {
+    onSyncAccess?.();
+    throw promise;
+  };
   return new Proxy(promise as Promise<T> & T, {
     get(promiseTarget, prop) {
       if (prop === "then" || prop === "catch" || prop === "finally") {
@@ -784,17 +791,11 @@ function _decorateSuspendingRequestApiPromise<T extends object>(
         return typeof value === "function" ? value.bind(promiseTarget) : value;
       }
 
-      throw promise;
+      return suspend();
     },
-    getOwnPropertyDescriptor() {
-      throw promise;
-    },
-    has() {
-      throw promise;
-    },
-    ownKeys() {
-      throw promise;
-    },
+    getOwnPropertyDescriptor: suspend,
+    has: suspend,
+    ownKeys: suspend,
   });
 }
 

@@ -139,6 +139,17 @@ function hasExplicitCacheableResponsePolicy(headers: Headers): boolean {
   return !hasExplicitNonCacheableResponsePolicy(headers) && hasCdnResponsePolicy(headers);
 }
 
+/** Whether the route accepts `response` (see `assertSupportedAppRouteHandlerResponse`). */
+function isSupportedAppRouteHandlerResponse(response: Response): boolean {
+  try {
+    assertSupportedAppRouteHandlerResponse(response);
+    return true;
+  } catch {
+    // The route rethrows the same error once the handler's work drains.
+    return false;
+  }
+}
+
 /** Tells an owning prerender that the handler answered (see `markPrerenderAnswer`). */
 function markPrerenderAnswer(answer: "response" | "error"): void {
   const workUnit = workUnitAsyncStorage.getStore();
@@ -384,7 +395,9 @@ async function executeAppRouteHandlerImpl(
               ...options,
               dynamicConfig: options.handler.dynamic,
             });
-            markPrerenderAnswer("response");
+            markPrerenderAnswer(
+              isSupportedAppRouteHandlerResponse(handlerResult.response) ? "response" : "error",
+            );
             return { kind: "handler" as const, handlerResult };
           } catch (error) {
             markPrerenderAnswer("error");

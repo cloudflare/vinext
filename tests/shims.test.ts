@@ -5947,6 +5947,21 @@ describe("request APIs in a Cache Components prerender", () => {
     });
   });
 
+  it("a synchronous property read of headers() makes the probe dynamic", async () => {
+    const { result } = await probeInOwner(200, ({ headers }) => {
+      try {
+        (headers() as unknown as Headers).get("x-test");
+      } catch {
+        // The read suspends by throwing its pending promise.
+      }
+      return new Promise<Response>(() => {});
+    });
+    expect(result).toMatchObject({
+      reason: "`headers()` requires request-time execution",
+      state: "dynamic",
+    });
+  });
+
   it("a render's 500 survives a cache read that runs past the probe deadline", async () => {
     const { workUnitAsyncStorage } =
       await import("../packages/vinext/src/shims/internal/work-unit-async-storage.js");
