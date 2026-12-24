@@ -192,9 +192,8 @@ export function wrapClientReferenceRequire(
     let loading = loads.get(id);
     if (!loading) {
       const loader = asyncIds.has(id) ? getLoader(id) : undefined;
-      // A build prerender's static shell validation waits for the load.
       loading = tagPromiseWithRequest(
-        trackPrerenderStaticShellModuleLoad(Promise.all([load(id), loader?.()])).then(
+        Promise.all([load(id), loader?.()]).then(
           ([mod, exports]) =>
             new Proxy(mod as object, {
               get(target, key, receiver) {
@@ -219,6 +218,12 @@ export function wrapClientReferenceRequire(
         ),
       );
       loads.set(id, loading);
+    }
+    // A build prerender's static shell validation waits for a module its HTML
+    // render asks for while the module is still loading.
+    const { status } = loading as { status?: string };
+    if (status !== "fulfilled" && status !== "rejected") {
+      trackPrerenderStaticShellModuleLoad(loading);
     }
     return loading;
   };

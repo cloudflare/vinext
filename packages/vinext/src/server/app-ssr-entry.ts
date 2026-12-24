@@ -615,10 +615,11 @@ export async function handleSsr(
     );
     // A build prerender that validates the page's static shell validates its
     // HTML render too. The route's client modules evaluate outside it, and the
-    // render waits for those still loading, as Next.js's prerender waits for
-    // every pending module load. A fallback document (`not-found.tsx`, an error boundary) only validates
-    // its Flight render: like Next.js's fallback recovery, its HTML render
-    // isn't held to a static shell. A PPR fallback shell suspends on its own.
+    // render waits for those it asks for while they still load, as Next.js's
+    // prerender waits for its pending module loads. A fallback document
+    // (`not-found.tsx`, an error boundary) only validates its Flight render:
+    // like Next.js's fallback recovery, its HTML render isn't held to a static
+    // shell. A PPR fallback shell suspends on its own.
     const staticShellHtml =
       options?.isBoundaryRender || options?.pprFallbackShellSignal
         ? null

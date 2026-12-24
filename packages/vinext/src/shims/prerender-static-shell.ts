@@ -137,7 +137,6 @@ export function disposePrerenderStaticShellOwner(owner: PrerenderStaticShellOwne
 }
 
 function endRender(render: PrerenderStaticShellRender): void {
-  moduleLoads.subscribers.delete(render);
   if (render.abortTimer) {
     clearTimeout(render.abortTimer);
     render.abortTimer = null;
@@ -309,7 +308,7 @@ export type PrerenderStaticShellHtml = {
    * Runs SSR's setup, such as loading the route's client references, outside
    * the validation: a client module's top-level code reads data as it does
    * outside a prerender, so its load always finishes. The HTML render waits
-   * for loads still in flight when it starts (see
+   * for a load still in flight once it asks for the module (see
    * `trackPrerenderStaticShellModuleLoad`).
    */
   readonly load: <T>(fn: () => T) => T;
@@ -340,9 +339,8 @@ export type PrerenderStaticShellHtml = {
  * (app-render/app-render.tsx). Once the request is done, the HTML render runs
  * as before.
  *
- * Either way, the validation the HTML render runs in waits for every client
- * module load in flight, as Next.js's client prerender does through
- * `trackPendingModules` (app-render/module-loading/track-module-loading.instance.ts).
+ * Either way, the validation waits for each client module load the HTML
+ * render asks for (see `trackPrerenderStaticShellModuleLoad`).
  */
 export function beginPrerenderStaticShellHtml(): PrerenderStaticShellHtml | null {
   const flight = ownerAls.getStore()?.render;
@@ -360,7 +358,6 @@ export function beginPrerenderStaticShellHtml(): PrerenderStaticShellHtml | null
         render = createRender(flight.route);
         flight.htmlRenders.push(render);
       }
-      subscribeToModuleLoads(render);
       scheduleAbortCheck(render);
       const abortSignal = render.abortController.signal;
       return ssrAls.run(render, () =>
@@ -371,58 +368,17 @@ export function beginPrerenderStaticShellHtml(): PrerenderStaticShellHtml | null
 }
 
 /**
- * The client module loads in flight in build prerenders, and the validations
- * waiting for them, like Next.js's module loading signal
- * (app-render/module-loading/track-module-loading.instance.ts). Kept on
- * `globalThis`, as SSR's copy of this module tracks the loads and starts the
- * validations it shares with Flight's.
+ * Tracks the load of a client module the HTML render asks for, like Next.js's
+ * `__next_require__` in a prerender (`trackPendingImport` in
+ * app-render/install-global-module-loading-handlers.ts): the render's
+ * validation waits for it as for a fetch, so a module whose top-level `await`
+ * takes a while doesn't leave the shell suspended when the render is aborted.
+ * Only the render that asks for the module waits: a module SSR started
+ * loading but no render reaches holds nothing off.
  */
-type ModuleLoads = { count: number; readonly subscribers: Set<PrerenderStaticShellRender> };
-
-const MODULE_LOADS_KEY = Symbol.for("vinext.prerenderStaticShell.moduleLoads");
-const moduleLoads: ModuleLoads = ((globalThis as Record<symbol, unknown>)[MODULE_LOADS_KEY] ??= {
-  count: 0,
-  subscribers: new Set(),
-}) as ModuleLoads;
-
-/**
- * Makes `render` wait for every client module load in flight, those already
- * started included, as Next.js's `trackPendingModules` subscribes its cache
- * signal to the module loading signal.
- */
-function subscribeToModuleLoads(render: PrerenderStaticShellRender): void {
-  if (moduleLoads.subscribers.has(render)) return;
-  moduleLoads.subscribers.add(render);
-  render.pendingTasks += moduleLoads.count;
-}
-
-/**
- * Tracks a client module load started in a build prerender, like Next.js's
- * `trackPendingImport`: the HTML render's validation waits for it as for a
- * fetch, so a module whose top-level `await` takes a while doesn't leave the
- * shell suspended when the render is aborted. Returns `loading`.
- */
-export function trackPrerenderStaticShellModuleLoad<T>(loading: Promise<T>): Promise<T> {
-  if (!ownerAls.getStore()) return loading;
-  moduleLoads.count++;
-  for (const render of moduleLoads.subscribers) {
-    render.pendingTasks++;
-    render.activity++;
-    if (render.abortTimer !== null) {
-      clearTimeout(render.abortTimer);
-      render.abortTimer = null;
-    }
-  }
-  const settle = () => {
-    moduleLoads.count--;
-    for (const render of moduleLoads.subscribers) {
-      render.pendingTasks--;
-      render.activity++;
-      scheduleAbortCheck(render);
-    }
-  };
-  loading.then(settle, settle);
-  return loading;
+export function trackPrerenderStaticShellModuleLoad(loading: Promise<unknown>): void {
+  if (!activeRender()) return;
+  void trackPrerenderStaticShellTask(() => loading).catch(() => {});
 }
 
 /**

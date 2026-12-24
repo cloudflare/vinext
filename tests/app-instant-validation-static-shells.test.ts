@@ -164,12 +164,18 @@ describe("instant validation", () => {
     expect(output).toContain(
       'Route "/client-fetch": Next.js encountered uncached or runtime data during prerendering.',
     );
+    // Also when the route imports a client module it doesn't render, whose
+    // top-level await never settles: the render waits only for the modules it
+    // asks for.
+    expect(output).toContain(
+      'Route "/unrendered-client-module": Next.js encountered uncached or runtime data during prerendering.',
+    );
     // The not-found boundary that replaces a page calling notFound() renders
     // in the same prerender.
     expect(output).toContain(
       'Route "/not-found-hole": Next.js encountered uncached or runtime data during prerendering.',
     );
-    expect(output).toContain("Prerender failed: 16 routes errored during static generation.");
+    expect(output).toContain("Prerender failed: 17 routes errored during static generation.");
   }, 240_000);
 });
 
