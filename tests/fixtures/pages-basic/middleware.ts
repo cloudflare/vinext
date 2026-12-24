@@ -442,6 +442,42 @@ export function middleware(request: NextRequest) {
       headers: { "content-type": "image/png", "x-subresource-mw": "1" },
     });
   }
+  // A rewrite to /404 renders the 404 page, as a direct /404 request does.
+  if (url.pathname === "/subresource-404/mw-rewrite-404.png") {
+    return NextResponse.rewrite(new URL("/404", request.url), {
+      status: 201,
+      headers: { "content-type": "image/png", "x-subresource-mw": "1" },
+    });
+  }
+  // Rewrites to a getStaticProps and a getServerSideProps `notFound` page,
+  // which render the 404 page.
+  if (url.pathname === "/subresource-404/mw-rewrite-gsp-not-found.png") {
+    return NextResponse.rewrite(new URL("/subresource-404/gsp-not-found", request.url), {
+      status: 201,
+      headers: { "content-type": "image/png", "x-subresource-mw": "1" },
+    });
+  }
+  if (url.pathname === "/subresource-404/mw-rewrite-gssp-not-found.png") {
+    return NextResponse.rewrite(new URL("/posts/missing", request.url), {
+      status: 201,
+      headers: { "content-type": "image/png", "x-subresource-mw": "1" },
+    });
+  }
+
+  // A rewrite to /404 whose request-header override deletes `RSC`: Next.js
+  // classified the request as RSC before middleware.
+  if (url.pathname === "/subresource-404/mw-override-404") {
+    const headers = new Headers(request.headers);
+    headers.delete("rsc");
+    return NextResponse.rewrite(new URL("/404", request.url), { request: { headers } });
+  }
+  // A rewrite to /404 whose request-header override adds `RSC: 1`: Next.js
+  // classifies the request again after middleware.
+  if (url.pathname === "/subresource-404/mw-add-rsc-404") {
+    const headers = new Headers(request.headers);
+    headers.set("rsc", "1");
+    return NextResponse.rewrite(new URL("/404", request.url), { request: { headers } });
+  }
 
   if (url.pathname === "/header-override-delete") {
     const headers = new Headers(request.headers);
