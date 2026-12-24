@@ -198,6 +198,12 @@ export const VINEXT_PRERENDER_ROUTE_HANDLER_HEADER = "x-vinext-prerender-route-h
 export const VINEXT_PRERENDER_SKIP_AFTER_HEADER = "x-vinext-prerender-skip-after";
 
 /**
+ * The render error header's value for an error of the root not-found page's
+ * own render (Next.js's `/_not-found`), which fails the build's 404 prerender.
+ */
+export const VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR = "not-found";
+
+/**
  * `VINEXT_PRERENDER_RENDER_ERROR_HEADER` value for a Pages render that threw a
  * data-method usage error (`getStaticPaths` without `getStaticProps`, ...),
  * which fails the build.
