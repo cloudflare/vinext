@@ -45,42 +45,54 @@ function waitForImmediateThenTimer(): Promise<void> {
   });
 }
 
-/** Reads the rest of `response`'s body into a whole response. */
-function readRestOfBody(
+// Reads between yields to the event loop, so a body that always has more
+// can't starve the window's timer.
+const REST_OF_BODY_READS_PER_TURN = 64;
+
+/**
+ * Reads the rest of `response`'s body into a whole response within one
+ * immediate-then-timer window, as Next.js bounds a Route Handler's body to an
+ * immediate in its prerender. Resolves `null` for a body the window ends
+ * before.
+ */
+async function readRestOfBody(
   response: Response,
   body: ReadableStream<Uint8Array>,
-): {
-  response: Promise<{ kind: "response"; response: Response }>;
-  cancel: () => void;
-} {
+): Promise<Response | null> {
   const init = {
     headers: response.headers,
     status: response.status,
     statusText: response.statusText,
   };
+  const rebuild = (whole: BodyInit) => {
+    const rebuilt = new Response(whole, init);
+    copyLinkHeaderProvenance(response.headers, rebuilt.headers);
+    return rebuilt;
+  };
+  let windowEnded = false;
+  const window = waitForImmediateThenTimer().then(() => {
+    windowEnded = true;
+    return null;
+  });
   const reader = body.getReader();
   const chunks: Uint8Array[] = [];
-  const rebuild = (body: BodyInit) => {
-    const whole = new Response(body, init);
-    copyLinkHeaderProvenance(response.headers, whole.headers);
-    return whole;
-  };
-  const read = async (): Promise<Response> => {
-    try {
-      while (true) {
-        const result = await reader.read();
-        if (result.done) return rebuild(new Blob(chunks as BlobPart[]));
-        chunks.push(result.value);
+  try {
+    for (let reads = 1; ; reads++) {
+      const result = await Promise.race([reader.read(), window]);
+      if (result === null) return null;
+      if (result.done) return rebuild(new Blob(chunks as BlobPart[]));
+      chunks.push(result.value);
+      if (reads % REST_OF_BODY_READS_PER_TURN === 0) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        if (windowEnded) return null;
       }
-    } catch (error) {
-      // The body's error stays the response's, for the build to report.
-      return rebuild(new ReadableStream<Uint8Array>({ start: (c) => c.error(error) }));
     }
-  };
-  return {
-    response: read().then((whole) => ({ kind: "response" as const, response: whole })),
-    cancel: () => void reader.cancel().catch(() => {}),
-  };
+  } catch (error) {
+    // The body's error stays the response's, for the build to report.
+    return rebuild(new ReadableStream<Uint8Array>({ start: (c) => c.error(error) }));
+  } finally {
+    if (windowEnded) void reader.cancel().catch(() => {});
+  }
 }
 
 function nextTick(callback: () => void): void {
@@ -324,14 +336,14 @@ async function runWithPrerenderWorkUnitOwner(
       // A build has no deadline, and the route hands back a Route Handler
       // body it couldn't finish reading as a stream. Read the rest here, as
       // Next.js reads a Route Handler's whole body in its prerender: a body
-      // that ends keeps its answer, and one a request API read leaves
-      // unfinished makes the route dynamic instead of hanging the build.
-      // In the prerender's store, so the body's request API reads suspend.
+      // that ends within the window keeps its answer, and one that doesn't,
+      // such as one a request API read leaves hanging, makes the route
+      // dynamic instead of hanging the build. In the prerender's store, so
+      // the body's request API reads suspend.
       const { response } = result;
       const body = result.response.body;
-      const rest = workUnitAsyncStorage.run(store, () => readRestOfBody(response, body));
-      result = await Promise.race([rest.response, unfinishedBody, failure]);
-      if (result.kind !== "response") rest.cancel();
+      const whole = await workUnitAsyncStorage.run(store, () => readRestOfBody(response, body));
+      result = failedWith ?? (whole ? { kind: "response", response: whole } : { kind: "bailout" });
     }
     if (result.kind === "response") {
       // Like Next.js, which awaits `cacheSignal.cacheReady()` before it
