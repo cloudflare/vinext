@@ -782,6 +782,33 @@ function sendSubresourceNotFound(res: ServerResponse): void {
 }
 
 /**
+ * Check the client graph of the page that answers a 404 (`404`, else
+ * `_error`), for a `_next/data` miss that answers without rendering it. Next.js
+ * answers such a miss without middleware by rendering /404 (router-server.ts
+ * `invokeRender`), which `next dev` compiles first, so its css-global error
+ * answers the request, as renderErrorPage() checks for a page miss. With
+ * middleware, Next.js answers `{}` before rendering /404.
+ */
+async function assertPagesDevNotFoundPageGlobalCssImports(
+  server: ViteDevServer,
+  pagesDir: string,
+  matcher: ValidFileMatcher,
+  hasMiddleware: boolean,
+  checkGlobalCssImport: PagesDevGlobalCssImportCheck | undefined,
+): Promise<void> {
+  if (!checkGlobalCssImport || hasMiddleware) return;
+  await assertPagesDevGlobalCssImports(
+    server,
+    [
+      findRouteFileWithExts(pagesDir, "_app", matcher),
+      findRouteFileWithExts(pagesDir, "404", matcher) ??
+        findRouteFileWithExts(pagesDir, "_error", matcher),
+    ],
+    checkGlobalCssImport,
+  );
+}
+
+/**
  * Create an SSR request handler for the Pages Router.
  *
  * For each request:
@@ -988,21 +1015,13 @@ export function createSSRHandler(
         return;
       }
       if (isDataReq) {
-        // Without middleware, Next.js answers the data miss by rendering /404
-        // (router-server.ts `invokeRender`), which `next dev` compiles first:
-        // a css-global error in the error page's client graph answers it, as
-        // renderErrorPage() checks for a page miss.
-        if (checkGlobalCssImport && !hasMiddleware) {
-          await assertPagesDevGlobalCssImports(
-            server,
-            [
-              findRouteFileWithExts(pagesDir, "_app", matcher),
-              findRouteFileWithExts(pagesDir, "404", matcher) ??
-                findRouteFileWithExts(pagesDir, "_error", matcher),
-            ],
-            checkGlobalCssImport,
-          );
-        }
+        await assertPagesDevNotFoundPageGlobalCssImports(
+          server,
+          pagesDir,
+          matcher,
+          hasMiddleware,
+          checkGlobalCssImport,
+        );
         // Middleware data misses use Next.js's soft-miss protocol so the
         // client router can distinguish them from stale-build deployment skew.
         // Without middleware, preserve the JSON 404 hard-navigation response.
@@ -1383,6 +1402,13 @@ export function createSSRHandler(
               return;
             }
             if (isDataReq) {
+              await assertPagesDevNotFoundPageGlobalCssImports(
+                server,
+                pagesDir,
+                matcher,
+                hasMiddleware,
+                checkGlobalCssImport,
+              );
               // Data requests get Next.js's canonical notFound JSON so the
               // client router can render the 404 route without parsing HTML.
               // Mirror Next.js pages-handler.ts: set x-nextjs-deployment-id on

@@ -16,7 +16,7 @@
  */
 import fs from "node:fs/promises";
 import path from "node:path";
-import type { ViteDevServer } from "vite";
+import type { Plugin, ViteDevServer } from "vite";
 import type { NextConfigInput } from "../packages/vinext/src/config/next-config.js";
 import { describe, expect, it } from "vite-plus/test";
 import { createIsolatedFixture, removeIsolatedFixture, startFixtureServer } from "./helpers.js";
@@ -267,6 +267,62 @@ describe("A global CSS import added while fixing a page that failed to transform
   }, 60_000);
 });
 
+// Vite doesn't install a transform result computed while the module was
+// invalidated, so the walk can't compare it on the next request.
+describe("A page invalidated while the check transforms it (vinext dev)", () => {
+  it("reports a global CSS import added afterwards", async () => {
+    const root = await createIsolatedFixture(
+      fixturePath("pages-global-css-new-url"),
+      "vinext-pages-global-css-new-url-dev-",
+    );
+    const pageFile = path.join(root, "pages", "index.js");
+    let invalidateTransforms = true;
+    // Invalidates the page while each of its client transforms is in flight,
+    // as a file event between a transform's start and end would.
+    const invalidatePlugin: Plugin = {
+      name: "test:invalidate-in-flight-transform",
+      transform(_code, id) {
+        const environment = this.environment;
+        if (!invalidateTransforms || environment.name !== "client" || environment.mode !== "dev") {
+          return;
+        }
+        if (path.resolve(id.split("?")[0]) !== pageFile) return;
+        const moduleGraph = environment.moduleGraph;
+        const moduleNode = moduleGraph.getModuleById(id);
+        if (moduleNode) moduleGraph.invalidateModule(moduleNode);
+      },
+    };
+    const { server, baseUrl } = await startFixtureServer(root, {
+      nextConfig: NEXT_CONFIG,
+      appendPlugins: [invalidatePlugin],
+    });
+    try {
+      // No watcher events: the test drives the invalidation itself.
+      await server.watcher.close();
+      expect((await fetchPage(baseUrl)).status).toBe(200);
+      expect(server.environments.client.moduleGraph.getModuleById(pageFile)?.transformResult).toBe(
+        null,
+      );
+      invalidateTransforms = false;
+
+      await fs.writeFile(
+        pageFile,
+        `import "../styles/global.css";\n${await fs.readFile(pageFile, "utf8")}`,
+      );
+      // As the file event would: the page keeps no result, as the walk
+      // recorded it.
+      server.environments.client.moduleGraph.onFileChange(pageFile);
+
+      const { status, html } = await fetchPage(baseUrl);
+      expect(status).toBe(500);
+      expect(reportedError(html)).toContain("Import path: ../styles/global.css");
+    } finally {
+      await server.close();
+      await removeIsolatedFixture(root);
+    }
+  }, 60_000);
+});
+
 // Without middleware, `next dev` answers a `_next/data` request no page
 // matches by rendering /404 (router-server.ts `invokeRender`), so it compiles
 // the 404 page first, and the 404 page's css-global error answers it.
@@ -284,13 +340,18 @@ describe("Invalid Global CSS in the custom 404 page (vinext dev)", () => {
       );
       expect(page.html).toContain("Location: pages/404.js");
 
-      const data = await fetch(`${baseUrl}/_next/data/test-build-id/missing.json`, {
-        headers: { "x-nextjs-data": "1" },
-      });
-      const body = await data.text();
-      expect(data.status).toBe(500);
-      expect(body).toContain("Global CSS cannot be imported from files other than your Custom");
-      expect(body).toContain("Location: pages/404.js");
+      // A path no page matches, and a path a `fallback: false` page doesn't
+      // list (Next.js's NoFallbackError, which routes on to /404).
+      expect((await fetchPage(baseUrl, "/posts/1")).status).toBe(200);
+      for (const dataPath of ["missing.json", "posts/2.json"]) {
+        const data = await fetch(`${baseUrl}/_next/data/test-build-id/${dataPath}`, {
+          headers: { "x-nextjs-data": "1" },
+        });
+        const body = await data.text();
+        expect(data.status, dataPath).toBe(500);
+        expect(body).toContain("Global CSS cannot be imported from files other than your Custom");
+        expect(body).toContain("Location: pages/404.js");
+      }
     });
   }, 60_000);
 });

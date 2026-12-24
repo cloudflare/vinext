@@ -211,7 +211,8 @@ async function collectTransformedStylesheetAssets(
   const assetKeyIndexes = new Map<string, number>();
   const seenModules = new Set<string>();
   const visited: [EnvironmentModuleNode, TransformResult | null][] = [];
-  // A module that failed to transform has no result to compare in isCurrent().
+  // A module that failed to transform, or whose result Vite didn't install,
+  // has no result to compare in isCurrent().
   let incomplete = false;
   let globalCssImportError: string | null = null;
   async function addStylesheet(moduleNode: EnvironmentModuleNode): Promise<void> {
@@ -230,9 +231,14 @@ async function collectTransformedStylesheetAssets(
     if (seenModules.has(moduleUrl)) return;
     seenModules.add(moduleUrl);
     try {
-      await clientEnvironment.transformRequest(moduleUrl);
+      const transformResult = await clientEnvironment.transformRequest(moduleUrl);
       const moduleNode = await clientEnvironment.moduleGraph.getModuleByUrl(moduleUrl);
       if (!moduleNode) return;
+      // Vite doesn't install a result it computed while the module was
+      // invalidated: the module keeps no result to compare in isCurrent().
+      if (transformResult === null || moduleNode.transformResult !== transformResult) {
+        incomplete = true;
+      }
       visited.push([moduleNode, moduleNode.transformResult]);
       for (const importedModule of moduleNode.importedModules) {
         // Like `next dev`, check each edge of the page's client graph to a
@@ -286,8 +292,8 @@ async function collectTransformedStylesheetAssets(
     await visitModule(moduleUrl, false);
   }
   const result = { assets, globalCssImportError, visited };
-  // Vite can invalidate a module that failed to transform after this walk,
-  // with nothing left in `visited` to show it: walk again on the next request.
+  // Vite can invalidate such a module after this walk, with nothing left in
+  // `visited` to show it: walk again on the next request.
   if (!incomplete) cache.set(cacheKey, result);
   return result;
 }
