@@ -4372,6 +4372,12 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         // Let shared client shims compile out Pages-only behavior in pure App
         // Router builds while retaining it for Pages and hybrid applications.
         defines["process.env.__VINEXT_HAS_PAGES_ROUTER"] = JSON.stringify(String(hasPagesDir));
+        // Next.js defines `__NEXT_STRICT_MODE_APP` as
+        // `reactStrictMode === null ? true : reactStrictMode`: the App Router
+        // defaults to StrictMode, unlike the Pages Router.
+        defines["process.env.__VINEXT_REACT_STRICT_MODE_APP"] = JSON.stringify(
+          String(nextConfig.reactStrictMode ?? true),
+        );
         defines["process.env.__VINEXT_HAS_CLIENT_REWRITES"] = JSON.stringify(
           String(
             nextConfig.rewrites.beforeFiles.length > 0 ||

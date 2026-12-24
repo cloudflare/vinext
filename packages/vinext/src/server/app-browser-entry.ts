@@ -4,6 +4,7 @@ import {
   createElement,
   Fragment,
   startTransition,
+  StrictMode,
   use,
   useEffect,
   useLayoutEffect,
@@ -274,6 +275,7 @@ import {
 import { hasServerActions, loadServerActionClient } from "virtual:vinext-app-capabilities";
 
 const HAS_CLIENT_REWRITES = process.env.__VINEXT_HAS_CLIENT_REWRITES !== "false";
+const APP_ROUTER_STRICT_MODE = process.env.__VINEXT_REACT_STRICT_MODE_APP !== "false";
 
 type SearchParamInput = ConstructorParameters<typeof URLSearchParams>[0];
 type DevErrorOverlayModule = typeof import("../client/dev-error-overlay.js");
@@ -1677,7 +1679,7 @@ function BrowserRoot({
     browserRouterStateHasEverCommitted = true;
     hydrationCachePublication.commit();
     return () => {
-      hydrationCachePublication.invalidate();
+      hydrationCachePublication.detach();
       if (mpaNavigationTree === currentMpaNavigationTree) {
         mpaNavigationTree = null;
       }
@@ -2483,12 +2485,20 @@ function bootstrapHydration(
           onRecoverableError,
           onUncaughtError,
         });
-  const children = createElement(BrowserRoot, {
+  // Next.js wraps the App Router client root in `StrictModeIfEnabled`
+  // (client/app-index.tsx), driven by `__NEXT_STRICT_MODE_APP`, which is on
+  // unless next.config sets `reactStrictMode: false` (build/define-env.ts).
+  // The dev error replay stays outside it, as Next.js keeps its
+  // RootLevelDevOverlayElement outside StrictMode.
+  const browserRoot = createElement(BrowserRoot, {
     hydrationCachePublication,
     initialElements: root,
     initialNavigationSnapshot,
     skipInitialHistoryWrite,
   });
+  const children = APP_ROUTER_STRICT_MODE
+    ? createElement(StrictMode, null, browserRoot)
+    : browserRoot;
   const errorShellStyles = document.querySelectorAll("style[data-vinext-error-shell-style]");
   if (document.documentElement.id === "__next_error__") {
     // Next.js client/app-index.tsx uses the document id alone to select CSR

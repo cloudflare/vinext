@@ -43,8 +43,12 @@ async function navigateWhileArchivedModuleIsHeld(
   await page.goto(`${BASE}${ROUTE}`);
   await waitForAppRouterHydration(page);
   await expect(page.getByTestId("search-transition-view")).toHaveText("active");
-  await expect(page.locator("html")).toHaveAttribute("data-search-transition-ref-attachments", "1");
+  await expect(page.locator("html")).toHaveAttribute("data-search-transition-ref-attachments");
   await page.evaluate(() => {
+    // Count only attachments made by the navigation. In dev, React StrictMode
+    // (on by default for the App Router, as in Next.js) attaches a new ref
+    // twice on mount, so the count after hydration is 2 there.
+    document.documentElement.dataset.searchTransitionRefAttachments = "0";
     const recordFallback = () => {
       if (document.querySelector('[data-testid="search-transition-layout-fallback"]')) {
         document.documentElement.dataset.searchTransitionFallback = "shown";
@@ -82,7 +86,8 @@ async function navigateWhileArchivedModuleIsHeld(
     "data-search-transition-fallback",
     "shown",
   );
-  await expect(page.locator("html")).toHaveAttribute("data-search-transition-ref-attachments", "1");
+  // The probe was not remounted (or hidden and revealed) by the navigation.
+  await expect(page.locator("html")).toHaveAttribute("data-search-transition-ref-attachments", "0");
   // The navigation stayed on the client instead of loading a new document.
   expect(documentRequests).toEqual([]);
 }
