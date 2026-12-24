@@ -1378,6 +1378,39 @@ describe("resolveNextConfig image patterns", () => {
       ),
     ).rejects.toThrow("at most 25 entries");
   });
+
+  // Next.js validates images.maximumRedirects as
+  // `z.number().int().min(0).max(20).optional()` (packages/next/src/server/config-schema.ts),
+  // and an `images` schema error is fatal (normalizeNextConfigZodErrors in
+  // packages/next/src/server/config.ts).
+  it("keeps a valid images.maximumRedirects and rejects any other value", async () => {
+    for (const value of [0, 3, 20]) {
+      const config = await resolveNextConfig(
+        { images: { maximumRedirects: value } },
+        "/tmp/project",
+      );
+      expect(config.images?.maximumRedirects).toBe(value);
+    }
+    const unset = await resolveNextConfig({ images: { qualities: [75] } }, "/tmp/project");
+    expect(unset.images?.maximumRedirects).toBeUndefined();
+
+    for (const [value, received] of [
+      ["invalid", "string"],
+      [null, "null"],
+      [Number.NaN, "NaN"],
+      [Number.POSITIVE_INFINITY, "Infinity"],
+      [-1, "-1"],
+      [1.5, "1.5"],
+      [21, "21"],
+    ] as const) {
+      await expect(
+        resolveNextConfig({ images: { maximumRedirects: value as never } }, "/tmp/project"),
+        String(value),
+      ).rejects.toThrow(
+        `Specified images.maximumRedirects should be an integer from 0 to 20, received ${received}.`,
+      );
+    }
+  });
 });
 
 describe("resolveNextConfig alias extraction", () => {

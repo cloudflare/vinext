@@ -9211,6 +9211,114 @@ describe("Production server middleware (Pages Router)", () => {
     expect(res.headers.get("location")).toContain("/gssp-redirect-target");
   });
 
+  // Ported from Next.js: fetchInternalImage follows a local source's redirect
+  // (packages/next/src/server/image-optimizer.ts).
+  // A source with no image extension is routed before its type is checked.
+  // Ported from Next.js: test/e2e/image-optimizer-internal-redirect
+  // ("should follow a relative redirect from a relative image src").
+  it("follows a redirect middleware answers an image source with", async () => {
+    for (const source of ["/image-source-redirect.png", "/image-source-redirect"]) {
+      const res = await fetch(
+        `${prodUrl}/_next/image?url=${encodeURIComponent(source)}&w=640&q=75`,
+        { headers: { accept: "image/webp" } },
+      );
+      expect(res.status, source).toBe(200);
+      expect(res.headers.get("content-type"), source).toContain("image/png");
+      await res.arrayBuffer();
+    }
+  });
+
+  // Next.js reads `isStatic`, which makes the image immutable, from the
+  // requested URL in validateParams, before fetchInternalImage follows a
+  // redirect (packages/next/src/server/image-optimizer.ts). A URL that
+  // redirects to a build asset keeps a must-revalidate policy.
+  it("serves a build asset an image source redirects to without the immutable policy", async () => {
+    const page = await (await fetch(`${prodUrl}/image-source-redirect-asset`)).text();
+    const asset = page.match(/src="(\/_next\/static\/media\/[^"]+\.png)"/)?.[1];
+    expect(asset).toBeTruthy();
+    const imagePath = (source: string) =>
+      `${prodUrl}/_next/image?url=${encodeURIComponent(source)}&w=640&q=75`;
+
+    const direct = await fetch(imagePath(asset!));
+    expect(direct.status).toBe(200);
+    expect(direct.headers.get("cache-control")).toBe("public, max-age=315360000, immutable");
+    await direct.arrayBuffer();
+
+    // Next.js serves a static file to GET and HEAD only (router-server.ts
+    // answers any other method with 405), and fetchInternalImage keeps that
+    // status, so a POST's build asset source is refused with it.
+    const post = await fetch(imagePath(asset!), { method: "POST" });
+    expect(post.status).toBe(405);
+    expect(post.headers.get("allow")).toBeNull();
+    expect(await post.text()).toBe('"url" parameter is valid but internal response is invalid');
+
+    const redirected = await fetch(imagePath(`/image-source-redirect-to${asset}`));
+    expect(redirected.status).toBe(200);
+    expect(redirected.headers.get("content-type")).toContain("image/png");
+    expect(redirected.headers.get("cache-control")).toBe(
+      "public, max-age=31536000, must-revalidate",
+    );
+    await redirected.arrayBuffer();
+
+    // The inverse: a build asset URL that redirects to a public file stays
+    // immutable, as `isStatic` is read from the URL requested.
+    const alias = await fetch(imagePath("/_next/static/media/image-source-alias.png"));
+    expect(alias.status).toBe(200);
+    expect(alias.headers.get("content-type")).toContain("image/png");
+    expect(alias.headers.get("cache-control")).toBe("public, max-age=315360000, immutable");
+    await alias.arrayBuffer();
+
+    // Next.js' `isStatic` covers the build's media output only, so another
+    // static-shaped URL that redirects keeps the must-revalidate policy.
+    const nonMediaAlias = await fetch(imagePath("/_next/static/image-source-alias.png"));
+    expect(nonMediaAlias.status).toBe(200);
+    expect(nonMediaAlias.headers.get("cache-control")).toMatch(/must-revalidate$/);
+    await nonMediaAlias.arrayBuffer();
+  });
+
+  // Ported from Next.js: fetchInternalImage rejects a source's status outside
+  // 200-299 before it checks the type (packages/next/src/server/image-optimizer.ts).
+  it("keeps the 404 of a missing build asset source with a non-image extension", async () => {
+    const res = await fetch(
+      `${prodUrl}/_next/image?url=${encodeURIComponent("/_next/static/missing.js")}&w=640&q=75`,
+      { headers: { accept: "image/webp" } },
+    );
+    expect(res.status).toBe(404);
+    expect(await res.text()).toBe('"url" parameter is valid but internal response is invalid');
+  });
+
+  // Ported from Next.js: fetchInternalImage runs the route a local source
+  // reaches and rejects its status outside 200-299
+  // (packages/next/src/server/image-optimizer.ts).
+  it("keeps the status a page or API route answers an image source with", async () => {
+    for (const [source, status] of [
+      // getServerSideProps returns `notFound: true`.
+      ["/posts/missing", 404],
+      // The API route answers 400 without a `kind`.
+      ["/api/custom-revalidate-cache", 400],
+    ] as const) {
+      const res = await fetch(
+        `${prodUrl}/_next/image?url=${encodeURIComponent(source)}&w=640&q=75`,
+        { headers: { accept: "image/webp" } },
+      );
+      expect(res.status, source).toBe(status);
+      expect(await res.text(), source).toBe(
+        '"url" parameter is valid but internal response is invalid',
+      );
+    }
+  });
+
+  it("does not answer an image source with middleware's status when a matched page overrides it", async () => {
+    // Middleware's 404 is not final: the page's getServerSideProps redirect
+    // keeps its 307, which is followed to an HTML page, an invalid image.
+    const res = await fetch(
+      `${prodUrl}/_next/image?url=${encodeURIComponent("/middleware-status-gssp-redirect.png")}&w=640&q=75`,
+      { headers: { accept: "image/webp" } },
+    );
+    expect(res.status).toBe(400);
+    expect(await res.text()).toBe("The requested resource isn't a valid image.");
+  });
+
   // Ported from Next.js: test/e2e/middleware-rewrites/test/index.test.ts
   // https://github.com/vercel/next.js/blob/canary/test/e2e/middleware-rewrites/test/index.test.ts
   it("preserves upstream status for external middleware rewrites in production", async () => {

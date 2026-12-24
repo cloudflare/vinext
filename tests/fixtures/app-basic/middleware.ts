@@ -151,6 +151,23 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
   if (pathname === "/middleware-rewrite-unprefixed/file") {
     return NextResponse.rewrite(new URL("/heart.png", request.url));
   }
+  // Image sources that redirect. The image endpoint follows a redirect up to
+  // images.maximumRedirects. Coverage: tests/app-router-production-server.test.ts
+  // A route-shaped source, with no image extension, as in Next.js'
+  // test/e2e/image-optimizer-internal-redirect ("/redirect-relative").
+  if (pathname === "/image-source-redirect.png" || pathname === "/image-source-redirect") {
+    return NextResponse.redirect(new URL("/heart.png", request.url));
+  }
+  // Redirects to the build asset named by the rest of the path, which keeps
+  // the policy of the URL requested rather than the asset's immutable one.
+  if (pathname.startsWith("/image-source-redirect-to/")) {
+    return NextResponse.redirect(
+      new URL(pathname.slice("/image-source-redirect-to".length), request.url),
+    );
+  }
+  if (pathname === "/image-source-redirect-loop.png") {
+    return NextResponse.redirect(new URL("/image-source-redirect-loop.png", request.url));
+  }
   if (pathname === "/middleware-rewrite-unprefixed/control") {
     // nextUrl keeps the basePath, so this destination resolves either way.
     const target = request.nextUrl.clone();
@@ -790,6 +807,10 @@ export const config = {
   runtime: "nodejs",
   matcher: [
     "/about",
+    "/image-source-redirect.png",
+    "/image-source-redirect",
+    "/image-source-redirect-loop.png",
+    "/image-source-redirect-to/:path*",
     "/api/request-signal",
     "/exists-but-not-routed",
     "/pages-data-rewrite-source",

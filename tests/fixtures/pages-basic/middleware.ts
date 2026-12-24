@@ -78,8 +78,17 @@ export function middleware(request: NextRequest) {
   ) {
     return NextResponse.next({ headers: { "cache-control": "private, no-store" } });
   }
-  if (url.pathname === "/image-source-redirect.png") {
+  // `/image-source-redirect` is route-shaped, with no image extension, as in
+  // Next.js' test/e2e/image-optimizer-internal-redirect ("/redirect-relative").
+  if (url.pathname === "/image-source-redirect.png" || url.pathname === "/image-source-redirect") {
     return NextResponse.redirect(new URL("/heart.png", request.url));
+  }
+  // Redirects to the build asset named by the rest of the path, which keeps
+  // the policy of the URL requested rather than the asset's immutable one.
+  if (url.pathname.startsWith("/image-source-redirect-to/")) {
+    return NextResponse.redirect(
+      new URL(url.pathname.slice("/image-source-redirect-to".length), request.url),
+    );
   }
   if (url.pathname === "/image-source-rewrite.png") {
     return NextResponse.rewrite(new URL("/heart.png", request.url));
@@ -287,6 +296,12 @@ export function middleware(request: NextRequest) {
   // Middleware sets a status, then getServerSideProps returns a redirect.
   // The redirect's own 307 wins, as in Next.js.
   if (url.pathname === "/middleware-status-gssp-redirect") {
+    return NextResponse.rewrite(new URL("/gssp-redirect", request.url), { status: 404 });
+  }
+
+  // The same rewrite for an image source: the matched page overrides
+  // middleware's status, so the image handler must not send that 404.
+  if (url.pathname === "/middleware-status-gssp-redirect.png") {
     return NextResponse.rewrite(new URL("/gssp-redirect", request.url), { status: 404 });
   }
 
