@@ -1083,6 +1083,61 @@ describe("app route handler execution helpers", () => {
     });
   });
 
+  it("ends a build prerender as dynamic when a handler's body waits on headers() after it answered", async () => {
+    const { VINEXT_PRERENDER_CACHE_LIFE_HEADER } =
+      await import("../packages/vinext/src/server/headers.js");
+    const { response } = await runRouteInOwner(
+      async () =>
+        new Response(
+          // Pulled only once the route consumes it, after the handler answered.
+          new ReadableStream<Uint8Array>(
+            {
+              async pull(controller) {
+                await headers();
+                controller.close();
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+          { headers: { "Cache-Control": "public, max-age=60" } },
+        ),
+      () => {},
+    );
+    expect(response.headers.get("cache-control")).toContain("no-store");
+    expect(response.headers.get(VINEXT_PRERENDER_CACHE_LIFE_HEADER)).toContain('"revalidate":0');
+    expect(await response.text()).toBe("");
+  }, 5_000);
+
+  it("fails a probe whose body yields more past its deadline after a late headers() read", async () => {
+    const ctx = {
+      [CACHEABILITY_REQUEST_STATE]: {
+        captureDeadlineAt: Date.now() - 1,
+        mode: "probe" as const,
+        probeBailout: {
+          kind: "late-request-api" as const,
+          outcome: {
+            cacheable: false,
+            dynamicUsage: true,
+            reason: "`headers()` requires request-time execution",
+          },
+        },
+        route: { kind: "app-route" as const, pattern: "/api/report" },
+      },
+      waitUntil() {},
+    };
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          controller.enqueue(new Uint8Array([1]));
+          controller.error(new Error("body-boom"));
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const finalized = await finalizeWorkerCacheabilityResponse(new Response(body), ctx);
+    expect(await finalized.json()).toMatchObject({ reason: "body-boom", state: "probe-failed" });
+  });
+
   it("fails a probe whose body already failed when its deadline passed after a late headers() read", async () => {
     const ctx = {
       [CACHEABILITY_REQUEST_STATE]: {

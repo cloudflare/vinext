@@ -193,7 +193,12 @@ function deferAppRouteHandlerCleanup(response: Response, cleanup: () => Promise<
     return response;
   }
 
-  const recordBodyEnd = routeCacheabilityResponseBodyEndRecorder();
+  const recordEnd = routeCacheabilityResponseBodyEndRecorder();
+  // Only the handler's own end counts, not one a consumer's cancel caused.
+  let cancelled = false;
+  const recordBodyEnd = () => {
+    if (!cancelled) recordEnd();
+  };
   const reader = response.body.getReader();
   let cleaned = false;
   const cleanOnce = async () => {
@@ -221,6 +226,7 @@ function deferAppRouteHandlerCleanup(response: Response, cleanup: () => Promise<
         }
       },
       async cancel(reason) {
+        cancelled = true;
         try {
           await reader.cancel(reason);
         } finally {

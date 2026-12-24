@@ -149,6 +149,16 @@ async function runWithPrerenderWorkUnitOwner(
       // deadline.
       if (lateReadsRecordDynamic || answered) {
         onBailout?.(false);
+        // A build has no deadline. As Next.js bounds a Route Handler's body
+        // to its prerender task, a body the route still reads once the work
+        // under way drains makes the route dynamic.
+        if (!lateReadsRecordDynamic && readingBodies > 0 && !isRouteCacheabilityProbe()) {
+          void waitForImmediateThenTimer().then(() => {
+            if (readingBodies === 0 || bailoutSignaled) return;
+            bailoutSignaled = true;
+            resolve({ kind: "bailout" });
+          });
+        }
         return;
       }
       if (bailoutSignaled) return;

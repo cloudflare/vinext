@@ -373,6 +373,8 @@ export function finalizeRequestStageCacheabilityProbe(
 
 type ProbeBodyFailure = { kind: "deadline" | "error"; reason: string };
 
+const PROBE_BODY_GRACE_READ_LIMIT = 256;
+
 const PROBE_BODY_DEADLINE: ProbeBodyFailure = {
   kind: "deadline",
   reason: PROBE_BODY_DEADLINE_FAILURE,
@@ -385,23 +387,32 @@ async function drainProbeBody(
   if (!response.body) return null;
   const reader = response.body.getReader();
   let timeout: ReturnType<typeof setTimeout> | undefined;
-  // At the deadline, one more read gets one task, so a body that already
-  // ended or failed still reports that.
-  let lastRead = false;
+  // Past the deadline the body gets one task, shared by every read in it, so
+  // a body that already ended or failed behind chunks it queued still
+  // reports that. The cap keeps a body that always has more from starving
+  // that task's timer.
+  let graceEnded: Promise<null> | undefined;
+  let graceReads = 0;
   try {
     while (true) {
       const remaining = deadlineAt - Date.now();
+      let ended: Promise<null>;
       if (remaining <= 0) {
-        if (lastRead) return PROBE_BODY_DEADLINE;
-        lastRead = true;
-      }
-      const result = await Promise.race([
-        reader.read(),
-        new Promise<null>((resolve) => {
+        graceEnded ??= new Promise<null>((resolve) => {
+          timeout = setTimeout(() => resolve(null), 0);
+        });
+        graceReads += 1;
+        if (graceReads > PROBE_BODY_GRACE_READ_LIMIT) {
+          return { kind: "error", reason: PROBE_BODY_DEADLINE_FAILURE };
+        }
+        ended = graceEnded;
+      } else {
+        ended = new Promise<null>((resolve) => {
           timeout = setTimeout(() => resolve(null), remaining);
-        }),
-      ]);
-      if (timeout !== undefined) {
+        });
+      }
+      const result = await Promise.race([reader.read(), ended]);
+      if (!graceEnded && timeout !== undefined) {
         clearTimeout(timeout);
         timeout = undefined;
       }
