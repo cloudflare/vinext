@@ -503,6 +503,49 @@ describe("resolveAppPageSegmentConfig", () => {
     ).toBe("force-cache");
   });
 
+  it("lets a force fetchCache mode after opposing only modes override them", () => {
+    // A force mode anywhere in the route suppresses only-mode errors, so the
+    // conflict is checked once every segment has been read.
+    expect(
+      resolveAppPageSegmentConfig({
+        layouts: [{ fetchCache: "only-cache" }, { fetchCache: "only-no-store" }],
+        page: { fetchCache: "force-cache" },
+      }).fetchCache,
+    ).toBe("force-cache");
+    // In a slot's subtree, `@outer/layout` and `@outer/leaf/page` set opposing
+    // only modes, and `@outer/@inner/leaf/deeper/page`, below them, forces.
+    expect(
+      resolveAppPageSegmentConfig({
+        page: {},
+        parallelBranches: [
+          {
+            layout: { fetchCache: "only-cache" },
+            name: "outer",
+            nestedSlots: [
+              {
+                name: "inner",
+                ownerTreePosition: 0,
+                page: { fetchCache: "force-cache" },
+                pageTreePosition: 2,
+                routeSegments: ["leaf", "deeper"],
+              },
+            ],
+            page: { fetchCache: "only-no-store" },
+            pageTreePosition: 1,
+            routeSegments: ["leaf"],
+          },
+        ],
+      }).fetchCache,
+    ).toBe("force-cache");
+    // Without a force mode, the opposing only modes still conflict.
+    expect(() =>
+      resolveAppPageSegmentConfig({
+        layouts: [{ fetchCache: "only-cache" }, { fetchCache: "only-no-store" }],
+        page: { fetchCache: "default-cache" },
+      }),
+    ).toThrow(/incompatible fetchCache values including "only-no-store"/);
+  });
+
   it("resolves just the fetchCache mode for route-specific render scopes", () => {
     expect(
       resolveAppPageFetchCacheMode({

@@ -74,6 +74,14 @@ function defineNestedSlotTests(getBaseUrl: () => string): void {
     expect(html).toMatch(/inner segment: (?:<!-- -->)?other/);
   });
 
+  it("lets a nested slot folder's @children page replace its own page (/nested-parallel/replaced)", async () => {
+    const { res, html } = await fetchHtml(getBaseUrl(), "/nested-parallel/replaced");
+    expect(res.status).toBe(200);
+    expect(html).toContain("nested outer replaced page");
+    expect(html).toContain("nested inner replaced children page");
+    expect(html).not.toContain("nested inner replaced directory page");
+  });
+
   it("matches a nested slot's catch-all page and passes it its own params (/nested-parallel/deep)", async () => {
     const { res, html } = await fetchHtml(getBaseUrl(), "/nested-parallel/deep");
     expect(res.status).toBe(200);
@@ -230,6 +238,16 @@ describe("nested parallel slots below a slot: route graph", () => {
     // A nested page's folder depth below its slot's root, for segment config.
     expect(innerSlot("/nested-parallel/specific")?.pageTreePosition).toBe(1);
     expect(fooSlot?.nestedSlots?.map((nested) => nested.pageTreePosition)).toEqual([0, 0]);
+
+    // @outer/@inner/replaced/@children replaces @outer/@inner/replaced/page.
+    expect(innerSlot("/nested-parallel/replaced")).toMatchObject({
+      pagePath: path.join(
+        FIXTURE_DIR,
+        "app/nested-parallel/@outer/@inner/replaced/@children/page.tsx",
+      ),
+      patternParts: null,
+      routeSegments: ["replaced", "(__SLOT__)"],
+    });
 
     // @outer/@inner/[...slug] covers /nested-parallel/deep, with its own params.
     expect(innerSlot("/nested-parallel/deep")).toMatchObject({
