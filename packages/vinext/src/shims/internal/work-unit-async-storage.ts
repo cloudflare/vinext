@@ -51,7 +51,9 @@ export type PrerenderStore = {
    * Marks that a Route Handler answered: it returned its Response, or threw
    * an error the route answers with. A request API read before then doesn't
    * end the prerender, as Next.js accepts a Route Handler response completed
-   * in its prerender task.
+   * in its prerender task. An "error" can follow a "response" whose body then
+   * failed; a probe deadline reached while the route builds that 500 fails
+   * the probe.
    */
   readonly markPrerenderAnswer?: (answer: "response" | "error") => void;
   /**

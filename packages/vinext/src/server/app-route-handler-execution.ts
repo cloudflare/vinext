@@ -465,6 +465,8 @@ async function executeAppRouteHandlerImpl(
     ) {
       const completed = await completeAppRouteHandlerResponse(response).catch(
         async (error: unknown) => {
+          // The route now answers the body error with a 500.
+          markPrerenderAnswer("error");
           // Drain what the body queued before it failed. The body error stays
           // the response error, as the eager drain above does for handlers.
           await _drainPendingRevalidations().catch(() => {});

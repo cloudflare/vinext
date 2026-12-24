@@ -99,7 +99,15 @@ async function runWithPrerenderWorkUnitOwner(
   // Set once a Route Handler answered: a request API read after that, such as
   // its body's while the handler completes it, can't end the prerender.
   let answered = false;
+  // Set once the route answers with an error, even after a Response whose
+  // body then failed.
+  let answeringError = false;
   const markPrerenderAnswer = (answer: "response" | "error") => {
+    if (answer === "error" && !answeringError) {
+      answeringError = true;
+      // The render resolves once its 500 is built.
+      holdForErrorAnswer(render);
+    }
     if (answered) return;
     answered = true;
     if (!bailoutSignaled) return;
@@ -122,8 +130,8 @@ async function runWithPrerenderWorkUnitOwner(
     );
     bailoutHolds.add(held);
   };
-  // Route Handler errors still being reported: the render is building a
-  // 500, so a deadline that comes first fails the probe.
+  // Route Handler errors still being answered: the render is building a 500,
+  // so a deadline that comes first fails the probe.
   let pendingErrorAnswers = 0;
   const holdForErrorAnswer = (settled: Promise<unknown>) => {
     pendingErrorAnswers += 1;
