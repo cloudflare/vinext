@@ -8,6 +8,7 @@ import { preserveStaticFileSignal } from "./static-file-signal.js";
 import {
   VINEXT_PRERENDER_AFTER_DYNAMIC_HEADER,
   VINEXT_PRERENDER_AFTER_ERROR_HEADER,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
 } from "./headers.js";
 import {
   isBailoutToCSRError,
@@ -58,7 +59,10 @@ const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[
  * A route handler's response (`isRouteHandler`, set for a metadata route) also
  * has its `after()` work dropped when its status is 400 or more, other than
  * 404: Next.js' exportAppRoute leaves such a route dynamic before it reads the
- * body or waits for that work. A page waits for it whatever its status.
+ * body or waits for that work. A page waits for it whatever its status,
+ * unless the server marked its 500 as a failed render
+ * (VINEXT_PRERENDER_RENDER_ERROR_HEADER): Next.js' export throws that render's
+ * error before it waits.
  *
  * A task that throws a dynamic usage error (`redirect()`, `notFound()` and the
  * other HTTP access fallbacks, a dynamic server error, and for a route handler
@@ -76,7 +80,11 @@ export async function finishBuildPrerenderResponse(
   const dropped =
     // The page's segment config left it dynamic (app-page-dispatch.ts).
     ctx.afterContext.cancelled === true ||
-    (isRouteHandler && response.status >= 400 && response.status !== 404);
+    (isRouteHandler && response.status >= 400 && response.status !== 404) ||
+    // The render failed (a timed-out "use cache" fill,
+    // prerender-work-unit-setup.ts): Next.js' export throws before
+    // executeAfter() (export/routes/app-page.ts).
+    (response.status >= 500 && response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1");
   const latch = ensureRenderDynamicLatch(ctx);
   // Only a render whose shell was ready before it used a dynamic API waits.
   const dynamicInShell = latch.dynamic && latch.dynamicAtShell !== false;
@@ -203,8 +211,9 @@ function afterDynamicResponse(response: Response): Response {
  * then always fits under the build's HTTP client header limit, however much
  * of it the route's headers used. Only the status is kept. A render-error
  * marker on this response is never genuine: the prerender server sets it only
- * on the 500 it sends when the handler throws, which never gets here, so one
- * here came from next.config headers, middleware or the route itself.
+ * on a 500 for a render that failed, whose after() work is dropped above or
+ * which never gets here, so one here came from next.config headers,
+ * middleware or the route itself.
  */
 function afterErrorResponse(response: Response, error: unknown): Response {
   const headers = new Headers();

@@ -42,6 +42,10 @@ const REVALIDATE_FIXTURE = path.resolve(
   import.meta.dirname,
   "./fixtures/app-after-build-revalidate",
 );
+const USE_CACHE_TIMEOUT_FIXTURE = path.resolve(
+  import.meta.dirname,
+  "./fixtures/app-after-build-use-cache-timeout",
+);
 const NOT_FOUND_REDIRECT_FIXTURE = path.resolve(
   import.meta.dirname,
   "./fixtures/app-after-build-error-not-found-redirect",
@@ -388,6 +392,36 @@ describe("after() cache invalidations at build time", () => {
       status: "rendered",
     });
     expect(purgedBeforeRouteFinished).toBe(true);
+  });
+});
+
+// A "use cache" fill that times out fails the page's render. Next.js' export
+// throws that error before it awaits executeAfter() (export/routes/app-page.ts),
+// so the page fails with it and the build doesn't wait for its after() work.
+describe('after() work of a page whose "use cache" fill times out at build time', () => {
+  let outDir: string;
+  let result: PrerenderResult;
+
+  beforeAll(async () => {
+    outDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-after-build-use-cache-timeout-"));
+    // beforeAll would time out if the build waited for the page's after()
+    // work, which never settles.
+    result = await prerenderFixture(USE_CACHE_TIMEOUT_FIXTURE, outDir, {
+      cacheComponents: true,
+      experimental: { useCacheTimeout: 2 },
+    });
+  }, 120_000);
+
+  afterAll(() => {
+    if (outDir) fs.rmSync(outDir, { recursive: true, force: true });
+  });
+
+  it("fails the page with its render error, without waiting for its after() work", () => {
+    const entry = result.routes.find((r) => r.route === "/after-hangs");
+    expect(entry, JSON.stringify(result.routes, null, 2)).toMatchObject({
+      status: "error",
+      fatal: true,
+    });
   });
 });
 
