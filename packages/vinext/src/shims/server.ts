@@ -31,6 +31,7 @@ import {
   markAfterCalledInPageRender,
 } from "./internal/request-api-phase.js";
 import { getAfterPhaseRequestApiError } from "./internal/headers-state.js";
+import { trackPromiseUse } from "./internal/track-promise-use.js";
 import { assertSafeNavigationUrl } from "./url-safety.js";
 import { hasBasePath, removeTrailingSlash, stripBasePath } from "../utils/base-path.js";
 import { trustProxy } from "../server/proxy-trust.js";
@@ -1480,17 +1481,27 @@ export function connection(): Promise<void> {
   // Thrown before returning, as Next.js does.
   const afterPhaseError = getAfterPhaseRequestApiError("connection");
   if (afterPhaseError) throw afterPhaseError;
-  return connectionImpl();
+  // A Cache Components prerender ends once the caller reads the promise, as
+  // `cookies()` and `headers()` do, not when it only calls `connection()`.
+  const use: ConnectionUse = { read: false, bailout: null };
+  return trackPromiseUse(connectionImpl(use), () => {
+    use.read = true;
+    const bailout = use.bailout;
+    use.bailout = null;
+    bailout?.();
+  });
 }
 
-async function connectionImpl(): Promise<void> {
+type ConnectionUse = { read: boolean; bailout: (() => void) | null };
+
+async function connectionImpl(use: ConnectionUse): Promise<void> {
   const [
     {
       getHeadersContext,
       markDynamicUsage,
       markRenderRequestApiUsage,
+      preparePrerenderRequestApiBailout,
       suspendConnectionProbe,
-      suspendPrerenderRequestApi,
       throwIfInsideCacheScope,
     },
     { createPprFallbackShellSuspensePromise },
@@ -1510,11 +1521,16 @@ async function connectionImpl(): Promise<void> {
   // Like `cookies()` and `headers()`, it suspends into a fallback shell's
   // Suspense fallbacks, so code after it stays out of the static shell.
   const pendingProbe =
-    suspendConnectionProbe() ??
-    createPprFallbackShellSuspensePromise<never>("`connection()`") ??
-    suspendPrerenderRequestApi("connection");
+    suspendConnectionProbe() ?? createPprFallbackShellSuspensePromise<never>("`connection()`");
   if (pendingProbe) {
     await pendingProbe;
+    return;
+  }
+  const bailout = preparePrerenderRequestApiBailout("connection");
+  if (bailout) {
+    if (use.read) bailout();
+    else use.bailout = bailout;
+    await new Promise<never>(() => {});
   }
 }
 

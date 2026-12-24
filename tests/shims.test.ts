@@ -5324,7 +5324,7 @@ describe("request APIs in a Cache Components prerender", () => {
   async function callInWorkUnit(
     api: RequestApi,
     type: WorkUnitType,
-    options: { probe?: object; middleware?: boolean; fallbackShell?: object } = {},
+    options: { probe?: object; middleware?: boolean; fallbackShell?: object; read?: boolean } = {},
   ) {
     const headersShim = await import("../packages/vinext/src/shims/headers.js");
     const { connection } = await import("../packages/vinext/src/shims/server.js");
@@ -5383,14 +5383,16 @@ describe("request APIs in a Cache Components prerender", () => {
                       call,
                     )
                   : call();
-              void Promise.resolve(pending).then(
-                () => {
-                  settled = true;
-                },
-                () => {
-                  settled = true;
-                },
-              );
+              if (options.read !== false) {
+                void Promise.resolve(pending).then(
+                  () => {
+                    settled = true;
+                  },
+                  () => {
+                    settled = true;
+                  },
+                );
+              }
               await new Promise((resolve) => setTimeout(resolve, 0));
               dynamicUsage = headersShim.consumeDynamicUsage();
             }),
@@ -5408,6 +5410,59 @@ describe("request APIs in a Cache Components prerender", () => {
     async (api) => {
       const result = await callInWorkUnit(api, "prerender");
       expect(result).toEqual({ bailouts: [`\`${api}()\``], dynamicUsage: true, settled: false });
+    },
+  );
+
+  it.each(["cookies", "headers", "connection"] as const)(
+    "%s() ends the prerender only once its promise is read",
+    async (api) => {
+      // As canary's `trackPromiseUsed`: a call alone doesn't hang the render.
+      expect(await callInWorkUnit(api, "prerender", { read: false })).toEqual({
+        bailouts: [],
+        dynamicUsage: true,
+        settled: false,
+      });
+    },
+  );
+
+  it.each(["cookies", "headers", "connection"] as const)(
+    "a render that calls %s() without reading it and then throws still fails",
+    async (api) => {
+      const { runWithPrerenderWorkUnit } =
+        await import("../packages/vinext/src/server/prerender-work-unit-setup.js");
+      const headersShim = await import("../packages/vinext/src/shims/headers.js");
+      const { connection } = await import("../packages/vinext/src/shims/server.js");
+      const { createRequestContext, runWithRequestContext } =
+        await import("../packages/vinext/src/shims/unified-request-context.js");
+
+      const previous = process.env.VINEXT_PRERENDER;
+      process.env.VINEXT_PRERENDER = "1";
+      try {
+        const render = runWithRequestContext(
+          createRequestContext({
+            headersContext: headersShim.headersContextFromRequest(
+              new Request("http://localhost/page"),
+            ),
+          }),
+          () =>
+            runWithPrerenderWorkUnit(
+              async () => {
+                void (api === "cookies"
+                  ? headersShim.cookies()
+                  : api === "headers"
+                    ? headersShim.headers()
+                    : connection());
+                await new Promise((resolve) => setTimeout(resolve, 0));
+                throw new Error("boom");
+              },
+              { cacheComponents: true, route: "/page" },
+            ),
+        );
+        await expect(render).rejects.toThrow("boom");
+      } finally {
+        if (previous === undefined) delete process.env.VINEXT_PRERENDER;
+        else process.env.VINEXT_PRERENDER = previous;
+      }
     },
   );
 

@@ -30,6 +30,7 @@ import {
 import { getMiddlewareRequestHeaders } from "./internal/middleware-request-headers-scope.js";
 import { workUnitAsyncStorage } from "./internal/work-unit-async-storage.js";
 import { suppressHangingPromiseAbortRejections } from "./internal/make-hanging-promise.js";
+import { trackPromiseUse } from "./internal/track-promise-use.js";
 import { recordRouteCacheabilityProbeBailout } from "./cacheability-classification.js";
 import type { RenderRequestApiKind } from "../server/cache-proof.js";
 import type { ReadonlyRequestCookies } from "@vinext/types/next/upstream/dist/server/web/spec-extension/adapters/request-cookies";
@@ -328,15 +329,17 @@ export function suspendConnectionProbe(): Promise<never> | null {
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/request/cookies.ts
  *
  * vinext doesn't store a partial shell for such a route, so like a
- * `"use cache: private"` boundary, the call ends the whole prerender as
- * dynamic before any code after it runs. Middleware runs with a request store
- * of its own in Next.js, so its calls never hang. A fallback shell's render
- * keeps its own handling: `cookies()`, `headers()` and `connection()` suspend
- * into its Suspense fallbacks before this runs.
+ * `"use cache: private"` boundary, reading the promise ends the whole
+ * prerender as dynamic before any code after it runs. The returned function
+ * does that; callers run it once the promise is read (`trackPromiseUse`), so a
+ * render that only calls the API and then fails still fails. Middleware runs
+ * with a request store of its own in Next.js, so its calls never hang. A
+ * fallback shell's render keeps its own handling: `cookies()`, `headers()` and
+ * `connection()` suspend into its Suspense fallbacks before this runs.
  */
-export function suspendPrerenderRequestApi(
+export function preparePrerenderRequestApiBailout(
   kind: "connection" | "cookies" | "headers",
-): Promise<never> | null {
+): (() => void) | null {
   const workUnit = workUnitAsyncStorage.getStore();
   if (workUnit === undefined) return null;
   // `cookies()` and `headers()` hang only in a `prerender`, `connection()` in
@@ -353,14 +356,20 @@ export function suspendPrerenderRequestApi(
     return null;
   }
   const expression = `\`${kind}()\``;
-  recordRouteCacheabilityProbeBailout("request-api", {
-    cacheable: false,
-    dynamicUsage: true,
-    reason: `${expression} requires request-time execution`,
-  });
-  suppressHangingPromiseAbortRejections(workUnit.renderSignal);
-  workUnit.signalPrerenderBailout?.(expression);
-  return new Promise<never>(() => {});
+  return () => {
+    recordRouteCacheabilityProbeBailout("request-api", {
+      cacheable: false,
+      dynamicUsage: true,
+      reason: `${expression} requires request-time execution`,
+    });
+    suppressHangingPromiseAbortRejections(workUnit.renderSignal);
+    workUnit.signalPrerenderBailout?.(expression);
+  };
+}
+
+function suspendPrerenderRequestApi(kind: "cookies" | "headers"): Promise<never> | null {
+  const bailout = preparePrerenderRequestApiBailout(kind);
+  return bailout ? trackPromiseUse(new Promise<never>(() => {}), bailout) : null;
 }
 
 export function peekRenderRequestApiUsage(): RenderRequestApiKind[] {
