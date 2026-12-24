@@ -49,6 +49,7 @@ import {
   VINEXT_INTERCEPTION_ID_HEADER,
   VINEXT_MOUNTED_LAYOUTS_HEADER,
   VINEXT_PAGES_NO_FALLBACK_HEADER,
+  VINEXT_PAGES_NOT_FOUND_RENDER_HEADER,
   VINEXT_ROUTE_MISS_HEADER,
   VINEXT_SPECIAL_ERROR_STATUS_HEADER,
 } from "./headers.js";
@@ -135,6 +136,7 @@ import { pagesRouteHasPriorityOverAppRoute } from "./hybrid-route-priority.js";
 import {
   badRequestResponse,
   isNonHtmlSubresourceRequest,
+  isPages404SubresourceRequest,
   notFoundResponse,
   notFoundStaticAssetResponse,
 } from "./http-error-responses.js";
@@ -2939,10 +2941,38 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           sharedOuterPolicyNeedsReconciliation =
             cache === "shared" && resourceKind === "page" && !requestTimePolicyOwner;
           const responseStageHasContentLength = response.headers.has("Content-Length");
+          // Only the page handler marks a /404 or `notFound` render for the
+          // bridge's `is404Page` check; a next.config header of the same name
+          // must not mark one, nor change the page handler's marker.
+          let pagesNotFoundRender = response.headers.get(VINEXT_PAGES_NOT_FOUND_RENDER_HEADER);
+          // A `page` render here, for a request the bridge answers with the
+          // plain-text 404, came from the response-stage cache. Drop the
+          // stored page's validators and redirect target before next.config
+          // headers apply, so values they set stay, as Next.js sets them
+          // before its `is404Page` check (base-server.ts). It is relabelled
+          // `plain-text` so the bridge doesn't strip it again.
+          if (
+            pagesNotFoundRender === "page" &&
+            isPages404SubresourceRequest(
+              stageRequest.method,
+              stageRequest.headers.get("sec-fetch-dest"),
+              isRscRequest || stageRequest.headers.get("rsc") === "1",
+              false,
+            )
+          ) {
+            const { withoutStoredPagesRenderHeaders } = await import("./pages-not-found-render.js");
+            response = withoutStoredPagesRenderHeaders(response, "page");
+            pagesNotFoundRender = "plain-text";
+          }
           response = await applyConfigHeadersToResponseStage(
             response,
             resourceKind === "api" || requestTimePolicyOwner,
           );
+          if (pagesNotFoundRender === null) {
+            response.headers.delete(VINEXT_PAGES_NOT_FOUND_RENDER_HEADER);
+          } else {
+            response.headers.set(VINEXT_PAGES_NOT_FOUND_RENDER_HEADER, pagesNotFoundRender);
+          }
           // A next.config Content-Length describes neither the transported
           // Pages body nor its final framing. Preserve only a length authored
           // by the response-stage handler itself.
@@ -2950,7 +2980,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           return response;
         }
       : undefined;
-    const response =
+    const pagesFallbackResponse =
       !isFinalRouteMatch && (match === null || match.route.isDynamic)
         ? ((await runOutsideWorkStoreScope(() =>
             options.renderPagesFallback?.({
@@ -2971,9 +3001,21 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
             }),
           )) ?? null)
         : null;
-    if (response) preserveRouteCacheabilityResponsePolicy();
-    if (!response) return null;
-    if (sharedOuterPolicyNeedsReconciliation) {
+    if (pagesFallbackResponse) preserveRouteCacheabilityResponsePolicy();
+    if (!pagesFallbackResponse) return null;
+    // The bridge has made the `is404Page` check on a marked render, here or
+    // in the response stage that rendered it; drop the marker. Next.js sets
+    // the plain-text 404's no-store Cache-Control after middleware's
+    // (base-server.ts), so the request stage's policy stays off it. Only a
+    // marked render loads the marker helpers.
+    const { notFoundRender, response } = pagesFallbackResponse.headers.has(
+      VINEXT_PAGES_NOT_FOUND_RENDER_HEADER,
+    )
+      ? (await import("./pages-not-found-render.js")).takePagesNotFoundRenderMarker(
+          pagesFallbackResponse,
+        )
+      : { notFoundRender: null, response: pagesFallbackResponse };
+    if (sharedOuterPolicyNeedsReconciliation && notFoundRender !== "plain-text") {
       reconcileCdnResponseHeadersAfterOuterPolicy(
         response.headers,
         await loadOuterResponsePolicy(),
@@ -2982,12 +3024,22 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
 
     // Next.js answers the locale-detection redirect before it stages
     // next.config headers, so only the Pages route's own responses get them.
-    const markPagesResponse = (pagesResponse: Response): Response =>
-      dispatchPagesResponseStage
+    // The bridge's plain-text 404 keeps its never-cache policy over a
+    // next.config Cache-Control rule, which a single stage applies only when
+    // it finalizes the response, as Next.js's `is404Page` check sets it after
+    // the staged config headers (base-server.ts). Like an unmatched route's
+    // 404, it is reasserted after them.
+    const markPagesResponse = (renderedResponse: Response): Response => {
+      const pagesResponse =
+        notFoundRender === "plain-text"
+          ? withUnmatchedRouteCacheControl(renderedResponse)
+          : renderedResponse;
+      return dispatchPagesResponseStage
         ? markAppRscResponseConfigHeadersApplied(pagesResponse)
         : isLocaleRedirect(response)
           ? pagesResponse
           : markAppRscApplicationResponse(pagesResponse);
+    };
     const isRewritten = resolvedUrl !== originalResolvedUrl;
     const isPrerender = typeof process !== "undefined" && process.env?.VINEXT_PRERENDER === "1";
     if ((!pagesDataRequest || !isRewritten) && !isPrerender) {
