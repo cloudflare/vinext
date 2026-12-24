@@ -2,7 +2,11 @@ import path from "node:path";
 import { describe, expect, it } from "vite-plus/test";
 import { generateAppRequestRscEntry } from "../packages/vinext/src/entries/app-rsc-entry.js";
 import { appRouter, invalidateAppRouteCache } from "../packages/vinext/src/routing/app-router.js";
-import { createAppRscRouteMatcher } from "../packages/vinext/src/server/app-rsc-route-matching.js";
+import { resolveAppPageInterceptSegmentConfig } from "../packages/vinext/src/server/app-page-intercept-segment-config.js";
+import {
+  createAppRscRouteMatcher,
+  SIBLING_PAGE_INTERCEPT_SLOT_KEY,
+} from "../packages/vinext/src/server/app-rsc-route-matching.js";
 
 const appDir = path.resolve(import.meta.dirname, "fixtures/app-intercept-force-dynamic-owner/app");
 
@@ -93,6 +97,66 @@ describe("intercepting route force-dynamic", () => {
         wholeRouteForceDynamic: false,
       }),
     ]);
+  });
+
+  it("counts the slots of the intercepting route's own layouts", async () => {
+    invalidateAppRouteCache();
+    const routes = await appRouter(appDir);
+    const code = generateAppRequestRscEntry(appDir, routes);
+    const requestRoutes = JSON.parse(code.match(/^const __routes = (.+);$/m)![1]!);
+    const studio = (requestRoutes as RequestStageRoute[]).find(
+      (route) => route.pattern === "/studio",
+    );
+    expect(studio?.forceDynamic).toBe(false);
+    // @modal/(.)shot/[id]/layout's own @info page is force-dynamic.
+    const modal = Object.values(studio!.slots).find((slot) => slot.name === "modal");
+    expect(modal?.intercepts).toEqual([
+      expect.objectContaining({
+        forceDynamic: true,
+        targetPattern: "/studio/shot/:id",
+        wholeRouteForceDynamic: true,
+      }),
+    ]);
+  });
+
+  // Each config the interception's render reads takes the intercepting
+  // route's own slots, beside its layouts and page.
+  it.each([
+    ["a slot interception", "modal@app/studio/@modal"],
+    ["a sibling interception", SIBLING_PAGE_INTERCEPT_SLOT_KEY],
+  ])("resolves the config of %s from its layouts' own slots", (_name, interceptSlotKey) => {
+    const resolve = (info: Record<string, unknown>) =>
+      resolveAppPageInterceptSegmentConfig(
+        {
+          layouts: [{}],
+          layoutTreePositions: [0],
+          routeSegments: ["studio"],
+          slots: {
+            "modal@app/studio/@modal": { name: "modal", ownerTreePosition: 1, default: {} },
+          },
+        },
+        {
+          interceptBranchSegments: ["shot", "[id]"],
+          interceptBranchSlots: {
+            pageSlots: [],
+            nestedSlots: [{ name: "info", ownerTreePosition: 2, page: info }],
+          },
+          interceptLayoutSegments: [["shot", "[id]"]],
+          interceptLayouts: [{}],
+          interceptPage: { generateStaticParams: async () => [] },
+          interceptSlotKey,
+          interceptSourcePageSegments: ["studio", "(.)shot", "[id]"],
+        },
+      );
+    expect(resolve({}).dynamicConfig).toBeUndefined();
+    expect(resolve({ dynamic: "force-dynamic" }).dynamicConfig).toBe("force-dynamic");
+    expect(resolve({ revalidate: 0 }).revalidateSeconds).toBe(0);
+    expect(resolve({ fetchCache: "force-no-store" }).fetchCacheMode).toBe("force-no-store");
+    expect(resolve({ unstable_dynamicStaleTime: 30 }).dynamicStaleTimeSeconds).toBe(30);
+    const edge = resolve({ runtime: "edge" });
+    expect(edge.isEdgeRuntime).toBe(true);
+    expect(edge.isStaticGenerationEdgeRuntime).toBe(true);
+    expect(resolve({}).isStaticGenerationEdgeRuntime).toBe(false);
   });
 
   it("takes a stand-in owner's sibling intercept flag from the source that renders it", async () => {

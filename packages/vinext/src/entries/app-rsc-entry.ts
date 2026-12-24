@@ -365,7 +365,8 @@ type AppRouteIntercept = AppRoute["siblingIntercepts"][number];
  * Next.js renders it as the intercepting route's own app path, so these are
  * the files `resolveAppPageInterceptSegmentConfig` reads for it: the owner's
  * layouts, the intercepted slot's layout, the intercept's layouts and page,
- * and the other slots of the owner's layouts. The source route's page is not
+ * the slots of the intercept's own layouts, and the other slots of the
+ * owner's layouts. The source route's page is not
  * among them. The owner's `default` and the other slots' defaults only take
  * part when the request renders the intercepting route whole; they are read
  * either way. The other slots' nested slots render only when it isn't
@@ -400,6 +401,8 @@ function interceptForcesDynamic(
     slot?.layoutPath,
     ...intercept.layoutPaths,
     intercept.pagePath,
+    // The intercepting route's own layouts render their slots.
+    ...collectNestedParallelSlotFiles(intercept.branchSlots?.nestedSlots),
     ...(slot ? [intercept.ownerDefaultPath] : []),
     ...otherSlots.flatMap((other) => {
       const nestedSlots = withNestedSlots ? other.nestedSlots : undefined;

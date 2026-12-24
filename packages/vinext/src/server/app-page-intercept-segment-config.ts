@@ -47,6 +47,11 @@ export type AppPageInterceptSegmentConfigRoute = {
 /** The parts of the interception's options its config reads. */
 export type AppPageInterceptSegmentConfigOptions = {
   interceptBranchSegments?: readonly string[] | null;
+  /**
+   * The slots of the intercepting route's own layouts (an
+   * `AppPageInterceptBranchSlots`, see app-page-route-wiring.tsx).
+   */
+  interceptBranchSlots?: unknown;
   interceptLayoutSegments?: readonly (readonly string[])[] | null;
   interceptLayouts?: readonly unknown[] | null;
   interceptOwnerDefault?: unknown;
@@ -86,6 +91,36 @@ export type AppPageInterceptSegmentConfig = {
   /** The `revalidate` of the interception's own tree, which its params check reads. */
   staticParamsRevalidateSeconds: number | null;
 };
+
+/**
+ * The slots of a layout in the interception's own tree, as parallel branches
+ * of that tree: each owned at its layout's folder (`ownerBase` plus the
+ * nested slot's own owner position), with the layout at its root, its other
+ * layouts, and its page, or its default.
+ */
+function toInterceptNestedSlotBranches(
+  nestedSlots: readonly NestedSlotSegmentModules[] | null | undefined,
+  ownerBase: number,
+) {
+  return (nestedSlots ?? []).map((nestedSlot) => {
+    const layouts = nestedSlot.layouts ?? [];
+    const positions = nestedSlot.layoutTreePositions ?? [];
+    const rootIndex = positions.indexOf(0);
+    const otherIndexes = layouts.flatMap((_, index) => (index === rootIndex ? [] : [index]));
+    return {
+      configLayouts: otherIndexes.map((index) => layouts[index]),
+      configLayoutTreePositions: otherIndexes.map((index) => positions[index] ?? 0),
+      isDefault: !nestedSlot.page,
+      layout: rootIndex >= 0 ? layouts[rootIndex] : null,
+      name: nestedSlot.name,
+      nestedSlots: nestedSlot.nestedSlots,
+      ownerTreePosition: ownerBase + (nestedSlot.ownerTreePosition ?? 0),
+      page: nestedSlot.page ?? nestedSlot.default,
+      pageTreePosition: nestedSlot.page ? nestedSlot.pageTreePosition : null,
+      routeSegments: nestedSlot.page ? nestedSlot.routeSegments : null,
+    };
+  });
+}
 
 /**
  * The interception's route as Next.js names it in errors, or null without its
@@ -202,15 +237,29 @@ export function resolveAppPageInterceptSegmentConfig(
       routeSegments: [],
     });
   }
+  const interceptNestedSlots = (
+    interceptOpts.interceptBranchSlots as
+      | { nestedSlots?: readonly NestedSlotSegmentModules[] | null }
+      | null
+      | undefined
+  )?.nestedSlots;
   const interceptBranch = {
     configLayouts: interceptLayouts,
     configLayoutTreePositions: interceptLayoutPositions,
     layout: interceptedSlot?.layout,
     name: interceptedSlot?.name,
+    nestedSlots: interceptNestedSlots,
     ownerTreePosition: ownerPosition,
     page,
     routeSegments: branchSegments,
   };
+  // The intercepting route's own layouts render their slots too. A sibling
+  // interception's layouts sit on the main chain, from the owner's folder;
+  // a slot interception's, inside its slot, a level below.
+  const interceptNestedSlotBranches = toInterceptNestedSlotBranches(
+    interceptNestedSlots,
+    ownerPosition + (isSiblingIntercept ? 0 : 1),
+  );
   const siblingTree = {
     layouts: [...ownerLayouts, ...interceptLayouts],
     layoutTreePositions: [
@@ -306,11 +355,12 @@ export function resolveAppPageInterceptSegmentConfig(
     ...(isSiblingIntercept ? [] : [interceptedSlot?.layout]),
     ...interceptLayouts,
   ];
+  const configBranches = [...retainedBranches, ...interceptNestedSlotBranches];
   const config = resolveAppPageSegmentConfig({
     layouts: configLayouts,
     page,
-    parallelBranches: retainedBranches,
-    parallelPages: retainedBranches.flatMap((branch) => [
+    parallelBranches: configBranches,
+    parallelPages: configBranches.flatMap((branch) => [
       branch.page,
       ...collectNestedSlotLeafModules(branch.nestedSlots),
     ]),
@@ -323,7 +373,7 @@ export function resolveAppPageInterceptSegmentConfig(
     page: slot.default,
   }));
   const staticGenerationTree = isSiblingIntercept
-    ? { ...siblingTree, parallelBranches: defaultBranches }
+    ? { ...siblingTree, parallelBranches: [...defaultBranches, ...interceptNestedSlotBranches] }
     : {
         ...slotTree,
         childrenSlot: { ownerTreePath: ownerSegments.join("/"), state: "default" as const },
