@@ -480,6 +480,27 @@ describe("Invalid Global CSS in an app with middleware and instrumentation (vine
     });
   }, 60_000);
 
+  // With i18n, `next dev`'s favicon short-circuit reads the final pathname,
+  // which a middleware rewrite to a bare /favicon.ico leaves unprefixed, so it
+  // answers with an empty 404 without building /404. vinext can't tell that
+  // rewrite from a locale-inferred /favicon.ico, so it renders the 404 page
+  // for it without the css-global check, as before that check.
+  it("doesn't fail an i18n middleware rewrite to /favicon.ico", async () => {
+    await withIsolatedDevServer(
+      "pages-invalid-global-css-middleware",
+      async (_server, baseUrl) => {
+        const favicon = await fetchPage(baseUrl, "/rewrite-to-favicon");
+        expect(favicon.html).not.toContain("Global CSS cannot be imported");
+        expect(favicon.status).toBe(404);
+
+        const page = await fetchPage(baseUrl, "/missing");
+        expect(page.status).toBe(500);
+        expect(page.html).toContain("Location: pages/404.js");
+      },
+      { ...NEXT_CONFIG, i18n: { locales: ["en", "fr"], defaultLocale: "en" } },
+    );
+  }, 60_000);
+
   // `next dev` reports a compilation error without calling onRequestError
   // (next-dev-server.ts wraps it in WrappedBuildError), which only the page
   // handler's own errors reach.

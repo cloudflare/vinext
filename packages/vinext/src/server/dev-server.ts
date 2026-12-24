@@ -934,24 +934,7 @@ export function createSSRHandler(
     const noFallbackRoutes = renderOptions?.excludedPatterns?.length
       ? new Set(renderOptions.excludedPatterns)
       : null;
-    // `next dev` answers an unmatched /favicon.ico, which browsers request on
-    // every page load, with an empty 404 instead of building the 404 page
-    // (router-server.ts), also once a `fallback: false` page rejected it and
-    // routing found nothing else. Its pathname there keeps the basePath and
-    // the i18n locale prefix, so only a bare /favicon.ico matches.
-    const sendFaviconNotFound = (requestUrl: string): boolean => {
-      if (
-        basePath ||
-        i18nConfig ||
-        new URL(requestUrl, "http://vinext.local").pathname !== "/favicon.ico"
-      ) {
-        return false;
-      }
-      res.setHeader("Cache-Control", ISR_NEVER_CACHE_CONTROL);
-      res.statusCode = 404;
-      res.end("");
-      return true;
-    };
+    const isFaviconRequest = new URL(url, "http://vinext.local").pathname === "/favicon.ico";
     const _reqStart = now();
     let _compileEnd: number | undefined;
     let _renderEnd: number | undefined;
@@ -1020,6 +1003,24 @@ export function createSSRHandler(
       requestPathname: new URL(originalUrl, "http://vinext.local").pathname,
       checkGlobalCssImport,
     };
+    // `next dev` answers an unmatched /favicon.ico, which browsers request on
+    // every page load, with an empty 404 instead of building the 404 page
+    // (router-server.ts), also once a `fallback: false` page rejected it and
+    // routing found nothing else. Returns the context to render the 404 page
+    // with, or null once that 404 is sent. Next.js reads its final pathname,
+    // which keeps the basePath and the locale prefix of the request but not
+    // those of a middleware rewrite to a bare /favicon.ico. vinext's resolved
+    // URL doesn't tell them apart, so with a basePath or i18n it renders the
+    // 404 page for /favicon.ico as it did before the css-global check, without
+    // that check.
+    const prepareNotFoundPage = (): typeof errorPageContext | null => {
+      if (!isFaviconRequest) return errorPageContext;
+      if (basePath || i18nConfig) return { ...errorPageContext, checkGlobalCssImport: undefined };
+      res.setHeader("Cache-Control", ISR_NEVER_CACHE_CONTROL);
+      res.statusCode = 404;
+      res.end("");
+      return null;
+    };
 
     const match = noFallbackRoutes
       ? matchRouteWithTrieRawPathnameExcluding(localeStrippedUrl, routes, noFallbackRoutes)
@@ -1058,7 +1059,8 @@ export function createSSRHandler(
         res.end("{}");
         return;
       }
-      if (sendFaviconNotFound(url)) return;
+      const notFoundPageContext = prepareNotFoundPage();
+      if (!notFoundPageContext) return;
       // No route matched — try to render custom 404 page
       const requestContext = createRequestContext({
         isOnDemandRevalidate: isOnDemandRevalidateRequest(req.headers[PRERENDER_REVALIDATE_HEADER]),
@@ -1080,7 +1082,7 @@ export function createSSRHandler(
           matcher,
           undefined,
           reactStrictMode,
-          errorPageContext,
+          notFoundPageContext,
         );
       });
       return;
@@ -1446,7 +1448,8 @@ export function createSSRHandler(
               res.end('{"notFound":true}');
               return;
             }
-            if (sendFaviconNotFound(url)) return;
+            const notFoundPageContext = prepareNotFoundPage();
+            if (!notFoundPageContext) return;
             await renderErrorPage(
               server,
               runner,
@@ -1459,7 +1462,7 @@ export function createSSRHandler(
               matcher,
               undefined,
               reactStrictMode,
-              errorPageContext,
+              notFoundPageContext,
             );
             return;
           }
