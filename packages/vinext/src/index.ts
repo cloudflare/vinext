@@ -240,6 +240,14 @@ import { readTrustedRevalidationHostname } from "./server/revalidation-host.js";
 import { sealForwardedMiddlewareContext } from "./server/forwarded-middleware-context.js";
 import { installDevStackSourcemapMiddleware } from "./server/dev-stack-sourcemap.js";
 import { attachNodeStaticFileHost, type NodeStaticFileHost } from "./server/static-file-signal.js";
+import {
+  attachNodeImageSourceHost,
+  serveNodeHostImageOptimization,
+} from "./server/image-source-host.js";
+import {
+  createNodeImageSourceHost,
+  guardStaticFileMiddleware,
+} from "./server/node-request-mocks.js";
 import { resetFrameworkRequestRoute, traceFrameworkRequest } from "./server/request-tracing.js";
 
 import { invalidateMetadataFileCache, scanMetadataFiles } from "./server/metadata-routes.js";
@@ -8343,6 +8351,23 @@ export const loadServerActionClient = ${
             }
           }
 
+          // An image source dispatched with a method other than GET or HEAD
+          // that Vite's static file middlewares answer is a 405, as Next.js
+          // answers a static file.
+          for (const entry of server.middlewares.stack) {
+            const { handle } = entry;
+            if (
+              typeof handle === "function" &&
+              (handle.name === "viteServePublicMiddleware" ||
+                handle.name === "viteServeStaticMiddleware" ||
+                handle.name === "viteServeRawFsMiddleware")
+            ) {
+              entry.handle = guardStaticFileMiddleware(
+                handle as import("vite").Connect.NextHandleFunction,
+              ) as import("vite").Connect.NextHandleFunction;
+            }
+          }
+
           const serveRewrittenViteFilesystemRoute = async (
             req: import("node:http").IncomingMessage,
             res: import("node:http").ServerResponse,
@@ -8416,6 +8441,16 @@ export const loadServerActionClient = ${
             };
             server.middlewares.use((req, _res, next) => {
               attachNodeStaticFileHost(req, staticFileHost);
+              next();
+            });
+          }
+          // The App entry's image endpoint response is replaced with the image,
+          // its source dispatched through this server as Next.js dispatches it
+          // through its router.
+          if (hasAppDir && !hasCloudflarePlugin && !hasNitroPlugin) {
+            const imageSourceHost = createNodeImageSourceHost(server.middlewares);
+            server.middlewares.use((req, _res, next) => {
+              attachNodeImageSourceHost(req, imageSourceHost);
               next();
             });
           }
@@ -9070,7 +9105,7 @@ export const loadServerActionClient = ${
                   stagedHeaders,
                   phase,
                   resolvedUrl,
-                  _request,
+                  filesystemRequest,
                   resolvedPathnameHasBasePath,
                 ) => {
                   // Next.js resolves middleware and beforeFiles rewrites before
@@ -9082,17 +9117,37 @@ export const loadServerActionClient = ${
                       ...(nextConfig.images?.deviceSizes ?? DEFAULT_DEVICE_SIZES),
                       ...(nextConfig.images?.imageSizes ?? DEFAULT_IMAGE_SIZES),
                     ];
-                    const encodedLocation = resolveDevImageRedirect(
-                      imageRequestUrl,
-                      allowedWidths,
-                      nextConfig.images?.qualities,
+                    if (
+                      !resolveDevImageRedirect(
+                        imageRequestUrl,
+                        allowedWidths,
+                        nextConfig.images?.qualities,
+                      )
+                    ) {
+                      return new Response("Invalid image optimization parameters", {
+                        status: 400,
+                      });
+                    }
+                    // Like Next.js' fetchInternalImage, the source is
+                    // dispatched through this server, so it is what a direct
+                    // request receives.
+                    const imageSourceHost = createNodeImageSourceHost(server.middlewares);
+                    return serveNodeHostImageOptimization(
+                      // The request headers after middleware's overrides.
+                      new Request(imageRequestUrl, {
+                        method: filesystemRequest.method,
+                        headers: filesystemRequest.headers,
+                        signal: filesystemRequest.signal,
+                      }),
+                      {
+                        allowedWidths,
+                        imageConfig: nextConfig.images,
+                        isDev: true,
+                        basePath: nextConfig.basePath,
+                        fetchSource: (sourceUrl, method, signal, maximumResponseBody) =>
+                          imageSourceHost(req, sourceUrl, method, signal, maximumResponseBody),
+                      },
                     );
-                    return encodedLocation
-                      ? new Response(null, {
-                          status: 302,
-                          headers: { Location: encodedLocation },
-                        })
-                      : new Response("Invalid image optimization parameters", { status: 400 });
                   }
                   const isRetrievalMethod = req.method === "GET" || req.method === "HEAD";
                   // Like Next.js, nothing in the filesystem resolves for a
@@ -10810,9 +10865,22 @@ export const loadServerActionClient = ${
             ),
             { cache: true },
           );
+          // Its image endpoint response is replaced with the image, as in dev.
+          const imageSourceHost = createNodeImageSourceHost(server.middlewares);
           return () => {
+            // As in dev, an image source dispatched with a method other than
+            // GET or HEAD that Vite's client build middleware answers is a 405.
+            for (const entry of server.middlewares.stack) {
+              const { handle } = entry;
+              if (typeof handle === "function" && handle.name === "viteAssetMiddleware") {
+                entry.handle = guardStaticFileMiddleware(
+                  handle as import("vite").Connect.NextHandleFunction,
+                ) as import("vite").Connect.NextHandleFunction;
+              }
+            }
             server.middlewares.use((req, _res, next) => {
               attachNodeStaticFileHost(req, staticFileHost);
+              attachNodeImageSourceHost(req, imageSourceHost);
               next();
             });
           };

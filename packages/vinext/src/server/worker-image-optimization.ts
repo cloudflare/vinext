@@ -8,6 +8,7 @@ import { isNextStaticPath } from "../utils/asset-prefix.js";
 import { resolveClientBuildFile } from "./client-build-files.js";
 import {
   handleConfiguredImageOptimization,
+  IMAGE_REPRESENTATION_HEADER_NAMES,
   imageSourceMethod,
   internalResponseStatusOnly,
   invalidImageSourceResponse,
@@ -44,11 +45,8 @@ export type WorkerImageSourceOptions = {
 // Representation headers belong to the image, not to middleware's response,
 // and only a page's special error carries the internal header.
 const OMITTED_MIDDLEWARE_HEADERS = new Set([
-  "content-encoding",
-  "content-length",
-  "content-range",
+  ...IMAGE_REPRESENTATION_HEADER_NAMES,
   "content-type",
-  "transfer-encoding",
   VINEXT_PRERENDER_SPECIAL_ERROR_HEADER,
 ]);
 
@@ -245,6 +243,17 @@ export async function serveWorkerImageOptimization(
     allowedWidths,
     imageConfig,
   );
+  return withImageSignalHeaders(response, signal);
+}
+
+/**
+ * Send the config and middleware response headers an image signal carries
+ * with the image endpoint's response, as Next.js does.
+ */
+export function withImageSignalHeaders(
+  response: Response,
+  signal: ImageOptimizationSignal,
+): Response {
   const middlewareHeaders: Record<string, string | string[]> = {};
   signal.middlewareHeaders.forEach((value, name) => {
     if (name === "set-cookie" || OMITTED_MIDDLEWARE_HEADERS.has(name)) return;

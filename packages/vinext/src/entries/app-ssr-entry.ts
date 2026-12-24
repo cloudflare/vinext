@@ -12,7 +12,8 @@ import { resolveRuntimeEntryModule } from "./runtime-entry-module.js";
  * route metadata and fallback dispatchers via `import("./ssr/index.js")`.
  *
  * `nitroPublicFilesEntry` wraps the default export for Nitro, so a public file
- * the router resolves is served by Nitro's static handler.
+ * the router resolves is served by Nitro's static handler and the image
+ * endpoint serves the image.
  */
 export function generateSsrEntry(
   hasPagesDir = false,
@@ -27,7 +28,8 @@ ${
     ? `
 import ssrEntry from ${JSON.stringify(entryPath)};
 import { withNitroPublicFiles } from ${JSON.stringify(nitroPublicFilesEntry)};
-export default withNitroPublicFiles(ssrEntry);
+// The image endpoint reads the RSC entry's image config.
+export default withNitroPublicFiles(ssrEntry, () => import.meta.viteRsc.loadModule("rsc", "index"));
 `
     : `export { default } from ${JSON.stringify(entryPath)};`
 }

@@ -95,21 +95,20 @@ describe("App Router trailingSlash: true (#1332)", () => {
   // next/image request (repro: tailwind-nextjs-starter-blog).
   it("serves /_next/image/ (trailing-slash form) instead of 404ing", async () => {
     const res = await fetch(
-      `${baseUrl}/_next/image/?url=${encodeURIComponent("/logo/logo.svg")}&w=640&q=75`,
+      `${baseUrl}/_next/image/?url=${encodeURIComponent("/get-image-props-light.png")}&w=640&q=75`,
       { redirect: "manual" },
     );
-    // Dev-mode image optimization is a passthrough redirect to the source
-    // asset. The important part: it must not be a 404.
-    expect(res.status).toBe(302);
-    expect(new URL(res.headers.get("location")!, baseUrl).pathname).toBe("/logo/logo.svg");
+    // Like `next dev`, the dev endpoint serves the source image itself.
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("image/png");
   });
 
   it("next/image requests resolve to the image through the redirect chain", async () => {
     const res = await fetch(
-      `${baseUrl}/_next/image?url=${encodeURIComponent("/logo/logo.svg")}&w=640&q=75`,
+      `${baseUrl}/_next/image?url=${encodeURIComponent("/get-image-props-light.png")}&w=640&q=75`,
     );
     expect(res.status).toBe(200);
-    expect(res.headers.get("content-type")).toContain("image/svg");
+    expect(res.headers.get("content-type")).toBe("image/png");
   });
 });
 
