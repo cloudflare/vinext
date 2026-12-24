@@ -301,6 +301,7 @@ import { createClientCompileHintsPlugin } from "./plugins/client-compile-hints.j
 import { clientReferenceDedupPlugin } from "./plugins/client-reference-dedup.js";
 import { dataUrlCssPlugin } from "./plugins/css-data-url.js";
 import { createCssModuleImportCompatibilityPlugin } from "./plugins/css-module-imports.js";
+import { createCssModuleSideEffectsPlugin } from "./plugins/css-module-side-effects.js";
 import { createPagesGlobalCssImportsPlugin } from "./plugins/pages-global-css-imports.js";
 import { createCssTargetPlugin } from "./plugins/css-target.js";
 import {
@@ -3932,6 +3933,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     // `css-modules-data-urls` fixture. See plugins/css-data-url.ts.
     dataUrlCssPlugin(),
     createCssModuleImportCompatibilityPlugin(),
+    // Keeps CSS Modules imported only for side effects in builds, like
+    // Next.js. See plugins/css-module-side-effects.ts.
+    createCssModuleSideEffectsPlugin(),
     // Rejects first-party global CSS imported outside pages/_app in a
     // Pages-only project, like next build. See plugins/pages-global-css-imports.ts.
     createPagesGlobalCssImportsPlugin({
@@ -6807,6 +6811,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                   contentSecurityPolicy: nextConfig?.images?.contentSecurityPolicy,
                   minimumCacheTTL: nextConfig?.images?.minimumCacheTTL,
                   maximumResponseBody: nextConfig?.images?.maximumResponseBody,
+                  maximumRedirects: nextConfig?.images?.maximumRedirects,
                 },
                 hasPagesDir,
                 publicFiles:
@@ -9410,6 +9415,7 @@ export const loadServerActionClient = ${
                     originalRequestUrl,
                     {
                       excludedPatterns: pipelineResult.renderOptions?.noFallbackRoutes,
+                      isRscRequest: pipelineResult.renderOptions?.isRscRequest,
                       resume: resumeAfterNoFallback
                         ? async (pattern) => {
                             // The next result flushes its own headers, and

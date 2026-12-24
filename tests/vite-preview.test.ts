@@ -170,14 +170,15 @@ describe("vite preview (App Router, Node)", () => {
   });
 
   // Like Next.js' router-server.ts, a static file answers GET and HEAD only,
-  // where Vite's client build middleware serves it to any method.
+  // where Vite's client build middleware serves it to any method, and
+  // fetchInternalImage keeps that 405.
   it("refuses a /_next/image static file source for a POST", async () => {
     const res = await fetch(`${baseUrl}/_next/image?url=%2Fuser-content%2Fpixel.png&w=64&q=75`, {
       method: "POST",
       body: "ignored",
       redirect: "manual",
     });
-    expect(res.status).toBe(400);
-    expect(await res.text()).toBe("The requested resource isn't a valid image.");
+    expect(res.status).toBe(405);
+    expect(await res.text()).toBe('"url" parameter is valid but internal response is invalid');
   });
 });

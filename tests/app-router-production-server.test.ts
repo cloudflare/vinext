@@ -2884,6 +2884,84 @@ describe("App Router Production server (startProdServer)", () => {
     expect(head.headers.get("x-vinext-cache")).toBe("MISS");
   });
 
+  // Ported from Next.js: fetchInternalImage follows a local source's redirect
+  // up to images.maximumRedirects, then answers 508
+  // (packages/next/src/server/image-optimizer.ts; test/e2e/image-optimizer/util.ts,
+  // "should return 508 after redirecting too many times").
+  it("follows a redirect a local image source answers with, up to images.maximumRedirects", async () => {
+    const imagePath = (source: string) =>
+      `${baseUrl}/_next/image?url=${encodeURIComponent(source)}&w=64&q=75`;
+
+    const redirected = await fetch(imagePath("/image-source-redirect.png"), {
+      headers: { Accept: "image/webp" },
+    });
+    expect(redirected.status).toBe(200);
+    expect(redirected.headers.get("content-type")).toContain("image/png");
+    await redirected.arrayBuffer();
+
+    // A source with no image extension is routed before its type is checked.
+    // Ported from Next.js: test/e2e/image-optimizer-internal-redirect
+    // ("should follow a relative redirect from a relative image src").
+    const routeShaped = await fetch(imagePath("/image-source-redirect"), {
+      headers: { Accept: "image/webp" },
+    });
+    expect(routeShaped.status).toBe(200);
+    expect(routeShaped.headers.get("content-type")).toContain("image/png");
+    await routeShaped.arrayBuffer();
+
+    const loop = await fetch(imagePath("/image-source-redirect-loop.png"));
+    expect(loop.status).toBe(508);
+    expect(await loop.text()).toBe('"url" parameter is valid but internal response is invalid');
+  });
+
+  // Next.js reads `isStatic`, which makes the image immutable, from the
+  // requested URL in validateParams, before fetchInternalImage follows a
+  // redirect (packages/next/src/server/image-optimizer.ts). A URL that
+  // redirects to a build asset keeps a must-revalidate policy.
+  it("serves a build asset an image source redirects to without the immutable policy", async () => {
+    const page = await (await fetch(`${baseUrl}/image-source-redirect-asset`)).text();
+    const asset = page.match(/src="(\/_next\/static\/media\/[^"]+\.png)"/)?.[1];
+    expect(asset).toBeTruthy();
+    const imagePath = (source: string) =>
+      `${baseUrl}/_next/image?url=${encodeURIComponent(source)}&w=64&q=75`;
+
+    const direct = await fetch(imagePath(asset!));
+    expect(direct.status).toBe(200);
+    expect(direct.headers.get("cache-control")).toBe("public, max-age=315360000, immutable");
+    await direct.arrayBuffer();
+
+    // Next.js serves a static file to GET and HEAD only (router-server.ts
+    // answers any other method with 405), and fetchInternalImage keeps that
+    // status, so a POST's build asset source is refused with it.
+    const post = await fetch(imagePath(asset!), { method: "POST" });
+    expect(post.status).toBe(405);
+    expect(post.headers.get("allow")).toBeNull();
+    expect(await post.text()).toBe('"url" parameter is valid but internal response is invalid');
+
+    const redirected = await fetch(imagePath(`/image-source-redirect-to${asset}`));
+    expect(redirected.status).toBe(200);
+    expect(redirected.headers.get("content-type")).toContain("image/png");
+    expect(redirected.headers.get("cache-control")).toBe(
+      "public, max-age=31536000, must-revalidate",
+    );
+    await redirected.arrayBuffer();
+
+    // The inverse: a build asset URL that redirects to a public file stays
+    // immutable, as `isStatic` is read from the URL requested.
+    const alias = await fetch(imagePath("/_next/static/media/image-source-alias.png"));
+    expect(alias.status).toBe(200);
+    expect(alias.headers.get("content-type")).toContain("image/png");
+    expect(alias.headers.get("cache-control")).toBe("public, max-age=315360000, immutable");
+    await alias.arrayBuffer();
+
+    // Next.js' `isStatic` covers the build's media output only, so another
+    // static-shaped URL that redirects keeps the must-revalidate policy.
+    const nonMediaAlias = await fetch(imagePath("/_next/static/image-source-alias.png"));
+    expect(nonMediaAlias.status).toBe(200);
+    expect(nonMediaAlias.headers.get("cache-control")).toMatch(/must-revalidate$/);
+    await nonMediaAlias.arrayBuffer();
+  });
+
   // Next.js answers a static (`/_next/static/media/*`) source with a ten-year
   // immutable max-age: setResponseHeaders in
   // packages/next/src/server/image-optimizer.ts, asserted by
@@ -2962,13 +3040,20 @@ describe("App Router Production server (startProdServer)", () => {
     for (const [query, status] of [
       ["url=%2Fheart.png&w=65&q=75", 400],
       ["url=%2Flogo%2Flogo.svg&w=64&q=75", 400],
-      ["url=%2Fmissing.png&w=64&q=75", 400],
+      // Next.js keeps a missing source's 404.
+      ["url=%2Fmissing.png&w=64&q=75", 404],
+      // A missing build asset keeps its 404 too: Next.js' fetchInternalImage
+      // rejects the status before it checks the type.
+      ["url=%2F_next%2Fstatic%2Fmissing.js&w=64&q=75", 404],
     ] as const) {
       const res = await fetch(`${baseUrl}/_next/image?${query}`);
       expect(res.status, query).toBe(status);
       expect(res.headers.get("x-nextjs-cache"), query).toBeNull();
       expect(res.headers.get("x-vinext-cache"), query).toBeNull();
-      await res.arrayBuffer();
+      const body = await res.text();
+      if (status === 404) {
+        expect(body, query).toBe('"url" parameter is valid but internal response is invalid');
+      }
     }
   });
 
@@ -3246,8 +3331,11 @@ describe("App Router Production server (startProdServer)", () => {
       const protectedImageRes = await fetch(
         `${tmpBaseUrl}/app/_next/image?url=%2Fapp%2Fmembers%20only%2Fprivate.png&w=640&q=75`,
       );
-      expect(protectedImageRes.status).toBe(400);
-      expect(await protectedImageRes.text()).toBe("The requested resource isn't a valid image.");
+      // Middleware answers the source with 403, which Next.js keeps.
+      expect(protectedImageRes.status).toBe(403);
+      expect(await protectedImageRes.text()).toBe(
+        '"url" parameter is valid but internal response is invalid',
+      );
     });
   });
 

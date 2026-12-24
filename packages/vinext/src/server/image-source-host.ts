@@ -13,6 +13,7 @@ import {
   DEFAULT_MAXIMUM_RESPONSE_BODY,
   handleImageOptimization,
   imageSourceMethod,
+  internalResponseStatusOnly,
   invalidImageSourceResponse,
   isRouteImageSourceStatus,
   isStaticImageSource,
@@ -80,7 +81,8 @@ export type NodeHostImageOptions = {
  * middleware and rewrites selected and whose headers are the request's after
  * middleware's overrides. Like Next.js' fetchInternalImage, a source runs with
  * the image request's method (HEAD as GET), any 2xx answer is the source, and
- * a static media source is served immutably.
+ * a status outside 200-299 is reported, a redirect is followed, and a static
+ * media source is served immutably.
  */
 export function serveNodeHostImageOptimization(
   imageRequest: Request,
@@ -99,12 +101,17 @@ export function serveNodeHostImageOptimization(
           maximumResponseBody,
         );
         if (response === null) return invalidImageSourceResponse();
-        if (!isRouteImageSourceStatus(response.status)) {
+        let source: Response;
+        if (isRouteImageSourceStatus(response.status)) {
+          source = routeResponseImageSource(response);
+        } else {
+          // A status outside 200-299 is reported, and a redirect followed, by
+          // the image handler, as on the production hosts.
           cancelResponseBody(response);
-          return invalidImageSourceResponse();
+          source = internalResponseStatusOnly(response.status, response.headers.get("Location"));
         }
-        const source = routeResponseImageSource(response);
-        // Like Next.js, only a static media href is immutable.
+        // Like Next.js, only a static media href is immutable, read from the
+        // URL requested before any redirect is followed.
         return isStaticImageSource(imageUrl, options.basePath)
           ? markImageStaticSource(source)
           : source;

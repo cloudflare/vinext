@@ -1654,6 +1654,8 @@ importers:
         specifier: workspace:*
         version: link:../../../packages/vinext
 
+  tests/fixtures/app-use-cache-default-expire-zero: {}
+
   tests/fixtures/app-use-cache-private-route-handler: {}
 
   tests/fixtures/app-with-src:
