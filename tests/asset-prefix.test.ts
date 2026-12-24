@@ -40,7 +40,16 @@ import { createWorkerFileNames } from "../packages/vinext/src/build/client-build
 import { resolveAppRouterAssetPath } from "../packages/vinext/src/server/prod-server.js";
 import { normalizeAssetPrefix } from "../packages/vinext/src/config/next-config.js";
 import { renderVinextBuiltUrl } from "../packages/vinext/src/utils/built-asset-url.js";
-import { supportsQueryStylesheetPreload } from "../packages/vinext/src/utils/vite-version.js";
+import {
+  assertSupportedViteVersion,
+  supportsQueryStylesheetPreload,
+} from "../packages/vinext/src/utils/vite-version.js";
+
+vi.mock("../packages/vinext/src/utils/vite-version.js", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../packages/vinext/src/utils/vite-version.js")>();
+  return { ...actual, assertSupportedViteVersion: vi.fn(actual.assertSupportedViteVersion) };
+});
 
 const APP_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-basic");
 const ROOT_NODE_MODULES = path.resolve(import.meta.dirname, "../node_modules");
@@ -753,6 +762,67 @@ describe("assetPrefix end-to-end build", () => {
         bannerHtml.matchAll(/<link[^>]+rel="stylesheet"[^>]+href="([^"]+)"/g),
         (match) => match[1],
       );
+      for (const url of flightStylesheets) {
+        expect(linkedStylesheets).toContain(url);
+      }
+    } finally {
+      server.close();
+    }
+  }, 180_000);
+
+  it("deployment ID before Vite 8.3.2: names every stylesheet unversioned", async () => {
+    // Vite's preload helper before 8.3.2 (vitejs/vite#23611) modulepreloads a
+    // stylesheet URL with a query instead of applying it. Stylesheets stay
+    // unversioned in JavaScript there, so the server's links and the Flight
+    // rows have to match them.
+    const actual = await vi.importActual<
+      typeof import("../packages/vinext/src/utils/vite-version.js")
+    >("../packages/vinext/src/utils/vite-version.js");
+    vi.mocked(assertSupportedViteVersion).mockReturnValueOnce({
+      ...actual.assertSupportedViteVersion(),
+      supportsQueryStylesheetPreload: false,
+    });
+    const built = await buildFixtureWithConfig(`deploymentId: "dpl_old",`, register);
+    const clientFiles: string[] = [];
+    const collectJs = (dir: string) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const entryPath = path.join(dir, entry.name);
+        if (entry.isDirectory()) collectJs(entryPath);
+        else if (/\.[cm]?js$/.test(entry.name)) clientFiles.push(entryPath);
+      }
+    };
+    collectJs(path.join(built.outDir, "client"));
+    expect(clientFiles.length).toBeGreaterThan(0);
+    for (const file of clientFiles) {
+      expect(fs.readFileSync(file, "utf8"), file).not.toContain(".css?dpl=");
+    }
+
+    const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
+    const { server } = await startProdServer({
+      port: 0,
+      outDir: built.outDir,
+      noCompression: true,
+    });
+    try {
+      const address = server.address();
+      const port = typeof address === "object" && address ? address.port : 0;
+      const flight = await (
+        await fetch(`http://localhost:${port}/cookie-notice-chunks`, { headers: { RSC: "1" } })
+      ).text();
+      const flightStylesheets = Array.from(
+        flight.matchAll(/\/_next\/static\/[^"\\,\s]+\.css(?:\?[^"\\,\s]*)?/g),
+        (match) => match[0],
+      );
+      expect(flightStylesheets.length).toBeGreaterThan(0);
+      const html = await (await fetch(`http://localhost:${port}/cookie-notice-chunks`)).text();
+      const linkedStylesheets = Array.from(
+        html.matchAll(/<link[^>]+rel="stylesheet"[^>]+href="([^"]+)"/g),
+        (match) => match[1],
+      );
+      expect(linkedStylesheets.length).toBeGreaterThan(0);
+      for (const url of [...flightStylesheets, ...linkedStylesheets]) {
+        expect(url).not.toContain("dpl=");
+      }
       for (const url of flightStylesheets) {
         expect(linkedStylesheets).toContain(url);
       }

@@ -4499,6 +4499,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         defines["process.env.__VINEXT_DEPLOYMENT_ID"] = JSON.stringify(
           nextConfig.deploymentId ?? "",
         );
+        // Before Vite 8.3.2 a stylesheet URL in JavaScript stays unversioned
+        // (see renderVinextBuiltUrl), so the server's stylesheet links do too.
+        defines["process.env.__VINEXT_UNVERSIONED_STYLESHEETS"] = JSON.stringify(
+          versionStylesheetsInJs ? "" : "1",
+        );
         // Public `process.env.NEXT_DEPLOYMENT_ID` — Next.js statically inlines
         // this into client (and web worker) bundles via its DefinePlugin so
         // that user code like `new Worker(new URL('./w.ts', import.meta.url))`
@@ -10650,7 +10655,9 @@ export const loadServerActionClient = ${
               assetPrefix: nextConfig.assetPrefix,
               includeClientEntry: !hasAppDir ? true : hasPagesDir ? "pages-client-entry" : false,
               sriAlgorithm: hasAppDir ? nextConfig.subresourceIntegrityAlgorithm : undefined,
-              deploymentId: nextConfig.deploymentId,
+              // Flight rows name the stylesheets the server links, which stay
+              // unversioned before Vite 8.3.2 (see renderVinextBuiltUrl).
+              deploymentId: versionStylesheetsInJs ? nextConfig.deploymentId : undefined,
             });
 
             let ssrManifest: Record<string, string[]> | undefined;

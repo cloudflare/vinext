@@ -153,6 +153,19 @@ describe("collectAssetTags", () => {
     expect(result).not.toContain("page.js?dpl=");
   });
 
+  it("leaves stylesheets unqueried when stylesheet versioning is off (Vite < 8.3.2)", () => {
+    const result = collectAssetTags({
+      manifest: makeManifest({ "page.tsx": ["style.css", "page.js"] }),
+      moduleIds: ["page.tsx"],
+      disableOptimizedLoading: true,
+      deploymentId: "dpl_123",
+      versionStylesheets: false,
+    });
+
+    expect(result).toContain('href="/style.css"');
+    expect(result).not.toContain("?dpl=");
+  });
+
   it("emits modulepreload + script for js files", () => {
     const manifest = makeManifest({ "page.tsx": ["page.js"] });
     const result = collectAssetTags({
