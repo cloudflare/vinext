@@ -934,6 +934,24 @@ export function createSSRHandler(
     const noFallbackRoutes = renderOptions?.excludedPatterns?.length
       ? new Set(renderOptions.excludedPatterns)
       : null;
+    // `next dev` answers an unmatched /favicon.ico, which browsers request on
+    // every page load, with an empty 404 instead of building the 404 page
+    // (router-server.ts), also once a `fallback: false` page rejected it and
+    // routing found nothing else. Its pathname there keeps the basePath and
+    // the i18n locale prefix, so only a bare /favicon.ico matches.
+    const sendFaviconNotFound = (requestUrl: string): boolean => {
+      if (
+        basePath ||
+        i18nConfig ||
+        new URL(requestUrl, "http://vinext.local").pathname !== "/favicon.ico"
+      ) {
+        return false;
+      }
+      res.setHeader("Cache-Control", ISR_NEVER_CACHE_CONTROL);
+      res.statusCode = 404;
+      res.end("");
+      return true;
+    };
     const _reqStart = now();
     let _compileEnd: number | undefined;
     let _renderEnd: number | undefined;
@@ -1040,20 +1058,7 @@ export function createSSRHandler(
         res.end("{}");
         return;
       }
-      // `next dev` answers an unmatched /favicon.ico, which browsers request
-      // on every page load, with an empty 404 instead of building the 404
-      // page (router-server.ts). Its pathname there keeps the basePath and
-      // the i18n locale prefix, so only a bare /favicon.ico matches.
-      if (
-        !basePath &&
-        !i18nConfig &&
-        new URL(url, "http://vinext.local").pathname === "/favicon.ico"
-      ) {
-        res.setHeader("Cache-Control", ISR_NEVER_CACHE_CONTROL);
-        res.statusCode = 404;
-        res.end("");
-        return;
-      }
+      if (sendFaviconNotFound(url)) return;
       // No route matched — try to render custom 404 page
       const requestContext = createRequestContext({
         isOnDemandRevalidate: isOnDemandRevalidateRequest(req.headers[PRERENDER_REVALIDATE_HEADER]),
@@ -1441,6 +1446,7 @@ export function createSSRHandler(
               res.end('{"notFound":true}');
               return;
             }
+            if (sendFaviconNotFound(url)) return;
             await renderErrorPage(
               server,
               runner,

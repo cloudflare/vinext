@@ -400,6 +400,30 @@ describe("Invalid Global CSS in the custom 404 page (vinext dev)", () => {
     });
   }, 60_000);
 
+  // A `fallback: false` page that rejects a path routes the request on
+  // (router-server.ts retries after `NoFallbackError`); when nothing else
+  // matches, `next dev` answers /favicon.ico with an empty 404 without
+  // compiling /404, as for a path no page matches.
+  it("answers /favicon.ico a catch-all rejects without checking the 404 page", async () => {
+    await withIsolatedDevServer(
+      "pages-invalid-global-css-404-catch-all",
+      async (_server, baseUrl) => {
+        expect((await fetchPage(baseUrl, "/docs")).status).toBe(200);
+
+        const favicon = await fetchPage(baseUrl, "/favicon.ico");
+        expect(favicon.status).toBe(404);
+        expect(favicon.html).toBe("");
+
+        const page = await fetchPage(baseUrl, "/missing");
+        expect(page.status).toBe(500);
+        expect(page.html).toContain(
+          "Global CSS cannot be imported from files other than your Custom",
+        );
+        expect(page.html).toContain("Location: pages/404.js");
+      },
+    );
+  }, 60_000);
+
   // With skipProxyUrlNormalize, vinext routes a stale data URL like Next.js
   // before its 404: a config redirect matching it answers before /404
   // renders, so the 404 page isn't compiled.
