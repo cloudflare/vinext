@@ -110,6 +110,8 @@ import {
 } from "./app-rsc-cache-busting.js";
 import {
   APP_RSC_RENDER_MODE_PREFETCH_DYNAMIC_SHELL,
+  APP_RSC_RENDER_MODE_PREFETCH_EMPTY,
+  APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
   APP_RSC_RENDER_MODE_NAVIGATION,
   type AppRscRenderMode,
 } from "./app-rsc-render-mode.js";
@@ -407,6 +409,8 @@ export type DispatchAppPageOptions<TRoute extends AppPageDispatchRoute> = {
     options?: {
       isForceStatic?: boolean;
       isUncacheableRender?: boolean;
+      /** Whether this render may be stored (a cache candidate); defaults to false. */
+      isStorableRender?: boolean;
       routeTreeOnlyPrefetchShell?: boolean;
       /** Layouts the navigating client holds, which the render may leave out. */
       mountedLayouts?: ReadonlySet<string> | null;
@@ -1042,7 +1046,15 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       },
     );
   };
-  if (options.hasPageModule && !options.hasPageDefaultExport) {
+  // Dev and the build's prerender build the page's tree anyway, which throws
+  // Next.js's "The default export is not a React Component" error for it,
+  // except for the prefetches that stop short of the page (see
+  // buildPageElements).
+  const checksSegmentDefaultExports =
+    (process.env.NODE_ENV === "development" || isPrerender) &&
+    options.renderMode !== APP_RSC_RENDER_MODE_PREFETCH_EMPTY &&
+    options.renderMode !== APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL;
+  if (options.hasPageModule && !options.hasPageDefaultExport && !checksSegmentDefaultExports) {
     return respondWithoutPageDefaultExport();
   }
 
@@ -1312,6 +1324,9 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
                 isForceStatic: revalidationDynamicConfig === "force-static",
                 observeMetadataSearchParamsAccess: revalidationDynamicConfig !== "force-static",
                 observePageSearchParamsAccess: revalidationDynamicConfig !== "force-static",
+                // A regeneration is stored, so it checks segment files as a
+                // cache miss does.
+                isStorableRender: true,
                 // A stale loading shell regenerates in the shape it was stored.
                 routeTreeOnlyPrefetchShell,
                 // As in Next.js, a regeneration streams metadata as the
@@ -1628,6 +1643,15 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   // Whether it is force-static or dynamic = "error", so its render can't read
   // the request.
   let isInterceptRequestIndependent = false;
+  // Whether the intercepted response may be stored: one that can't be static,
+  // a render known dynamic before it starts, or a draft-mode request never is,
+  // like a page's own render. In production, nor is any other interception
+  // that can read the request.
+  const isInterceptStorable = (): boolean =>
+    (options.pprRuntime !== undefined || interceptConfig?.isStaticEligible === true) &&
+    !isDraftMode &&
+    !isInterceptKnownDynamic &&
+    !(options.isProduction && !isInterceptRequestIndependent);
   // The head the page's render prepared, for its special-error fallback.
   const renderedRouteHead: RouteHeadRef = {
     observeSearchParams: !isForceStatic,
@@ -1638,7 +1662,41 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   const onHeadPrepared = (head: AppPagePreparedRouteHead) => {
     renderedRouteHead.value = head;
   };
+  // A page's tree that threw renders its error boundary page. During the
+  // build's prerender, a segment file without a component default export
+  // fails the page's prerender instead, and so the build, like next build.
+  const renderMissingDefaultExportError = async (
+    buildError: unknown,
+    errorRoute: TRoute,
+    errorParams: AppPageParams | undefined,
+    isEdgeRuntime: boolean | undefined,
+  ) => {
+    if (isPrerender) {
+      const { createMissingDefaultExportPrerenderResponse } =
+        await import("./app-segment-default-export.js");
+      const response = createMissingDefaultExportPrerenderResponse(buildError);
+      if (response) {
+        options.clearRequestContext();
+        return response;
+      }
+    }
+    return options.renderErrorBoundaryPage(
+      buildError,
+      undefined,
+      errorParams,
+      errorRoute,
+      isEdgeRuntime,
+    );
+  };
   let interceptPageHasNoDefaultExport = false;
+  // The interception's segment file without a component default export, which
+  // its tree threw (see buildPageElements).
+  let interceptMissingDefaultExport: {
+    error: unknown;
+    params: AppPageParams;
+    route: TRoute;
+    isEdgeRuntime: boolean;
+  } | null = null;
   const interceptResult = await resolveAppPageIntercept<
     TRoute,
     unknown,
@@ -1646,7 +1704,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     AppPageElement
   >({
     async buildPageElement(interceptRoute, interceptParams, interceptOpts, interceptSearchParams) {
-      if (rendersInterceptPageWithoutDefaultExport(interceptOpts)) {
+      if (!checksSegmentDefaultExports && rendersInterceptPageWithoutDefaultExport(interceptOpts)) {
         interceptPageHasNoDefaultExport = true;
         return null;
       }
@@ -1685,22 +1743,47 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
         interceptOpts,
       );
       if (interceptRootParams) setRootParams(interceptRootParams);
-      return options.buildPageElement(
-        interceptRoute,
-        interceptParams,
-        interceptOpts,
-        interceptSearchParams,
-        {
-          isForceStatic: interceptDynamicConfig === "force-static",
-          observeMetadataSearchParamsAccess: interceptDynamicConfig !== "force-static",
-          observePageSearchParamsAccess: interceptDynamicConfig !== "force-static",
-          isUncacheableRender,
-          routeTreeOnlyPrefetchShell,
-          serveStreamingMetadata: placeGeneratedMetadataInBody,
-          placeStreamedMetadataInHead: options.renderWholeDocument === true,
-          onHeadPrepared,
-        },
-      );
+      try {
+        return await options.buildPageElement(
+          interceptRoute,
+          interceptParams,
+          interceptOpts,
+          interceptSearchParams,
+          {
+            isForceStatic: interceptDynamicConfig === "force-static",
+            observeMetadataSearchParamsAccess: interceptDynamicConfig !== "force-static",
+            observePageSearchParamsAccess: interceptDynamicConfig !== "force-static",
+            isUncacheableRender,
+            // This response returns before the page's cache finalizer: it is
+            // never written to the ISR cache, and Workers Cache admission,
+            // without the render's outcome, keeps it private. So, like any
+            // render that's never stored, its production render skips the
+            // prerender-only segment checks (see buildPageElements).
+            isStorableRender: false,
+            routeTreeOnlyPrefetchShell,
+            serveStreamingMetadata: placeGeneratedMetadataInBody,
+            placeStreamedMetadataInHead: options.renderWholeDocument === true,
+            onHeadPrepared,
+          },
+        );
+      } catch (buildError) {
+        // Like the page's own tree below, the error renders as the page's
+        // error, not as a rejected request. Only a render that checks its
+        // segment files throws it (see buildPageElements).
+        const { isMissingDefaultExportError } = await import("./app-segment-default-export.js");
+        if (isMissingDefaultExportError(buildError)) {
+          interceptMissingDefaultExport = {
+            error: buildError,
+            params: interceptParams,
+            route: resolveRenderedRoute(interceptRoute, interceptOpts),
+            // The intercepting tree's runtime, which can differ from the
+            // matched target's.
+            isEdgeRuntime: interceptConfig.isEdgeRuntime,
+          };
+          return null;
+        }
+        throw buildError;
+      }
     },
     cleanPathname: options.cleanPathname,
     currentRoute: route,
@@ -1718,8 +1801,19 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     resolveNavigationParams(sourceRoute, navigationParams, pathname, interceptOpts) {
       return resolveAppPageNavigationParams(sourceRoute, navigationParams, pathname, interceptOpts);
     },
-    renderInterceptResponse(sourceRoute, interceptElement, navigationParams) {
+    async renderInterceptResponse(sourceRoute, interceptElement, navigationParams) {
       if (interceptPageHasNoDefaultExport) return respondWithoutPageDefaultExport();
+      if (interceptMissingDefaultExport) {
+        const { error, params, route: errorRoute, isEdgeRuntime } = interceptMissingDefaultExport;
+        const response = await renderMissingDefaultExportError(
+          error,
+          errorRoute,
+          params,
+          isEdgeRuntime,
+        );
+        if (response) return response;
+        throw error;
+      }
       const interceptOnError = options.createRscOnErrorHandler(
         options.cleanPathname,
         sourceRoute.pattern,
@@ -1742,21 +1836,11 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
         );
       }
       // This response renders the interception, so it takes the interception's
-      // cacheability and dynamic config, not the matched target's. One that
-      // can't be static, a render known dynamic before it starts, or a
-      // draft-mode request is never cacheable, like a page's own render. In
-      // production, so is any other interception that can read the request:
-      // this response is never stored and can still reach a dynamic API as it
-      // streams. Middleware's policy still wins, merged after, as in the RSC
-      // builder.
-      const isInterceptStaticEligible =
-        options.pprRuntime !== undefined || interceptConfig?.isStaticEligible === true;
-      if (
-        !isInterceptStaticEligible ||
-        isDraftMode ||
-        isInterceptKnownDynamic ||
-        (options.isProduction && !isInterceptRequestIndependent)
-      ) {
+      // cacheability and dynamic config, not the matched target's (see
+      // isInterceptStorable). An interception that can read the request can
+      // still reach a dynamic API as it streams. Middleware's policy still
+      // wins, merged after, as in the RSC builder.
+      if (!isInterceptStorable()) {
         interceptHeaders.set("Cache-Control", resolveUncacheableCacheControl(options.isProduction));
       }
       mergeMiddlewareResponseHeaders(interceptHeaders, options.middlewareContext.headers);
@@ -1783,7 +1867,10 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   if (interceptResult.response) {
     return interceptResult.response;
   }
-  if (rendersInterceptPageWithoutDefaultExport(interceptResult.interceptOpts)) {
+  if (
+    !checksSegmentDefaultExports &&
+    rendersInterceptPageWithoutDefaultExport(interceptResult.interceptOpts)
+  ) {
     return respondWithoutPageDefaultExport();
   }
 
@@ -1823,6 +1910,13 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
             observeMetadataSearchParamsAccess: !isForceStatic,
             observePageSearchParamsAccess: !isForceStatic,
             isUncacheableRender,
+            // Whether the render may be stored, from the cache decision itself:
+            // isUncacheableRender is no inverse of it (see
+            // resolveRenderCacheability). A mounted-slots RSC variant is never
+            // read or stored (readAppPageCacheResponse,
+            // scheduleAppPageRscCacheWrite).
+            isStorableRender:
+              isCacheCandidate && !(options.isRscRequest && options.mountedSlotsHeader),
             routeTreeOnlyPrefetchShell,
             // An intercepted render keeps every layout its interception wraps.
             mountedLayouts: interceptResult.interceptOpts ? null : mountedLayouts,
@@ -1833,11 +1927,10 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
         );
       },
       renderErrorBoundaryPage(buildError) {
-        return options.renderErrorBoundaryPage(
+        return renderMissingDefaultExportError(
           buildError,
-          undefined,
-          renderParams,
           renderedRoute,
+          renderParams,
           options.isEdgeRuntime,
         );
       },
