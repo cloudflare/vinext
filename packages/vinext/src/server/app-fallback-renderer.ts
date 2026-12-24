@@ -7,6 +7,7 @@ import {
   type AppPageBoundaryRoute,
 } from "./app-page-boundary-render.js";
 import { DEFAULT_GLOBAL_ERROR_MODULE } from "./default-global-error-module.js";
+import { VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR } from "./headers.js";
 import {
   DEFAULT_GLOBAL_NOT_FOUND_MODULE,
   withDefaultLayout,
@@ -66,6 +67,16 @@ type AppFallbackRendererFontProviders = {
   fontCrossOrigin?: "anonymous" | "use-credentials";
 };
 
+type AppRootSegmentLoader<TModule> = (() => Promise<TModule>) | null;
+
+type AppRootSegmentLoaders<TModule> = {
+  layout?: AppRootSegmentLoader<TModule>;
+  error: AppRootSegmentLoader<TModule>;
+  loading: AppRootSegmentLoader<TModule>;
+  forbidden: AppRootSegmentLoader<TModule>;
+  unauthorized: AppRootSegmentLoader<TModule>;
+};
+
 type AppFallbackRendererOptions<TModule extends AppPageModule = AppPageModule> = {
   applyFileBasedMetadata?: ApplyAppPageFileBasedMetadata;
   clearRequestContext: () => void;
@@ -81,8 +92,21 @@ type AppFallbackRendererOptions<TModule extends AppPageModule = AppPageModule> =
   globalErrorModule?: TModule | null;
   /** Whether experimental.globalNotFound is enabled for route-miss 404s. */
   globalNotFoundEnabled?: boolean;
+  /**
+   * next.config `experimental.authInterrupts`. Next.js loads the root
+   * forbidden and unauthorized files, and so checks their default exports,
+   * only when on.
+   */
+  authInterrupts?: boolean;
   /** Whether the app has a root `app/layout`, rather than only route-group root layouts. */
   hasAppRootLayout?: boolean;
+  /**
+   * Lazy loaders of the app directory's own layout, error, loading, forbidden
+   * and unauthorized files. Next.js's /_not-found root segment holds them, so
+   * dev and the build's prerender check them on a route miss. The layout is
+   * scanned on its own, so an app without a page that lists it checks it too.
+   */
+  appRootSegmentLoaders?: AppRootSegmentLoaders<TModule>;
   /** `app/not-found` in an app without `app/layout`, which renders in a default layout. */
   appNotFoundModule?: TModule | null;
   /**
@@ -207,6 +231,8 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
     getNavigationContext,
     globalErrorModule,
     globalNotFoundEnabled = false,
+    authInterrupts = false,
+    appRootSegmentLoaders,
     appNotFoundModule = null,
     hasAppRootLayout = true,
     loadGlobalNotFoundModule,
@@ -320,7 +346,101 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
         useGlobalNotFound ||
         (statusCode === 404 && !route && !hasAppRootLayout && !opts?.boundaryComponent);
 
+      // A route miss renders Next.js's /_not-found page. Like a route's tree
+      // (see buildPageElements), dev and the build's prerender check that its
+      // root segment's files default-export a React component: the root
+      // layout, or global-not-found in its place, and the root boundaries.
+      const renderInvalidNotFoundPage = async (
+        loadLayouts: () =>
+          | readonly (TModule | null | undefined)[]
+          | Promise<readonly (TModule | null | undefined)[]>,
+      ): Promise<Response | null> => {
+        if (
+          statusCode !== 404 ||
+          route ||
+          opts?.boundaryComponent ||
+          (process.env.NODE_ENV !== "development" && process.env.VINEXT_PRERENDER !== "1")
+        ) {
+          return null;
+        }
+        const segmentFiles = await import("./app-segment-default-export.js");
+        try {
+          // Loaded inside the check, so a global-not-found whose module throws
+          // fails the 404 as any other root segment file does.
+          const layouts = await loadLayouts();
+          // The root segment is the app directory's: the root layout (or
+          // global-not-found) and the app directory's own boundary files. The
+          // not-found page renders below it.
+          // Outside the request's scopes, like the route-module loader, so the
+          // module's scope never binds to this request
+          // (app-route-module-loader.ts).
+          const load = (loader: AppRootSegmentLoader<TModule> | undefined) =>
+            loader ? runOutsideRequestScopes(() => Promise.resolve().then(loader)) : null;
+          const [appLayout, rootError, rootLoading, appForbidden, appUnauthorized] =
+            await Promise.all([
+              // Without a page route that lists app/layout, rootLayouts is
+              // empty, but Next.js's /_not-found root segment still holds it,
+              // unless global-not-found replaces it.
+              !hasAppRootLayout && !useGlobalNotFound ? load(appRootSegmentLoaders?.layout) : null,
+              load(appRootSegmentLoaders?.error),
+              load(appRootSegmentLoaders?.loading),
+              authInterrupts ? load(appRootSegmentLoaders?.forbidden) : null,
+              authInterrupts ? load(appRootSegmentLoaders?.unauthorized) : null,
+            ]);
+          const rootSegment = (
+            modules: readonly (TModule | null | undefined)[],
+            convention: "layout" | "error" | "loading" | "not-found" | "forbidden" | "unauthorized",
+          ) => modules.map((module) => ({ module, convention, depth: 0 }));
+          segmentFiles.assertAppPageSegmentDefaultExports(segmentFiles.APP_NOT_FOUND_PAGE_PATH, [
+            ...rootSegment([...layouts, appLayout], "layout"),
+            ...rootSegment([rootError], "error"),
+            ...rootSegment([rootLoading], "loading"),
+            ...rootSegment(
+              [hasAppRootLayout ? rootNotFoundModule : appNotFoundModule],
+              "not-found",
+            ),
+            ...(authInterrupts
+              ? [
+                  ...rootSegment(
+                    [hasAppRootLayout ? rootForbiddenModule : appForbidden],
+                    "forbidden",
+                  ),
+                  ...rootSegment(
+                    [hasAppRootLayout ? rootUnauthorizedModule : appUnauthorized],
+                    "unauthorized",
+                  ),
+                ]
+              : []),
+          ]);
+          return null;
+        } catch (error) {
+          if (process.env.VINEXT_PRERENDER === "1") {
+            // Like next build's /_not-found prerender, this fails the 404's:
+            // a root file without a component, or one whose module throws.
+            clearRequestContext();
+            return segmentFiles.createPrerenderRenderErrorResponse(
+              error,
+              VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR,
+            );
+          }
+          return this.renderErrorBoundary(
+            null,
+            error,
+            isRscRequest,
+            request,
+            opts?.matchedParams,
+            scriptNonce,
+            middlewareContext,
+            callContext,
+          );
+        }
+      };
+
       if (useGlobalNotFound && loadGlobalNotFoundModule) {
+        const invalidNotFoundPage = await renderInvalidNotFoundPage(async () => [
+          await resolveGlobalNotFoundModule(),
+        ]);
+        if (invalidNotFoundPage) return invalidNotFoundPage;
         const globalNotFoundModule = await resolveGlobalNotFoundModule();
         const globalNotFoundComponent = globalNotFoundModule?.default ?? null;
         if (globalNotFoundComponent) {
@@ -365,6 +485,11 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
           });
         }
       }
+
+      const invalidNotFoundPage = await renderInvalidNotFoundPage(() =>
+        useStandaloneNotFound ? [] : rootLayouts,
+      );
+      if (invalidNotFoundPage) return invalidNotFoundPage;
 
       const routeMissRootNotFoundModule = useStandaloneNotFound
         ? ((useGlobalNotFound ? null : standaloneAppNotFoundModule) ??

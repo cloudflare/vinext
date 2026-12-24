@@ -3165,6 +3165,18 @@ describe("App Router entry templates", () => {
     expect(code).not.toContain("global-not-found.tsx");
   });
 
+  // Next.js checks forbidden and unauthorized files' default exports only with
+  // experimental.authInterrupts, which both the route tree and the route-miss
+  // renderer receive.
+  it("generateRscEntry passes experimental.authInterrupts to the page and fallback renderers", () => {
+    const off = generateRscEntry("/tmp/test/app", minimalAppRoutes, null, [], null, "", false);
+    expect(off.match(/authInterrupts: false/g)).toHaveLength(2);
+    const on = generateRscEntry("/tmp/test/app", minimalAppRoutes, null, [], null, "", false, {
+      authInterrupts: true,
+    });
+    expect(on.match(/authInterrupts: true/g)).toHaveLength(2);
+  });
+
   it("generateRscEntry delegates React Flight preload hint normalization", () => {
     const code = generateRscEntry("/tmp/test/app", minimalAppRoutes, null, [], null, "", false);
 

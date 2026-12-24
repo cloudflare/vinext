@@ -14,9 +14,34 @@ import { handlePagesApiRoute } from "../packages/vinext/src/server/pages-api-rou
 import { VINEXT_PAGES_NO_FALLBACK_HEADER } from "../packages/vinext/src/server/headers.js";
 import { pagesNoFallbackHeaderValue } from "../packages/vinext/src/server/pages-no-fallback.js";
 import {
+  DefaultCdnCacheAdapter,
+  setCdnCacheAdapter,
+  type CdnCacheAdapter,
+  type CdnResponseHeaders,
+} from "../packages/vinext/src/shims/cdn-cache.js";
+import {
   runWithExecutionContext,
   type ExecutionContextLike,
 } from "../packages/vinext/src/shims/request-context.js";
+
+// A CDN adapter that, like the Cloudflare one, clears the provider policy and
+// tags it owns for a non-cacheable policy.
+const providerClearingAdapter: CdnCacheAdapter = {
+  buildResponseHeaders: ({ cacheControl }): CdnResponseHeaders =>
+    /no-store|private/.test(cacheControl ?? "")
+      ? {
+          "Cache-Control": cacheControl ?? null,
+          "Cloudflare-CDN-Cache-Control": null,
+          "Cache-Tag": null,
+        }
+      : { "Cache-Control": cacheControl ?? null, "Cloudflare-CDN-Cache-Control": "max-age=60" },
+  ownsBackgroundRevalidation: false,
+  async get() {
+    return null;
+  },
+  async revalidateTag() {},
+  async set() {},
+};
 
 describe("matchPagesFallbackRoute", () => {
   const request = new Request("https://example.test/fr/about", {
@@ -395,6 +420,342 @@ describe("renderPagesFallback", () => {
 
     expect(await response!.text()).toBe("pages");
   });
+
+  // Next.js's /404 page check counts a request as RSC with `RSC: 1` before or
+  // after middleware, so a render request whose `RSC` middleware's override
+  // removed or added still renders the /404 page, and the page handler gets
+  // the classification when the render request no longer says it.
+  it.each([
+    [true, {}, { isRscRequest: true }, "<html>404</html>"],
+    [false, { rsc: "1" }, undefined, "<html>404</html>"],
+    [false, {}, undefined, "Not Found"],
+  ])(
+    "classifies a /404 rewrite by the RSC request before or after middleware (%s, %o)",
+    async (isRscRequest, renderHeaders, renderOptions, body) => {
+      const renderPage = vi.fn(
+        (
+          _req: Request,
+          _url: string,
+          _query: unknown,
+          _ctx: unknown,
+          _mw: unknown,
+          _opts?: unknown,
+        ) =>
+          // A /404 render, with the page handler's marker.
+          new Response("<html>404</html>", {
+            status: 404,
+            headers: { "content-type": "text/html", "x-vinext-pages-not-found-render": "page" },
+          }),
+      );
+      const response = await renderPagesFallback(
+        {
+          allowRscDocumentFallback: true,
+          isRscRequest,
+          middlewareContext: { headers: null, requestHeaders: null, status: null },
+          pathname: "/404",
+          request: new Request("http://localhost/source", {
+            headers: { "sec-fetch-dest": "image", ...renderHeaders },
+          }),
+          url: new URL("http://localhost/source"),
+        },
+        {
+          ...defaultDeps,
+          loadPagesEntry: () => ({
+            matchPageRoute: () => ({ route: { isDynamic: false, pattern: "/404" } }),
+            renderPage,
+          }),
+        },
+      );
+
+      expect(renderPage.mock.calls[0][5]).toEqual(renderOptions);
+      expect(response?.status).toBe(404);
+      expect(await response!.text()).toBe(body);
+    },
+  );
+
+  // Next.js answers a getStaticProps or getServerSideProps `notFound` with
+  // render404(), whose base-server.ts `is404Page` check sets the status after
+  // middleware's. The page handler's marker names that 404, a stored one too;
+  // the App request handler strips it later.
+  // Next.js's `is404Page` branch answers before the page renders and only
+  // overwrites the status, Cache-Control and Content-Type: the page handler's
+  // plain-text 404 keeps the headers it set (getServerSideProps's own), and
+  // a stored 404 page's validators don't carry over, while a Link the source
+  // page set before it returned notFound does.
+  it.each([
+    ["page", 404, 404, "Not Found"],
+    [null, 404, 201, "<html>404</html>"],
+    ["1", 404, 201, "<html>404</html>"],
+    // A response-stage cache answers If-None-Match for a stored 404 page with
+    // a 304 that keeps its headers.
+    ["page", 304, 404, "Not Found"],
+    ["plain-text", 404, 404, "Not Found"],
+  ] as const)(
+    "answers a subresource request for a notFound 404 (marker: %s, rendered %s)",
+    async (marker, renderStatus, status, body) => {
+      const response = await renderPagesFallback(
+        {
+          isRscRequest: false,
+          middlewareContext: {
+            headers: new Headers({ "content-type": "image/png", "x-mw-seen": "1" }),
+            requestHeaders: null,
+            status: 201,
+          },
+          pathname: "/gsp-not-found",
+          request: new Request("http://localhost/gsp-not-found", {
+            headers: { "sec-fetch-dest": "image" },
+          }),
+          url: new URL("http://localhost/gsp-not-found"),
+        },
+        {
+          ...defaultDeps,
+          loadPagesEntry: () => ({
+            matchPageRoute: () => ({
+              route: { dataKind: "static" as const, isDynamic: false, pattern: "/gsp-not-found" },
+            }),
+            renderPage: () =>
+              new Response(
+                renderStatus === 304
+                  ? null
+                  : marker === "plain-text"
+                    ? "Not Found"
+                    : "<html>404</html>",
+                {
+                  status: renderStatus,
+                  headers: {
+                    ...(renderStatus === 304
+                      ? {}
+                      : {
+                          "content-type":
+                            marker === "plain-text"
+                              ? "text/plain; charset=utf-8"
+                              : "text/html; charset=utf-8",
+                        }),
+                    etag: '"etag"',
+                    "last-modified": "Wed, 16 Dec 2026 00:00:00 GMT",
+                    link: "</source.css>; rel=preload; as=style",
+                    ...(marker ? { "x-vinext-pages-not-found-render": marker } : {}),
+                  },
+                },
+              ),
+          }),
+        },
+      );
+
+      expect(response?.status).toBe(status);
+      expect(response?.headers.get("x-mw-seen")).toBe("1");
+      if (status === 404) {
+        expect(response?.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+        const keepsValidators = marker === "plain-text";
+        expect(response?.headers.get("etag")).toBe(keepsValidators ? '"etag"' : null);
+        expect(response?.headers.has("last-modified")).toBe(keepsValidators);
+        expect(response?.headers.get("link")).toBe("</source.css>; rel=preload; as=style");
+      }
+      expect(await response!.text()).toBe(body);
+    },
+  );
+
+  // Next.js sets the notFound 404 after middleware's status
+  // (resolve-routes.ts, then pages-handler.ts) for any request, so a document
+  // or RSC request gets the 404 page with 404. A copy of the marker isn't one.
+  it.each([
+    ["a document request", { "sec-fetch-dest": "document" }, "page", 404],
+    ["an RSC image request", { "sec-fetch-dest": "image", rsc: "1" }, "page", 404],
+    ["a copy of the marker", { "sec-fetch-dest": "document" }, "1", 201],
+  ] as const)(
+    "keeps a marked notFound 404 page's status over middleware's for %s",
+    async (_name, headers, marker, status) => {
+      const response = await renderPagesFallback(
+        {
+          isRscRequest: false,
+          middlewareContext: {
+            headers: new Headers({ "x-mw-seen": "1" }),
+            requestHeaders: null,
+            status: 201,
+          },
+          pathname: "/gsp-not-found",
+          request: new Request("http://localhost/gsp-not-found", { headers }),
+          url: new URL("http://localhost/gsp-not-found"),
+        },
+        {
+          ...defaultDeps,
+          loadPagesEntry: () => ({
+            matchPageRoute: () => ({
+              route: { dataKind: "static" as const, isDynamic: false, pattern: "/gsp-not-found" },
+            }),
+            renderPage: () =>
+              new Response("<html>404</html>", {
+                status: 404,
+                headers: {
+                  "content-type": "text/html; charset=utf-8",
+                  "x-vinext-pages-not-found-render": marker,
+                },
+              }),
+          }),
+        },
+      );
+
+      expect(response?.status).toBe(status);
+      expect(response?.headers.get("x-mw-seen")).toBe("1");
+      expect(await response!.text()).toBe("<html>404</html>");
+    },
+  );
+
+  // The plain-text 404 is no-store, so the CDN adapter clears the provider
+  // policy and tags a stored render or middleware carried.
+  it("clears the adapter's provider cache headers on the plain-text 404", async () => {
+    setCdnCacheAdapter(providerClearingAdapter);
+    try {
+      const response = await renderPagesFallback(
+        {
+          isRscRequest: false,
+          middlewareContext: {
+            headers: new Headers({
+              "cloudflare-cdn-cache-control": "max-age=300",
+              "x-mw-seen": "1",
+            }),
+            requestHeaders: null,
+            status: null,
+          },
+          pathname: "/gsp-not-found",
+          request: new Request("http://localhost/gsp-not-found", {
+            headers: { "sec-fetch-dest": "image" },
+          }),
+          url: new URL("http://localhost/gsp-not-found"),
+        },
+        {
+          ...defaultDeps,
+          loadPagesEntry: () => ({
+            matchPageRoute: () => ({ route: { isDynamic: false, pattern: "/gsp-not-found" } }),
+            renderPage: () =>
+              new Response("<html>404</html>", {
+                status: 404,
+                headers: {
+                  "cache-tag": "page-tag",
+                  "cloudflare-cdn-cache-control": "max-age=31536000",
+                  "x-vinext-pages-not-found-render": "page",
+                },
+              }),
+          }),
+        },
+      );
+
+      expect(response?.status).toBe(404);
+      expect(response?.headers.get("cache-control")).toBe(
+        "private, no-cache, no-store, max-age=0, must-revalidate",
+      );
+      expect(response?.headers.has("cloudflare-cdn-cache-control")).toBe(false);
+      expect(response?.headers.has("cache-tag")).toBe(false);
+      expect(response?.headers.get("x-mw-seen")).toBe("1");
+    } finally {
+      setCdnCacheAdapter(new DefaultCdnCacheAdapter());
+    }
+  });
+
+  // Next.js makes the `is404Page` check before the page runs, so a redirect
+  // a response-stage cache stored from a document request for a marked
+  // render (/404, or a `notFound` whose 404 page redirected) never answers an
+  // image. The page handler marks every such render, so an unmarked redirect
+  // is any other page's.
+  it.each([
+    ["/404", true, "image", 404, "Not Found"],
+    ["/404", true, "document", 307, ""],
+    ["/gsp-not-found", true, "image", 404, "Not Found"],
+    ["/redirecting", false, "image", 307, ""],
+  ])(
+    "answers a stored redirect for %s (marked: %s, %s)",
+    async (pattern, marked, secFetchDest, status, body) => {
+      const response = await renderPagesFallback(
+        {
+          isRscRequest: false,
+          middlewareContext: {
+            headers: new Headers({ "x-mw-seen": "1" }),
+            requestHeaders: null,
+            status: null,
+          },
+          pathname: pattern,
+          request: new Request(`http://localhost${pattern}`, {
+            headers: { "sec-fetch-dest": secFetchDest },
+          }),
+          url: new URL(`http://localhost${pattern}`),
+        },
+        {
+          ...defaultDeps,
+          loadPagesEntry: () => ({
+            matchPageRoute: () => ({
+              route: { dataKind: "static" as const, isDynamic: false, pattern },
+            }),
+            renderPage: () =>
+              new Response(null, {
+                status: 307,
+                headers: {
+                  location: "/elsewhere",
+                  refresh: "0;url=/elsewhere",
+                  ...(marked ? { "x-vinext-pages-not-found-render": "page" } : {}),
+                },
+              }),
+          }),
+        },
+      );
+
+      expect(response?.status).toBe(status);
+      expect(response?.headers.get("x-mw-seen")).toBe("1");
+      if (status === 404) {
+        expect(response?.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+        // The stored redirect's target doesn't describe the plain-text 404.
+        expect(response?.headers.has("location")).toBe(false);
+        expect(response?.headers.has("refresh")).toBe(false);
+      } else {
+        expect(response?.headers.get("location")).toBe("/elsewhere");
+      }
+      expect(await response!.text()).toBe(body);
+    },
+  );
+
+  // The page handler decides the `_next/data` exemption from the loaded /404
+  // module and marks only a render the check applies to, so the bridge goes
+  // by the marker, not the route's build-time dataKind (which misses
+  // `export { loader as getStaticProps }`).
+  it.each([
+    [null, 200, '{"pageProps":{}}'],
+    ["page", 404, "Not Found"],
+  ] as const)(
+    "answers a /404 data request with a non-HTML dest by the page handler's marker (%s)",
+    async (marker, status, body) => {
+      const request = new Request("http://localhost/404", {
+        headers: { "sec-fetch-dest": "image", "x-nextjs-data": "1" },
+      });
+      const response = await renderPagesFallback(
+        {
+          isDataRequest: true,
+          isRscRequest: false,
+          middlewareContext: { headers: null, requestHeaders: null, status: null },
+          pathname: "/404",
+          request,
+          url: new URL(request.url),
+        },
+        {
+          ...defaultDeps,
+          loadPagesEntry: () => ({
+            matchPageRoute: () => ({
+              route: { dataKind: "none" as const, isDynamic: false, pattern: "/404" },
+            }),
+            renderPage: () =>
+              new Response(marker ? "<html>404</html>" : '{"pageProps":{}}', {
+                status,
+                headers: {
+                  "content-type": marker ? "text/html" : "application/json",
+                  ...(marker ? { "x-vinext-pages-not-found-render": marker } : {}),
+                },
+              }),
+          }),
+        },
+      );
+
+      expect(response?.status).toBe(status);
+      expect(await response!.text()).toBe(body);
+    },
+  );
 
   it("renders a Pages route with the request's basePath removed once", async () => {
     let renderedRequestUrl: string | null = null;
