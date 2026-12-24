@@ -66,6 +66,8 @@ describe("transformTrackDynamicImports", () => {
 
   it("leaves modules without an import() alone", () => {
     expect(transformTrackDynamicImports('import x from "./x";\nexport default x;')).toBeNull();
-    expect(transformTrackDynamicImports('export const url = import.meta.url; // import("x")')).toBeNull();
+    expect(
+      transformTrackDynamicImports('export const url = import.meta.url; // import("x")'),
+    ).toBeNull();
   });
 });
