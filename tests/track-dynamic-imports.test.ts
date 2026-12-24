@@ -12,7 +12,7 @@ import {
 } from "../packages/vinext/src/plugins/track-dynamic-imports.js";
 
 type TransformHook = {
-  filter: { code: RegExp };
+  filter: { id: { include: RegExp[] }; code: RegExp };
   handler: (code: string, id: string) => { code: string } | null;
 };
 
@@ -35,10 +35,39 @@ describe("trackDynamicImports", () => {
     expect(output.startsWith('"use client";')).toBe(true);
   });
 
-  it("leaves a module without import() and a tracked module unchanged", () => {
+  it("leaves a module without import() unchanged", () => {
     expect(trackDynamicImports("const meta = import.meta.url;", "/app/a.ts")).toBeNull();
-    const once = trackDynamicImports('import("./a");', "/app/a.ts")!.code;
-    expect(trackDynamicImports(once, "/app/a.ts")).toBeNull();
+  });
+
+  it("tracks a module that only mentions the helper in a comment or a string", () => {
+    const code =
+      '// __vinext_trackDynamicImport\nconst s = "__vinext_trackDynamicImport";\nimport("./a");';
+    const output = trackDynamicImports(code, "/app/a.ts")!.code;
+    expect(output).toContain('__vinext_trackDynamicImport(import("./a"))');
+  });
+
+  it("names the helper apart from the module's own identifiers", () => {
+    // Like Next.js's name-conflict fixture (track-dynamic-imports/3).
+    const code = [
+      "export function __vinext_trackDynamicImport() {}",
+      "const __vinext_trackDynamic\\u0049mport1 = 1;",
+      'import("./a");',
+    ].join("\n");
+    const output = trackDynamicImports(code, "/app/a.js")!.code;
+    expect(output).toContain('__vinext_trackDynamicImport2(import("./a"))');
+    expect(output).toContain("function __vinext_trackDynamicImport2(load)");
+    expect(output).toContain("export function __vinext_trackDynamicImport() {}");
+    const helpers = [...output.matchAll(/function (__vinext_trackDynamicImport\d*)\(/g)];
+    expect(helpers.map((match) => match[1])).toEqual([
+      "__vinext_trackDynamicImport",
+      "__vinext_trackDynamicImport2",
+    ]);
+  });
+
+  it("tracks compiled MDX, parsed as JSX", () => {
+    const code = 'export default () => <Lazy load={() => import("./a")} />;';
+    const output = trackDynamicImports(code, "/app/page.mdx")!.code;
+    expect(output).toContain('() => __vinext_trackDynamicImport(import("./a"))');
   });
 });
 
@@ -57,6 +86,15 @@ describe("createTrackDynamicImportsPlugin", () => {
     const disabled = createTrackDynamicImportsPlugin(() => false).transform as TransformHook;
     expect(enabled.handler(code, "/app/a.ts")?.code).toContain("__vinext_trackDynamicImport(");
     expect(disabled.handler(code, "/app/a.ts")).toBeNull();
+  });
+
+  it("includes compiled MDX modules", () => {
+    const { filter } = createTrackDynamicImportsPlugin(() => true).transform as TransformHook;
+    const included = (id: string) => filter.id.include.some((pattern) => pattern.test(id));
+    expect(included("/app/page.mdx")).toBe(true);
+    expect(included("/app/page.mdx?import")).toBe(true);
+    expect(included("/app/host.tsx")).toBe(true);
+    expect(included("/app/styles.css")).toBe(false);
   });
 });
 
@@ -135,5 +173,27 @@ describe("the client prerender's import tracking", () => {
     requestContext.run("request", () => load.resolve());
     await vi.waitFor(() => expect(signal.aborted).toBe(true));
     expect(abortedIn).toBe("prerender");
+  });
+
+  it("keeps a tracked import alive with its request's waitUntil", async () => {
+    // On workerd, a canceled request drops the continuations of its imports
+    // unless waitUntil() holds them, and the count would never settle.
+    await freshAppSsrWorkUnitModule();
+    const { runWithExecutionContext } =
+      await import("../packages/vinext/src/shims/request-context.js");
+    const waited: Promise<unknown>[] = [];
+    const load = deferred();
+    void runWithExecutionContext({ waitUntil: (promise) => waited.push(promise) }, () =>
+      globalTracker().track(load.promise),
+    );
+    expect(waited).toHaveLength(1);
+    let kept = false;
+    void waited[0].then(() => {
+      kept = true;
+    });
+    await waitTasks(2);
+    expect(kept).toBe(false);
+    load.resolve();
+    await vi.waitFor(() => expect(kept).toBe(true));
   });
 });
