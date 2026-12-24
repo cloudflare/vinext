@@ -353,28 +353,20 @@ function throwUseCacheError(error: Error): never {
   throw error;
 }
 
-function throwUnstableCacheError(error: Error): never {
-  try {
-    const ctx = getRequestContext();
-    if (ctx) ctx.invalidDynamicUsageError = error;
-    propagateInvalidDynamicUsageError(getHeadersShimState(), error);
-  } catch {
-    // Ignore — best-effort recording for dev diagnostics
-  }
-  throw error;
-}
-
 /**
  * Throw if the current execution is inside a cache scope that rejects `api`:
  * a public "use cache" or unstable_cache() rejects every request API, and
  * "use cache: private" rejects `connection()` and draft mode toggles. Keeps
  * request-specific data from being frozen into cached results. The innermost
  * scope decides the error, as Next.js switches on its innermost work unit.
+ * As in Next.js (the `unstable-cache` cases of request/headers.ts and
+ * request/connection.ts), the unstable_cache() error is thrown without being
+ * recorded, so a callback that catches it still returns.
  */
 export function throwIfInsideCacheScope(api: CacheScopeRequestApi): void {
   const cacheCtx = _getUseCacheGuardContext();
   if (_isInnermostUnstableCache(cacheCtx)) {
-    throwUnstableCacheError(createRequestApiInUnstableCacheError(api, getCacheScopeRoute()));
+    throw createRequestApiInUnstableCacheError(api, getCacheScopeRoute());
   }
   if (cacheCtx === null) return;
   if (cacheCtx.variant !== "private") {

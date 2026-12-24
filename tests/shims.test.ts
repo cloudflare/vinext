@@ -34494,6 +34494,53 @@ describe("cache scope guards for dynamic APIs", () => {
     setCacheHandler(new MemoryCacheHandler());
   });
 
+  // Next.js throws the unstable-cache errors of request/headers.ts and
+  // request/connection.ts without setting `workStore.invalidDynamicUsageError`,
+  // so a callback that catches them returns its fallback, even inside "use cache".
+  it('keeps the fallback of an unstable_cache() callback inside "use cache" that catches headers() and connection()', async () => {
+    const { registerCachedFunction } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
+    const { unstable_cache, setCacheHandler, MemoryCacheHandler } =
+      await import("../packages/vinext/src/shims/cache.js");
+    const { headers, consumeInvalidDynamicUsageError } =
+      await import("../packages/vinext/src/shims/headers.js");
+    const { connection } = await import("../packages/vinext/src/shims/server.js");
+    const { createRequestContext, runWithRequestContext } =
+      await import("../packages/vinext/src/shims/unified-request-context.js");
+
+    setCacheHandler(new MemoryCacheHandler());
+    const caught: unknown[] = [];
+    const readsRequest = unstable_cache(async () => {
+      for (const read of [headers, connection]) {
+        try {
+          await read();
+        } catch (error) {
+          caught.push(error);
+        }
+      }
+      return "fallback";
+    }, ["test-nested-caught-request-apis"]);
+    const cached = registerCachedFunction(
+      async () => readsRequest(),
+      "/fixture/app/cached/nested-unstable-cache.tsx:default",
+      "",
+    );
+
+    const ctx = createRequestContext({
+      headersContext: { headers: new Headers(), cookies: new Map() },
+    });
+    await runWithRequestContext(ctx, async () => {
+      await expect(cached()).resolves.toBe("fallback");
+      expect(consumeInvalidDynamicUsageError()).toBeNull();
+    });
+    expect(caught.map((error) => (error as Error).message)).toEqual([
+      expect.stringContaining("`headers()` can't be read inside `unstable_cache()`"),
+      expect.stringContaining("`connection()` can't be called inside `unstable_cache()`"),
+    ]);
+
+    setCacheHandler(new MemoryCacheHandler());
+  });
+
   it("existing unstable_cache tests still pass (cache miss executes callback)", async () => {
     // Verify that the ALS wrapping in unstable_cache doesn't break normal caching
     const { unstable_cache, setCacheHandler, MemoryCacheHandler } =
