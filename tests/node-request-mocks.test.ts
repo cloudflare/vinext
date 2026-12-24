@@ -165,7 +165,13 @@ describe("createNodeImageSourceHost", () => {
     };
     const staticMiddleware = guardStaticFileMiddleware((req, res, next) => {
       if (req.url === "/heart.png") serveFile(req, res, next);
-      else next();
+      else if (req.url === "/denied.png") {
+        // As Vite's respondWithAccessDenied answers a file outside
+        // server.fs.allow, synchronously inside the static middleware.
+        res.statusCode = 403;
+        res.write("<h1>403 Restricted</h1>");
+        res.end();
+      } else next();
     });
     const fetchWith = (handler: Handler, sourceUrl: string, method: string) =>
       createNodeImageSourceHost(handler)(
@@ -195,6 +201,14 @@ describe("createNodeImageSourceHost", () => {
       expect(get?.status).toBe(200);
       const file = await fs.readFile(FILE);
       expect(Buffer.from(await get!.arrayBuffer()).equals(file)).toBe(true);
+    });
+
+    // Only a file the middleware serves is refused; its other answers stay,
+    // as for a direct request.
+    it("keeps the static file middleware's own 403 for another method", async () => {
+      const response = await fetchWith(stack(staticMiddleware), "/denied.png", "POST");
+      expect(response?.status).toBe(403);
+      expect(await response!.text()).toBe("<h1>403 Restricted</h1>");
     });
 
     // A proxy or middleware that answers before the static middleware is the

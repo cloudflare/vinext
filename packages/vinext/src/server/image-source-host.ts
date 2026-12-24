@@ -17,12 +17,14 @@ import {
   invalidImageSourceResponse,
   isRouteImageSourceStatus,
   isStaticImageSource,
+  markImageBuildAsset,
   markImageStaticSource,
   readImageOptimizationSignal,
   routeResponseImageSource,
   type ImageConfig,
 } from "./image-optimization.js";
 import { withImageSignalHeaders } from "./worker-image-optimization.js";
+import { assetPrefixPathname, isNextStaticPath } from "../utils/asset-prefix.js";
 
 const NODE_IMAGE_SOURCE_HOST = Symbol.for("vinext.node-image-source-host");
 
@@ -64,6 +66,8 @@ export type NodeHostImageOptions = {
   /** The dev server's endpoint, with Next.js' dev rules. */
   isDev: boolean;
   basePath: string;
+  /** next.config `assetPrefix`, under whose path the build output is served. */
+  assetPrefix?: string;
   /**
    * Fetch a source: `sourceUrl` is its path and query, `method` the method to
    * run it with, and `maximumResponseBody` the most of its body to hold.
@@ -75,6 +79,24 @@ export type NodeHostImageOptions = {
     maximumResponseBody: number,
   ): Promise<Response | null>;
 };
+
+/** Whether a source's path is under the build output's `_next/static`. */
+function isBuildOutputPath(
+  sourceUrl: string,
+  options: Pick<NodeHostImageOptions, "basePath" | "assetPrefix">,
+): boolean {
+  let pathname: string;
+  try {
+    pathname = decodeURIComponent(new URL(sourceUrl, "http://localhost").pathname);
+  } catch {
+    return false;
+  }
+  return isNextStaticPath(
+    pathname,
+    options.basePath,
+    assetPrefixPathname(options.assetPrefix ?? ""),
+  );
+}
 
 /**
  * Serve the image endpoint for `imageRequest`, whose URL holds the image query
@@ -104,6 +126,14 @@ export function serveNodeHostImageOptimization(
         let source: Response;
         if (isRouteImageSourceStatus(response.status)) {
           source = routeResponseImageSource(response);
+          // In `vite preview`, `_next/static` is the client build output, which
+          // Vite serves with `no-cache`. As the Worker marks what its asset
+          // binding serves there, a build asset a redirect reaches keeps the
+          // immutable max-age Next.js' static server sends it with. Dev serves
+          // no build output, and revalidates a source that isn't static.
+          if (!options.isDev && isBuildOutputPath(imageUrl, options)) {
+            markImageBuildAsset(source);
+          }
         } else {
           // A status outside 200-299 is reported, and a redirect followed, by
           // the image handler, as on the production hosts.

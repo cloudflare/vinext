@@ -68,6 +68,7 @@ export function createAppRscHandler<TRoute extends AppRscHandlerRoute>(
       imageConfig: options.imageConfig,
       isDev: options.isDev,
       basePath: options.basePath,
+      assetPrefix: options.assetPrefix,
     });
   };
   return Object.assign(appRscHandler, {

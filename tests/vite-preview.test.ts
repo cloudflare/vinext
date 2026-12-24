@@ -169,6 +169,24 @@ describe("vite preview (App Router, Node)", () => {
     await res.arrayBuffer();
   });
 
+  // Vite serves the client build with `no-cache`. Like `vinext start` and the
+  // Worker, a build asset a redirect reaches keeps the max-age of the
+  // immutable Cache-Control Next.js' static server sends it with; the source
+  // requested isn't static, so the image is revalidated after it.
+  it("serves a build asset a /_next/image source redirects to with its max-age", async () => {
+    const redirect = await fetch(`${baseUrl}/build-asset-image`, { redirect: "manual" });
+    expect(redirect.status).toBe(307);
+    expect(redirect.headers.get("location")).toMatch(/^\/_next\/static\/media\//);
+
+    const res = await fetch(`${baseUrl}/_next/image?url=%2Fbuild-asset-image&w=64&q=75`, {
+      redirect: "manual",
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("image/png");
+    expect(res.headers.get("cache-control")).toBe("public, max-age=31536000, must-revalidate");
+    await res.arrayBuffer();
+  });
+
   // Like Next.js' router-server.ts, a static file answers GET and HEAD only,
   // where Vite's client build middleware serves it to any method, and
   // fetchInternalImage keeps that 405.

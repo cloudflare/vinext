@@ -364,9 +364,11 @@ class MockedResponse extends Writable {
     // before the head is sent, so the caller may repair it.
     validateHeaderValue("statusMessage", this.statusMessage);
     this.headersSent = true;
-    if (this.#inStaticFileMiddleware) {
+    if (this.#inStaticFileMiddleware && this.statusCode >= 200 && this.statusCode < 300) {
       // Like Next.js' router (router-server.ts), a static file answers GET and
       // HEAD only, where Vite's static middlewares serve it to any method.
+      // Only a file it serves is replaced: its own answers, such as the 403
+      // for a file outside `server.fs.allow`, stay as for a direct request.
       this.#onHead(new Response(null, { status: 405, headers: { Allow: "GET, HEAD" } }));
       this.#closeBody();
       this.destroy();
@@ -416,8 +418,9 @@ type ConnectHandler = (
  * root or `/@fs/` in dev, over the client build in preview), which serve a
  * file to any method. Like Next.js' router (router-server.ts), which answers a
  * static file to GET and HEAD only, an image source dispatched with another
- * method that this middleware answers is a 405. Whatever answers before it (a
- * proxy, a middleware, a route) is the source, as for a direct request.
+ * method that this middleware serves a file to is a 405. Whatever answers
+ * before it (a proxy, a middleware, a route), and any other answer of its own,
+ * such as Vite's 403 for a denied file, is the source, as for a direct request.
  */
 export function guardStaticFileMiddleware(handle: ConnectHandler): ConnectHandler {
   const guarded: ConnectHandler = (req, res, next) => {
