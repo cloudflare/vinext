@@ -9,11 +9,14 @@ import { resolveClientBuildFile } from "./client-build-files.js";
 import {
   handleConfiguredImageOptimization,
   imageSourceMethod,
+  internalResponseStatusOnly,
   invalidImageSourceResponse,
   isImageSourceBodyStatus,
   isRouteImageSource,
   isRouteImageSourceStatus,
+  isStaticImageSource,
   markImageBuildAsset,
+  markImageStaticSource,
   routeResponseImageSource,
   type ImageConfig,
   type ImageOptimizationSignal,
@@ -32,7 +35,8 @@ export type WorkerImageSourceOptions = {
   /**
    * Run `sourceRequest`, a GET without the caller's headers, through the
    * application pipeline and return what it serves with a 2xx outcome (the
-   * public file it selects, or what a route sends), or null.
+   * public file it selects, or what a route sends), a response carrying the
+   * pipeline's status when that is outside 200-299, or null.
    */
   fetchPipelineSource(sourceRequest: Request): Promise<Response | null>;
 };
@@ -99,22 +103,31 @@ export async function fetchWorkerImageSource(
   // HEAD as GET.
   const method = imageSourceMethod(request);
   const nextStaticFile = resolveNextStaticFile(decodedPathname, options);
-  // Next.js serves a static file to GET and HEAD only (router-server.ts answers
-  // any other method with 405), so build output requested with another method
-  // is a non-2xx source, never fetched from the asset binding.
+  // Next.js serves a static file to GET and HEAD only: router-server.ts
+  // answers any other method with 405 once a file matched, and a path no file
+  // matches keeps its 404. So build output requested with another method is a
+  // 405 source, which the image handler reports with that status, when the
+  // asset binding has the file, and otherwise the binding's own answer.
   if (nextStaticFile !== null) {
-    if (method !== "GET") return invalidImageSourceResponse();
-    return markImageBuildAsset(
+    const asset = markImageBuildAsset(
       await options.assets.fetch(new Request(new URL(nextStaticFile, request.url))),
     );
+    if (method !== "GET" && asset.ok) {
+      cancelResponseBody(asset);
+      return internalResponseStatusOnly(405);
+    }
+    // Like Next.js, only a static media href is immutable; other build output
+    // keeps the larger of minimumCacheTTL and the asset's max-age.
+    return isStaticImageSource(imageUrl, options.basePath) ? markImageStaticSource(asset) : asset;
   }
   const clientBuildFile = resolveClientBuildFile(
     sourceUrl.pathname,
     options.basePath,
     options.clientBuildFiles,
   );
+  // A client build file is one the build emitted, so it always matches.
   if (clientBuildFile !== null) {
-    if (method !== "GET") return invalidImageSourceResponse();
+    if (method !== "GET") return internalResponseStatusOnly(405);
     return options.assets.fetch(new Request(new URL(clientBuildFile, request.url)));
   }
 
@@ -132,6 +145,14 @@ export async function fetchWorkerImageSource(
     return sourceResponse;
   }
   if (sourceResponse) cancelResponseBody(sourceResponse);
+  // A status outside 200-299 is the pipeline's own answer, which the image
+  // handler reports with that status, or follows when it is a redirect.
+  if (sourceResponse && !sourceResponse.ok) {
+    return internalResponseStatusOnly(
+      sourceResponse.status,
+      sourceResponse.headers.get("Location"),
+    );
+  }
   return invalidImageSourceResponse();
 }
 
@@ -164,6 +185,8 @@ export function withStagedSourceHeaders(asset: Response, staged: Headers): Respo
  * Cache-Control and ETag the pipeline staged. Any other 2xx response is what a Route
  * Handler, API route or page sent, which Next.js' fetchInternalImage optimizes
  * like a file, and refuses as an invalid internal response when it is empty.
+ * A status outside 200-299 is returned as a bodiless response with that
+ * status, and a redirect's Location.
  */
 export function resolvePipelineImageSource(
   response: Response,
@@ -172,7 +195,7 @@ export function resolvePipelineImageSource(
 ): Promise<Response> | Response | null {
   if (!isRouteImageSourceStatus(response.status)) {
     cancelResponseBody(response);
-    return null;
+    return internalResponseStatusOnly(response.status, response.headers.get("Location"));
   }
   const signal = readStaticFileSignal(response);
   if (signal === null) return routeResponseImageSource(response);

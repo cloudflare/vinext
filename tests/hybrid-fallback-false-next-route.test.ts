@@ -148,6 +148,26 @@ describe.each(targets)("hybrid Pages fallback: false miss (%s)", (_name, start) 
     expect(routeText(html)).toBe("app not found");
   });
 
+  // Next.js base-server.ts: a Pages /404 render answers a non-HTML
+  // `Sec-Fetch-Dest` with the plain-text 404, after middleware, so a
+  // middleware rewrite's status and content type yield to it.
+  it("returns a plain-text 404 for subresource requests to the Pages /404 page", async () => {
+    for (const pathname of ["/404", "/subresource-404/mw-rewrite-404.png"]) {
+      const response = await fetch(`${target.baseUrl}${pathname}`, {
+        headers: { "sec-fetch-dest": "image" },
+      });
+      expect(response.status, pathname).toBe(404);
+      expect(response.headers.get("content-type"), pathname).toBe("text/plain; charset=utf-8");
+      expect(response.headers.get("cache-control"), pathname).toBe(
+        "private, no-cache, no-store, max-age=0, must-revalidate",
+      );
+      expect(response.headers.get("x-subresource-mw"), pathname).toBe(
+        pathname === "/404" ? null : "1",
+      );
+      expect(await response.text(), pathname).toBe("Not Found");
+    }
+  });
+
   it("answers a data request with the next matching Pages route", async () => {
     const html = await (await fetch(`${target.baseUrl}/closed/listed`)).text();
     const buildId = /"buildId":"([^"]+)"/.exec(html)?.[1];
