@@ -53,7 +53,9 @@ test.describe("Cloudflare Workers dynamic preloads", () => {
       for (const pass of ["first", "second"]) {
         const response = await request.get(`${BASE_URL}${route}`);
         expect(response.status()).toBe(200);
-        const preloads = (await response.text()).match(/<link\b[^>]*\brel="modulepreload"[^>]*>/g);
+        const preloads = (await response.text()).match(
+          /<link\b[^>]*\brel="(?:module)?preload"[^>]*>/g,
+        );
         expect(preloads?.length, `${route} (${pass})`).toBeGreaterThan(1);
         expect(
           preloads!.filter((tag) => !tag.includes('nonce="vinext-test-nonce"')),
@@ -78,13 +80,13 @@ test.describe("Cloudflare Workers dynamic preloads", () => {
       "vinext-test-nonce",
     );
 
+    // As in Next.js, dynamic chunks are hinted with rel="preload" as="script".
+    // crossorigin="" makes the hint CORS-mode, so the ES module import reuses
+    // it instead of fetching the chunk again.
     const dynamicScriptPreloads = page.locator(
-      'link[rel="modulepreload"][as="script"][fetchpriority="low"]',
+      'link[rel="preload"][as="script"][fetchpriority="low"]',
     );
     await expect(dynamicScriptPreloads).not.toHaveCount(0);
-    await expect(page.locator('link[rel="preload"][as="script"][fetchpriority="low"]')).toHaveCount(
-      0,
-    );
     for (const preload of await dynamicScriptPreloads.all()) {
       expect(await preload.getAttribute("crossorigin")).toBe("");
       expect(await preload.evaluate((element) => (element as HTMLLinkElement).nonce)).toBe(
