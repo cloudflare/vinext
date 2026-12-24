@@ -8797,21 +8797,24 @@ export const loadServerActionClient = ${
                   // (base-server.ts `handleNextDataRequest()`), which
                   // `next dev` compiles first, so the 404 page's css-global
                   // error answers it, except for a subresource, which gets
-                  // the plain-text 404 before /404 renders.
-                  if (!isNonHtmlSubresourceRequest(req.method, req.headers["sec-fetch-dest"])) {
-                    await assertPagesDevNotFoundPageGlobalCssImports(
-                      server,
-                      pagesDir,
-                      fileMatcher,
-                      capturedMiddlewarePath !== null,
-                      pagesDevGlobalCssImportCheck,
-                    );
-                  }
+                  // the plain-text 404 before /404 renders. With
+                  // skipProxyUrlNormalize, the pipeline routes the request
+                  // first (a config redirect answers it before /404) and
+                  // checks the 404 page only before its deferred 404.
                   const notFound = buildStaleNextDataNotFoundResponse(
                     req.method,
                     req.headers["sec-fetch-dest"],
                   );
                   if (!nextConfig?.skipProxyUrlNormalize) {
+                    if (!isNonHtmlSubresourceRequest(req.method, req.headers["sec-fetch-dest"])) {
+                      await assertPagesDevNotFoundPageGlobalCssImports(
+                        server,
+                        pagesDir,
+                        fileMatcher,
+                        capturedMiddlewarePath !== null,
+                        pagesDevGlobalCssImportCheck,
+                      );
+                    }
                     await writeWebResponseToNodeRes(res, notFound);
                     return;
                   }
@@ -8986,6 +8989,16 @@ export const loadServerActionClient = ${
                 isDataRequest,
                 hasMiddleware: capturedMiddlewarePath !== null,
                 dataNotFoundResponse,
+                beforeDataNotFoundResponse: dataNotFoundResponse
+                  ? () =>
+                      assertPagesDevNotFoundPageGlobalCssImports(
+                        server,
+                        pagesDir,
+                        fileMatcher,
+                        capturedMiddlewarePath !== null,
+                        pagesDevGlobalCssImportCheck,
+                      )
+                  : null,
                 // Raw query so redirect Locations aren't re-encoded by URL parsing.
                 rawSearch: url.includes("?") ? url.slice(url.indexOf("?")) : "",
                 configMatchPathname,

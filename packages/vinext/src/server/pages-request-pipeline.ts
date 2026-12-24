@@ -387,6 +387,12 @@ export type PagesPipelineDeps = {
    * handle the request. Its 404 is chosen from the request middleware leaves.
    */
   dataNotFoundResponse?: Response | null;
+  /**
+   * Runs once routing has settled on `dataNotFoundResponse`'s JSON 404, before
+   * it is sent: the dev server checks the 404 page's client graph there, as
+   * Next.js renders /404 for that request. A throw answers the request.
+   */
+  beforeDataNotFoundResponse?: (() => Promise<void>) | null;
   renderPage?:
     | ((
         request: Request,
@@ -858,11 +864,16 @@ export async function runPagesRequest(
     // plain-text 404. That case sets status 404 after middleware's, so both
     // responses keep middleware's headers but not its status.
     deps.dataNotFoundResponse.body?.cancel().catch(() => {});
+    if (isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))) {
+      return {
+        type: "response",
+        response: notFoundStaticAssetResponse(headersFromRecord(middlewareHeaders), request.method),
+      };
+    }
+    await deps.beforeDataNotFoundResponse?.();
     return {
       type: "response",
-      response: isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))
-        ? notFoundStaticAssetResponse(headersFromRecord(middlewareHeaders), request.method)
-        : mergeHeaders(buildNextDataNotFoundResponse(), middlewareHeaders),
+      response: mergeHeaders(buildNextDataNotFoundResponse(), middlewareHeaders),
     };
   }
   if (isPrerenderNotFoundRequest(request) !== isPrerenderNotFoundPath) {

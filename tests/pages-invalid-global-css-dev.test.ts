@@ -399,6 +399,43 @@ describe("Invalid Global CSS in the custom 404 page (vinext dev)", () => {
       }
     });
   }, 60_000);
+
+  // With skipProxyUrlNormalize, vinext routes a stale data URL like Next.js
+  // before its 404: a config redirect matching it answers before /404
+  // renders, so the 404 page isn't compiled.
+  it("answers a stale data URL's redirect before checking the 404 page", async () => {
+    await withIsolatedDevServer(
+      "pages-invalid-global-css-404",
+      async (_server, baseUrl) => {
+        const redirected = await fetch(`${baseUrl}/_next/data/stale-build-id/moved.json`, {
+          headers: { "x-nextjs-data": "1" },
+          redirect: "manual",
+        });
+        expect(await redirected.text()).not.toContain("Global CSS cannot be imported");
+        expect(redirected.status).toBe(307);
+        expect(redirected.headers.get("location")).toMatch(/\/$/);
+
+        const data = await fetch(`${baseUrl}/_next/data/stale-build-id/missing.json`, {
+          headers: { "x-nextjs-data": "1" },
+        });
+        const body = await data.text();
+        expect(data.status).toBe(500);
+        expect(body).toContain("Global CSS cannot be imported from files other than your Custom");
+        expect(body).toContain("Location: pages/404.js");
+      },
+      {
+        ...NEXT_CONFIG,
+        skipProxyUrlNormalize: true,
+        redirects: async () => [
+          {
+            source: "/_next/data/stale-build-id/moved.json",
+            destination: "/",
+            permanent: false,
+          },
+        ],
+      },
+    );
+  }, 60_000);
 });
 
 describe("Invalid Global CSS in an app with middleware and instrumentation (vinext dev)", () => {
