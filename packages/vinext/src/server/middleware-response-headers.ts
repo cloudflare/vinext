@@ -164,8 +164,10 @@ export function withExternalRewriteResponseHeaders(
 ): Response {
   // The proxied body owns its framing.
   staged.delete("content-length");
+  // vinext's own markers, which neither the staged headers nor the upstream
+  // can forge on a proxied response.
+  for (const name of VINEXT_INTERNAL_RESPONSE_MARKERS) staged.delete(name);
   for (const name of new Set(upstream.headers.keys())) {
-    // vinext's own markers, which an upstream can't forge.
     if (name === "set-cookie" || VINEXT_INTERNAL_RESPONSE_MARKERS.has(name)) continue;
     staged.set(name, upstream.headers.get(name) ?? "");
   }

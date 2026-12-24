@@ -1783,6 +1783,47 @@ describe("external proxy", () => {
     },
   );
 
+  it("drops vinext's internal response markers middleware stages on its external rewrite during prerender", async () => {
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    try {
+      const result = await runPagesRequest(
+        makeRequest("/proxy-me"),
+        baseDeps({
+          proxyExternal: async () => new Response("upstream html"),
+          runMiddleware: makeMiddleware({
+            rewriteUrl: "https://upstream.example/",
+            responseHeaders: new Headers({
+              "x-mw-response-header": "1",
+              [VINEXT_PRERENDER_RENDER_ERROR_HEADER]: "pages-data-methods",
+              [VINEXT_PRERENDER_REWRITTEN_HEADER]: "0",
+              [VINEXT_PRERENDER_RESUMED_ROUTE_HEADER]: "/proxy-me",
+              [VINEXT_SPECIAL_ERROR_STATUS_HEADER]: "404",
+              [VINEXT_ROUTE_MISS_HEADER]: "1",
+              [VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER]: "1",
+            }),
+          }),
+        }),
+      );
+
+      expect(result.type).toBe("response");
+      if (result.type !== "response") return;
+      expect(await result.response.text()).toBe("upstream html");
+      expect(result.response.headers.get("x-mw-response-header")).toBe("1");
+      expect(
+        [
+          VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+          VINEXT_PRERENDER_REWRITTEN_HEADER,
+          VINEXT_PRERENDER_RESUMED_ROUTE_HEADER,
+          VINEXT_SPECIAL_ERROR_STATUS_HEADER,
+          VINEXT_ROUTE_MISS_HEADER,
+          VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER,
+        ].filter((name) => result.response.headers.has(name)),
+      ).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("drops vinext's internal response markers a config header stages on a middleware external rewrite during prerender", async () => {
     vi.stubEnv("VINEXT_PRERENDER", "1");
     try {
