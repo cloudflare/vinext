@@ -10648,6 +10648,7 @@ export const loadServerActionClient = ${
               assetPrefix: nextConfig.assetPrefix,
               includeClientEntry: !hasAppDir ? true : hasPagesDir ? "pages-client-entry" : false,
               sriAlgorithm: hasAppDir ? nextConfig.subresourceIntegrityAlgorithm : undefined,
+              deploymentId: nextConfig.deploymentId,
             });
 
             let ssrManifest: Record<string, string[]> | undefined;

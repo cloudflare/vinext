@@ -709,6 +709,35 @@ describe("assetPrefix end-to-end build", () => {
       for (const assetUrl of assetUrls.filter((url) => /\.css(?:[?#]|$)/.test(url))) {
         expect(assetUrl).toContain("dpl=dpl_123");
       }
+
+      // A client reference's Flight row names its stylesheets for the
+      // client-reference loader, which only skips one whose `<link>` has the
+      // same href. They carry the query the server links them with; its
+      // module chunks stay unversioned.
+      const bannerResponse = await fetch(`http://localhost:${port}/cookie-notice-chunks`, {
+        headers: { RSC: "1" },
+      });
+      expect(bannerResponse.status).toBe(200);
+      const flight = await bannerResponse.text();
+      const flightStylesheets = Array.from(
+        flight.matchAll(/\/_next\/static\/[^"\\,\s]+\.css(?:\?[^"\\,\s]*)?/g),
+        (match) => match[0],
+      );
+      expect(flightStylesheets.length).toBeGreaterThan(0);
+      for (const url of flightStylesheets) {
+        expect(url).toMatch(/\.css\?dpl=dpl_123$/);
+      }
+      expect(flight).not.toMatch(/\.[cm]?js\?dpl=/);
+      const bannerHtml = await (
+        await fetch(`http://localhost:${port}/cookie-notice-chunks`)
+      ).text();
+      const linkedStylesheets = Array.from(
+        bannerHtml.matchAll(/<link[^>]+rel="stylesheet"[^>]+href="([^"]+)"/g),
+        (match) => match[1],
+      );
+      for (const url of flightStylesheets) {
+        expect(linkedStylesheets).toContain(url);
+      }
     } finally {
       server.close();
     }
