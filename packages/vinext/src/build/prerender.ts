@@ -2466,6 +2466,18 @@ export async function prerenderApp({
           const rscRes = await runWithHeadersContext(headersContextFromRequest(rscRequest), () =>
             rscHandler(rscRequest),
           );
+          if (rscRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1") {
+            // Same rule as the HTML render: a render error the page can't hide
+            // (a timed-out "use cache" fill) fails the build, even for a
+            // speculative render.
+            await rscRes.body?.cancel();
+            return {
+              route: routePattern,
+              status: "error",
+              error: `RSC fallback returned ${rscRes.status} for ${urlPath}`,
+              fatal: true,
+            };
+          }
           if (!rscRes.ok) {
             await rscRes.body?.cancel();
             throw new Error(
@@ -2612,7 +2624,18 @@ export async function prerenderApp({
         headersContextFromRequest(notFoundRequest),
         () => rscHandler(notFoundRequest),
       );
-      if (notFoundRes.status === 404) {
+      if (notFoundRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1") {
+        // Same rule as the route renders: a render error the page can't hide
+        // (a timed-out "use cache" fill) fails the build, as Next.js fails its
+        // `/_not-found` prerender.
+        await notFoundRes.body?.cancel();
+        results.push({
+          route: "/404",
+          status: "error",
+          error: `RSC handler returned ${notFoundRes.status}`,
+          fatal: true,
+        });
+      } else if (notFoundRes.status === 404) {
         const html404 = await notFoundRes.text();
         results.push({
           route: "/404",
