@@ -1513,6 +1513,8 @@ importers:
 
   tests/fixtures/app-build-outdir: {}
 
+  tests/fixtures/app-cache-components-prerender-request-apis: {}
+
   tests/fixtures/app-cache-components-route-handler-errors: {}
 
   tests/fixtures/app-cache-components-segment-config: {}

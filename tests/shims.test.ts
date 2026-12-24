@@ -5313,6 +5313,188 @@ describe("next/headers shim", () => {
   });
 });
 
+// Ported from Next.js: in a Cache Components prerender, cookies(), headers()
+// and connection() return a promise that never resolves, so no code after them
+// runs (packages/next/src/server/request/{cookies,headers,connection}.ts).
+// https://github.com/vercel/next.js/blob/canary/packages/next/src/server/request/cookies.ts
+describe("request APIs in a Cache Components prerender", () => {
+  type RequestApi = "cookies" | "headers" | "connection";
+  type WorkUnitType = "prerender" | "prerender-runtime" | "prerender-legacy" | "request";
+
+  async function callInWorkUnit(
+    api: RequestApi,
+    type: WorkUnitType,
+    options: { probe?: object; middleware?: boolean } = {},
+  ) {
+    const headersShim = await import("../packages/vinext/src/shims/headers.js");
+    const { connection } = await import("../packages/vinext/src/shims/server.js");
+    const { createRequestContext, runWithRequestContext } =
+      await import("../packages/vinext/src/shims/unified-request-context.js");
+    const { runWithExecutionContext } =
+      await import("../packages/vinext/src/shims/request-context.js");
+    const { CACHEABILITY_REQUEST_STATE } =
+      await import("../packages/vinext/src/shims/cacheability-classification.js");
+    const { runWithMiddlewareRequestHeaders } =
+      await import("../packages/vinext/src/shims/internal/middleware-request-headers-scope.js");
+    const { workUnitAsyncStorage } =
+      await import("../packages/vinext/src/shims/internal/work-unit-async-storage.js");
+
+    const controller = new AbortController();
+    const bailouts: string[] = [];
+    const store =
+      type === "prerender" || type === "prerender-runtime"
+        ? {
+            type,
+            renderSignal: controller.signal,
+            route: "/page",
+            signalPrerenderBailout(expression: string) {
+              bailouts.push(expression);
+            },
+          }
+        : { type };
+    let settled = false;
+    let dynamicUsage = false;
+    const requestHeaders = new Headers({ cookie: "x-sentinel=hello", "x-sentinel": "hi" });
+
+    await runWithExecutionContext(
+      { ...(options.probe ? { [CACHEABILITY_REQUEST_STATE]: options.probe } : {}), waitUntil() {} },
+      () =>
+        runWithRequestContext(
+          createRequestContext({
+            headersContext: headersShim.headersContextFromRequest(
+              new Request("http://localhost/page", { headers: requestHeaders }),
+            ),
+          }),
+          () =>
+            workUnitAsyncStorage.run(store, async () => {
+              const call = () =>
+                api === "cookies"
+                  ? headersShim.cookies()
+                  : api === "headers"
+                    ? headersShim.headers()
+                    : connection();
+              const pending = options.middleware
+                ? runWithMiddlewareRequestHeaders(requestHeaders, call)
+                : call();
+              void Promise.resolve(pending).then(
+                () => {
+                  settled = true;
+                },
+                () => {
+                  settled = true;
+                },
+              );
+              await new Promise((resolve) => setTimeout(resolve, 0));
+              dynamicUsage = headersShim.consumeDynamicUsage();
+            }),
+        ),
+    );
+    controller.abort();
+    // An aborted prerender leaves the promise pending rather than rejecting
+    // into user code.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    return { bailouts, dynamicUsage, settled };
+  }
+
+  it.each(["cookies", "headers", "connection"] as const)(
+    "%s() never resolves and ends the prerender as dynamic",
+    async (api) => {
+      const result = await callInWorkUnit(api, "prerender");
+      expect(result).toEqual({ bailouts: [`\`${api}()\``], dynamicUsage: true, settled: false });
+    },
+  );
+
+  it("connection() also hangs in a runtime prerender, cookies() and headers() don't", async () => {
+    expect(await callInWorkUnit("connection", "prerender-runtime")).toMatchObject({
+      bailouts: ["`connection()`"],
+      settled: false,
+    });
+    for (const api of ["cookies", "headers"] as const) {
+      expect(await callInWorkUnit(api, "prerender-runtime")).toMatchObject({
+        bailouts: [],
+        settled: true,
+      });
+    }
+  });
+
+  it.each(["cookies", "headers", "connection"] as const)(
+    "%s() resolves outside a Cache Components prerender",
+    async (api) => {
+      for (const type of ["request", "prerender-legacy"] as const) {
+        expect(await callInWorkUnit(api, type)).toEqual({
+          bailouts: [],
+          dynamicUsage: true,
+          settled: true,
+        });
+      }
+    },
+  );
+
+  it.each(["cookies", "headers"] as const)(
+    "%s() in middleware resolves, as middleware has a request store of its own",
+    async (api) => {
+      expect(await callInWorkUnit(api, "prerender", { middleware: true })).toMatchObject({
+        bailouts: [],
+        settled: true,
+      });
+    },
+  );
+
+  it("classifies a cacheability probe dynamic before code after cookies() runs", async () => {
+    const probe = {
+      captureDeadlineAt: Date.now() + 1_000,
+      mode: "probe" as const,
+      route: { kind: "app-page" as const, pattern: "/page" },
+    };
+    const result = await callInWorkUnit("cookies", "prerender", { probe });
+    expect(result.settled).toBe(false);
+    expect(probe).toMatchObject({
+      outcome: { cacheable: false, dynamicUsage: true },
+      probeBailout: { kind: "request-api" },
+    });
+  });
+
+  it("marks the bailout response dynamic for the build", async () => {
+    const { runWithPrerenderWorkUnit } =
+      await import("../packages/vinext/src/server/prerender-work-unit-setup.js");
+    const { cookies } = await import("../packages/vinext/src/shims/headers.js");
+    const { createRequestContext, runWithRequestContext } =
+      await import("../packages/vinext/src/shims/unified-request-context.js");
+    const { headersContextFromRequest } = await import("../packages/vinext/src/shims/headers.js");
+    const { VINEXT_PRERENDER_CACHE_LIFE_HEADER } =
+      await import("../packages/vinext/src/server/headers.js");
+
+    const previous = process.env.VINEXT_PRERENDER;
+    process.env.VINEXT_PRERENDER = "1";
+    let ranPastCookies = false;
+    try {
+      const response = await runWithRequestContext(
+        createRequestContext({
+          headersContext: headersContextFromRequest(new Request("http://localhost/sitemap.xml")),
+        }),
+        () =>
+          runWithPrerenderWorkUnit(
+            async () => {
+              await cookies();
+              ranPastCookies = true;
+              return new Response("rendered");
+            },
+            { cacheComponents: true, route: "/sitemap.xml" },
+          ),
+      );
+      expect(ranPastCookies).toBe(false);
+      expect(await response.text()).toBe("");
+      expect(response.headers.get("cache-control")).toContain("no-store");
+      expect(JSON.parse(response.headers.get(VINEXT_PRERENDER_CACHE_LIFE_HEADER)!)).toEqual({
+        revalidate: 0,
+      });
+    } finally {
+      if (previous === undefined) delete process.env.VINEXT_PRERENDER;
+      else process.env.VINEXT_PRERENDER = previous;
+    }
+  });
+});
+
 describe("next/headers phase-aware cookies", () => {
   it("cookies().set() works in the route-handler phase and accumulates Set-Cookie headers", async () => {
     const { setHeadersContext, setHeadersAccessPhase, cookies, getAndClearPendingCookies } =

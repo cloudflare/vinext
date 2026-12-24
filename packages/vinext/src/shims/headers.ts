@@ -23,8 +23,14 @@ import {
   isInsideUnifiedScope,
   runWithUnifiedStateMutation,
 } from "./unified-request-context.js";
-import { createPprFallbackShellSuspensePromise } from "./ppr-fallback-shell.js";
+import {
+  createPprFallbackShellSuspensePromise,
+  getPprFallbackShellState,
+} from "./ppr-fallback-shell.js";
 import { getMiddlewareRequestHeaders } from "./internal/middleware-request-headers-scope.js";
+import { workUnitAsyncStorage } from "./internal/work-unit-async-storage.js";
+import { suppressHangingPromiseAbortRejections } from "./internal/make-hanging-promise.js";
+import { recordRouteCacheabilityProbeBailout } from "./cacheability-classification.js";
 import type { RenderRequestApiKind } from "../server/cache-proof.js";
 import type { ReadonlyRequestCookies } from "@vinext/types/next/upstream/dist/server/web/spec-extension/adapters/request-cookies";
 import type { ResponseCookie } from "@vinext/types/next/upstream/dist/compiled/@edge-runtime/cookies/index";
@@ -310,6 +316,50 @@ export function suspendConnectionProbe(): Promise<never> | null {
   // not run while classifying a route. Each call gets its own promise that
   // the probe does not keep, so the suspended code (and the async context its
   // continuation captured) is collected with the request.
+  return new Promise<never>(() => {});
+}
+
+/**
+ * In a Cache Components prerender, Next.js's `cookies()`, `headers()` and
+ * `connection()` return a promise that never resolves (`makeHangingCookies`,
+ * `makeHangingHeaders`, `makeDynamicHangingPromise`), so the prerender never
+ * runs the code after them and the route is dynamic, without an error.
+ * Sources: packages/next/src/server/request/{cookies,headers,connection}.ts
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/request/cookies.ts
+ *
+ * vinext doesn't store a partial shell for such a route, so like a
+ * `"use cache: private"` boundary, the call ends the whole prerender as
+ * dynamic before any code after it runs. Middleware runs with a request store
+ * of its own in Next.js, so its calls never hang. A fallback shell's render
+ * keeps its own handling: `cookies()` and `headers()` suspend into its
+ * Suspense fallbacks before this runs.
+ */
+export function suspendPrerenderRequestApi(
+  kind: "connection" | "cookies" | "headers",
+): Promise<never> | null {
+  const workUnit = workUnitAsyncStorage.getStore();
+  if (workUnit === undefined) return null;
+  // `cookies()` and `headers()` hang only in a `prerender`, `connection()` in
+  // each prerender kind.
+  const hangs =
+    workUnit.type === "prerender" ||
+    (kind === "connection" &&
+      (workUnit.type === "prerender-client" || workUnit.type === "prerender-runtime"));
+  if (
+    !hangs ||
+    getMiddlewareRequestHeaders() !== undefined ||
+    getPprFallbackShellState() !== null
+  ) {
+    return null;
+  }
+  const expression = `\`${kind}()\``;
+  recordRouteCacheabilityProbeBailout("request-api", {
+    cacheable: false,
+    dynamicUsage: true,
+    reason: `${expression} requires request-time execution`,
+  });
+  suppressHangingPromiseAbortRejections(workUnit.renderSignal);
+  workUnit.signalPrerenderBailout?.(expression);
   return new Promise<never>(() => {});
 }
 
@@ -1059,7 +1109,9 @@ export function headers(): Promise<Headers> & Headers {
   }
 
   markDynamicUsage();
-  const fallbackShellPromise = createPprFallbackShellSuspensePromise<Headers>("`headers()`");
+  const fallbackShellPromise =
+    createPprFallbackShellSuspensePromise<Headers>("`headers()`") ??
+    suspendPrerenderRequestApi("headers");
   if (fallbackShellPromise) {
     return _decorateSuspendingRequestApiPromise(fallbackShellPromise);
   }
@@ -1103,7 +1155,9 @@ function cookiesImpl(): Promise<RequestCookies> & RequestCookies {
   }
 
   markDynamicUsage();
-  const fallbackShellPromise = createPprFallbackShellSuspensePromise<RequestCookies>("`cookies()`");
+  const fallbackShellPromise =
+    createPprFallbackShellSuspensePromise<RequestCookies>("`cookies()`") ??
+    suspendPrerenderRequestApi("cookies");
   if (fallbackShellPromise) {
     return _decorateSuspendingRequestApiPromise(fallbackShellPromise);
   }

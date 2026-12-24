@@ -1489,6 +1489,7 @@ async function connectionImpl(): Promise<void> {
     markDynamicUsage,
     markRenderRequestApiUsage,
     suspendConnectionProbe,
+    suspendPrerenderRequestApi,
     throwIfInsideCacheScope,
   } = await import("./headers.js");
   const headersContext = getHeadersContext();
@@ -1503,7 +1504,7 @@ async function connectionImpl(): Promise<void> {
   markRenderRequestApiUsage("connection");
   throwIfInsideCacheScope("connection()");
   markDynamicUsage();
-  const pendingProbe = suspendConnectionProbe();
+  const pendingProbe = suspendConnectionProbe() ?? suspendPrerenderRequestApi("connection");
   if (pendingProbe) {
     await pendingProbe;
   }

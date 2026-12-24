@@ -64,7 +64,7 @@ export type RouteCacheabilityState = {
   /** Concrete pathname resolved by the trusted request stage before rendering. */
   resolvedRoutePathname?: string;
   probeBailout?: {
-    kind: "private-cache";
+    kind: "private-cache" | "request-api";
     outcome: RouteCacheabilityOutcome;
   };
   route?: {
@@ -275,7 +275,7 @@ export function recordRouteCacheability(outcome: RouteCacheabilityOutcome): void
 }
 
 export function recordRouteCacheabilityProbeBailout(
-  kind: "private-cache",
+  kind: "private-cache" | "request-api",
   outcome: RouteCacheabilityOutcome,
 ): void {
   const state = readRouteCacheabilityState();

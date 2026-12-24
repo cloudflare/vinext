@@ -14,6 +14,7 @@ import { workUnitAsyncStorage } from "vinext/shims/internal/work-unit-async-stor
 import { runInWorkStoreScope } from "vinext/shims/internal/work-store-scope";
 import { isRouteCacheabilityProbe } from "vinext/shims/cacheability-classification";
 import { NO_STORE_CACHE_CONTROL } from "./cache-control.js";
+import { applyPrerenderCacheLifeHeader } from "./prerender-cache-life-header.js";
 
 export function runWithPrerenderWorkUnit(
   fn: () => Promise<Response>,
@@ -73,9 +74,13 @@ async function runWithPrerenderWorkUnitOwner(
     // renderer branch happens to settle, dispose its body without extending
     // the request lifetime.
     void render.then((response) => response.body?.cancel()).catch(() => {});
-    return new Response(null, {
-      headers: { "Cache-Control": NO_STORE_CACHE_CONTROL },
-    });
+    const headers = new Headers({ "Cache-Control": NO_STORE_CACHE_CONTROL });
+    // The build reads a metadata route's dynamic usage from its cacheLife
+    // header, not Cache-Control, so a bailout must not store the empty body.
+    if (process.env.VINEXT_PRERENDER === "1") {
+      applyPrerenderCacheLifeHeader(headers, { revalidate: 0 });
+    }
+    return new Response(null, { headers });
   } finally {
     controller.abort();
   }
