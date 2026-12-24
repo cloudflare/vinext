@@ -1,0 +1,12 @@
+{
+  "version": 2,
+  "suites": {
+    "test/e2e/app-dir/actions/app-action.test.ts": {
+      "failed": ["app-dir action handling upstream known failure"]
+    }
+  },
+  "rules": {
+    "include": ["test/e2e/**/*.test.{t,j}s{,x}"],
+    "exclude": []
+  }
+}
