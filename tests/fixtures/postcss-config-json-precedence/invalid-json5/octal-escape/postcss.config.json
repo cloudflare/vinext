@@ -1,0 +1,5 @@
+// JSON5 strings have no legacy octal escapes: `\0` can't be followed by a digit.
+{
+  plugins: {},
+  value: "\01",
+}

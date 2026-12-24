@@ -1,0 +1,5 @@
+// JSON5 strings have no `\8` escape.
+{
+  plugins: {},
+  value: "\8",
+}

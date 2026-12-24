@@ -1,0 +1,18 @@
+// Escapes and identifiers JSON5 allows.
+{
+  plugins: [
+    [
+      "../array-strings/options-plugin.cjs",
+      {
+        hex: "\x41",
+        unicode: '\u0042',
+        quote: '\'',
+        nul: "\0",
+        other: "\q",
+        continued: "a\
+b",
+        $_ida: -0x10,
+      },
+    ],
+  ],
+}

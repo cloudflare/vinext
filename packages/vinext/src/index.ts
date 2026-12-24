@@ -3452,8 +3452,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     }),
   });
 
-  // A PostCSS config only vinext's CommonJS fallback loads, which then failed,
-  // with the search path it was found from. Reported once the final config
+  // A PostCSS config only vinext loads (through its CommonJS fallback, or a
+  // postcss.config.json), which then failed, with the search path it was
+  // found from. Reported once the final config
   // shows Vite would load that config.
   let postcssConfigFailure: { error: unknown; searchPath: string | undefined } | undefined;
 
@@ -3467,7 +3468,8 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       // this and resolve the strings to actual plugin functions, then
       // inject via css.postcss so Vite uses the resolved plugins. The same
       // goes for configs only vinext's CommonJS fallback can load (a
-      // CommonJS file that "type": "module" makes Node load as ESM).
+      // CommonJS file that "type": "module" makes Node load as ESM), and for
+      // postcss.config.json, which Next.js reads and Vite never searches for.
       //
       // Vite decides from the final merged config whether it loads the
       // PostCSS config and from where, so this runs as late as a config hook

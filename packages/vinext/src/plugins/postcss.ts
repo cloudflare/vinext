@@ -8,6 +8,7 @@ import {
   loadCommonJsModule,
   shouldRetryAsCommonJs,
 } from "../utils/commonjs-loader.js";
+import JSON5 from "json5";
 
 /**
  * Exports of `.cjs` configs that only loaded through vinext's CommonJS
@@ -25,11 +26,11 @@ async function loadPluginExport(resolvedPath: string): Promise<unknown> {
 }
 
 /**
- * PostCSS config file names to search for, in priority order: the search
+ * PostCSS config file names Vite searches for, in priority order: the search
  * order of postcss-load-config 6, as Vite bundles it. It checks a `postcss`
  * field in `package.json` before all of them.
  */
-export const POSTCSS_CONFIG_FILES = [
+const VITE_POSTCSS_CONFIG_FILES = [
   ".postcssrc",
   ".postcssrc.json",
   ".postcssrc.yaml",
@@ -49,6 +50,16 @@ export const POSTCSS_CONFIG_FILES = [
 ];
 
 /**
+ * Next.js also reads `postcss.config.json`, which postcss-load-config never
+ * searches for. Turbopack searches it last
+ * (turbopack/crates/turbopack-node/src/transforms/postcss.rs).
+ */
+const POSTCSS_CONFIG_JSON = "postcss.config.json";
+
+/** Every PostCSS config file name vinext reads, in priority order. */
+export const POSTCSS_CONFIG_FILES = [...VITE_POSTCSS_CONFIG_FILES, POSTCSS_CONFIG_JSON];
+
+/**
  * The PostCSS config file Vite would load, or `null` when there is none or it
  * comes from `package.json#postcss`. Like Vite's `resolvePostcssConfig`, the
  * search starts at `searchPath` and goes up through its parents to `stopDir`
@@ -65,7 +76,7 @@ function findPostcssConfigFile(searchPath: string, stopDir: string): string | nu
     } catch {
       // No package.json, or one the loader can't read either.
     }
-    for (const name of POSTCSS_CONFIG_FILES) {
+    for (const name of VITE_POSTCSS_CONFIG_FILES) {
       const candidate = path.join(dir, name);
       if (!fs.existsSync(candidate)) continue;
       // Like the loader, skip blank config files.
@@ -109,6 +120,9 @@ type PostcssConfigContext = { cwd: string; env: string | undefined };
  *   that `require()`s a local CommonJS `.js` file. Vite's postcss-load-config
  *   loads the file with Node's native loader and fails, so vinext loads it
  *   with its CommonJS fallback and hands Vite the whole loaded config.
+ * - `postcss.config.json`, which Next.js reads (webpack's findConfig() and
+ *   Turbopack both search for it) but Vite's postcss-load-config never finds,
+ *   in either plugin form.
  *
  * `postcssSearchPath` is the user's `css.postcss` when it is a string: Vite
  * searches for the config from there instead of from the project root. Like
@@ -117,7 +131,8 @@ type PostcssConfigContext = { cwd: string; env: string | undefined };
  * Returns the PostCSS config object to inject into Vite's `css.postcss`, or
  * `undefined` if Vite can load the config file itself. Rejects when only the
  * CommonJS fallback loads the config and it, or a plugin, parser or syntax in
- * it, then fails, since Vite would report the wrong error.
+ * it, then fails, since Vite would report the wrong error, and when a
+ * `postcss.config.json` or a plugin it lists fails to load.
  */
 export function resolvePostcssStringPlugins(
   projectRoot: string,
@@ -150,6 +165,13 @@ async function resolvePostcssStringPluginsUncached(
   searchPath: string,
   ctx: PostcssConfigContext,
 ): Promise<PostcssConfigOverride | undefined> {
+  // A postcss.config.json Next.js would select. Vite never loads it, and it
+  // wins over a config Vite would find further up. Its plugins resolve from
+  // the directory the search starts in: the project root, unless a string
+  // css.postcss names another.
+  const jsonPath = findPostcssConfigJson(searchPath);
+  if (jsonPath) return loadPostcssConfigJson(jsonPath, searchPath);
+
   // Find the PostCSS config file Vite's postcss-load-config would load
   const configPath = findPostcssConfigFile(
     searchPath,
@@ -282,22 +304,43 @@ function hasStringPlugins(plugins: unknown[]): boolean {
   );
 }
 
-/** Resolve string entries of an array-form `plugins` list to plugin instances. */
+/**
+ * Load a plugin module, unwrapping a transpiled CommonJS module's `default`
+ * export (`{ __esModule: true, default: factory }`), as postcss-load-config
+ * and Turbopack's PostCSS transform do.
+ */
+async function loadPluginFactory(resolvedPath: string): Promise<unknown> {
+  const mod = await loadPluginExport(resolvedPath);
+  if (
+    (typeof mod === "object" || typeof mod === "function") &&
+    mod &&
+    "default" in mod &&
+    mod.default
+  ) {
+    return mod.default;
+  }
+  return mod;
+}
+
+/**
+ * Resolve string entries of an array-form `plugins` list to plugin instances:
+ * a string name or a `[name, options]` tuple. An already-loaded plugin passes
+ * through. Names resolve from the project root, as Next.js resolves them
+ * (`require.resolve(name, { paths: [dir] })`).
+ */
 async function resolveArrayPlugins(plugins: unknown[], projectRoot: string): Promise<unknown[]> {
   const req = createRequire(path.join(projectRoot, "package.json"));
   return Promise.all(
     plugins.filter(Boolean).map(async (plugin: unknown) => {
       if (typeof plugin === "string") {
-        const resolved = req.resolve(plugin);
-        const fn = await loadPluginExport(resolved);
+        const fn = await loadPluginFactory(req.resolve(plugin));
         // If the export is a function, call it to get the plugin instance
         return typeof fn === "function" ? fn() : fn;
       }
       // Array tuple form: ["plugin-name", { options }]
       if (Array.isArray(plugin) && typeof plugin[0] === "string") {
         const [name, options] = plugin;
-        const resolved = req.resolve(name);
-        const fn = await loadPluginExport(resolved);
+        const fn = await loadPluginFactory(req.resolve(name));
         return typeof fn === "function" ? fn(options) : fn;
       }
       // Already a function or plugin object — pass through
@@ -355,4 +398,128 @@ async function processPostcssConfig(
     );
   }
   return { ...options, plugins: resolvedPlugins };
+}
+
+/**
+ * The config names Turbopack searches in each directory ahead of
+ * `postcss.config.json`, which it searches last
+ * (`postcss_configs()` in turbopack-node/src/transforms/postcss.rs).
+ */
+const POSTCSS_CONFIG_FILES_BEFORE_JSON = [
+  ...VITE_POSTCSS_CONFIG_FILES,
+  ...["", ".json", ".yaml", ".yml", ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts"].map(
+    (extension) => `.config/postcssrc${extension}`,
+  ),
+];
+
+/**
+ * The `postcss.config.json` Next.js selects for `projectRoot`, or null when it
+ * selects another config (which Vite's postcss-load-config loads) or none.
+ *
+ * As Turbopack's `find_context_file_or_package_key`: a `postcss` field in the
+ * project's own package.json comes first, then each directory from the
+ * project up is searched for the config names in order, and the nearest
+ * directory with any of them wins.
+ */
+function findPostcssConfigJson(projectRoot: string): string | null {
+  if (packageJsonHasPostcssField(projectRoot)) return null;
+  for (let dir = projectRoot; ; dir = path.dirname(dir)) {
+    if (POSTCSS_CONFIG_FILES_BEFORE_JSON.some((name) => fs.existsSync(path.join(dir, name)))) {
+      return null;
+    }
+    const jsonPath = path.join(dir, POSTCSS_CONFIG_JSON);
+    if (fs.existsSync(jsonPath)) return jsonPath;
+    if (path.dirname(dir) === dir) return null;
+  }
+}
+
+/**
+ * Whether the directory's own package.json has a non-null `postcss` key, which
+ * wins over every config file (`find_context_file_or_package_key` in
+ * turbopack-core/src/resolve/mod.rs). A `null` value counts as absent, as
+ * webpack's findConfig() skips it (packages/next/src/lib/find-config.ts) and
+ * Vite's lilconfig does too; Turbopack would select it and then fail.
+ */
+function packageJsonHasPostcssField(dir: string): boolean {
+  try {
+    const pkg: unknown = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf-8"));
+    return (
+      typeof pkg === "object" &&
+      pkg !== null &&
+      "postcss" in pkg &&
+      pkg.postcss !== null &&
+      pkg.postcss !== undefined
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Load `postcss.config.json`. Vite never reads this file, so unlike the other
+ * config files there is no fallback: a config that can't be loaded throws,
+ * as it does in Next.js, rather than being silently ignored.
+ *
+ * Next.js parses it as JSON5 with both bundlers: webpack's findConfig() with
+ * `next/dist/compiled/json5` (packages/next/src/lib/find-config.ts), and
+ * Turbopack with `read_json5` (turbopack-node/src/transforms/postcss.rs).
+ * A shape is rejected only when both bundlers reject it.
+ */
+async function loadPostcssConfigJson(
+  configPath: string,
+  projectRoot: string,
+): Promise<PostcssConfigOverride> {
+  let config: unknown;
+  try {
+    config = JSON5.parse(fs.readFileSync(configPath, "utf-8"));
+  } catch (error) {
+    throw new Error(
+      `[vinext] Failed to parse ${configPath}: ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
+    );
+  }
+
+  // As Turbopack's transform (turbopack-node/js/src/transforms/postcss.ts):
+  // an array's bare names become `[name, {}]`, and an object's entries with
+  // truthy options become `[name, options]` tuples (`true` included). A missing
+  // `plugins` means none; `plugins: null` fails in both bundlers.
+  const plugins =
+    typeof config === "object" && config !== null
+      ? (config as { plugins?: unknown }).plugins
+      : undefined;
+  let entries: unknown[];
+  if (Array.isArray(plugins)) {
+    // A `false`, `0` or `""` entry fails in both bundlers: webpack reports an
+    // unknown PostCSS plugin (build/webpack/config/blocks/css/plugins.ts), and
+    // PostCSS rejects it under Turbopack. webpack skips a `null` entry, so it
+    // is skipped here too. The shared loader below would drop them all.
+    const falsyIndex = plugins.findIndex((plugin) => !plugin && plugin !== null);
+    if (falsyIndex !== -1) {
+      throw new Error(
+        `[vinext] ${configPath}: ${String(plugins[falsyIndex])} is not a PostCSS plugin.`,
+      );
+    }
+    entries = plugins.map((plugin) => (typeof plugin === "string" ? [plugin, {}] : plugin));
+  } else if (plugins === null) {
+    throw new Error(`[vinext] ${configPath}: \`plugins\` must be an object or an array.`);
+  } else if (typeof plugins === "object") {
+    entries = Object.entries(plugins).filter(([, options]) => options);
+  } else {
+    entries = [];
+  }
+
+  // Plugins resolve from the project root, as Next.js resolves them with both
+  // bundlers: webpack with `require.resolve(name, { paths: [dir] })`
+  // (build/webpack/config/blocks/css/plugins.ts), and Turbopack's transform,
+  // which runs with the project path as its cwd (turbopack-node/src/transforms/postcss.rs).
+  try {
+    return { plugins: await resolveArrayPlugins(entries, projectRoot) };
+  } catch (error) {
+    throw new Error(
+      `[vinext] Failed to load a PostCSS plugin from ${configPath}: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+      { cause: error },
+    );
+  }
 }

@@ -1,0 +1,5 @@
+// JSON5's sign is part of the number token, so `+ 1` doesn't parse.
+{
+  plugins: {},
+  value: + 1,
+}
