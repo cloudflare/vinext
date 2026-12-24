@@ -28,8 +28,11 @@ export type PrerenderStore = {
    * Interrupts the owning prerender without exposing a catchable error to user
    * code. The owner calls `onBailout` only if the interruption ends the
    * prerender, not when a render error already under way fails it first.
+   * Returns false when the interruption can't end the prerender any more,
+   * because the owner handed back its response before reading the body to its
+   * end; the caller must then fail instead of suspending.
    */
-  readonly signalPrerenderBailout?: (expression: string, onBailout?: () => void) => void;
+  readonly signalPrerenderBailout?: (expression: string, onBailout?: () => void) => boolean;
   /**
    * Fails the owning prerender with `error`, whatever user code does with it,
    * like Next.js's `workStore.invalidDynamicUsageError`.

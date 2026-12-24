@@ -336,10 +336,15 @@ export function suspendConnectionProbe(): Promise<never> | null {
  * with a request store of its own in Next.js, so its calls never hang. A
  * fallback shell's render keeps its own handling: `cookies()`, `headers()` and
  * `connection()` suspend into its Suspense fallbacks before this runs.
+ *
+ * The returned function returns an error to fail with instead when the read
+ * comes too late to end the prerender: past the part of a streamed body the
+ * owner reads before it hands the response back. Request values never reach
+ * a prerender.
  */
 export function preparePrerenderRequestApiBailout(
   kind: "connection" | "cookies" | "headers",
-): (() => void) | null {
+): (() => Error | undefined) | null {
   const workUnit = workUnitAsyncStorage.getStore();
   if (workUnit === undefined) return null;
   // `cookies()` and `headers()` hang only in a `prerender`, `connection()` in
@@ -360,16 +365,25 @@ export function preparePrerenderRequestApiBailout(
   }
   const expression = `\`${kind}()\``;
   return () => {
-    suppressHangingPromiseAbortRejections(workUnit.renderSignal);
     // A probe classifies the route dynamic only if the bailout ends the
     // prerender: a render error that wins instead must still fail the probe.
-    workUnit.signalPrerenderBailout?.(expression, () =>
-      recordRouteCacheabilityProbeBailout("request-api", {
-        cacheable: false,
-        dynamicUsage: true,
-        reason: `${expression} requires request-time execution`,
-      }),
-    );
+    const accepted =
+      workUnit.signalPrerenderBailout?.(expression, () =>
+        recordRouteCacheabilityProbeBailout("request-api", {
+          cacheable: false,
+          dynamicUsage: true,
+          reason: `${expression} requires request-time execution`,
+        }),
+      ) ?? true;
+    if (!accepted) {
+      return new Error(
+        `Route ${workUnit.route ?? "(unknown)"}: ${expression} was read in a prerender after ` +
+          "the first 16 MiB of its response, or after its capture deadline, so it couldn't " +
+          "end the prerender.",
+      );
+    }
+    suppressHangingPromiseAbortRejections(workUnit.renderSignal);
+    return undefined;
   };
 }
 
@@ -387,8 +401,15 @@ function suspendPrerenderRequestApi<T extends object>(
   if (!promises) prerenderRequestApiPromises.set(workUnit, (promises = new Map()));
   const cached = promises.get(kind) as (Promise<T> & T) | undefined;
   if (cached) return cached;
+  let fail!: (error: Error) => void;
+  const pending = new Promise<T>((_resolve, reject) => {
+    fail = reject;
+  });
   const promise = _decorateSuspendingRequestApiPromise(
-    trackPromiseUse(new Promise<T>(() => {}), bailout),
+    trackPromiseUse(pending, () => {
+      const error = bailout();
+      if (error) fail(error);
+    }),
   );
   promises.set(kind, promise);
   return promise;
