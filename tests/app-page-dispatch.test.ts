@@ -4494,9 +4494,9 @@ describe("app page dispatch", () => {
     expect(renderCacheScopeRoute).toBe("/feed/(.)photos/[id]");
   });
 
-  it("restores escaped underscores in the intercepting route cache-scope errors name", async () => {
-    // app/%5Ffeed/@modal/(.)photos/[id%41]/page.tsx: Next.js's
-    // normalizeAppPageEntryPathname restores only the escaped underscore.
+  it("keeps escaped underscores in the intercepting route cache-scope errors name", async () => {
+    // app/%5Ffeed/@modal/(.)photos/[id%41]/page.tsx: Next.js names the work
+    // store normalizeAppPath(page) (work-store.ts), which decodes nothing.
     let renderCacheScopeRoute: string | undefined;
     const { options } = createDispatchOptions({
       async buildPageElement(route) {
@@ -4533,7 +4533,7 @@ describe("app page dispatch", () => {
     );
 
     await expect(response.text()).resolves.toBe("/_feed");
-    expect(renderCacheScopeRoute).toBe("/_feed/(.)photos/[id%41]");
+    expect(renderCacheScopeRoute).toBe("/%5Ffeed/(.)photos/[id%41]");
   });
 
   it("names the intercepting route in cache-scope errors of an interception of the matched route and its regeneration", async () => {

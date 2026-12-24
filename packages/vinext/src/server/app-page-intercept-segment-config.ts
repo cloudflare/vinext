@@ -107,17 +107,15 @@ export function appPageInterceptRouteName(
 /**
  * The route Next.js names an interception's work store, and so its errors:
  * its page's path as normalizeAppPath gives it, without groups and slots,
- * with the interception marker (`/feed/(.)photos/[id]`), and with escaped
- * underscores restored as in {@link appPageInterceptRouteName}.
+ * with the interception marker (`/feed/(.)photos/[id]`). Next.js's
+ * createWorkStore() names it `normalizeAppPath(page)`, which keeps an escaped
+ * underscore as written (`/%5Ffeed/(.)photos/[id]`).
  */
 export function appPageInterceptRoutePattern(
   config: Pick<AppPageInterceptSegmentConfig, "routeSegments">,
 ): string {
   return filesystemRoutePattern(
-    config.routeSegments
-      .filter((segment) => !isInvisibleSegment(segment))
-      .join("/")
-      .replace(/%5F/g, "_"),
+    config.routeSegments.filter((segment) => !isInvisibleSegment(segment)).join("/"),
   );
 }
 
