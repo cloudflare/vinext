@@ -38,6 +38,7 @@ import {
   createAppPageSourcePage,
   createAppPageTreePath,
   createNestedSlotLayoutProps,
+  recordNestedSlotFiles,
   resolveInterceptBranchSegmentProviderSegments,
   resolveAppPageLoadingModuleAtOrAbove,
   type AppPageErrorModule,
@@ -1315,6 +1316,12 @@ export async function buildPageElements<
         );
       }
       recordSegmentModule(opts?.interceptPage, "page", interceptLeaf + 1);
+      // The intercepting route's layouts render its own slots.
+      recordNestedSlotFiles(
+        opts?.interceptBranchSlots?.nestedSlots,
+        interceptBase,
+        recordSegmentModule,
+      );
       for (const [modules, treePositions, convention] of [
         [opts?.interceptErrors, opts?.interceptErrorTreePositions, "error"],
         [opts?.interceptLoadings, opts?.interceptLoadingTreePositions, "loading"],

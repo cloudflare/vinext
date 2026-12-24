@@ -287,7 +287,7 @@ export function hasNestedSlotPageWithoutDefaultExport(
  * `slotBaseTreePosition` is the depth of the enclosing slot's folder; a nested
  * slot's folder is one below its owning layout's.
  */
-function recordNestedSlotFiles(
+export function recordNestedSlotFiles(
   nestedSlots: readonly AppPageRouteWiringNestedSlot[] | null | undefined,
   slotBaseTreePosition: number,
   record: AppPageSegmentModuleRecorder,
@@ -2254,10 +2254,13 @@ export function buildAppPageElements<
                 : (slot.pageTreePosition ?? slot.routeSegments?.length ?? branchSegments.length)) +
               1,
           );
-          // The layouts inside the slot's branch render their own slots.
-          if (!hasSlotTreeOverride) {
-            recordNestedSlotFiles(slot.nestedSlots, slotBaseTreePosition, recordSlotModule);
-          }
+          // The layouts inside the slot's branch, or an intercepting route's,
+          // render their own slots.
+          recordNestedSlotFiles(
+            hasSlotTreeOverride ? slotOverride?.branchSlots?.nestedSlots : slot.nestedSlots,
+            slotBaseTreePosition,
+            recordSlotModule,
+          );
         } else if (!isOwnedAtRoutePrefetchCutoff) {
           recordSlotFile(
             reachedPrefetchSlotLoadingEntry.loadingModule,
