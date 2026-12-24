@@ -258,8 +258,9 @@ async function flushCdnTagInvalidations(
  *
  * @internal
  */
-export async function _drainPendingRevalidations(): Promise<void> {
-  const state = getCacheState();
+export async function _drainPendingRevalidations(
+  state: Pick<CacheState, "pendingRevalidations" | "pendingCdnTagInvalidations"> = getCacheState(),
+): Promise<void> {
   let didReject = false;
   let firstRejection: unknown;
   while (state.pendingRevalidations.size > 0 || state.pendingCdnTagInvalidations.length > 0) {

@@ -93,6 +93,14 @@ export type AfterRequestContext = {
   pendingPromises: number;
   completion: Promise<void> | null;
   resolveCompletion: (() => void) | null;
+  /** Resolved once the response stream's own close work (drain) is done. */
+  streamCloseGate?: Promise<void> | null;
+  /** True once the response body has been read or cancelled. */
+  streamCloseStarted?: boolean;
+  /** Cancels and settles a response the host discarded before delivery. */
+  streamCloseDiscard?: (() => Promise<void>) | null;
+  /** One close flow per request; re-entrant callers share it. */
+  closePromise?: Promise<void> | null;
   /** Where promise-form `after()` work goes instead of the request's `waitUntil`. */
   waitUntil?: (promise: Promise<unknown>) => void;
   /** Reports a failed `after()` task, besides logging it. */
@@ -279,6 +287,10 @@ export function bindRequestContextSnapshot<T>(
  * context through a strong handle: left in place, the entries would keep the
  * context and its responses alive for the life of the isolate.
  */
+export function releaseFetchDedupeResources(ctx: UnifiedRequestContext): void {
+  releaseFetchDedupeEntries(ctx);
+}
+
 function releaseFetchDedupeEntries(ctx: UnifiedRequestContext): void {
   const maps = ctx.afterContext.fetchDedupeMaps;
   ctx.afterContext.fetchDedupeMaps = null;
@@ -304,14 +316,37 @@ function releaseFetchDedupeEntries(ctx: UnifiedRequestContext): void {
  */
 export async function closeAfterResponse(ctx: UnifiedRequestContext): Promise<void> {
   const state = ctx.afterContext;
-  if (!state.responseClosed) {
-    state.responseClosed = true;
-    releaseFetchDedupeEntries(ctx);
-    const callbacks = state.callbacks.splice(0);
-    for (const callback of callbacks) startAfterCallback(ctx, callback);
-    finishAfterCallbacksIfIdle(ctx);
+  if (state.responseClosed) return state.completion ?? Promise.resolve();
+  if (state.closePromise) return state.closePromise;
+
+  const closing = (async () => {
+    const gate = state.streamCloseGate;
+    if (gate) {
+      try {
+        if (state.streamCloseStarted) {
+          await gate;
+        } else if (state.streamCloseDiscard) {
+          await state.streamCloseDiscard();
+        }
+      } catch {
+        // The stream close path already reports its own failure.
+      }
+    }
+    if (!state.responseClosed) {
+      state.responseClosed = true;
+      releaseFetchDedupeEntries(ctx);
+      const callbacks = state.callbacks.splice(0);
+      for (const callback of callbacks) startAfterCallback(ctx, callback);
+      finishAfterCallbacksIfIdle(ctx);
+    }
+    return state.completion ?? Promise.resolve();
+  })();
+  state.closePromise = closing;
+  try {
+    return await closing;
+  } finally {
+    if (state.closePromise === closing) state.closePromise = null;
   }
-  return state.completion ?? Promise.resolve();
 }
 
 /**
@@ -360,7 +395,17 @@ export function closeAfterResponseWithBody(
     return response;
   }
 
-  const body = deferUntilStreamConsumed(response.body, () => void closeAfterResponse(ctx));
+  const body = deferUntilStreamConsumed(
+    response.body,
+    () => void closeAfterResponse(ctx),
+    undefined,
+    () => {
+      // A consumer cancel reaches closeAfterResponse before the source stream's
+      // cancel. Mark the response as read so close waits for that cancel path
+      // instead of treating it as an undelivered response.
+      ctx.afterContext.streamCloseStarted = true;
+    },
+  );
   const wrapped = new Response(body, {
     status: response.status,
     statusText: response.statusText,
