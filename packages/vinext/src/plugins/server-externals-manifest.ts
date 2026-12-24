@@ -265,7 +265,8 @@ export function createServerExternalsManifestPlugins(): [Plugin, Plugin] {
           // counts when the module's own import, export, `import()` or
           // `require()` names it.
           const unresolvedImport =
-            imports.has(importKey(moduleId, imported)) && importsSpecifier(info.code, moduleId, imported);
+            imports.has(importKey(moduleId, imported)) &&
+            importsSpecifier(info.code, moduleId, imported);
           if (!unresolvedImport) packages.add(pkg);
         }
       }
