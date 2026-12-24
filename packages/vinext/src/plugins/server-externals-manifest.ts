@@ -16,8 +16,11 @@ import { collectLiteralRequires } from "./require-condition-resolution.js";
  * imports in the server bundle. Those packages are exactly what a standalone
  * deployment needs in `node_modules/`.
  *
- * Using the bundler's own import graph (`chunk.imports` + `chunk.dynamicImports`)
- * is authoritative: no text parsing, no regex, no guessing.
+ * The package list comes from the bundler's own import graph (`chunk.imports`
+ * + `chunk.dynamicImports`), which is authoritative: no text parsing, no
+ * regex, no guessing. Only the `unresolved` classification below also parses
+ * an importing module, to check that its own import or `require()` names the
+ * package.
  *
  * The written JSON lists the external package names, and the ones the bundler
  * couldn't resolve at all:
