@@ -86,6 +86,12 @@ async function runWithPrerenderWorkUnitOwner(
   let signalBailout!: (expression: string, onBailout?: () => void) => void;
   let onBailoutWon: (() => void) | undefined;
   let bailoutSignaled = false;
+  // Set when a Route Handler answers after a request API read already
+  // signaled the bailout: it completed despite the read.
+  let answeredAfterBailout = false;
+  const markPrerenderAnswer = () => {
+    if (bailoutSignaled) answeredAfterBailout = true;
+  };
   // Set once the owner hands back a response that isn't a failure.
   let lateReadsRecordDynamic = false;
   // Work the render holds a bailout for, such as a Route Handler reporting
@@ -173,6 +179,7 @@ async function runWithPrerenderWorkUnitOwner(
       signalPrerenderBailout: signalBailout,
       signalPrerenderError: signalError,
       holdPrerenderBailout,
+      markPrerenderAnswer,
       trackPrerenderCacheRead,
       trackPrerenderCacheLookup,
       prerenderCacheInputReady,
@@ -195,21 +202,34 @@ async function runWithPrerenderWorkUnitOwner(
             Math.max(0, probeDeadlineAt - Date.now()),
           );
         });
+  // Past the deadline, a probe waits one more task at most for a bailout,
+  // which a render can hold (see `holdPrerenderBailout`).
+  const lastTask = deadline?.then(
+    () =>
+      new Promise<{ kind: "deadline" }>((resolve) =>
+        setTimeout(() => resolve({ kind: "deadline" }), 0),
+      ),
+  );
+  const renderResponse = render.then((response) => ({ kind: "response" as const, response }));
   try {
     let result = await Promise.race([
-      render.then((response) => ({ kind: "response" as const, response })),
+      renderResponse,
       bailout,
       failure,
       ...(deadline ? [deadline] : []),
     ]);
-    if (result.kind === "deadline") {
+    if (result.kind === "deadline" && !failedWith && bailoutSignaled) {
       // A request API read just before the deadline already ended the
-      // prerender: its bailout only waits its task.
-      if (!failedWith && !bailoutSignaled) {
-        void render.then((response) => response.body?.cancel()).catch(() => {});
-        return probeDeadlineResponse();
-      }
-      result = failedWith ?? (await Promise.race([bailout, failure]));
+      // prerender: its bailout only waits its task, and a render that answers
+      // meanwhile still keeps its answer.
+      result = await Promise.race([
+        renderResponse,
+        bailout,
+        failure,
+        ...(lastTask ? [lastTask] : []),
+      ]);
+    } else if (result.kind === "deadline" && failedWith) {
+      result = failedWith;
     }
     if (result.kind === "response") {
       // Like Next.js, which awaits `cacheSignal.cacheReady()` before it
@@ -238,12 +258,13 @@ async function runWithPrerenderWorkUnitOwner(
         await Promise.race([waitForImmediateThenTimer(), ...stops]);
         if (pendingReads.size === 0) break;
       }
-      // A render that already answered with a redirect, an access fallback
-      // or a server error, such as a Route Handler that caught `redirect()`,
-      // `notFound()` or a failure next to the request API, keeps it, as
-      // Next.js keeps a Route Handler's response completed in its prerender
-      // task: neither the deadline nor the bailout may hide it.
-      const answered = result.response.status >= 300;
+      // A render that already answered keeps it, as Next.js keeps a Route
+      // Handler's response completed in its prerender task: a Route Handler
+      // that answered despite a request API read (such as one that caught a
+      // sibling rejection, `redirect()` or `notFound()`), or a redirect, an
+      // access fallback or a server error. Neither the deadline nor the
+      // bailout may hide it.
+      const answered = answeredAfterBailout || result.response.status >= 300;
       if (deadlinePassed && !failedWith && !bailoutSignaled && !answered) {
         void result.response.body?.cancel().catch(() => {});
         return probeDeadlineResponse();
@@ -255,7 +276,13 @@ async function runWithPrerenderWorkUnitOwner(
       const response = result.response;
       void response.body?.cancel().catch(() => {});
       // A bailout waits its task, so a render error under way still wins.
-      result = failedWith ?? (await Promise.race([bailout, failure]));
+      result =
+        failedWith ?? (await Promise.race([bailout, failure, ...(lastTask ? [lastTask] : [])]));
+    }
+
+    if (result.kind === "deadline") {
+      void render.then((response) => response.body?.cancel()).catch(() => {});
+      return probeDeadlineResponse();
     }
 
     if (result.kind === "error") {

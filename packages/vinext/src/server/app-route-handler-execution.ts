@@ -139,6 +139,12 @@ function hasExplicitCacheableResponsePolicy(headers: Headers): boolean {
   return !hasExplicitNonCacheableResponsePolicy(headers) && hasCdnResponsePolicy(headers);
 }
 
+/** Tells an owning prerender that the handler answered (see `markPrerenderAnswer`). */
+function markPrerenderAnswer(): void {
+  const workUnit = workUnitAsyncStorage.getStore();
+  if (workUnit?.type === "prerender") workUnit.markPrerenderAnswer?.();
+}
+
 export async function completeAppRouteHandlerResponse(
   response: Response,
 ): Promise<CompletedAppRouteHandlerResponse> {
@@ -374,14 +380,14 @@ async function executeAppRouteHandlerImpl(
       tracedResult = await traceAppRouteHandlerExecution(options.routePattern, async () => {
         try {
           try {
-            return {
-              kind: "handler" as const,
-              handlerResult: await runAppRouteHandler({
-                ...options,
-                dynamicConfig: options.handler.dynamic,
-              }),
-            };
+            const handlerResult = await runAppRouteHandler({
+              ...options,
+              dynamicConfig: options.handler.dynamic,
+            });
+            markPrerenderAnswer();
+            return { kind: "handler" as const, handlerResult };
           } catch (error) {
+            markPrerenderAnswer();
             if (
               resolveAppRouteHandlerSpecialError(error, {
                 isAction: isPossibleAppRouteActionRequest(options.request),

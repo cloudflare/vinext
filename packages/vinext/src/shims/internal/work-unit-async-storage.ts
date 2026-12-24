@@ -43,6 +43,13 @@ export type PrerenderStore = {
    */
   readonly holdPrerenderBailout?: (settled: Promise<unknown>) => void;
   /**
+   * Marks that a Route Handler answered: it returned its Response, or threw
+   * an error the route answers with. A request API read before then doesn't
+   * end the prerender, as Next.js accepts a Route Handler response completed
+   * in its prerender task.
+   */
+  readonly markPrerenderAnswer?: () => void;
+  /**
    * Keeps the owning prerender open until `settled` resolves, so a `"use
    * cache"` call that times out fails it even when the page didn't wait on the
    * call, like the `cacheSignal` reads Next.js waits for (`cacheReady()`)

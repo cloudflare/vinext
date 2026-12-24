@@ -675,18 +675,19 @@ describe("app route handler execution helpers", () => {
     },
   );
 
-  it("keeps a handler's 500 over a headers() read next to its error while onRequestError is still reporting", async () => {
+  async function runRouteInOwner(
+    handlerFn: () => Promise<Response>,
+    reportRequestError: (error: unknown) => void | Promise<void>,
+    probeDeadlineMs?: number,
+  ): Promise<{ response: Response; probe?: Record<string, unknown> }> {
     const { runWithPrerenderWorkUnit } =
       await import("../packages/vinext/src/server/prerender-work-unit-setup.js");
     const { headersContextFromRequest } = await import("../packages/vinext/src/shims/headers.js");
     const request = new Request("https://example.com/api/report", {
       headers: { "x-test": "from-header" },
     });
-    const reported: unknown[] = [];
-    const previous = process.env.VINEXT_PRERENDER;
-    process.env.VINEXT_PRERENDER = "1";
-    try {
-      const response = await runWithRequestContext(
+    const run = () =>
+      runWithRequestContext(
         createRequestContext({ headersContext: headersContextFromRequest(request) }),
         () =>
           runWithPrerenderWorkUnit(
@@ -701,10 +702,7 @@ describe("app route handler execution helpers", () => {
                 getCollectedFetchTags: () => [],
                 getDraftModeCookieHeader: () => null,
                 handler: { dynamic: "auto" },
-                async handlerFn() {
-                  await Promise.all([headers(), Promise.reject(new Error("route-boom"))]);
-                  return new Response("unreachable");
-                },
+                handlerFn,
                 isAutoHead: false,
                 isProduction: true,
                 isrRouteKey: (pathname) => "route:" + pathname,
@@ -713,10 +711,7 @@ describe("app route handler execution helpers", () => {
                 method: "GET",
                 middlewareContext: { headers: null, status: null },
                 params: {},
-                async reportRequestError(error) {
-                  await new Promise((resolve) => setTimeout(resolve, 25));
-                  reported.push(error);
-                },
+                reportRequestError,
                 request,
                 revalidateSeconds: null,
                 routePattern: "/api/report-" + Date.now(),
@@ -725,13 +720,80 @@ describe("app route handler execution helpers", () => {
             { cacheComponents: true, route: "/api/report" },
           ),
       );
-      expect(response.status).toBe(500);
-      expect(reported).toHaveLength(1);
-    } finally {
-      if (previous === undefined) delete process.env.VINEXT_PRERENDER;
-      else process.env.VINEXT_PRERENDER = previous;
+    if (probeDeadlineMs === undefined) {
+      const previous = process.env.VINEXT_PRERENDER;
+      process.env.VINEXT_PRERENDER = "1";
+      try {
+        return { response: await run() };
+      } finally {
+        if (previous === undefined) delete process.env.VINEXT_PRERENDER;
+        else process.env.VINEXT_PRERENDER = previous;
+      }
     }
+    const ctx = {
+      [CACHEABILITY_REQUEST_STATE]: {
+        captureDeadlineAt: Date.now() + probeDeadlineMs,
+        mode: "probe" as const,
+        route: { kind: "app-route" as const, pattern: "/api/report" },
+      },
+      waitUntil() {},
+    };
+    return runWithExecutionContext(ctx, async () => {
+      const response = await run();
+      const finalized = await finalizeWorkerCacheabilityResponse(response, ctx);
+      return { response, probe: (await finalized.json()) as Record<string, unknown> };
+    });
+  }
+
+  it("keeps a handler's 500 over a headers() read next to its error while onRequestError is still reporting", async () => {
+    const reported: unknown[] = [];
+    const { response } = await runRouteInOwner(
+      async () => {
+        await Promise.all([headers(), Promise.reject(new Error("route-boom"))]);
+        return new Response("unreachable");
+      },
+      async (error) => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        reported.push(error);
+      },
+    );
+    expect(response.status).toBe(500);
+    expect(reported).toHaveLength(1);
   });
+
+  it("stops a probe at its deadline while onRequestError never finishes reporting", async () => {
+    const { probe } = await runRouteInOwner(
+      async () => {
+        await Promise.all([headers(), Promise.reject(new Error("route-boom"))]);
+        return new Response("unreachable");
+      },
+      () => new Promise<void>(() => {}),
+      50,
+    );
+    expect(probe).toMatchObject({
+      reason: "response body did not complete before the probe deadline",
+      state: "probe-failed",
+    });
+  });
+
+  it.each([
+    { label: "an empty 204", init: { status: 204 }, body: null },
+    { label: "a 200 with a body", init: { status: 200 }, body: "caught" },
+  ])(
+    "keeps $label a handler answers despite a headers() read next to a caught rejection",
+    async ({ init, body }) => {
+      const { response } = await runRouteInOwner(
+        () =>
+          Promise.all([headers(), Promise.reject(new Error("caught"))]).then(
+            () => new Response("unreachable"),
+            () => new Response(body, init),
+          ),
+        () => {},
+      );
+      expect(response.status).toBe(init.status);
+      expect(await response.text()).toBe(body ?? "");
+    },
+  );
 
   it("marks dynamic route handlers and skips cache writes when request data is read", async () => {
     const dynamicUsage = createDynamicUsageState();
