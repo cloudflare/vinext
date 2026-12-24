@@ -91,7 +91,11 @@ export async function finishBuildPrerenderResponse(
   const dynamicInShell = latch.dynamic && latch.dynamicAtShell !== false;
   if (dropped || dynamicInShell) {
     if (dropped) runner.cancel();
-    if (!BUILD_AFTER_HEADERS.some((name) => response.headers.has(name))) {
+    const imageSignalHeaders = readImageOptimizationSignal(response)?.middlewareHeaders;
+    if (
+      !hasBuildAfterHeader(response.headers) &&
+      (!imageSignalHeaders || !hasBuildAfterHeader(imageSignalHeaders))
+    ) {
       return response;
     }
     const headers = new Headers(response.headers);
@@ -117,7 +121,8 @@ export async function finishBuildPrerenderResponse(
   }
   const headers = new Headers(response.headers);
   // Only the runner reports a task's outcome: drop a value next.config
-  // headers or middleware put on the response.
+  // headers or middleware put on the response (or on its image signal, see
+  // preserveHostSignals).
   for (const name of BUILD_AFTER_HEADERS) headers.delete(name);
   return preserveHostSignals(
     response,
@@ -141,8 +146,18 @@ export async function finishBuildPrerenderResponse(
  */
 function preserveHostSignals(source: Response, target: Response): Response {
   const imageSignal = readImageOptimizationSignal(source);
-  if (imageSignal !== null) markImageOptimizationSignal(target, imageSignal);
+  if (imageSignal !== null) {
+    // The host sends the signal's next.config and middleware headers with the
+    // image, so drop the after-result names from them too.
+    const middlewareHeaders = new Headers(imageSignal.middlewareHeaders);
+    for (const name of BUILD_AFTER_HEADERS) middlewareHeaders.delete(name);
+    markImageOptimizationSignal(target, { ...imageSignal, middlewareHeaders });
+  }
   return preserveStaticFileSignal(source, target);
+}
+
+function hasBuildAfterHeader(headers: Headers): boolean {
+  return BUILD_AFTER_HEADERS.some((name) => headers.has(name));
 }
 
 /** The headers only this module sets on a build prerender's response. */

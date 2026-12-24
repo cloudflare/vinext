@@ -124,6 +124,15 @@ describe("after() errors at build time fail the build", () => {
             source: "/page-after-succeeds",
             headers: [{ key: VINEXT_PRERENDER_AFTER_ERROR_HEADER, value: "spoofed" }],
           },
+          // Nor a page path rewritten to the image endpoint, whose config
+          // headers travel in the image optimization signal.
+          {
+            source: "/rewrite-to-image",
+            headers: [
+              { key: VINEXT_PRERENDER_AFTER_ERROR_HEADER, value: "spoofed" },
+              { key: VINEXT_PRERENDER_AFTER_DYNAMIC_HEADER, value: "1" },
+            ],
+          },
           // Nor does the build's after-dynamic header name on a page whose
           // after() task failed.
           {
@@ -290,12 +299,23 @@ describe("after() errors at build time fail the build", () => {
       });
       expect(response.status).toBe(200);
       expect(response.headers.get("content-type")).toBe("image/png");
+      // Only the runner reports an after() outcome: the next.config headers
+      // with the build's after-result names, which the signal carries, are
+      // dropped from the image too.
+      expect(response.headers.has(VINEXT_PRERENDER_AFTER_ERROR_HEADER)).toBe(false);
+      expect(response.headers.has(VINEXT_PRERENDER_AFTER_DYNAMIC_HEADER)).toBe(false);
       expect(Buffer.from(await response.arrayBuffer())).toEqual(
         fs.readFileSync(path.join(FIXTURE, "public", "after-build-image.png")),
       );
     } finally {
       await server.close();
     }
+    // So the spoofed after-error header doesn't fail the route.
+    expect(result.routes.find((r) => r.route === "/rewrite-to-image")).toEqual({
+      route: "/rewrite-to-image",
+      status: "skipped",
+      reason: "dynamic",
+    });
   });
 
   it("leaves a dynamic page whose after() work throws dynamic, still running and logging that work", async () => {
