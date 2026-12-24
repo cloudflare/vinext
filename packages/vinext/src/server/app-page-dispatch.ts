@@ -1371,7 +1371,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
               // special error a boundary caught carries `self.__next_f`.
               mirrorNextFlight: () => rscErrorTracker.getCapturedSpecialError() !== null,
               navigationParams: revalidationTarget.navigationParams,
-              isCapturedRscError: rscErrorTracker.isCapturedError,
+              rscErrorTracker,
               isStaticGenerationRscError: rscErrorTracker.isStaticGenerationError,
               onError: rscErrorTracker.onRenderError,
               onSsrError(error) {

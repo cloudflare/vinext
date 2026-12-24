@@ -984,7 +984,7 @@ async function renderAppPageLifecycleImpl(
                       ...errorContextOverrides,
                       renderSource: "server-rendering",
                     }),
-                    rscErrorTracker.isCapturedError,
+                    rscErrorTracker,
                   ),
                   reactMaxHeadersLength: options.reactMaxHeadersLength,
                 },
@@ -1597,7 +1597,7 @@ async function renderAppPageLifecycleImpl(
         isStaticGeneration: options.isPrerender === true,
         isForceStatic: options.isForceStatic,
         isCacheCandidate: isCacheCandidateHtmlRender,
-        onSsrError: createAppPageSsrErrorHandler(onSsrError, rscErrorTracker.isCapturedError),
+        onSsrError: createAppPageSsrErrorHandler(onSsrError, rscErrorTracker),
         // A document that streams a special error a boundary caught carries
         // Next.js's `self.__next_f` Flight transport, as the boundary's own
         // document does.

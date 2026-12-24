@@ -1340,7 +1340,7 @@ describe("app page stream helpers", () => {
     tracker.onRenderError(originalRscError, null, null);
 
     const baseSsrOnError = vi.fn(() => "ssr-digest");
-    const onSsrError = createAppPageSsrErrorHandler(baseSsrOnError, tracker.isCapturedError);
+    const onSsrError = createAppPageSsrErrorHandler(baseSsrOnError, tracker);
     const decodedRscError = Object.assign(new Error("decoded RSC failure"), {
       digest: "rsc-digest",
     });
@@ -1356,11 +1356,53 @@ describe("app page stream helpers", () => {
 
   it.each(["AbortError", "ResponseAborted"])("does not report %s SSR cancellations", (name) => {
     const baseSsrOnError = vi.fn();
-    const onSsrError = createAppPageSsrErrorHandler(baseSsrOnError, () => false);
+    const tracker = createAppPageRscErrorTracker(() => undefined);
+    const onSsrError = createAppPageSsrErrorHandler(baseSsrOnError, tracker);
     const abortError = Object.assign(new Error("response closed"), { name });
 
     expect(onSsrError(abortError)).toBeUndefined();
     expect(baseSsrOnError).not.toHaveBeenCalled();
+    expect(tracker.getCapturedRenderError()).toBeNull();
+  });
+
+  // Without an RSC error, Next.js's static generation fails on the first SSR
+  // error `isUserLandError` accepts: not a cancellation, a bail-out to client
+  // rendering or a navigation signal, recognized by its well-formed digest
+  // (app-render.tsx, create-error-handler.tsx).
+  it.each([
+    { digest: undefined, fails: true },
+    { digest: "1234567890", fails: true },
+    { digest: "NEXT_REDIRECT;push;/login;307;", fails: false },
+    { digest: "NEXT_HTTP_ERROR_FALLBACK;404", fails: false },
+    { digest: "NEXT_NOT_FOUND", fails: false },
+    { digest: "BAILOUT_TO_CLIENT_SIDE_RENDERING", fails: false },
+    { digest: "NEXT_REDIRECT;broken", fails: true },
+  ])("fails the render on an SSR error with digest $digest: $fails", ({ digest, fails }) => {
+    const onRenderFailure = vi.fn();
+    const tracker = createAppPageRscErrorTracker(() => undefined, onRenderFailure);
+    const onSsrError = createAppPageSsrErrorHandler(() => undefined, tracker);
+    const error = Object.assign(new Error("client component failed"), digest ? { digest } : {});
+
+    onSsrError(error);
+
+    expect(tracker.getCapturedRenderError()).toEqual(fails ? { thrownValue: error } : null);
+    expect(onRenderFailure).toHaveBeenCalledTimes(fails ? 1 : 0);
+  });
+
+  it("prefers the RSC render's error, and doesn't count it again from SSR", () => {
+    const onRenderFailure = vi.fn();
+    const tracker = createAppPageRscErrorTracker(() => "rsc-digest", onRenderFailure);
+    const onSsrError = createAppPageSsrErrorHandler(() => undefined, tracker);
+    const ssrError = new Error("client component failed");
+    onSsrError(new Error("This rendered a large document (>512 kB) and could not be streamed."));
+    onSsrError(ssrError);
+    const rscError = new Error("server component failed");
+    tracker.onRenderError(rscError, null, null);
+    onSsrError(Object.assign(new Error("decoded"), { digest: "rsc-digest" }));
+
+    expect(tracker.getCapturedRenderError()).toEqual({ thrownValue: rscError });
+    expect(onRenderFailure).toHaveBeenCalledOnce();
+    expect(onRenderFailure).toHaveBeenCalledWith(ssrError);
   });
 
   it("emits the `x-edge-runtime: 1` marker on HTML stream responses for edge-runtime routes", async () => {
