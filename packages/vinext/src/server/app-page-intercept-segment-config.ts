@@ -10,6 +10,7 @@ import {
   resolveAppPageDynamicParamsConfig,
   resolveAppPageSegmentConfig,
   resolveAppPageStaticGenerationRuntime,
+  toInterceptNestedSlotBranches,
 } from "./app-segment-config.js";
 import { SIBLING_PAGE_INTERCEPT_SLOT_KEY } from "./app-rsc-route-matching.js";
 import { withoutInterceptionMarker } from "../routing/route-pattern.js";
@@ -91,36 +92,6 @@ export type AppPageInterceptSegmentConfig = {
   /** The `revalidate` of the interception's own tree, which its params check reads. */
   staticParamsRevalidateSeconds: number | null;
 };
-
-/**
- * The slots of a layout in the interception's own tree, as parallel branches
- * of that tree: each owned at its layout's folder (`ownerBase` plus the
- * nested slot's own owner position), with the layout at its root, its other
- * layouts, and its page, or its default.
- */
-function toInterceptNestedSlotBranches(
-  nestedSlots: readonly NestedSlotSegmentModules[] | null | undefined,
-  ownerBase: number,
-) {
-  return (nestedSlots ?? []).map((nestedSlot) => {
-    const layouts = nestedSlot.layouts ?? [];
-    const positions = nestedSlot.layoutTreePositions ?? [];
-    const rootIndex = positions.indexOf(0);
-    const otherIndexes = layouts.flatMap((_, index) => (index === rootIndex ? [] : [index]));
-    return {
-      configLayouts: otherIndexes.map((index) => layouts[index]),
-      configLayoutTreePositions: otherIndexes.map((index) => positions[index] ?? 0),
-      isDefault: !nestedSlot.page,
-      layout: rootIndex >= 0 ? layouts[rootIndex] : null,
-      name: nestedSlot.name,
-      nestedSlots: nestedSlot.nestedSlots,
-      ownerTreePosition: ownerBase + (nestedSlot.ownerTreePosition ?? 0),
-      page: nestedSlot.page ?? nestedSlot.default,
-      pageTreePosition: nestedSlot.page ? nestedSlot.pageTreePosition : null,
-      routeSegments: nestedSlot.page ? nestedSlot.routeSegments : null,
-    };
-  });
-}
 
 /**
  * The interception's route as Next.js names it in errors, or null without its
@@ -346,7 +317,11 @@ export function resolveAppPageInterceptSegmentConfig(
   const dynamicParamsTree = {
     layouts: layoutChain.map((entry) => entry.module),
     page,
-    parallelBranches: defaults.map(({ module }) => ({ isDefault: true, page: module })),
+    parallelBranches: [
+      ...defaults.map(({ module }) => ({ isDefault: true, page: module })),
+      // The intercepting route's own slots are part of its loader tree.
+      ...interceptNestedSlotBranches,
+    ],
   };
   // The intercepting page and its layouts are the route's own segments, so
   // their `dynamic` applies as a page's would, in a slot as well.
@@ -398,7 +373,7 @@ export function resolveAppPageInterceptSegmentConfig(
   const staticParamsTreeConfig = {
     layouts: configLayouts,
     page,
-    parallelBranches: staticParamsBranches,
+    parallelBranches: [...staticParamsBranches, ...interceptNestedSlotBranches],
   };
   const staticParamsConfig = resolveAppPageSegmentConfig(staticParamsTreeConfig);
   const walkSegments = collectAppPageStaticParamsWalkSegments(staticGenerationTree);

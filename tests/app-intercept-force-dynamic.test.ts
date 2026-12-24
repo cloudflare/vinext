@@ -1,7 +1,14 @@
 import path from "node:path";
 import { describe, expect, it } from "vite-plus/test";
+import {
+  isAppInterceptRenderedDynamically,
+  isAppPageRouteRenderedDynamically,
+} from "../packages/vinext/src/build/app-page-static-eligibility.js";
+import { toLinkPrefetchRoutes } from "../packages/vinext/src/entries/app-browser-entry.js";
 import { generateAppRequestRscEntry } from "../packages/vinext/src/entries/app-rsc-entry.js";
+import { buildAppRouteGraph } from "../packages/vinext/src/routing/app-route-graph.js";
 import { appRouter, invalidateAppRouteCache } from "../packages/vinext/src/routing/app-router.js";
+import { createValidFileMatcher } from "../packages/vinext/src/routing/file-matcher.js";
 import { resolveAppPageInterceptSegmentConfig } from "../packages/vinext/src/server/app-page-intercept-segment-config.js";
 import {
   createAppRscRouteMatcher,
@@ -157,6 +164,13 @@ describe("intercepting route force-dynamic", () => {
     expect(edge.isEdgeRuntime).toBe(true);
     expect(edge.isStaticGenerationEdgeRuntime).toBe(true);
     expect(resolve({}).isStaticGenerationEdgeRuntime).toBe(false);
+    // And the policy trees that admit its params.
+    expect(resolve({}).dynamicParamsConfig).toBeUndefined();
+    expect(resolve({ dynamicParams: false }).dynamicParamsConfig).toBe(false);
+    expect(resolve({}).staticParamsDynamicConfig).toBeUndefined();
+    expect(resolve({ dynamic: "force-dynamic" }).staticParamsDynamicConfig).toBe("force-dynamic");
+    expect(resolve({}).staticParamsRevalidateSeconds).toBeNull();
+    expect(resolve({ revalidate: 0 }).staticParamsRevalidateSeconds).toBe(0);
   });
 
   it("takes a stand-in owner's sibling intercept flag from the source that renders it", async () => {
@@ -188,5 +202,41 @@ describe("intercepting route force-dynamic", () => {
     const fromPic = matcher.findIntercept("/album/pic/2", "/album/pic/1");
     expect(requestRoutes[fromPic!.sourceRouteIndex]?.pattern).toBe("/album/pic/:id");
     expect(fromPic?.forceDynamic).toBe(true);
+
+    // The intercepting route's own force-dynamic @info page renders with it,
+    // whichever source renders it.
+    expect(
+      (requestRoutes as Array<{ pattern: string; forceDynamic: boolean }>).find(
+        (route) => route.pattern === "/reel/list",
+      )?.forceDynamic,
+    ).toBe(false);
+    expect(matcher.findIntercept("/reel/clip", "/reel/list")?.forceDynamic).toBe(true);
+  });
+
+  // The browser manifest classifies the intercepted render from the same
+  // tree, so automatic prefetches never reuse its full payload.
+  it("marks an interception dynamic in the prefetch manifest from its layouts' own slots", async () => {
+    const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+    const prefetchRoutes = toLinkPrefetchRoutes(graph.routes, {
+      route: (route) => isAppPageRouteRenderedDynamically(route, null),
+      intercept: (intercept, layoutPaths, slotDefaultPaths) =>
+        isAppInterceptRenderedDynamically(intercept, layoutPaths, null, slotDefaultPaths),
+    });
+    const interceptsOf = (pattern: string) =>
+      prefetchRoutes
+        .find((route) => route.patternParts.join("/") === pattern)
+        ?.intercepts?.map((intercept) => [
+          intercept.sourcePatternParts.join("/"),
+          intercept.rendersDynamically,
+        ]);
+    // A slot interception, @modal/(.)shot/[id], and a sibling one, (.)clip.
+    // Without their @info pages, both would render statically.
+    expect(interceptsOf("studio/shot/:id")).toEqual([["studio", true]]);
+    expect(interceptsOf("reel/clip")).toEqual([["reel", true]]);
+    // The intercepted route's own render stays static.
+    expect(
+      prefetchRoutes.find((route) => route.patternParts.join("/") === "reel/clip")
+        ?.rendersDynamically,
+    ).toBeUndefined();
   });
 });

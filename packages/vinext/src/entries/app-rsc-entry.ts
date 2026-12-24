@@ -525,7 +525,12 @@ function buildAppRequestRouteMetadata(routes: AppRoute[]): unknown[] {
     ),
     siblingIntercepts: route.siblingIntercepts.map((intercept) => ({
       forceDynamic: interceptForcesDynamic(route, intercept, null, forcesDynamic),
-      branchForceDynamic: [...intercept.layoutPaths, intercept.pagePath].some(forcesDynamic),
+      // The intercepting route's own layouts render their slots.
+      branchForceDynamic: [
+        ...intercept.layoutPaths,
+        intercept.pagePath,
+        ...collectNestedParallelSlotFiles(intercept.branchSlots?.nestedSlots),
+      ].some(forcesDynamic),
       id: intercept.id ?? null,
       targetPattern: intercept.targetPattern,
       sourceMatchPattern: intercept.sourceMatchPattern,
