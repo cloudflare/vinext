@@ -224,7 +224,22 @@ type ParallelOverrideConfig = Pick<AppRouteSegmentConfigModule, "dynamic" | "run
 function reduceBranchWithNestedSlotsOverrideConfig(
   branch: ParallelAppPageSegmentConfigBranch,
 ): ParallelOverrideConfig {
-  const chain = collectNestedSlotModulesByDepth(
+  const chain = collectBranchModulesByDepth(branch);
+  return {
+    dynamic: resolveChainDynamicConfig(chain),
+    runtime: resolveAppPageStaticGenerationRuntime(chain.map((segment) => segment?.runtime)),
+  };
+}
+
+/**
+ * A slot's modules in loader-tree depth order, outermost first: its root
+ * layout, its other layouts, its page or default, and its nested slots,
+ * recursively.
+ */
+function collectBranchModulesByDepth(
+  branch: ParallelAppPageSegmentConfigBranch,
+): (AppRouteSegmentConfigModule | null | undefined)[] {
+  return collectNestedSlotModulesByDepth(
     {
       layouts: [branch.layout, ...(branch.configLayouts ?? [])],
       layoutTreePositions: [0, ...(branch.configLayoutTreePositions ?? [])],
@@ -237,10 +252,39 @@ function reduceBranchWithNestedSlotsOverrideConfig(
   )
     .sort((left, right) => left.depth - right.depth)
     .map(({ segment }) => segment);
-  return {
-    dynamic: resolveChainDynamicConfig(chain),
-    runtime: resolveAppPageStaticGenerationRuntime(chain.map((segment) => segment?.runtime)),
-  };
+}
+
+type ParallelFetchCacheGroup = {
+  /** Whether a later plain value overrides an earlier one of the group. */
+  reducesInDepthOrder: boolean;
+  segments: readonly (AppRouteSegmentConfigModule | null | undefined)[];
+};
+
+/**
+ * The parallel segments `fetchCache` reads, by slot. A slot without nested
+ * slots keeps its first plain value (see resolveAppPageSegmentConfig). A slot
+ * with nested slots is its whole subtree in loader-tree depth order, where a
+ * deeper plain value overrides its ancestors', as reduceAppConfig overwrites
+ * `fetchCache` (see reduceBranchWithNestedSlotsOverrideConfig).
+ */
+function getParallelFetchCacheGroups(
+  options: Pick<ResolveAppPageSegmentConfigOptions, "parallelBranches" | "parallelSegments">,
+): readonly ParallelFetchCacheGroup[] {
+  if (!options.parallelBranches) {
+    return [{ reducesInDepthOrder: false, segments: options.parallelSegments ?? [] }];
+  }
+  return options.parallelBranches.flatMap((branch): ParallelFetchCacheGroup[] =>
+    branch
+      ? branch.nestedSlots?.length
+        ? [{ reducesInDepthOrder: true, segments: collectBranchModulesByDepth(branch) }]
+        : [
+            {
+              reducesInDepthOrder: false,
+              segments: [branch.layout, ...(branch.configLayouts ?? []), branch.page],
+            },
+          ]
+      : [],
+  );
 }
 
 /**
@@ -372,7 +416,6 @@ export function resolveAppPageSegmentConfig(
   options: ResolveAppPageSegmentConfigOptions,
 ): EffectiveAppPageSegmentConfig {
   const segments = [...(options.layouts ?? []), options.page];
-  const parallelSegments = getParallelSegments(options);
   // Reduction strategies differ by field:
   // - dynamic: child segments override parents.
   // - dynamicParams: false is sticky across the route tree.
@@ -449,39 +492,55 @@ export function resolveAppPageSegmentConfig(
     );
   }
 
-  for (const segment of parallelSegments) {
-    if (!segment) continue;
+  // The slot whose plain value set the route's, when it reduces in depth order.
+  let plainFetchCacheGroup: ParallelFetchCacheGroup | undefined;
+  for (const group of getParallelFetchCacheGroups(options)) {
+    for (const segment of group.segments) {
+      if (!segment) continue;
 
-    // Sticky route-wide constraints aggregate across every active branch.
-    if (isRouteSegmentFetchCache(segment.fetchCache)) {
-      const fetchCache = segment.fetchCache;
-      if (hasParentDefaultNoStore && (fetchCache === "auto" || isCacheFetchCacheMode(fetchCache))) {
-        throw new Error(describeFetchCacheConflict(fetchCache));
+      // Sticky route-wide constraints aggregate across every active branch.
+      if (isRouteSegmentFetchCache(segment.fetchCache)) {
+        const fetchCache = segment.fetchCache;
+        if (
+          hasParentDefaultNoStore &&
+          (fetchCache === "auto" || isCacheFetchCacheMode(fetchCache))
+        ) {
+          throw new Error(describeFetchCacheConflict(fetchCache));
+        }
+        if (fetchCache === "force-cache") hasForceCache = true;
+        if (fetchCache === "force-no-store") hasForceNoStore = true;
+        if (fetchCache === "only-cache") hasOnlyCache = true;
+        if (fetchCache === "only-no-store") hasOnlyNoStore = true;
+        const hasConflictingForces = hasForceCache && hasForceNoStore;
+        const hasConflictingOnlyModes =
+          !hasForceCache && !hasForceNoStore && hasOnlyCache && hasOnlyNoStore;
+        if (hasConflictingForces || hasConflictingOnlyModes) {
+          throw new Error(describeFetchCacheConflict(fetchCache));
+        }
+        if (fetchCache === "default-no-store") {
+          hasParentDefaultNoStore = true;
+        }
+        if (hasForceCache) config.fetchCache = "force-cache";
+        else if (hasForceNoStore) config.fetchCache = "force-no-store";
+        else if (hasOnlyCache) config.fetchCache = "only-cache";
+        else if (hasOnlyNoStore) config.fetchCache = "only-no-store";
+        else if (
+          config.fetchCache === undefined ||
+          (group.reducesInDepthOrder && plainFetchCacheGroup === group)
+        ) {
+          // A primary chain's value stays authoritative, and a slot's first
+          // value sets the route's; a deeper value in the same nested
+          // subtree then overrides it.
+          config.fetchCache = fetchCache;
+          plainFetchCacheGroup = group;
+        }
       }
-      if (fetchCache === "force-cache") hasForceCache = true;
-      if (fetchCache === "force-no-store") hasForceNoStore = true;
-      if (fetchCache === "only-cache") hasOnlyCache = true;
-      if (fetchCache === "only-no-store") hasOnlyNoStore = true;
-      const hasConflictingForces = hasForceCache && hasForceNoStore;
-      const hasConflictingOnlyModes =
-        !hasForceCache && !hasForceNoStore && hasOnlyCache && hasOnlyNoStore;
-      if (hasConflictingForces || hasConflictingOnlyModes) {
-        throw new Error(describeFetchCacheConflict(fetchCache));
-      }
-      if (fetchCache === "default-no-store") {
-        hasParentDefaultNoStore = true;
-      }
-      if (hasForceCache) config.fetchCache = "force-cache";
-      else if (hasForceNoStore) config.fetchCache = "force-no-store";
-      else if (hasOnlyCache) config.fetchCache = "only-cache";
-      else if (hasOnlyNoStore) config.fetchCache = "only-no-store";
-      else if (config.fetchCache === undefined) config.fetchCache = fetchCache;
+
+      config.revalidateSeconds = resolveRevalidateSeconds(
+        config.revalidateSeconds,
+        segment.revalidate,
+      );
     }
-
-    config.revalidateSeconds = resolveRevalidateSeconds(
-      config.revalidateSeconds,
-      segment.revalidate,
-    );
   }
 
   for (const segment of [options.page, ...(options.parallelPages ?? [])]) {

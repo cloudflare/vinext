@@ -82,6 +82,18 @@ function defineNestedSlotTests(getBaseUrl: () => string): void {
     expect(html).not.toContain("nested inner default");
   });
 
+  it("answers a matched nested slot page without a default export as a page without one (/nested-no-export)", async () => {
+    // Next.js's createComponentTree reports a page module without a default
+    // export as an error, never the slot's default.
+    const { res, html } = await fetchHtml(getBaseUrl(), "/nested-no-export");
+    expect(res.status).toBe(500);
+    expect(html).toContain("Page has no default export");
+    expect(html).not.toContain("nested no-export inner default");
+    const rsc = await fetchRsc(getBaseUrl(), "/nested-no-export");
+    expect(rsc.status).toBe(500);
+    expect(await rsc.text()).not.toContain("nested no-export inner default");
+  });
+
   it("reads a nested slot page's segment config (/nested-parallel/forced)", async () => {
     const { res, html } = await fetchHtml(getBaseUrl(), "/nested-parallel/forced");
     expect(res.status).toBe(200);
