@@ -79,10 +79,11 @@ describe("createServerExternalsManifestPlugin", () => {
           outDir,
           emptyOutDir: true,
           rolldownOptions: {
-            external: (id, importer) =>
+            external: (id, importer, isResolved) =>
               id === "config-external-missing" ||
               id === "mixed-missing" ||
-              (id === "importer-external-missing" && importer?.endsWith("lib.js") === true),
+              (id === "importer-external-missing" && importer?.endsWith("lib.js") === true) ||
+              (id === "resolved-only-external-missing" && isResolved),
           },
         },
       });
@@ -98,6 +99,7 @@ describe("createServerExternalsManifestPlugin", () => {
           "importer-external-missing",
           "mixed-missing",
           "plugin-external-missing",
+          "resolved-only-external-missing",
         ].sort(),
       );
       // A package with any import a plugin or the `external` option decided

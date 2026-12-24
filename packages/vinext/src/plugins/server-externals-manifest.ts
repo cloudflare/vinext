@@ -27,8 +27,9 @@ import { packageNameFromSpecifier } from "../utils/package-name.js";
  * unguarded one fails the build). Such an import reaches this plugin's
  * `resolveId`, which runs last, unresolved: a plugin, Vite's `ssr.external`
  * (which carries `serverExternalPackages`) or the `external` option externalizes
- * an import before that. A package is `unresolved` only when every import of
- * it in the bundle came through that way.
+ * an import before that, or, for a function `external`, once Rolldown can't
+ * resolve it. A package is `unresolved` only when every import of it in the
+ * bundle came through that way.
  *
  * `emitStandaloneOutput` reads this file and uses it as the seed list for the
  * BFS `node_modules/` copy, replacing the old regex-scan approach.
@@ -40,6 +41,31 @@ export type ServerExternalsManifest = {
 
 function isServerEnvironment(name: string | undefined): name is "rsc" | "ssr" {
   return name === "rsc" || name === "ssr";
+}
+
+type ExternalsConfig = {
+  build?: { rolldownOptions?: { external?: unknown }; rollupOptions?: { external?: unknown } };
+};
+
+/**
+ * Whether a function `external` option takes an import nothing resolved.
+ * Rolldown asks it once more, with `isResolved` set and the same importer,
+ * after it fails to resolve the import itself.
+ */
+function externalizesUnresolvedImport(
+  config: ExternalsConfig | undefined,
+  specifier: string,
+  importer: string,
+): boolean {
+  const external =
+    config?.build?.rolldownOptions?.external ?? config?.build?.rollupOptions?.external;
+  if (typeof external !== "function") return false;
+  try {
+    return Boolean(external(specifier, importer, true));
+  } catch {
+    // Rolldown makes the same call, so the build reports the error itself.
+    return false;
+  }
 }
 
 function importKey(importer: string, specifier: string): string {
@@ -73,6 +99,8 @@ export function createServerExternalsManifestPlugin(): Plugin {
       handler(specifier, importer) {
         const envName = this.environment?.name;
         if (!importer || !isServerEnvironment(envName)) return null;
+        const config = (this.environment as { config?: ExternalsConfig }).config;
+        if (externalizesUnresolvedImport(config, specifier, importer)) return null;
         let imports = unresolvedImports.get(envName);
         if (!imports) unresolvedImports.set(envName, (imports = new Set()));
         imports.add(importKey(importer, specifier));

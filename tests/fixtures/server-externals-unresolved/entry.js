@@ -28,5 +28,11 @@ export async function loadOptional() {
   } catch {
     // Optional here, but `lib.js` imports it unguarded.
   }
-  return [guarded, mixedOptional, importerOptional];
+  let resolvedOnly = null;
+  try {
+    resolvedOnly = await import("resolved-only-external-missing");
+  } catch {
+    // The `external` option takes it only once Rolldown can't resolve it.
+  }
+  return [guarded, mixedOptional, importerOptional, resolvedOnly];
 }
