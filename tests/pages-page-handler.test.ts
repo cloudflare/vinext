@@ -914,6 +914,46 @@ describe("createPagesPageHandler — prerender render errors", () => {
     expect(await res.text()).toBe("Invalid redirect destination");
     expect(res.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("1");
   });
+
+  // The Node prod server buffers a body it isn't told is streamed before it
+  // sends the headers, so the mark has to come with the streamed flag.
+  it.each([
+    ["the custom /500 page", "/throws", makePageModule()],
+    [
+      "the custom /500 page, for a getStaticProps notFound's custom /404,",
+      "/not-found",
+      makePageModule({ getStaticProps: async () => ({ notFound: true, revalidate: 60 }) }),
+    ],
+  ])("keeps %s streamed when it answers a thrown render", async (_kind, pattern, module) => {
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const defaults = makeOpts();
+    let renders = 0;
+    try {
+      const handler = createPagesPageHandler(
+        makeOpts({
+          pageRoutes: [makeRoute(pattern, module), makeRoute("/404"), makeRoute("/500")],
+          // The page (or its custom 404) throws; the custom /500 renders.
+          renderToReadableStream: async (element) => {
+            renders++;
+            if (renders === 1) throw new Error("render failure");
+            return defaults.renderToReadableStream(element);
+          },
+        }),
+      );
+      const res = await handler(makeRequest(pattern), pattern, null, null, null);
+      await res.body?.cancel();
+      expect(renders).toBe(2);
+      expect(res.status).toBe(500);
+      expect(res.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("page-render");
+      expect(
+        (res as Response & { __vinextStreamedHtmlResponse?: boolean })
+          .__vinextStreamedHtmlResponse,
+      ).toBe(true);
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------

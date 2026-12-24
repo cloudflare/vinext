@@ -3942,6 +3942,26 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     response = await finishRouting();
   }
   if (
+    isPrerenderNotFoundRequest(request) &&
+    isPrerenderNotFoundPathname(pathname) &&
+    !isPrerenderNotFoundPathname(cleanPathname)
+  ) {
+    // The prerender step's 404 request, rewritten to another path, rendered
+    // that path's route, not the not-found page: marked rewritten, as the
+    // Pages pipeline marks its rewritten 404 request, so the build neither
+    // writes it as the 404 page nor fails `/404` for that route's error.
+    const headers = new Headers(response.headers);
+    headers.set(VINEXT_PRERENDER_REWRITTEN_HEADER, "1");
+    return preserveFullyBufferedBodyMetadata(
+      response,
+      new Response(response.body, {
+        headers,
+        status: response.status,
+        statusText: response.statusText,
+      }),
+    );
+  }
+  if (
     rejectedRoutePatterns.size > 0 &&
     typeof process !== "undefined" &&
     process.env?.VINEXT_PRERENDER === "1"

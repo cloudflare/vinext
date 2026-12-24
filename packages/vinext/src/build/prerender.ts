@@ -2642,11 +2642,14 @@ export async function prerenderApp({
       );
       const notFoundRenderError = notFoundRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER);
       if (
-        notFoundRenderError === "1" ||
-        notFoundRenderError === VINEXT_PRERENDER_PAGE_RENDER_ERROR
+        (notFoundRenderError === "1" ||
+          notFoundRenderError === VINEXT_PRERENDER_PAGE_RENDER_ERROR) &&
+        notFoundRes.headers.get(VINEXT_PRERENDER_REWRITTEN_HEADER) !== "1"
       ) {
         // The not-found page's render failed: like any other page's, its
-        // error is fatal to a default build, and fails a static export.
+        // error is fatal to a default build, and fails a static export. A
+        // rewrite to another path rendered that path's route instead, which
+        // the 404 page's error doesn't cover.
         await notFoundRes.body?.cancel();
         results.push({
           route: "/404",

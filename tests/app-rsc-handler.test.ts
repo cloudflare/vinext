@@ -1428,6 +1428,38 @@ describe("createAppRscHandler", () => {
     }
   });
 
+  it("marks the prerender 404 request rewritten when a rewrite sends it to another route", async () => {
+    const notFoundRequest = () =>
+      new Request("https://example.test/docs/__vinext_nonexistent_for_404__", {
+        headers: { "x-vinext-prerender-not-found": "1" },
+      });
+    // The rewritten route's render fails; the not-found page never renders.
+    const rewritten = createHandler({
+      configRewrites: {
+        afterFiles: [],
+        beforeFiles: [],
+        fallback: [{ source: "/:path*", destination: "/about" }],
+      },
+      dispatchMatchedPage: async () => new Response("route error", { status: 500 }),
+    });
+    const unrewritten = createHandler({
+      renderNotFound: async () => new Response("not-found error", { status: 500 }),
+    });
+
+    try {
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      const rewrittenResponse = await rewritten(notFoundRequest(), null);
+      expect(await rewrittenResponse.text()).toBe("route error");
+      expect(rewrittenResponse.headers.get("x-vinext-prerender-rewritten")).toBe("1");
+
+      const notFoundResponse = await unrewritten(notFoundRequest(), null);
+      expect(await notFoundResponse.text()).toBe("not-found error");
+      expect(notFoundResponse.headers.has("x-vinext-prerender-rewritten")).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("marks build-time hybrid Pages renders whose URL a rewrite changed", async () => {
     const handler = createHandler({
       configRewrites: {

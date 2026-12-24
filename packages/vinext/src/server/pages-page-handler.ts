@@ -210,11 +210,14 @@ function withPagesCacheState(
   } else {
     setCacheStateHeaders(headers, state);
   }
-  return new Response(response.body, {
-    headers,
-    status: response.status,
-    statusText: response.statusText,
-  });
+  return preservePagesBodyMetadata(
+    response,
+    new Response(response.body, {
+      headers,
+      status: response.status,
+      statusText: response.statusText,
+    }),
+  );
 }
 
 function stripPagesNotFoundFramingHeaders(response: Response): Response {
@@ -279,11 +282,16 @@ function applyPagesErrorCachePolicy(
       tags: [pagesPathCacheTag(cacheTagPathname)],
     });
   }
-  return new Response(response.body, {
-    headers,
-    status: response.status,
-    statusText: response.statusText,
-  });
+  // Keeps a streamed error page streamed, so a render-error mark added later
+  // goes out with the headers, before the body completes.
+  return preservePagesBodyMetadata(
+    response,
+    new Response(response.body, {
+      headers,
+      status: response.status,
+      statusText: response.statusText,
+    }),
+  );
 }
 
 // ---------------------------------------------------------------------------
