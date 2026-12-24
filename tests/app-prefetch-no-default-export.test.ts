@@ -81,6 +81,45 @@ describe("prefetch of a page without a default export (dev)", () => {
   definePrefetchTests(() => baseUrl);
 });
 
+// With PPR, Next.js takes neither bailout: both are gated on
+// !experimental.isRoutePPREnabled (walk-tree-with-flight-router-state.tsx,
+// create-component-tree.tsx), so the prefetch reaches the page and fails on
+// it, as the navigation does.
+describe("prefetch of a page without a default export (dev, cacheComponents)", () => {
+  let root: string;
+  let server: ViteDevServer;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    root = await createIsolatedFixture(FIXTURE_DIR, "vinext-prefetch-no-default-export-cc-");
+    ({ server, baseUrl } = await startFixtureServer(root, {
+      nextConfig: { cacheComponents: true },
+    }));
+  }, 120_000);
+
+  afterAll(async () => {
+    await server?.close();
+    if (root) removeIsolatedFixtureSync(root);
+  });
+
+  it.each(PREFETCHES)(
+    "still fails a %s %s request that reaches the page",
+    async (pathname, renderMode) => {
+      const res = await fetch(`${baseUrl}${pathname}`, {
+        headers: {
+          RSC: "1",
+          "Next-Router-Prefetch": "1",
+          "x-vinext-rsc-render-mode": renderMode,
+        },
+      });
+      const body = await res.text();
+      expect(res.status, body.slice(0, 300)).toBe(500);
+      expect(body).toContain("Page has no default export");
+    },
+    60_000,
+  );
+});
+
 describe("prefetch of a page without a default export (production)", () => {
   let server: http.Server | undefined;
   let outDir: string;
