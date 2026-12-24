@@ -679,6 +679,7 @@ describe("app route handler execution helpers", () => {
     handlerFn: () => Promise<Response>,
     reportRequestError: (error: unknown) => void | Promise<void>,
     probeDeadlineMs?: number,
+    dynamic: "auto" | "force-dynamic" = "auto",
   ): Promise<{ response: Response; probe?: Record<string, unknown> }> {
     const { runWithPrerenderWorkUnit } =
       await import("../packages/vinext/src/server/prerender-work-unit-setup.js");
@@ -701,7 +702,7 @@ describe("app route handler execution helpers", () => {
                 getAndClearPendingCookies: () => [],
                 getCollectedFetchTags: () => [],
                 getDraftModeCookieHeader: () => null,
-                handler: { dynamic: "auto" },
+                handler: { dynamic },
                 handlerFn,
                 isAutoHead: false,
                 isProduction: true,
@@ -839,6 +840,53 @@ describe("app route handler execution helpers", () => {
       200,
     );
     expect(probe).toMatchObject({ reason: "route returned HTTP 500", state: "probe-failed" });
+  });
+
+  it("records a probe dynamic when a handler that answered despite a headers() read never finishes its body", async () => {
+    const { probe } = await runRouteInOwner(
+      () =>
+        Promise.all([headers(), Promise.reject(new Error("caught"))]).then(
+          () => new Response("unreachable"),
+          () =>
+            new Response(
+              new ReadableStream<Uint8Array>({
+                start(controller) {
+                  controller.enqueue(new TextEncoder().encode("start"));
+                },
+              }),
+            ),
+        ),
+      () => {},
+      200,
+    );
+    expect(probe).toMatchObject({
+      reason: "`headers()` requires request-time execution",
+      state: "dynamic",
+    });
+  });
+
+  it("fails a probe whose streamed body errors after the handler answered despite a headers() read", async () => {
+    const { probe } = await runRouteInOwner(
+      () =>
+        Promise.all([headers(), Promise.reject(new Error("caught"))]).then(
+          () => new Response("unreachable"),
+          () =>
+            new Response(
+              new ReadableStream<Uint8Array>({
+                async start(controller) {
+                  controller.enqueue(new TextEncoder().encode("start"));
+                  await new Promise((resolve) => setTimeout(resolve, 10));
+                  controller.error(new Error("body-boom"));
+                },
+              }),
+            ),
+        ),
+      () => {},
+      500,
+      // Streams the body instead of completing it inside the handler.
+      "force-dynamic",
+    );
+    expect(probe).toMatchObject({ reason: "body-boom", state: "probe-failed" });
   });
 
   it("stops a probe at its deadline while onRequestError never finishes reporting", async () => {

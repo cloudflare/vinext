@@ -363,8 +363,8 @@ export function preparePrerenderRequestApiBailout(
     suppressHangingPromiseAbortRejections(workUnit.renderSignal);
     // A probe classifies the route dynamic only if the bailout ends the
     // prerender: a render error that wins instead must still fail the probe.
-    workUnit.signalPrerenderBailout?.(expression, () =>
-      recordRouteCacheabilityProbeBailout("request-api", {
+    workUnit.signalPrerenderBailout?.(expression, (ended) =>
+      recordRouteCacheabilityProbeBailout(ended ? "request-api" : "late-request-api", {
         cacheable: false,
         dynamicUsage: true,
         reason: `${expression} requires request-time execution`,

@@ -26,10 +26,15 @@ export type PrerenderStore = {
   readonly route?: string;
   /**
    * Interrupts the owning prerender without exposing a catchable error to user
-   * code. The owner calls `onBailout` only if the interruption ends the
-   * prerender, not when a render error already under way fails it first.
+   * code. The owner calls `onBailout(true)` if the interruption ends the
+   * prerender, not when a render error already under way fails it first, and
+   * `onBailout(false)` for a read that comes once the render has answered,
+   * which can't end it any more.
    */
-  readonly signalPrerenderBailout?: (expression: string, onBailout?: () => void) => void;
+  readonly signalPrerenderBailout?: (
+    expression: string,
+    onBailout?: (ended: boolean) => void,
+  ) => void;
   /**
    * Fails the owning prerender with `error`, whatever user code does with it,
    * like Next.js's `workStore.invalidDynamicUsageError`.
@@ -48,7 +53,7 @@ export type PrerenderStore = {
    * end the prerender, as Next.js accepts a Route Handler response completed
    * in its prerender task.
    */
-  readonly markPrerenderAnswer?: () => void;
+  readonly markPrerenderAnswer?: (answer: "response" | "error") => void;
   /**
    * Keeps the owning prerender open until `settled` resolves, so a `"use
    * cache"` call that times out fails it even when the page didn't wait on the

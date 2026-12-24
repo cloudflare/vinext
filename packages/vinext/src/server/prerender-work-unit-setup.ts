@@ -83,16 +83,20 @@ async function runWithPrerenderWorkUnitOwner(
 ): Promise<Response> {
   const controller = new AbortController();
   const route = typeof options?.route === "function" ? options.route() : options?.route;
-  let signalBailout!: (expression: string, onBailout?: () => void) => void;
-  let onBailoutWon: (() => void) | undefined;
+  let signalBailout!: (expression: string, onBailout?: (ended: boolean) => void) => void;
+  let onBailoutWon: ((ended: boolean) => void) | undefined;
   let bailoutSignaled = false;
   // Set when a Route Handler answers after a request API read already
   // signaled the bailout: it completed despite the read, so the bailout waits
   // for the response it is still building (a probe for its deadline at most).
   let answeredAfterBailout = false;
-  const markPrerenderAnswer = () => {
+  const markPrerenderAnswer = (answer: "response" | "error") => {
     if (!bailoutSignaled || answeredAfterBailout) return;
     answeredAfterBailout = true;
+    // The read still counts if the Response turns out unfinished. An error
+    // the handler threw is answered with its own status instead.
+    if (answer === "response") onBailoutWon?.(false);
+    onBailoutWon = undefined;
     holdPrerenderBailout(render);
   };
   // Set once the owner hands back a response that isn't a failure.
@@ -122,7 +126,7 @@ async function runWithPrerenderWorkUnitOwner(
       // the route dynamic, which it reports once the body's read reaches its
       // deadline.
       if (lateReadsRecordDynamic || answeredAfterBailout) {
-        onBailout?.();
+        onBailout?.(false);
         return;
       }
       if (bailoutSignaled) return;
@@ -302,7 +306,7 @@ async function runWithPrerenderWorkUnitOwner(
       return new Response("Internal Server Error", { status: 500, headers });
     }
 
-    onBailoutWon?.();
+    onBailoutWon?.(true);
     // The suspended render is deliberately abandoned. It must remain pending
     // so user try/catch blocks cannot execute a probe-only fallback. If another
     // renderer branch happens to settle, dispose its body without extending

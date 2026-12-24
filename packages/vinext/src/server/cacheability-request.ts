@@ -1027,12 +1027,10 @@ export async function finalizeWorkerCacheabilityResponse(
   // Components prerender, suspends before request-private user code runs.
   // Only those dedicated framework bailouts may outrank an internal render
   // status; ordinary dynamic usage must never hide a genuine route 5xx. A
-  // request API read that didn't end the render (such as from the body of a
-  // Route Handler that answered with a 500) doesn't hide the 500 either.
-  if (
-    state.probeBailout &&
-    !(state.probeBailout.kind === "request-api" && response.status >= 500)
-  ) {
+  // request API read once the render had answered (such as a Route Handler's
+  // that caught a rejection next to it) makes the route dynamic only if the
+  // body then doesn't finish: a 5xx, a body error or a whole body decides.
+  if (state.probeBailout && state.probeBailout.kind !== "late-request-api") {
     await response.body?.cancel().catch(() => {});
     return probeResponse(state, "dynamic", state.probeBailout.outcome, response.status);
   }

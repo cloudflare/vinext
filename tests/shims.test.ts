@@ -5356,9 +5356,9 @@ describe("request APIs in a Cache Components prerender", () => {
             renderSignal: controller.signal,
             route: "/page",
             // Stands in for an owner whose bailout ends the prerender.
-            signalPrerenderBailout(expression: string, onBailout?: () => void) {
+            signalPrerenderBailout(expression: string, onBailout?: (ended: boolean) => void) {
               bailouts.push(expression);
-              onBailout?.();
+              onBailout?.(true);
             },
           }
         : { type };

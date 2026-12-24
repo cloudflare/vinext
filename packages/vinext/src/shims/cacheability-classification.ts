@@ -64,7 +64,11 @@ export type RouteCacheabilityState = {
   /** Concrete pathname resolved by the trusted request stage before rendering. */
   resolvedRoutePathname?: string;
   probeBailout?: {
-    kind: "private-cache" | "request-api";
+    /**
+     * `late-request-api`: a request API read once the render had answered.
+     * It makes the route dynamic only if the body then doesn't finish.
+     */
+    kind: "private-cache" | "request-api" | "late-request-api";
     outcome: RouteCacheabilityOutcome;
   };
   route?: {
@@ -275,11 +279,19 @@ export function recordRouteCacheability(outcome: RouteCacheabilityOutcome): void
 }
 
 export function recordRouteCacheabilityProbeBailout(
-  kind: "private-cache" | "request-api",
+  kind: "private-cache" | "request-api" | "late-request-api",
   outcome: RouteCacheabilityOutcome,
 ): void {
   const state = readRouteCacheabilityState();
   if (state?.mode !== "probe" || !state.route) return;
+  if (kind === "late-request-api") {
+    // The response still decides, so leave the outcome to it. The latest
+    // read is the one an unfinished body waits on.
+    if (!state.probeBailout || state.probeBailout.kind === kind) {
+      state.probeBailout = { kind, outcome };
+    }
+    return;
+  }
   state.probeBailout = { kind, outcome };
   state.outcome = outcome;
   state.complete?.(outcome);
