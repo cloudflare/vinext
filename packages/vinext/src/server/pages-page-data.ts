@@ -43,7 +43,6 @@ import { isBotUserAgent } from "../utils/html-limited-bots.js";
 import { isUnknownRecord } from "../utils/record.js";
 import { isDangerousScheme } from "vinext/shims/url-safety";
 import { pagesPathCacheTag } from "./pages-cache-tag.js";
-import { markPagesOwnCacheControl } from "./pages-dev-cache-control.js";
 import { tracePagesData, tracePagesDocument } from "./pages-execution-tracing.js";
 import {
   assertPagesStaticPathsUsage,
@@ -252,12 +251,6 @@ export type ResolvePagesPageDataOptions = {
   applyRequestContexts: () => void;
   basePath?: string;
   /**
-   * Development: mark the data redirects and `notFound` data responses that
-   * keep their own Cache-Control, as Next.js's pages-handler.ts sends them
-   * before its development `no-store`.
-   */
-  isDev?: boolean;
-  /**
    * When true, this is a `/_next/data/<buildId>/<page>.json` request. Callers
    * that respond with a JSON envelope (`{ pageProps }`) instead of HTML must
    * bypass the HTML ISR cache: a cached HTML body cannot be reshaped into the
@@ -436,6 +429,12 @@ type ResolvePagesPageDataResponseResult = {
   onDemandRevalidateSuccess?: boolean;
   /** See {@link ResolvePagesPageDataNotFoundResult.noFallback}. */
   noFallback?: true;
+  /**
+   * A cached page, its document or its data payload. Next.js's pages-handler.ts
+   * sends it with its development `no-store`, while a redirect result, a
+   * `notFound` data response and a response user code sent leave before that.
+   */
+  cachedPage?: true;
 };
 
 type ResolvePagesPageDataNotFoundResult = {
@@ -476,21 +475,20 @@ function buildPagesDataNotFoundResponse(deploymentId?: string): Response {
 }
 
 function buildPagesNotFoundResult(
-  options: Pick<ResolvePagesPageDataOptions, "isDataReq" | "deploymentId" | "isDev">,
+  options: Pick<ResolvePagesPageDataOptions, "isDataReq" | "deploymentId">,
   revalidateSeconds?: number | false,
   cacheState?: "MISS" | "HIT" | "STALE",
   expireSeconds?: number,
   responseHeaders?: Record<string, string | number | boolean | string[]>,
 ): ResolvePagesPageDataResponseResult | ResolvePagesPageDataNotFoundResult {
   if (options.isDataReq) {
-    const response = mergePagesNotFoundSourceHeaders(
-      buildPagesDataNotFoundResponse(options.deploymentId),
-      responseHeaders,
-    );
-    // Marked after the source headers, so a copy getServerSideProps set under
-    // the marker's name can't replace the handler's own mark.
-    if (options.isDev) markPagesOwnCacheControl(response.headers);
-    return { kind: "response", response };
+    return {
+      kind: "response",
+      response: mergePagesNotFoundSourceHeaders(
+        buildPagesDataNotFoundResponse(options.deploymentId),
+        responseHeaders,
+      ),
+    };
   }
 
   return {
@@ -815,7 +813,6 @@ function buildPagesRedirectResponse(
   options: Pick<
     ResolvePagesPageDataOptions,
     | "isDataReq"
-    | "isDev"
     | "isBuildTimePrerendering"
     | "sanitizeDestination"
     | "safeJsonStringify"
@@ -857,7 +854,6 @@ function buildPagesRedirectResponse(
     if (options.deploymentId) {
       headers.set(NEXTJS_DEPLOYMENT_ID_HEADER, options.deploymentId);
     }
-    if (options.isDev) markPagesOwnCacheControl(headers);
     return buildNextDataPropsJsonResponse(redirectProps, options.safeJsonStringify, {
       headers,
       status: dataStatus,
@@ -868,7 +864,6 @@ function buildPagesRedirectResponse(
   const headers = new Headers(responseHeaders);
   headers.set("Location", location);
   if (resolved.statusCode === 308) headers.set("Refresh", `0;url=${location}`);
-  if (options.isDev) markPagesOwnCacheControl(headers);
   // The local prerenderer needs the original props for data-navigation parity;
   // deriving them from Location would lose basePath flags and custom _app props.
   if (options.isBuildTimePrerendering) headers.set("Content-Type", "application/json");
@@ -908,7 +903,6 @@ function buildCachedPagesRedirectResponse(
   options: Pick<
     ResolvePagesPageDataOptions,
     | "isDataReq"
-    | "isDev"
     | "sanitizeDestination"
     | "safeJsonStringify"
     | "deploymentId"
@@ -1177,6 +1171,15 @@ function finalizeCachedPagesResponse(
   return { kind: "response", response };
 }
 
+/** {@link finalizeCachedPagesResponse} for a cached page's document or data. */
+function finalizeCachedPageResponse(
+  response: Response,
+  options: Parameters<typeof finalizeCachedPagesResponse>[1],
+  html?: string,
+): ResolvePagesPageDataResponseResult {
+  return { ...finalizeCachedPagesResponse(response, options, html), cachedPage: true };
+}
+
 export async function resolvePagesPageData(
   options: ResolvePagesPageDataOptions,
 ): Promise<ResolvePagesPageDataResult> {
@@ -1253,7 +1256,7 @@ export async function resolvePagesPageData(
             options.statusCode ?? value.status,
             value.headers,
           );
-      return finalizeCachedPagesResponse(
+      return finalizeCachedPageResponse(
         response,
         options,
         sendsPagePropsJson ? undefined : value.html,
@@ -1342,16 +1345,7 @@ export async function resolvePagesPageData(
       // For data requests (`/_next/data/...json`), return a JSON-shaped 404
       // so the client router can `res.json()` without blowing up — matches
       // Next.js' behavior. HTML navigations still get the configured 404 page.
-      // Next.js throws NoFallbackError here instead of returning a notFound
-      // result, and the router renders /404, so this response isn't marked as
-      // keeping its own development Cache-Control.
-      return {
-        ...buildPagesNotFoundResult({
-          isDataReq: options.isDataReq,
-          deploymentId: options.deploymentId,
-        }),
-        noFallback: true,
-      };
+      return { ...buildPagesNotFoundResult(options), noFallback: true };
     }
 
     // Render the fallback shell for unlisted paths under `fallback: true`.
@@ -1373,13 +1367,12 @@ export async function resolvePagesPageData(
     const pathname = options.isrCachePathname ?? options.routeUrl.split("?")[0];
     previousCacheEntry = await options.isrGet(options.isrCacheKey("pages", pathname));
     if (!previousCacheEntry) {
-      const headers = new Headers({ [NEXTJS_CACHE_HEADER]: "REVALIDATED" });
-      // Next.js's pages-handler.ts ends this response before its development
-      // `no-store`, so it keeps its own Cache-Control.
-      if (options.isDev) markPagesOwnCacheControl(headers);
       return {
         kind: "response",
-        response: new Response("This page could not be found", { status: 404, headers }),
+        response: new Response("This page could not be found", {
+          status: 404,
+          headers: { [NEXTJS_CACHE_HEADER]: "REVALIDATED" },
+        }),
       };
     }
   }
@@ -1686,7 +1679,7 @@ export async function resolvePagesPageData(
             ? { headers: { [NEXTJS_DEPLOYMENT_ID_HEADER]: options.deploymentId } }
             : undefined,
         );
-        return finalizeCachedPagesResponse(
+        return finalizeCachedPageResponse(
           applyCachedPagesRepresentationHeaders(response, "HIT", cached.value, options),
           options,
         );
@@ -1720,7 +1713,7 @@ export async function resolvePagesPageData(
         options.statusCode ?? cachedValue.status,
         cachedValue.headers,
       );
-      return finalizeCachedPagesResponse(hitResponse, options, cachedValue.html);
+      return finalizeCachedPageResponse(hitResponse, options, cachedValue.html);
     }
 
     if (
@@ -1760,7 +1753,7 @@ export async function resolvePagesPageData(
             ? { headers: { [NEXTJS_DEPLOYMENT_ID_HEADER]: options.deploymentId } }
             : undefined,
         );
-        return finalizeCachedPagesResponse(
+        return finalizeCachedPageResponse(
           applyCachedPagesRepresentationHeaders(response, "STALE", cached.value, options),
           options,
         );
@@ -1790,7 +1783,7 @@ export async function resolvePagesPageData(
         options.statusCode ?? cachedValue.status,
         cachedValue.headers,
       );
-      return finalizeCachedPagesResponse(staleResponse, options, cachedValue.html);
+      return finalizeCachedPageResponse(staleResponse, options, cachedValue.html);
     }
 
     const generatedPageData =

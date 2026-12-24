@@ -507,21 +507,6 @@ describe("dev Cache-Control (Pages Router, Cloudflare dev)", () => {
   );
 
   it(
-    "keeps a notFound data response's own policy when getServerSideProps sets the marker header",
-    async () => {
-      const res = await fetch(
-        `${baseUrl}/_next/data/${await buildId()}/not-found-spoofed-marker.json`,
-        { headers: { "x-nextjs-data": "1" }, redirect: "manual" },
-      );
-      expect(await res.text()).toBe('{"notFound":true}');
-      expect(res.status).toBe(404);
-      expect(res.headers.get("cache-control")).toBe(PRIVATE_NEVER_CACHE);
-      expect(res.headers.has("x-vinext-pages-own-cache-control")).toBe(false);
-    },
-    TIMEOUT,
-  );
-
-  it(
     "keeps the policy of a response getServerSideProps ended",
     async () => {
       const { body, cacheControl } = await get("/ends-response");
@@ -531,26 +516,19 @@ describe("dev Cache-Control (Pages Router, Cloudflare dev)", () => {
     TIMEOUT,
   );
 
-  // Only the handler's own mark keeps a policy: a page that sets the marker's
-  // header itself (from getServerSideProps and next.config, whose copy, the
-  // app's own header, may reach the response), or renders with a 3xx status
-  // but no redirect result, still reaches pages-handler.ts's development
-  // `no-store`.
-  for (const [route, status] of [
-    ["/spoofed-marker", 200],
-    ["/redirect-status", 301],
-  ] as const) {
-    it(
-      `sends no-store for the rendered ${route} document`,
-      async () => {
-        const res = await fetch(`${baseUrl}${route}`, { redirect: "manual" });
-        await res.text();
-        expect(res.status).toBe(status);
-        expect(res.headers.get("cache-control")).toBe("no-store");
-      },
-      TIMEOUT,
-    );
-  }
+  // Only a redirect result keeps its policy: a page that renders with a 3xx
+  // status but no redirect result still reaches pages-handler.ts's
+  // development `no-store`.
+  it(
+    "sends no-store for a rendered document with a 3xx status",
+    async () => {
+      const res = await fetch(`${baseUrl}/redirect-status`, { redirect: "manual" });
+      await res.text();
+      expect(res.status).toBe(301);
+      expect(res.headers.get("cache-control")).toBe("no-store");
+    },
+    TIMEOUT,
+  );
 
   // Next.js only answers a subresource with its plain-text, never-cache 404
   // when routing finds no output; a matched page that renders a 404 status
@@ -594,7 +572,6 @@ describe("dev Cache-Control (Pages Router, Cloudflare dev)", () => {
       expect(res.status).toBe(405);
       expect(res.headers.get("allow")).toBe("GET, HEAD");
       expect(res.headers.get("cache-control")).toBeNull();
-      expect(res.headers.has("x-vinext-pages-own-cache-control")).toBe(false);
     },
     TIMEOUT,
   );

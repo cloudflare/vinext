@@ -18,12 +18,7 @@ import { mergeRouteParamsIntoQuery, parseQueryString as parseQuery } from "../ut
 import { patternToNextFormat } from "../routing/route-validation.js";
 import { normalizePathnameForRouteMatch } from "../routing/utils.js";
 import { matchRouteWithTrieRawPathnameExcluding } from "../routing/route-matching.js";
-import {
-  extractLocaleFromUrl,
-  isLocaleRedirect,
-  markLocaleRedirect,
-  resolvePagesI18nRequest,
-} from "./pages-i18n.js";
+import { extractLocaleFromUrl, markLocaleRedirect, resolvePagesI18nRequest } from "./pages-i18n.js";
 import { createPagesReqRes } from "./pages-node-compat.js";
 import {
   appendPagesPreviewClearCookies,
@@ -46,7 +41,7 @@ import {
 } from "./pages-static-paths-usage.js";
 import { resolvePagesPageMethodResponse } from "./pages-page-method.js";
 import { pagesNoFallbackHeaderValue, withoutPagesNoFallbackHeader } from "./pages-no-fallback.js";
-import { markPagesOwnCacheControl, pagesDevCacheControl } from "./pages-dev-cache-control.js";
+import { pagesDevCacheControl } from "./pages-dev-cache-control.js";
 import {
   applyPagesPrerenderRevalidateHeader,
   renderPagesPageResponse,
@@ -114,7 +109,6 @@ import {
   NEXTJS_DEPLOYMENT_ID_HEADER,
   VINEXT_CACHE_HEADER,
   VINEXT_PAGES_NO_FALLBACK_HEADER,
-  VINEXT_PAGES_OWN_CACHE_CONTROL_HEADER,
   VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_REVALIDATED_CACHE_TAG_HEADER,
@@ -191,27 +185,14 @@ export function finalizePagesPreviewResponse(
 }
 
 /**
- * Send a page response with its development Cache-Control
- * ({@link pagesDevCacheControl}), dropping the internal marker.
+ * Give a response the page handler rendered its development Cache-Control
+ * ({@link pagesDevCacheControl}), as Next.js's pages-handler.ts sets it once
+ * the page has rendered. Responses that leave before that keep their own.
  */
-function withPagesDevCacheControl(response: Response, request: Request): Response {
-  // A locale redirect is answered before the page, as in Next.js, and keeps
-  // the marker its later handling reads off the response object.
-  if (isLocaleRedirect(response)) return response;
-  const hasMarker = response.headers.has(VINEXT_PAGES_OWN_CACHE_CONTROL_HEADER);
+function applyPagesDevCacheControl(response: Response, request: Request): Response {
   const cacheControl = pagesDevCacheControl(response, request);
-  if (!hasMarker && cacheControl === null) return response;
-  const headers = new Headers(response.headers);
-  headers.delete(VINEXT_PAGES_OWN_CACHE_CONTROL_HEADER);
-  if (cacheControl !== null) applyCdnResponseHeaders(headers, { cacheControl });
-  return preservePagesBodyMetadata(
-    response,
-    new Response(response.body, {
-      headers,
-      status: response.status,
-      statusText: response.statusText,
-    }),
-  );
+  if (cacheControl !== null) applyCdnResponseHeaders(response.headers, { cacheControl });
+  return response;
 }
 
 function withPagesCacheState(
@@ -608,6 +589,10 @@ export function createPagesPageHandler(
 
   // The handler's own `fallback: false` rejections (see the returned wrapper).
   const noFallbackRejections = new WeakSet<Response>();
+  // Development: responses user code sent on a page's `res`. Next.js's
+  // pages-handler.ts never reaches its development `no-store` once the
+  // response has ended, so they keep their own Cache-Control.
+  const endedResponses = new WeakSet<Response>();
 
   // The recursive render function — defined inside so it can self-call for
   // fallback/error renders without leaking the `opts` closure to callers.
@@ -621,6 +606,17 @@ export function createPagesPageHandler(
   ): Promise<Response> {
     let isDataReq = !!(options && options.isDataReq);
     const requestUrl = new URL(request.url);
+    // Development: a page or error page this call rendered, or the /404
+    // router-server.ts renders for a miss, gets pages-handler.ts's `no-store`.
+    // A response user code ended (`source`, before the handler's own finishing
+    // steps) keeps its own, and stays marked for a recursive 404 render's
+    // caller.
+    const withDevCacheControl = (response: Response, source: Response = response): Response => {
+      if (!isDev) return response;
+      if (!endedResponses.has(source)) return applyPagesDevCacheControl(response, request);
+      endedResponses.add(response);
+      return response;
+    };
     const rawOriginalUrl =
       options && typeof options.originalUrl === "string"
         ? options.originalUrl
@@ -643,7 +639,9 @@ export function createPagesPageHandler(
     // When the worker pipeline forwards an unrewritten data URL as the `url`
     // arg, normalize it to the page path here.
     if (!isDataReq) {
-      if (initialDataNorm.notFoundResponse) return initialDataNorm.notFoundResponse;
+      if (initialDataNorm.notFoundResponse) {
+        return withDevCacheControl(initialDataNorm.notFoundResponse);
+      }
       if (initialDataNorm.isDataReq) {
         isDataReq = true;
         dataRequestPathname = initialDataNorm.normalizedPathname;
@@ -738,13 +736,6 @@ export function createPagesPageHandler(
           ? null
           : matchPageRoute(routeUrl);
     let isRouteMissErrorRender = false;
-    // The plain-text 404 router-server.ts sends a subresource once routing
-    // finds no output, with its never-cache policy, before any page renders.
-    const subresourceNotFound = (): Response => {
-      const response = notFoundStaticAssetResponse(undefined, request.method);
-      if (isDev) markPagesOwnCacheControl(response.headers);
-      return response;
-    };
 
     let renderStatusCodeOverride = statusCode;
     let renderAsPath = asPath;
@@ -755,13 +746,13 @@ export function createPagesPageHandler(
       // router-server.ts `isNonHtmlSecFetchDest()` check, which runs before
       // its `_next/data` miss response too.
       if (isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))) {
-        return subresourceNotFound();
+        return notFoundStaticAssetResponse(undefined, request.method);
       }
       if (isDataReq) {
-        return buildNextDataNotFoundResponse();
+        return withDevCacheControl(buildNextDataNotFoundResponse());
       }
       if (!renderErrorPageOnMiss) {
-        return buildDefaultPagesNotFoundResponse();
+        return withDevCacheControl(buildDefaultPagesNotFoundResponse());
       }
       const notFoundRoute = findNotFoundRoute();
       if (notFoundRoute) {
@@ -770,7 +761,7 @@ export function createPagesPageHandler(
         renderStatusCodeOverride = 404;
         renderAsPath = routeUrl;
       } else {
-        return buildDefaultPagesNotFoundResponse();
+        return withDevCacheControl(buildDefaultPagesNotFoundResponse());
       }
     }
 
@@ -1069,7 +1060,7 @@ export function createPagesPageHandler(
 
         const PageComponent = pageModule.default as ComponentType | undefined;
         if (!PageComponent) {
-          return renderErrorResponse("Page has no default export");
+          return withDevCacheControl(renderErrorResponse("Page has no default export"));
         }
 
         // Next.js answers 405 only for a getStaticProps page (base-server.ts
@@ -1094,12 +1085,7 @@ export function createPagesPageHandler(
             hasGetServerSideProps: typeof pageModule.getServerSideProps === "function",
             method: request.method,
           });
-          if (methodResponse) {
-            // base-server.ts answers it before the page renders, so it never
-            // reaches pages-handler.ts's development `no-store`.
-            if (isDev) markPagesOwnCacheControl(methodResponse.headers);
-            return methodResponse;
-          }
+          if (methodResponse) return methodResponse;
         }
 
         const pageModuleUrl = resolveClientModuleUrl(
@@ -1184,7 +1170,7 @@ export function createPagesPageHandler(
             // Next.js's pages-handler.ts never reaches its development
             // `no-store` once the response has ended.
             reqRes.responsePromise = reqRes.responsePromise.then((response) => {
-              markPagesOwnCacheControl(response.headers);
+              endedResponses.add(response);
               return response;
             });
           }
@@ -1335,7 +1321,6 @@ export function createPagesPageHandler(
 
         const pageDataResult = await resolvePagesPageData({
           isDataReq,
-          isDev,
           knownNoFallbackRejection: options?.noFallbackRejected === route.pattern,
           err: err instanceof Error ? err : undefined,
           applyRequestContexts: applySSRContext,
@@ -1473,7 +1458,7 @@ export function createPagesPageHandler(
           pageDataResult.noFallback &&
           isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))
         ) {
-          return subresourceNotFound();
+          return notFoundStaticAssetResponse(undefined, request.method);
         }
 
         if (pageDataResult.kind === "notFound") {
@@ -1503,6 +1488,7 @@ export function createPagesPageHandler(
               pageDataResult.responseHeaders,
             );
           }
+          const renderedNotFoundResponse = notFoundResponse;
           notFoundResponse = stripPagesNotFoundFramingHeaders(notFoundResponse);
 
           if (isOnDemandRevalidate) {
@@ -1521,7 +1507,10 @@ export function createPagesPageHandler(
               pageDataResult.revalidateSeconds,
             );
           }
-          return finalizePagesPreviewResponse(withBrowserPolicy(notFoundResponse), preview);
+          return withDevCacheControl(
+            finalizePagesPreviewResponse(withBrowserPolicy(notFoundResponse), preview),
+            renderedNotFoundResponse,
+          );
         }
         if (pageDataResult.kind === "response") {
           // The visitor already has the response user code sent; leave it as is.
@@ -1546,7 +1535,16 @@ export function createPagesPageHandler(
             // case, which sets its never-cache policy and, with middleware,
             // answers the data request with the soft miss before any render.
             applyCdnResponseHeaders(response.headers, { cacheControl: NEVER_CACHE_CONTROL });
-            markPagesOwnCacheControl(response.headers);
+          } else if (
+            pageDataResult.noFallback ||
+            pageDataResult.cachedPage ||
+            endedResponses.has(pageDataResult.response)
+          ) {
+            // Without middleware, the router renders /404 for that miss. A
+            // cached page is sent like a rendered one. Redirect results,
+            // `notFound` data responses and responses user code sent leave
+            // pages-handler.ts before its development `no-store`.
+            response = withDevCacheControl(response, pageDataResult.response);
           }
           return response;
         }
@@ -1661,14 +1659,16 @@ export function createPagesPageHandler(
           // Next.js answers a data request on the same res getServerSideProps
           // wrote, so a status it set there (seeded with the page's own
           // status) reaches the client, as on the HTML response.
-          return finalizePagesPreviewResponse(
-            withBrowserPolicy(
-              buildNextDataPropsJsonResponse(renderProps, safeJsonStringify, {
-                headers,
-                status: gsspRes ? gsspRes.statusCode : undefined,
-              }),
+          return withDevCacheControl(
+            finalizePagesPreviewResponse(
+              withBrowserPolicy(
+                buildNextDataPropsJsonResponse(renderProps, safeJsonStringify, {
+                  headers,
+                  status: gsspRes ? gsspRes.statusCode : undefined,
+                }),
+              ),
+              preview,
             ),
-            preview,
           );
         }
 
@@ -1691,6 +1691,7 @@ export function createPagesPageHandler(
         let pageResponse = await renderTracedPagesPageResponse(pageResponseOptions);
         // The visitor already has the response user code sent; leave it as is.
         if (sendsEarly && pageResponseSent()) return pageResponse;
+        const renderedPageResponse = pageResponse;
         if (shouldApplyErrorResponsePolicy) {
           pageResponse = applyPagesErrorCachePolicy(
             pageResponse,
@@ -1704,7 +1705,10 @@ export function createPagesPageHandler(
               : undefined,
           );
         }
-        return finalizePagesPreviewResponse(withBrowserPolicy(pageResponse), preview);
+        return withDevCacheControl(
+          finalizePagesPreviewResponse(withBrowserPolicy(pageResponse), preview),
+          renderedPageResponse,
+        );
       } catch (e) {
         await reportSsrError(e);
 
@@ -1760,10 +1764,18 @@ export function createPagesPageHandler(
             }
           }
         }
-        return markDataMethodsError(renderErrorResponse("Internal Server Error"));
+        return markDataMethodsError(
+          withDevCacheControl(renderErrorResponse("Internal Server Error")),
+        );
       }
     });
-    if (!sendsEarly) return closeAfterResponseWithBody(await rendering, uCtx);
+    // A recursive 404 render's caller reads whether user code ended it.
+    const closeResponse = (response: Response): Response => {
+      const closed = closeAfterResponseWithBody(response, uCtx);
+      if (endedResponses.has(response)) endedResponses.add(closed);
+      return closed;
+    };
+    if (!sendsEarly) return closeResponse(await rendering);
 
     const settled = await Promise.race([
       rendering.then((response) => ({ response, rendered: true })),
@@ -1786,18 +1798,20 @@ export function createPagesPageHandler(
         ),
       );
     }
-    return closeAfterResponseWithBody(settled.response, uCtx);
+    return closeResponse(settled.response);
   }
 
   // The request pipeline resumes routing on this marker, so only the
   // handler's own rejection may carry it. A copy that user code set (through
   // getServerSideProps or getInitialProps response headers) is dropped.
   return async (...args: Parameters<typeof renderPage>): Promise<Response> => {
-    let response = await renderPage(...args);
-    if (noFallbackRejections.has(response)) return response;
-    if (response.headers.has(VINEXT_PAGES_NO_FALLBACK_HEADER)) {
-      response = withoutPagesNoFallbackHeader(response);
+    const response = await renderPage(...args);
+    if (
+      noFallbackRejections.has(response) ||
+      !response.headers.has(VINEXT_PAGES_NO_FALLBACK_HEADER)
+    ) {
+      return response;
     }
-    return isDev ? withPagesDevCacheControl(response, args[0]) : response;
+    return withoutPagesNoFallbackHeader(response);
   };
 }

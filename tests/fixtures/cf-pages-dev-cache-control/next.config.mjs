@@ -7,11 +7,6 @@ export default {
     return [
       { source: "/config", headers: cacheable },
       { source: "/ends-response", headers: cacheable },
-      // A next.config copy of the page handler's internal marker header.
-      {
-        source: "/spoofed-marker",
-        headers: [...cacheable, { key: "x-vinext-pages-own-cache-control", value: "1" }],
-      },
       { source: "/redirect-status", headers: cacheable },
     ];
   },

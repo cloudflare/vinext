@@ -38,7 +38,6 @@ import { after } from "../packages/vinext/src/shims/server.js";
 import { Main, NextScript } from "../packages/vinext/src/shims/document.js";
 import {
   VINEXT_PAGES_NO_FALLBACK_HEADER,
-  VINEXT_PAGES_OWN_CACHE_CONTROL_HEADER,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_REVALIDATED_CACHE_TAG_HEADER,
 } from "../packages/vinext/src/server/headers.js";
@@ -619,7 +618,99 @@ describe("createPagesPageHandler — on-demand terminal responses", () => {
     expect(await response.text()).toBe("This page could not be found");
     expect(response.headers.get("x-nextjs-cache")).toBe("REVALIDATED");
     expect(response.headers.get("cache-control")).toBeNull();
-    expect(response.headers.has(VINEXT_PAGES_OWN_CACHE_CONTROL_HEADER)).toBe(false);
+  });
+
+  // A cached page reaches pages-handler.ts's development `no-store` like a
+  // rendered one; a cached redirect result leaves before it.
+  it("sends no-store for a cached page and keeps a cached redirect's policy in development", async () => {
+    setCdnCacheAdapter(new DefaultCdnCacheAdapter());
+    await isrSet(
+      pagesIsrCacheKey("/dev-cached-page", "test-build-id"),
+      {
+        kind: "PAGES",
+        html: "<p>cached</p>",
+        pageData: { pageProps: {} },
+        headers: undefined,
+        status: 200,
+      },
+      { cacheControl: { revalidate: 3600 } },
+    );
+    await isrSet(
+      pagesIsrCacheKey("/dev-cached-redirect", "test-build-id"),
+      {
+        kind: "REDIRECT",
+        props: { pageProps: { __N_REDIRECT: "/elsewhere", __N_REDIRECT_STATUS: 307 } },
+      },
+      { cacheControl: { revalidate: 3600 } },
+    );
+    const getStaticProps = async () => ({ props: {}, revalidate: 3600 });
+    const handler = createPagesPageHandler(
+      makeOpts({
+        isDev: true,
+        pageRoutes: [
+          makeRoute("/dev-cached-page", makePageModule({ getStaticProps })),
+          makeRoute("/dev-cached-redirect", makePageModule({ getStaticProps })),
+        ],
+      }),
+    );
+
+    const page = await handler(
+      new Request("http://localhost/dev-cached-page"),
+      "/dev-cached-page",
+      null,
+      null,
+      null,
+    );
+    expect(page.headers.get("x-vinext-cache")).toBe("HIT");
+    expect(await page.text()).toBe("<p>cached</p>");
+    expect(page.headers.get("cache-control")).toBe("no-store");
+
+    const redirect = await handler(
+      new Request("http://localhost/dev-cached-redirect"),
+      "/dev-cached-redirect",
+      null,
+      null,
+      null,
+    );
+    expect(redirect.status).toBe(307);
+    expect(redirect.headers.get("location")).toBe("/elsewhere");
+    expect(redirect.headers.get("cache-control")).toBe("s-maxage=3600, stale-while-revalidate");
+  });
+
+  // The 404 a getServerSideProps `notFound` result renders gets the
+  // development `no-store`, unless the 404 page's own hook ended the response:
+  // that one keeps the policy the handler gave it before (a known limitation).
+  it("leaves a 404 the 404 page's hook ended without the development no-store", async () => {
+    const notFoundPage = Object.assign(() => null, {
+      getInitialProps: ({ res }: { res: { end(body: string): void } }) => {
+        res.end("ended by the 404 page");
+        return {};
+      },
+    });
+    const source = makeRoute(
+      "/dev-gssp-not-found",
+      makePageModule({ getServerSideProps: async () => ({ notFound: true }) }),
+    );
+    const render = (notFoundRoute: PageRoute) =>
+      createPagesPageHandler(makeOpts({ isDev: true, pageRoutes: [source, notFoundRoute] }))(
+        new Request("http://localhost/dev-gssp-not-found"),
+        "/dev-gssp-not-found",
+        null,
+        null,
+        null,
+      );
+
+    const ended = await render(makeRoute("/404", { default: notFoundPage }));
+    expect(await ended.text()).toBe("ended by the 404 page");
+    expect(ended.status).toBe(404);
+    expect(ended.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+
+    const rendered = await render(makeRoute("/404"));
+    await rendered.text();
+    expect(rendered.status).toBe(404);
+    expect(rendered.headers.get("cache-control")).toBe("no-store");
   });
 });
 
