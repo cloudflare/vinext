@@ -61,15 +61,19 @@ test("preserves Cache Components ownership while probing inside workerd", async 
   expect(privateRuntime.headers()["cache-control"]).toContain("no-store");
   expect(privateRuntime.headers()["cdn-cache-control"]).toBeUndefined();
 
+  // Like Next.js's Cache Components prerender, `await headers()` never
+  // resolves while probing (packages/next/src/server/request/headers.ts,
+  // `makeHangingHeaders`), so the probe classifies the route dynamic without
+  // reaching the error, which the request render still hits.
   const dynamicErrorProbe = await request.get("/dynamic-error", { headers });
   await expect(dynamicErrorProbe.json()).resolves.toMatchObject({
     kind: "app-page",
     pattern: "/dynamic-error",
-    reason: "route returned HTTP 500",
-    state: "probe-failed",
-    status: 500,
+    reason: "`headers()` requires request-time execution",
+    state: "dynamic",
     version: 1,
   });
+  expect((await request.get("/dynamic-error")).status()).toBe(500);
 
   const invalidNestingProbe = await request.get("/use-cache-invalid-nesting", { headers });
   await expect(invalidNestingProbe.json()).resolves.toMatchObject({
