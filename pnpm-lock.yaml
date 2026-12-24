@@ -2435,6 +2435,8 @@ importers:
 
   tests/fixtures/pages-cjs-dependency: {}
 
+  tests/fixtures/pages-cjs-js-named-import: {}
+
   tests/fixtures/pages-cjs-package-scope: {}
 
   tests/fixtures/pages-declaration-special-files: {}

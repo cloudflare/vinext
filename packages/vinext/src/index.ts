@@ -131,7 +131,11 @@ import {
   createPagesFontOwnerManifestPlugin,
 } from "./plugins/font-owner-manifest.js";
 import { fontOwnerKey } from "./build/font-owner-manifest.js";
-import { createServerModuleScopePlugin, realDirectoryPath } from "./plugins/server-module-scope.js";
+import {
+  createServerModuleScopePlugin,
+  readPackageScopeType,
+  realDirectoryPath,
+} from "./plugins/server-module-scope.js";
 import {
   createRscScanGlobImportsPlugin,
   isRscScanGlobImportsAffected,
@@ -462,6 +466,7 @@ import {
 import { createWorkerUseServerPlugins } from "./plugins/worker-use-server.js";
 import { createRequireContextPlugin } from "./plugins/require-context.js";
 import {
+  addModuleExportsObjectKeys,
   commonJsEsmFacadeOptimizeDepsPlugin,
   stripEsmCommonJsExportFacade,
 } from "./plugins/commonjs-esm-facade.js";
@@ -3370,7 +3375,16 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           return transformed;
         }
         const stripped = stripEsmCommonJsExportFacade(transformed.code);
-        return stripped === undefined ? transformed : { ...transformed, code: stripped };
+        if (stripped !== undefined) return { ...transformed, code: stripped };
+        const withObjectKeys = addModuleExportsObjectKeys(code, transformed.code, id);
+        if (withObjectKeys === undefined) return transformed;
+        // Turbopack reads a `.js` file in a `"type": "module"` package as ESM,
+        // whatever its syntax, so `module.exports` gives it no named exports.
+        // A `.cjs` file stays CommonJS there.
+        const file = toSlash(stripViteModuleQuery(id));
+        return !/\.c[jt]s$/i.test(file) && readPackageScopeType(path.dirname(file)) === "module"
+          ? transformed
+          : { ...transformed, code: withObjectKeys };
       });
     };
     // Modules without any syntax vite-plugin-commonjs could rewrite never
