@@ -60,6 +60,10 @@ type AppFallbackRendererFontProviders = {
   getFontLinks: (owners?: FontOwners) => string[];
   getFontPreloads: (owners?: FontOwners) => AppPageFontPreload[];
   getFontStyles: (owners?: FontOwners) => string[];
+  /** The stylesheets of the owners' server font CSS modules. */
+  getFontStylesheets?: (owners: FontOwners) => Promise<string[]>;
+  /** next.config's `crossOrigin` for those stylesheets. */
+  fontCrossOrigin?: "anonymous" | "use-credentials";
 };
 
 type AppFallbackRendererOptions<TModule extends AppPageModule = AppPageModule> = {
@@ -272,6 +276,8 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
       getFontLinks: () => fontProviders.getFontLinks(owners),
       getFontPreloads: () => fontProviders.getFontPreloads(owners),
       getFontStyles: () => fontProviders.getFontStyles(owners),
+      getFontStylesheets: () => fontProviders.getFontStylesheets?.(owners) ?? Promise.resolve([]),
+      fontCrossOrigin: fontProviders.fontCrossOrigin,
     };
   }
 

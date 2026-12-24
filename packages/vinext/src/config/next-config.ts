@@ -407,6 +407,11 @@ export type NextConfig = {
      * Defaults to 50000000.
      */
     maximumResponseBody?: number;
+    /**
+     * Most redirects of a local source the image endpoint follows before
+     * answering 508. Defaults to 3.
+     */
+    maximumRedirects?: number;
   };
   /**
    * Enable React Strict Mode. When `true`, the client root is wrapped in
@@ -679,6 +684,14 @@ export type ResolvedNextConfig = {
   transpilePackages: string[];
   /** Packages treated as application code by Turbopack's foreign-code condition. */
   turbopackTranspilePackages: string[];
+  /**
+   * Whether webpack lets a module outside the project root import global CSS
+   * that also lives outside it: `!!transpilePackages || !!experimental.craCompat`,
+   * like `shouldIncludeExternalCSSImports` in Next's webpack CSS rules
+   * (build/webpack/config/blocks/css/index.ts). Any `transpilePackages` value
+   * counts, even an empty array.
+   */
+  includeExternalCssImports: boolean;
   /** Inline app CSS into production HTML (from experimental.inlineCss). */
   inlineCss: boolean;
   /** Whether `experimental.nextScriptWorkers` (Partytown for next/script) is on. */
@@ -1586,6 +1599,30 @@ async function resolveBuildId(
  * under a basePath. An unset list stays unset; the image endpoint then applies the
  * Next.js default.
  */
+function resolveImageMaximumRedirects(maximumRedirects: unknown): number | undefined {
+  if (maximumRedirects === undefined) return undefined;
+  // Next.js's config schema (`z.number().int().min(0).max(20)`), fatal for
+  // `images`. The image endpoint counts redirects down from it, so it must be
+  // a finite count.
+  if (
+    typeof maximumRedirects !== "number" ||
+    !Number.isInteger(maximumRedirects) ||
+    maximumRedirects < 0 ||
+    maximumRedirects > 20
+  ) {
+    throw new Error(
+      `Specified images.maximumRedirects should be an integer from 0 to 20, received ${
+        typeof maximumRedirects === "number"
+          ? maximumRedirects
+          : maximumRedirects === null
+            ? "null"
+            : typeof maximumRedirects
+      }.\n` + "See more info here: https://nextjs.org/docs/messages/invalid-images-config",
+    );
+  }
+  return maximumRedirects;
+}
+
 function resolveImageLocalPatterns(
   localPatterns: unknown,
 ): Array<{ pathname?: string; search?: string }> | undefined {
@@ -2282,6 +2319,7 @@ export async function resolveNextConfig(
       optimizePackageImports: [],
       transpilePackages: [],
       turbopackTranspilePackages: [...DEFAULT_TRANSPILED_PACKAGES],
+      includeExternalCssImports: false,
       inlineCss: false,
       nextScriptWorkers: false,
       globalNotFound: false,
@@ -2695,6 +2733,7 @@ export async function resolveNextConfig(
             : { ...pattern },
         ),
         localPatterns: resolveImageLocalPatterns(config.images.localPatterns),
+        maximumRedirects: resolveImageMaximumRedirects(config.images.maximumRedirects),
       }
     : undefined;
 
@@ -2755,6 +2794,7 @@ export async function resolveNextConfig(
     optimizePackageImports,
     transpilePackages,
     turbopackTranspilePackages,
+    includeExternalCssImports: !!experimental?.craCompat || !!config.transpilePackages,
     inlineCss,
     nextScriptWorkers,
     globalNotFound,

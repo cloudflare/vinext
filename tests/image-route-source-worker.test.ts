@@ -162,6 +162,18 @@ describe("/_next/image with a route-served source on the Workers runtime (App Ro
     await expectNotModified(url, etag);
   });
 
+  // Next.js serves an image as-is with its source's ETag, base64url-encoded
+  // (extractEtag in packages/next/src/server/image-optimizer.ts), and answers
+  // it with a 304 (sendEtagResponse), for a public file as for a route.
+  it("answers a public file's ETag with 304", async () => {
+    const url = imageUrl(baseUrl(), "/vinext-image.png");
+    const res = await fetch(url);
+    const etag = res.headers.get("etag");
+    await expectPng(res);
+    expect(etag).toMatch(/^[\w-]+$/);
+    await expectNotModified(url, etag);
+  });
+
   // Next.js' fetchInternalImage runs the source with the image request's
   // method, HEAD as GET, and without the image request's body. The fixture's
   // HEAD and bodyless POST answer an image, and its GET does not.
@@ -174,11 +186,14 @@ describe("/_next/image with a route-served source on the Workers runtime (App Ro
       await res.arrayBuffer();
     }
 
-    // Next.js serves a static file to GET and HEAD only, so a POST's public
-    // file source is refused like any other non-2xx source, not a 500.
+    // Next.js serves a static file to GET and HEAD only (router-server.ts
+    // answers 405), so a POST's public file source is refused with that
+    // status, like any other non-2xx source, not a 500.
     const publicFile = await fetch(imageUrl(baseUrl(), "/vinext-image.png"), { method: "POST" });
-    expect(publicFile.status).toBe(400);
-    expect(await publicFile.text()).toBe("The requested resource isn't a valid image.");
+    expect(publicFile.status).toBe(405);
+    expect(await publicFile.text()).toBe(
+      '"url" parameter is valid but internal response is invalid',
+    );
   });
 
   // Next.js' fetchInternalImage reads any 2xx source, and refuses one with no
@@ -189,6 +204,15 @@ describe("/_next/image with a route-served source on the Workers runtime (App Ro
 
   it("refuses a Route Handler's SVG and a page's HTML", async () => {
     await expectRefused(baseUrl(), "/image-route-source/svg", "/about");
+  });
+
+  // Ported from Next.js: test/e2e/image-optimizer/util.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/image-optimizer/util.ts
+  // ("should error if the resource isn't a valid image").
+  it("refuses a public file that is no image as an invalid image", async () => {
+    const res = await fetch(imageUrl(baseUrl(), "/dev-module-urls.js"));
+    expect(res.status).toBe(400);
+    expect(await res.text()).toBe("The requested resource isn't a valid image.");
   });
 });
 
