@@ -353,10 +353,12 @@ describe("emitStandaloneOutput", () => {
     writeFile(appRoot, "dist/client/_next/static/main.js", "console.log('client');\n");
     writeFile(appRoot, "dist/server/entry.js", "console.log('server');\n");
     // missing-required is in the manifest but not installed in node_modules.
+    // The app declares it, so it stays required even though the bundler
+    // couldn't resolve it.
     writeFile(
       appRoot,
       "dist/server/vinext-externals.json",
-      externalsManifest(["missing-required"]),
+      externalsManifest(["missing-required"], ["missing-required"]),
     );
 
     const fakeVinextRoot = path.join(tmpDir, "fake-vinext");

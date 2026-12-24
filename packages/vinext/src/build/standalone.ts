@@ -74,8 +74,9 @@ function runtimeDeps(pkg: PackageJson): string[] {
  *
  * The manifest (`dist/server/vinext-externals.json`) contains the exact set of
  * npm packages that the bundler left external in the SSR/RSC output — i.e.
- * packages that the server bundle actually imports at runtime — and which of
- * them it couldn't resolve. Using this
+ * packages that the server bundle still references. Its `unresolved` list
+ * names those the bundler couldn't resolve, such as guarded requires of
+ * packages that may never load at runtime. Using this
  * instead of scanning emitted files with regexes or seeding from
  * `package.json#dependencies` avoids both false negatives (missed imports) and
  * false positives (client-only deps that are never loaded server-side).
