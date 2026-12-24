@@ -402,9 +402,8 @@ async function drainProbeBody(
           timeout = setTimeout(() => resolve(null), 0);
         });
         graceReads += 1;
-        if (graceReads > PROBE_BODY_GRACE_READ_LIMIT) {
-          return { kind: "error", reason: PROBE_BODY_DEADLINE_FAILURE };
-        }
+        // Still unfinished, as at the deadline.
+        if (graceReads > PROBE_BODY_GRACE_READ_LIMIT) return PROBE_BODY_DEADLINE;
         ended = graceEnded;
       } else {
         ended = new Promise<null>((resolve) => {

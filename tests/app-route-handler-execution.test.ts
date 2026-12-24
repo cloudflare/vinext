@@ -1264,6 +1264,36 @@ describe("app route handler execution helpers", () => {
     expect(await finalized.json()).toMatchObject({ reason: "body-boom", state: "probe-failed" });
   });
 
+  it("records a probe dynamic whose body still has more past its deadline after a late headers() read", async () => {
+    const ctx = {
+      [CACHEABILITY_REQUEST_STATE]: {
+        captureDeadlineAt: Date.now() - 1,
+        mode: "probe" as const,
+        probeBailout: {
+          kind: "late-request-api" as const,
+          outcome: {
+            cacheable: false,
+            dynamicUsage: true,
+            reason: "`headers()` requires request-time execution",
+          },
+        },
+        route: { kind: "app-route" as const, pattern: "/api/report" },
+      },
+      waitUntil() {},
+    };
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        // More chunks than the reads one task past the deadline gets.
+        for (let i = 0; i < 300; i++) controller.enqueue(new Uint8Array([i % 256]));
+      },
+    });
+    const finalized = await finalizeWorkerCacheabilityResponse(new Response(body), ctx);
+    expect(await finalized.json()).toMatchObject({
+      reason: "`headers()` requires request-time execution",
+      state: "dynamic",
+    });
+  });
+
   it("fails a probe whose body already failed when its deadline passed after a late headers() read", async () => {
     const ctx = {
       [CACHEABILITY_REQUEST_STATE]: {
