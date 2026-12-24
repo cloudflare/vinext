@@ -66,6 +66,9 @@ describe("use-cache-hanging (build)", () => {
     // too, instead of hanging the build while its key is serialized.
     expect(output).toContain(expectedTimeoutErrorMessage("/hanging-input"));
     expect(output).toContain(expectedTimeoutErrorMessage("/hanging-capture"));
+    // A fill that runs after request data read without awaiting it still
+    // times out, also while the build validates the page's static shell.
+    expect(output).toContain(expectedTimeoutErrorMessage("/hole-before-fill"));
     // The runtime and dynamic pages are dynamic holes the prerender never fills.
     expect(output).not.toContain(expectedTimeoutErrorMessage("/runtime"));
     expect(output).not.toContain(expectedTimeoutErrorMessage("/dynamic"));

@@ -84,7 +84,10 @@ import {
 } from "./cacheability-classification.js";
 import { workUnitAsyncStorage } from "./internal/work-unit-async-storage.js";
 import { suppressHangingPromiseAbortRejections } from "./internal/make-hanging-promise.js";
-import { trackPrerenderStaticShellTask } from "./prerender-static-shell.js";
+import {
+  isInPrerenderStaticShellRender,
+  trackPrerenderStaticShellTask,
+} from "./prerender-static-shell.js";
 import type { VinextCacheFunctionInvocation } from "../server/multi-stage.js";
 import { shareIsolatePromise } from "../server/isolate-shared-promise.js";
 import { isInsideWorkStoreScope } from "./internal/work-store-scope.js";
@@ -387,8 +390,11 @@ function prepareUseCacheFillTimeout(
       // Next.js leaves a prerender's code after a dynamic API suspended, so it
       // never runs a fill there. vinext's prerender carries on, and skips the
       // page as dynamic: a fill started once the render turned dynamic is
-      // one Next.js doesn't run, and gets no timeout.
-      if (isRenderDynamicLatched()) return undefined;
+      // one Next.js doesn't run, and gets no timeout. A render that validates
+      // its static shell suspends at each dynamic API as Next.js's does, so a
+      // fill it still runs (after an unawaited `headers()`, say) is one
+      // Next.js runs too, and keeps its timeout: the validation waits for it.
+      if (isRenderDynamicLatched() && !isInPrerenderStaticShellRender()) return undefined;
       route = workUnit.route;
       record = (error) => workUnit.signalPrerenderError?.(error);
       track = workUnit.trackPrerenderCacheRead;
