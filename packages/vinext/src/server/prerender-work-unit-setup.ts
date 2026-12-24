@@ -189,8 +189,13 @@ async function runWithPrerenderWorkUnitOwner(
       ...(deadline ? [deadline] : []),
     ]);
     if (result.kind === "deadline") {
-      void render.then((response) => response.body?.cancel()).catch(() => {});
-      return probeDeadlineResponse();
+      // A request API read just before the deadline already ended the
+      // prerender: its bailout only waits its task.
+      if (!failedWith && !bailoutSignaled) {
+        void render.then((response) => response.body?.cancel()).catch(() => {});
+        return probeDeadlineResponse();
+      }
+      result = failedWith ?? (await Promise.race([bailout, failure]));
     }
     if (result.kind === "response") {
       // Like Next.js, which awaits `cacheSignal.cacheReady()` before it
@@ -219,7 +224,8 @@ async function runWithPrerenderWorkUnitOwner(
         await Promise.race([waitForImmediateThenTimer(), ...stops]);
         if (pendingReads.size === 0) break;
       }
-      if (deadlinePassed && !failedWith && !bailoutSignaled) {
+      // A render that already answered with a server error keeps it.
+      if (deadlinePassed && !failedWith && !bailoutSignaled && result.response.status < 500) {
         void result.response.body?.cancel().catch(() => {});
         return probeDeadlineResponse();
       }

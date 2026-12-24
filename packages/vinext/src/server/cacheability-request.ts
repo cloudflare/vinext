@@ -372,28 +372,39 @@ export function finalizeRequestStageCacheabilityProbe(
 
 const PROBE_BODY_DEADLINE_FAILURE = "response body did not complete before the probe deadline";
 
-async function drainProbeBody(response: Response, deadlineAt: number): Promise<string | null> {
+type ProbeBodyFailure = { kind: "deadline" | "error"; reason: string };
+
+const PROBE_BODY_DEADLINE: ProbeBodyFailure = {
+  kind: "deadline",
+  reason: PROBE_BODY_DEADLINE_FAILURE,
+};
+
+async function drainProbeBody(
+  response: Response,
+  deadlineAt: number,
+): Promise<ProbeBodyFailure | null> {
   if (!response.body) return null;
   const reader = response.body.getReader();
   let timeout: ReturnType<typeof setTimeout> | undefined;
   try {
     while (true) {
       const remaining = deadlineAt - Date.now();
-      if (remaining <= 0) return PROBE_BODY_DEADLINE_FAILURE;
+      if (remaining <= 0) return PROBE_BODY_DEADLINE;
       const result = await Promise.race([
         reader.read(),
-        new Promise<never>((_, reject) => {
-          timeout = setTimeout(() => reject(new Error(PROBE_BODY_DEADLINE_FAILURE)), remaining);
+        new Promise<null>((resolve) => {
+          timeout = setTimeout(() => resolve(null), remaining);
         }),
       ]);
       if (timeout !== undefined) {
         clearTimeout(timeout);
         timeout = undefined;
       }
+      if (result === null) return PROBE_BODY_DEADLINE;
       if (result.done) return null;
     }
   } catch (error) {
-    return error instanceof Error ? error.message : String(error);
+    return { kind: "error", reason: error instanceof Error ? error.message : String(error) };
   } finally {
     if (timeout !== undefined) clearTimeout(timeout);
     // Cancellation is cleanup, not part of classification. A user stream may
@@ -1050,8 +1061,7 @@ export async function finalizeWorkerCacheabilityResponse(
   // (such as a Route Handler's past its bounded completion) stays suspended,
   // so the body never ends, but it still makes the route dynamic.
   // Only a body left unfinished at the deadline: a body that failed is broken.
-  const lateBailout =
-    drainFailure === PROBE_BODY_DEADLINE_FAILURE ? readProbeBailout(state) : undefined;
+  const lateBailout = drainFailure?.kind === "deadline" ? readProbeBailout(state) : undefined;
   if (lateBailout) {
     return probeResponse(state, "dynamic", lateBailout.outcome, response.status);
   }
@@ -1059,7 +1069,12 @@ export async function finalizeWorkerCacheabilityResponse(
     return probeResponse(
       state,
       "probe-failed",
-      { cacheable: false, classificationFailure: true, reason: drainFailure, retryable: true },
+      {
+        cacheable: false,
+        classificationFailure: true,
+        reason: drainFailure.reason,
+        retryable: true,
+      },
       response.status,
     );
   }

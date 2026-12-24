@@ -5908,6 +5908,57 @@ describe("request APIs in a Cache Components prerender", () => {
     expect(result).toMatchObject({ reason: "body-boom", state: "probe-failed" });
   });
 
+  it("a body that fails with the deadline's message next to a headers() read still fails the probe", async () => {
+    const { result } = await probeInOwner(
+      500,
+      async ({ headers }) =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            async start(controller) {
+              controller.enqueue(new TextEncoder().encode("start"));
+              await new Promise((resolve) => setTimeout(resolve, 50));
+              const message = "response body did not complete before the probe deadline";
+              await Promise.all([headers(), Promise.reject(new Error(message))]).catch(
+                (error: unknown) => controller.error(error),
+              );
+            },
+          }),
+        ),
+    );
+    expect(result).toMatchObject({ state: "probe-failed" });
+  });
+
+  it("a headers() read just before the probe deadline still makes the probe dynamic", async () => {
+    const deadlineMs = 30;
+    const { result } = await probeInOwner(deadlineMs, ({ headers }) => {
+      const pastDeadline = Date.now() + deadlineMs + 2;
+      return new Promise<Response>(() => {
+        setTimeout(() => {
+          // Block until the deadline timer is due, so it and the read's
+          // bailout are both pending in the same turn.
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, pastDeadline - Date.now());
+          void headers().then(() => {});
+        }, 5);
+      });
+    });
+    expect(result).toMatchObject({
+      reason: "`headers()` requires request-time execution",
+      state: "dynamic",
+    });
+  });
+
+  it("a render's 500 survives a cache read that runs past the probe deadline", async () => {
+    const { workUnitAsyncStorage } =
+      await import("../packages/vinext/src/shims/internal/work-unit-async-storage.js");
+    const { owned, result } = await probeInOwner(50, async () => {
+      const workUnit = workUnitAsyncStorage.getStore();
+      if (workUnit?.type === "prerender") workUnit.trackPrerenderCacheRead?.(new Promise(() => {}));
+      return new Response("failed", { status: 500 });
+    });
+    expect(owned.status).toBe(500);
+    expect(result).toMatchObject({ reason: "route returned HTTP 500", state: "probe-failed" });
+  });
+
   it("a render that answers a caught failure with a 500 keeps it over a read headers()", async () => {
     const { owned, result } = await probeInOwner(1_000, async ({ headers }) =>
       Promise.all([headers(), Promise.reject(new Error("body-boom"))]).then(
