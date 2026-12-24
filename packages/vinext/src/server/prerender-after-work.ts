@@ -4,6 +4,7 @@ import {
 } from "vinext/shims/unified-request-context";
 import type { AfterTaskRunner } from "./after-task-runner.js";
 import { markFullyBufferedBody } from "./fully-buffered-response.js";
+import { markImageOptimizationSignal, readImageOptimizationSignal } from "./image-optimization.js";
 import { preserveStaticFileSignal } from "./static-file-signal.js";
 import {
   VINEXT_PRERENDER_AFTER_DYNAMIC_HEADER,
@@ -95,7 +96,7 @@ export async function finishBuildPrerenderResponse(
     }
     const headers = new Headers(response.headers);
     for (const name of BUILD_AFTER_HEADERS) headers.delete(name);
-    return preserveStaticFileSignal(
+    return preserveHostSignals(
       response,
       new Response(response.body, {
         headers,
@@ -118,9 +119,7 @@ export async function finishBuildPrerenderResponse(
   // Only the runner reports a task's outcome: drop a value next.config
   // headers or middleware put on the response.
   for (const name of BUILD_AFTER_HEADERS) headers.delete(name);
-  // A public file a rewrite routed to is still served by the host from the
-  // response's static-file signal (prod-server.ts).
-  return preserveStaticFileSignal(
+  return preserveHostSignals(
     response,
     markFullyBufferedBody(
       new Response(body, {
@@ -130,6 +129,20 @@ export async function finishBuildPrerenderResponse(
       }),
     ),
   );
+}
+
+/**
+ * Carry the signals a host serves a response from over to `target`, a response
+ * rebuilt from `source`: a public file a rewrite routed to (the static-file
+ * signal) and the image endpoint a rewrite routed to (the image optimization
+ * signal). The prerender server reads both from the response the handler
+ * returns (prod-server.ts), so without them the build would get the empty
+ * carrier instead of the file or the image.
+ */
+function preserveHostSignals(source: Response, target: Response): Response {
+  const imageSignal = readImageOptimizationSignal(source);
+  if (imageSignal !== null) markImageOptimizationSignal(target, imageSignal);
+  return preserveStaticFileSignal(source, target);
 }
 
 /** The headers only this module sets on a build prerender's response. */

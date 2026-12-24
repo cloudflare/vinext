@@ -24,11 +24,14 @@ import os from "node:os";
 import path from "node:path";
 import { buildAppFixture } from "./helpers.js";
 import type { PrerenderResult } from "../packages/vinext/src/build/prerender.js";
+import { startPrerenderProdServer } from "../packages/vinext/src/build/prerender-server-pool.js";
+import { readPrerenderSecret } from "../packages/vinext/src/build/server-manifest.js";
 import type { NextConfigInput } from "../packages/vinext/src/config/next-config.js";
 import {
   VINEXT_PRERENDER_AFTER_DYNAMIC_HEADER,
   VINEXT_PRERENDER_AFTER_ERROR_HEADER,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+  VINEXT_PRERENDER_SECRET_HEADER,
 } from "../packages/vinext/src/server/headers.js";
 
 const FIXTURE = path.resolve(import.meta.dirname, "./fixtures/app-after-build-error");
@@ -57,13 +60,13 @@ async function prerenderFixture(
   nextConfig?: NextConfigInput,
   basePath?: string,
   onProgress?: (update: { route: string }) => void,
-): Promise<PrerenderResult> {
+): Promise<PrerenderResult & { rscBundlePath: string }> {
   const rscBundlePath = await buildAppFixture(fixture, nextConfig);
   const { prerenderApp } = await import("../packages/vinext/src/build/prerender.js");
   const { appRouter } = await import("../packages/vinext/src/routing/app-router.js");
   const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
   const { scanMetadataFiles } = await import("../packages/vinext/src/server/metadata-routes.js");
-  return prerenderApp({
+  const result = await prerenderApp({
     mode: "default",
     rscBundlePath,
     routes: await appRouter(path.join(fixture, "app")),
@@ -72,11 +75,12 @@ async function prerenderFixture(
     config: await resolveNextConfig(basePath === undefined ? {} : { basePath }),
     onProgress,
   });
+  return { ...result, rscBundlePath };
 }
 
 describe("after() errors at build time fail the build", () => {
   let outDir: string;
-  let result: PrerenderResult;
+  let result: PrerenderResult & { rscBundlePath: string };
   // The prerender server runs in this process: its after() task failures are
   // logged here.
   const errorMessages: string[] = [];
@@ -96,7 +100,14 @@ describe("after() errors at build time fail the build", () => {
         return {
           // The build gets a public file for this page's path, which the
           // prerender server serves from the response's static-file signal.
-          beforeFiles: [{ source: "/rewrite-to-public", destination: "/after-build-public.txt" }],
+          beforeFiles: [
+            { source: "/rewrite-to-public", destination: "/after-build-public.txt" },
+            // And an image for this one, from the image optimization signal.
+            {
+              source: "/rewrite-to-image",
+              destination: "/_next/image?url=%2Fafter-build-image.png&w=64&q=75",
+            },
+          ],
           afterFiles: [
             { source: "/rewrite-overlap/aliased", destination: "/rewrite-overlap/target" },
           ],
@@ -253,6 +264,34 @@ describe("after() errors at build time fail the build", () => {
     expect(fs.readFileSync(path.join(outDir, "rewrite-to-public.html"), "utf8")).toBe(
       "Public file a beforeFiles rewrite serves\n",
     );
+  });
+
+  it("serves the image a rewrite routes a page's path to the image endpoint for", async () => {
+    // Rebuilding the response for its after() work must keep its image
+    // optimization signal, or the prerender server answers the build's
+    // request with the endpoint's redirect carrier instead of the image. (The
+    // build leaves this page to runtime either way: its RSC request is
+    // rewritten to the endpoint with the `_rsc` param, an invalid query.)
+    const serverDir = path.dirname(result.rscBundlePath);
+    const secret = readPrerenderSecret(serverDir);
+    expect(secret).toBeTruthy();
+    const server = await startPrerenderProdServer(path.dirname(serverDir), {
+      rscEntryPath: result.rscBundlePath,
+      serverDir,
+    });
+    try {
+      const response = await fetch(`http://127.0.0.1:${server.port}/rewrite-to-image`, {
+        headers: { [VINEXT_PRERENDER_SECRET_HEADER]: secret! },
+        redirect: "manual",
+      });
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-type")).toBe("image/png");
+      expect(Buffer.from(await response.arrayBuffer())).toEqual(
+        fs.readFileSync(path.join(FIXTURE, "public", "after-build-image.png")),
+      );
+    } finally {
+      await server.close();
+    }
   });
 
   it("leaves a dynamic page whose after() work throws dynamic, still running and logging that work", async () => {
