@@ -37,9 +37,10 @@ import { packageNameFromSpecifier } from "../utils/package-name.js";
  * observer but not the last. An import is unresolved only when every
  * resolution of it that started also reached the end unresolved, and a package
  * is `unresolved` only when every import of it in the bundle is. When a
- * plugin's hook can run outside the brackets (a `resolveId` with order "pre"
- * before the first observer, a `resolveId` or `options` hook with order "post"
- * after the last), every external stays resolved.
+ * plugin of the environment's own (resolved) list can decide an import outside
+ * the brackets (a `resolveId` with order "pre" before the first observer, a
+ * `resolveId` or `options` hook with order "post" after the last, or any
+ * `resolveDynamicImport`), every external of that environment stays resolved.
  *
  * `emitStandaloneOutput` reads this file and uses it as the seed list for the
  * BFS `node_modules/` copy, replacing the old regex-scan approach.
@@ -57,6 +58,29 @@ type HookWithOrder = { order?: string | null } | ((...args: never[]) => unknown)
 
 function hookOrder(hook: HookWithOrder): string | null | undefined {
   return typeof hook === "object" ? hook.order : undefined;
+}
+
+/**
+ * Whether `resolveStart` and `manifest` bracket every hook in an environment's
+ * plugins (after `applyToEnvironment`) that can decide an import.
+ */
+function observersEncloseResolution(
+  plugins: readonly Plugin[],
+  startName: string,
+  endName: string,
+): boolean {
+  const start = plugins.findIndex((plugin) => plugin.name === startName);
+  const end = plugins.findIndex((plugin) => plugin.name === endName);
+  if (start === -1 || end === -1) return false;
+  return plugins.every((plugin, index) => {
+    if (plugin.resolveDynamicImport) return false;
+    const resolveIdOrder = hookOrder(plugin.resolveId as HookWithOrder);
+    if (index < start) return resolveIdOrder !== "pre";
+    if (index > end) {
+      return resolveIdOrder !== "post" && hookOrder(plugin.options as HookWithOrder) !== "post";
+    }
+    return true;
+  });
 }
 
 function importKey(importer: string, specifier: string): string {
@@ -82,8 +106,9 @@ export function createServerExternalsManifestPlugins(): [Plugin, Plugin] {
   const resolvedImportPackages = new Map<string, Set<string> | "all">();
   // Imports a call Rolldown made to the `external` option took.
   const externalOptionImports = new Set<string>();
-  // Whether every plugin's resolveId and options hooks run inside the brackets.
-  let observersEncloseResolution = true;
+  // Per server environment: whether the brackets enclose every hook that can
+  // decide an import.
+  const enclosedEnvironments = new Set<string>();
   const unresolvedExternals = new Set<string>();
   const resolvedExternals = new Set<string>();
   let outDir: string | null = null;
@@ -98,6 +123,24 @@ export function createServerExternalsManifestPlugins(): [Plugin, Plugin] {
     name: "vinext:server-externals-manifest:resolve-start",
     apply: "build",
     enforce: "pre",
+    // Each build counts its own resolutions: the RSC pipeline reuses these
+    // plugins for its scan builds.
+    buildStart: {
+      order: "pre",
+      handler() {
+        const envName = this.environment?.name;
+        if (!isServerEnvironment(envName)) return;
+        startedResolutions.delete(envName);
+        unresolvedResolutions.delete(envName);
+        if (
+          observersEncloseResolution(this.environment.plugins, resolveStart.name, manifest.name)
+        ) {
+          enclosedEnvironments.add(envName);
+        } else {
+          enclosedEnvironments.delete(envName);
+        }
+      },
+    },
     resolveId: {
       order: "pre",
       // Bare specifiers only: relative, absolute and virtual ids aren't packages.
@@ -116,25 +159,6 @@ export function createServerExternalsManifestPlugins(): [Plugin, Plugin] {
     name: "vinext:server-externals-manifest",
     apply: "build",
     enforce: "post",
-
-    configResolved(config) {
-      const plugins = config.plugins as readonly Plugin[];
-      const start = plugins.findIndex((plugin) => plugin.name === resolveStart.name);
-      const end = plugins.findIndex((plugin) => plugin.name === manifest.name);
-      observersEncloseResolution =
-        start !== -1 &&
-        end !== -1 &&
-        !plugins
-          .slice(0, start)
-          .some((plugin) => hookOrder(plugin.resolveId as HookWithOrder) === "pre") &&
-        !plugins
-          .slice(end + 1)
-          .some(
-            (plugin) =>
-              hookOrder(plugin.resolveId as HookWithOrder) === "post" ||
-              hookOrder(plugin.options as HookWithOrder) === "post",
-          );
-    },
 
     options: {
       order: "post",
@@ -168,7 +192,7 @@ export function createServerExternalsManifestPlugins(): [Plugin, Plugin] {
       const envName = this.environment?.name;
       if (!isServerEnvironment(envName)) return;
       const unresolved = unresolvedResolutions.get(envName);
-      if (!unresolved || !observersEncloseResolution) {
+      if (!unresolved || !enclosedEnvironments.has(envName)) {
         resolvedImportPackages.set(envName, "all");
         return;
       }

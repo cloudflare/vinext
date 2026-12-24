@@ -59,63 +59,78 @@ describe("createServerExternalsManifestPlugins", () => {
   type ExternalCall = [id: string, importer: string | undefined, isResolved: boolean];
 
   async function buildUnresolvedFixture(
-    placement: { before?: Plugin; after?: Plugin } = {},
+    placement: { before?: Plugin; after?: Plugin; scanFirst?: boolean } = {},
   ): Promise<{ manifest: { packages: string[]; unresolved: string[] }; calls: ExternalCall[] }> {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-externals-manifest-"));
     const outDir = path.join(tmpDir, "dist", "server");
     const calls: ExternalCall[] = [];
     try {
       const [resolveStart, manifestPlugin] = createServerExternalsManifestPlugins();
-      await build({
-        root: path.resolve(import.meta.dirname, "fixtures/server-externals-unresolved"),
-        configFile: false,
-        logLevel: "silent",
-        plugins: [
-          ...(placement.before ? [placement.before] : []),
-          resolveStart,
+      const runBuild = (write: boolean, extra: Plugin[]) =>
+        build({
+          root: path.resolve(import.meta.dirname, "fixtures/server-externals-unresolved"),
+          configFile: false,
+          logLevel: "silent",
+          plugins: [
+            ...(placement.before ? [placement.before] : []),
+            resolveStart,
+            {
+              name: "test:plugin-external",
+              async resolveId(id, importer) {
+                if (id === "plugin-external-missing") return { id, external: true };
+                // Resolves the import itself first, then externalizes it anyway.
+                if (id === "probed-external-missing" || id === "probed-dynamic-external-missing") {
+                  await this.resolve(id, importer, { skipSelf: true });
+                  return { id, external: true };
+                }
+                return null;
+              },
+              // Installs an `external` function before the manifest wraps it.
+              options(inputOptions) {
+                const external = inputOptions.external;
+                if (typeof external !== "function") return null;
+                return {
+                  ...inputOptions,
+                  external: (id, importer, isResolved) =>
+                    (id === "options-external-missing" && isResolved) ||
+                    external(id, importer, isResolved),
+                };
+              },
+            },
+            ...extra,
+            manifestPlugin,
+            ...(placement.after ? [placement.after] : []),
+          ],
+          build: {
+            ssr: "entry.js",
+            outDir,
+            emptyOutDir: true,
+            write,
+            rolldownOptions: {
+              external: (id, importer, isResolved) => {
+                calls.push([id, importer, isResolved]);
+                return (
+                  id === "config-external-missing" ||
+                  id === "mixed-missing" ||
+                  (id === "importer-external-missing" && importer?.endsWith("lib.js") === true) ||
+                  (id === "resolved-only-external-missing" && isResolved)
+                );
+              },
+            },
+          },
+        });
+      // Like the RSC pipeline's scan build, which reuses the same plugins:
+      // there a plugin externalizes the guarded import.
+      if (placement.scanFirst) {
+        await runBuild(false, [
           {
-            name: "test:plugin-external",
-            async resolveId(id, importer) {
-              if (id === "plugin-external-missing") return { id, external: true };
-              // Resolves the import itself first, then externalizes it anyway.
-              if (id === "probed-external-missing" || id === "probed-dynamic-external-missing") {
-                await this.resolve(id, importer, { skipSelf: true });
-                return { id, external: true };
-              }
-              return null;
-            },
-            // Installs an `external` function before the manifest wraps it.
-            options(inputOptions) {
-              const external = inputOptions.external;
-              if (typeof external !== "function") return null;
-              return {
-                ...inputOptions,
-                external: (id, importer, isResolved) =>
-                  (id === "options-external-missing" && isResolved) ||
-                  external(id, importer, isResolved),
-              };
-            },
+            name: "test:scan-external",
+            resolveId: (id: string) =>
+              id === "guarded-missing/include" ? { id, external: true } : null,
           },
-          manifestPlugin,
-          ...(placement.after ? [placement.after] : []),
-        ],
-        build: {
-          ssr: "entry.js",
-          outDir,
-          emptyOutDir: true,
-          rolldownOptions: {
-            external: (id, importer, isResolved) => {
-              calls.push([id, importer, isResolved]);
-              return (
-                id === "config-external-missing" ||
-                id === "mixed-missing" ||
-                (id === "importer-external-missing" && importer?.endsWith("lib.js") === true) ||
-                (id === "resolved-only-external-missing" && isResolved)
-              );
-            },
-          },
-        },
-      });
+        ]);
+      }
+      await runBuild(true, []);
       const manifest = JSON.parse(
         fs.readFileSync(path.join(outDir, "vinext-externals.json"), "utf-8"),
       ) as { packages: string[]; unresolved: string[] };
@@ -151,6 +166,11 @@ describe("createServerExternalsManifestPlugins", () => {
         .filter(([id]) => id === "resolved-only-external-missing")
         .map(([, , isResolved]) => isResolved),
     ).toEqual([false, true]);
+  });
+
+  it("counts each build's resolutions on its own when the plugins are reused", async () => {
+    const { manifest } = await buildUnresolvedFixture({ scanFirst: true });
+    expect(manifest.unresolved).toEqual(["guarded-missing"]);
   });
 
   it.each([
@@ -190,6 +210,36 @@ describe("createServerExternalsManifestPlugins", () => {
               await this.resolve(id, importer, { skipSelf: true });
               return { id, external: true };
             },
+          },
+        } satisfies Plugin,
+      },
+    },
+    {
+      name: "a post resolveId hook an applyToEnvironment wrapper returns",
+      placement: {
+        after: {
+          name: "test:late-wrapper",
+          enforce: "post",
+          applyToEnvironment: () => ({
+            name: "test:late-replacement",
+            resolveId: {
+              order: "post",
+              handler: (id: string) =>
+                id === "guarded-missing/include" ? { id, external: true } : null,
+            },
+          }),
+        } satisfies Plugin,
+      },
+    },
+    {
+      name: "a resolveDynamicImport hook",
+      placement: {
+        before: {
+          name: "test:dynamic-external",
+          async resolveDynamicImport(specifier, importer) {
+            if (specifier !== "guarded-missing/include") return null;
+            await this.resolve(specifier, importer, { skipSelf: true });
+            return { id: specifier, external: true };
           },
         } satisfies Plugin,
       },
