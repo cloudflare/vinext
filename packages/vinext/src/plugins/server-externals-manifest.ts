@@ -29,12 +29,17 @@ import { packageNameFromSpecifier } from "../utils/package-name.js";
  * runs first, one last. A plugin, Vite's `ssr.external` (which carries
  * `serverExternalPackages`) or the `external` option externalizes an import
  * before the last one, or, for a function `external`, once Rolldown can't
- * resolve it. A plugin can resolve an import itself first with
+ * resolve it: an `options` hook wraps the final `external` option and records
+ * the calls Rolldown makes to it that return true. A plugin can resolve an
+ * import itself first with
  * `this.resolve(..., { skipSelf: true })`, which reaches both observers, then
  * still return `{ external: true }`: its own resolution then reaches the first
  * observer but not the last. An import is unresolved only when every
  * resolution of it that started also reached the end unresolved, and a package
- * is `unresolved` only when every import of it in the bundle is.
+ * is `unresolved` only when every import of it in the bundle is. When a
+ * plugin's hook can run outside the brackets (a `resolveId` with order "pre"
+ * before the first observer, a `resolveId` or `options` hook with order "post"
+ * after the last), every external stays resolved.
  *
  * `emitStandaloneOutput` reads this file and uses it as the seed list for the
  * BFS `node_modules/` copy, replacing the old regex-scan approach.
@@ -48,29 +53,10 @@ function isServerEnvironment(name: string | undefined): name is "rsc" | "ssr" {
   return name === "rsc" || name === "ssr";
 }
 
-type ExternalsConfig = {
-  build?: { rolldownOptions?: { external?: unknown }; rollupOptions?: { external?: unknown } };
-};
+type HookWithOrder = { order?: string | null } | ((...args: never[]) => unknown) | undefined;
 
-/**
- * Whether a function `external` option takes an import nothing resolved.
- * Rolldown asks it once more, with `isResolved` set and the same importer,
- * after it fails to resolve the import itself.
- */
-function externalizesUnresolvedImport(
-  config: ExternalsConfig | undefined,
-  specifier: string,
-  importer: string,
-): boolean {
-  const external =
-    config?.build?.rolldownOptions?.external ?? config?.build?.rollupOptions?.external;
-  if (typeof external !== "function") return false;
-  try {
-    return Boolean(external(specifier, importer, true));
-  } catch {
-    // Rolldown makes the same call, so the build reports the error itself.
-    return false;
-  }
+function hookOrder(hook: HookWithOrder): string | null | undefined {
+  return typeof hook === "object" ? hook.order : undefined;
 }
 
 function importKey(importer: string, specifier: string): string {
@@ -94,6 +80,10 @@ export function createServerExternalsManifestPlugins(): [Plugin, Plugin] {
   // Per server environment: the packages some resolved import names ("all"
   // when every import resolved).
   const resolvedImportPackages = new Map<string, Set<string> | "all">();
+  // Imports a call Rolldown made to the `external` option took.
+  const externalOptionImports = new Set<string>();
+  // Whether every plugin's resolveId and options hooks run inside the brackets.
+  let observersEncloseResolution = true;
   const unresolvedExternals = new Set<string>();
   const resolvedExternals = new Set<string>();
   let outDir: string | null = null;
@@ -127,15 +117,49 @@ export function createServerExternalsManifestPlugins(): [Plugin, Plugin] {
     apply: "build",
     enforce: "post",
 
+    configResolved(config) {
+      const plugins = config.plugins as readonly Plugin[];
+      const start = plugins.findIndex((plugin) => plugin.name === resolveStart.name);
+      const end = plugins.findIndex((plugin) => plugin.name === manifest.name);
+      observersEncloseResolution =
+        start !== -1 &&
+        end !== -1 &&
+        !plugins
+          .slice(0, start)
+          .some((plugin) => hookOrder(plugin.resolveId as HookWithOrder) === "pre") &&
+        !plugins
+          .slice(end + 1)
+          .some(
+            (plugin) =>
+              hookOrder(plugin.resolveId as HookWithOrder) === "post" ||
+              hookOrder(plugin.options as HookWithOrder) === "post",
+          );
+    },
+
+    options: {
+      order: "post",
+      handler(inputOptions) {
+        const external = inputOptions.external;
+        if (typeof external !== "function") return null;
+        return {
+          ...inputOptions,
+          external(id, importer, isResolved) {
+            const result = external(id, importer, isResolved);
+            if (result && importer) externalOptionImports.add(importKey(importer, id));
+            return result;
+          },
+        };
+      },
+    },
+
     resolveId: {
       order: "post",
       filter: { id: /^[^./\0]/ },
       handler(specifier, importer) {
         const envName = this.environment?.name;
-        if (!importer || !isServerEnvironment(envName)) return null;
-        const config = (this.environment as { config?: ExternalsConfig }).config;
-        if (externalizesUnresolvedImport(config, specifier, importer)) return null;
-        count(unresolvedResolutions, envName, importKey(importer, specifier));
+        if (importer && isServerEnvironment(envName)) {
+          count(unresolvedResolutions, envName, importKey(importer, specifier));
+        }
         return null;
       },
     },
@@ -144,13 +168,15 @@ export function createServerExternalsManifestPlugins(): [Plugin, Plugin] {
       const envName = this.environment?.name;
       if (!isServerEnvironment(envName)) return;
       const unresolved = unresolvedResolutions.get(envName);
-      if (!unresolved) {
+      if (!unresolved || !observersEncloseResolution) {
         resolvedImportPackages.set(envName, "all");
         return;
       }
       const started = startedResolutions.get(envName);
       const imports = new Set(
-        [...unresolved].filter(([key, n]) => started?.get(key) === n).map(([key]) => key),
+        [...unresolved]
+          .filter(([key, n]) => started?.get(key) === n && !externalOptionImports.has(key))
+          .map(([key]) => key),
       );
       const packages = new Set<string>();
       for (const moduleId of this.getModuleIds()) {

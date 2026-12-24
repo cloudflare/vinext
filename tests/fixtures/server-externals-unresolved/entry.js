@@ -41,5 +41,11 @@ export async function loadOptional() {
   } catch {
     // A plugin resolves it first, then externalizes it anyway.
   }
-  return [guarded, mixedOptional, importerOptional, resolvedOnly, probedOptional];
+  let optionsExternal = null;
+  try {
+    optionsExternal = await import("options-external-missing");
+  } catch {
+    // A plugin's `options` hook installs the `external` function that takes it.
+  }
+  return [guarded, mixedOptional, importerOptional, resolvedOnly, probedOptional, optionsExternal];
 }
