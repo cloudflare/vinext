@@ -53,11 +53,14 @@ const REST_OF_BODY_READS_PER_TURN = 64;
  * Reads the rest of `response`'s body into a whole response within one
  * immediate-then-timer window, as Next.js bounds a Route Handler's body to an
  * immediate in its prerender. Resolves `null` for a body the window ends
- * before.
+ * before. Once the handler's own body ended (`sourceEnded`), the route only
+ * finishes its cleanup, such as revalidations it drains, so the read waits
+ * for that.
  */
 async function readRestOfBody(
   response: Response,
   body: ReadableStream<Uint8Array>,
+  sourceEnded: () => boolean,
 ): Promise<Response | null> {
   const init = {
     headers: response.headers,
@@ -76,22 +79,33 @@ async function readRestOfBody(
   });
   const reader = body.getReader();
   const chunks: Uint8Array[] = [];
+  let abandoned = false;
+  let pending: Promise<ReadableStreamReadResult<Uint8Array>> | undefined;
   try {
     for (let reads = 1; ; reads++) {
-      const result = await Promise.race([reader.read(), window]);
-      if (result === null) return null;
+      pending ??= reader.read();
+      const result = sourceEnded() ? await pending : await Promise.race([pending, window]);
+      if (result === null) {
+        if (sourceEnded()) continue;
+        abandoned = true;
+        return null;
+      }
+      pending = undefined;
       if (result.done) return rebuild(new Blob(chunks as BlobPart[]));
       chunks.push(result.value);
       if (reads % REST_OF_BODY_READS_PER_TURN === 0) {
         await new Promise<void>((resolve) => setTimeout(resolve, 0));
-        if (windowEnded) return null;
+        if (windowEnded && !sourceEnded()) {
+          abandoned = true;
+          return null;
+        }
       }
     }
   } catch (error) {
     // The body's error stays the response's, for the build to report.
     return rebuild(new ReadableStream<Uint8Array>({ start: (c) => c.error(error) }));
   } finally {
-    if (windowEnded) void reader.cancel().catch(() => {});
+    if (abandoned) void reader.cancel().catch(() => {});
   }
 }
 
@@ -179,6 +193,11 @@ async function runWithPrerenderWorkUnitOwner(
   // error it reports or a revalidation that failed, so a deadline then fails
   // the probe.
   let readingBodies = 0;
+  // Set once a handler body the route streams ended on its own.
+  let bodyEnded = false;
+  const markPrerenderBodyEnded = () => {
+    bodyEnded = true;
+  };
   const trackPrerenderBodyRead = (reading: Promise<unknown>) => {
     readingBodies += 1;
     const settle = () => void (readingBodies -= 1);
@@ -274,6 +293,7 @@ async function runWithPrerenderWorkUnitOwner(
     signalPrerenderError: signalError,
     holdPrerenderBailout,
     trackPrerenderBodyRead,
+    markPrerenderBodyEnded,
     markPrerenderAnswer,
     trackPrerenderCacheRead,
     trackPrerenderCacheLookup,
@@ -342,7 +362,9 @@ async function runWithPrerenderWorkUnitOwner(
       // the body's request API reads suspend.
       const { response } = result;
       const body = result.response.body;
-      const whole = await workUnitAsyncStorage.run(store, () => readRestOfBody(response, body));
+      const whole = await workUnitAsyncStorage.run(store, () =>
+        readRestOfBody(response, body, () => bodyEnded),
+      );
       result = failedWith ?? (whole ? { kind: "response", response: whole } : { kind: "bailout" });
     }
     if (result.kind === "response") {

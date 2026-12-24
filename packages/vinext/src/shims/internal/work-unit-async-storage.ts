@@ -63,6 +63,11 @@ export type PrerenderStore = {
    */
   readonly trackPrerenderBodyRead?: (reading: Promise<unknown>) => void;
   /**
+   * Marks that a handler body the route streams ended or failed on its own,
+   * while the route may still wait on its cleanup (such as revalidations).
+   */
+  readonly markPrerenderBodyEnded?: () => void;
+  /**
    * Keeps the owning prerender open until `settled` resolves, so a `"use
    * cache"` call that times out fails it even when the page didn't wait on the
    * call, like the `cacheSignal` reads Next.js waits for (`cacheReady()`)
