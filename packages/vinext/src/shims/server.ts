@@ -1545,12 +1545,8 @@ async function connectionImpl(use: ConnectionUse): Promise<void> {
   }
   const bailout = preparePrerenderRequestApiBailout("connection");
   if (bailout) {
-    await new Promise<never>((_resolve, reject) => {
-      onConnectionRead(use, () => {
-        const error = bailout();
-        if (error) reject(error);
-      });
-    });
+    onConnectionRead(use, bailout);
+    await new Promise<never>(() => {});
   }
 }
 

@@ -1,5 +1,4 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vite-plus/test";
-import { AsyncLocalStorage } from "node:async_hooks";
 import { spawnSync } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -5360,7 +5359,6 @@ describe("request APIs in a Cache Components prerender", () => {
             signalPrerenderBailout(expression: string, onBailout?: () => void) {
               bailouts.push(expression);
               onBailout?.();
-              return true;
             },
           }
         : { type };
@@ -5547,7 +5545,7 @@ describe("request APIs in a Cache Components prerender", () => {
         type: "prerender" as const,
         renderSignal: controller.signal,
         route: "/page",
-        signalPrerenderBailout: () => true,
+        signalPrerenderBailout() {},
       });
 
       const calls: unknown[] = [];
@@ -5838,156 +5836,6 @@ describe("request APIs in a Cache Components prerender", () => {
       expect(await response.text()).toBe("");
     },
   );
-
-  it.each(["connection", "cookies", "headers"] as const)(
-    "a %s() read from a body that streams after the response starts still ends the prerender",
-    async (kind) => {
-      const { ranPast, response } = await readInOwner(
-        kind,
-        () => {},
-        (read) =>
-          new ReadableStream<Uint8Array>({
-            async start(controller) {
-              controller.enqueue(new TextEncoder().encode("shell"));
-              await new Promise((resolve) => setTimeout(resolve, 50));
-              controller.enqueue(new TextEncoder().encode(await read()));
-              controller.close();
-            },
-          }),
-      );
-      expect(ranPast).toBe(false);
-      expect(response.headers.get("cache-control")).toContain("no-store");
-      expect(await response.text()).toBe("");
-    },
-  );
-
-  it("hands back the render's own response with its whole body", async () => {
-    const { runWithPrerenderWorkUnit } =
-      await import("../packages/vinext/src/server/prerender-work-unit-setup.js");
-    const rendered = new Response(
-      new ReadableStream<Uint8Array>({
-        async start(controller) {
-          controller.enqueue(new TextEncoder().encode("shell "));
-          await new Promise((resolve) => setTimeout(resolve, 20));
-          controller.enqueue(new TextEncoder().encode("streamed"));
-          controller.close();
-        },
-      }),
-    );
-    const previous = process.env.VINEXT_PRERENDER;
-    process.env.VINEXT_PRERENDER = "1";
-    try {
-      const response = await runWithPrerenderWorkUnit(async () => rendered, {
-        cacheComponents: true,
-        route: "/page",
-      });
-      expect(response).toBe(rendered);
-      expect(await response.text()).toBe("shell streamed");
-    } finally {
-      if (previous === undefined) delete process.env.VINEXT_PRERENDER;
-      else process.env.VINEXT_PRERENDER = previous;
-    }
-  });
-
-  it.each(["connection", "cookies", "headers"] as const)(
-    "a %s() read in a body that is always ready still ends the prerender",
-    async (kind) => {
-      const chunk = new Uint8Array(1024);
-      let pulls = 0;
-      const { ranPast, response } = await readInOwner(
-        kind,
-        () => {},
-        (read) => {
-          // As React does, run the work in the render's async context.
-          const inRender = AsyncLocalStorage.snapshot();
-          return new ReadableStream<Uint8Array>({
-            pull(controller) {
-              if (++pulls === 100) inRender(() => void read());
-              controller.enqueue(chunk);
-            },
-          });
-        },
-      );
-      expect(ranPast).toBe(false);
-      expect(response.headers.get("cache-control")).toContain("no-store");
-    },
-  );
-
-  it.each(["connection", "cookies", "headers"] as const)(
-    "a %s() read past the first 16 MiB of a body fails the render instead of hanging",
-    async (kind) => {
-      const chunk = new Uint8Array(1024 * 1024);
-      const { ranPast, response } = await readInOwner(
-        kind,
-        () => {},
-        (read) =>
-          new ReadableStream<Uint8Array>({
-            async start(controller) {
-              for (let i = 0; i < 17; i++) controller.enqueue(chunk);
-              await new Promise((resolve) => setTimeout(resolve, 20));
-              controller.enqueue(new TextEncoder().encode(await read()));
-              controller.close();
-            },
-          }),
-      );
-      expect(response.headers.get("cache-control") ?? "").not.toContain("no-store");
-      await expect(response.arrayBuffer()).rejects.toThrow(
-        `\`${kind}()\` was read in a prerender after the first 16 MiB`,
-      );
-      expect(ranPast).toBe(false);
-    },
-  );
-
-  it("a probe stops reading a body that is always ready at its deadline", async () => {
-    const { runWithPrerenderWorkUnit } =
-      await import("../packages/vinext/src/server/prerender-work-unit-setup.js");
-    const { runWithExecutionContext } =
-      await import("../packages/vinext/src/shims/request-context.js");
-    const { CACHEABILITY_REQUEST_STATE } =
-      await import("../packages/vinext/src/shims/cacheability-classification.js");
-    const probe = {
-      captureDeadlineAt: Date.now() + 50,
-      mode: "probe" as const,
-      route: { kind: "app-page" as const, pattern: "/page" },
-    };
-    const chunk = new Uint8Array(1);
-    const rendered = new Response(
-      new ReadableStream<Uint8Array>({
-        pull(controller) {
-          controller.enqueue(chunk);
-        },
-      }),
-    );
-    const response = await runWithExecutionContext(
-      { [CACHEABILITY_REQUEST_STATE]: probe, waitUntil() {} },
-      () =>
-        runWithPrerenderWorkUnit(async () => rendered, { cacheComponents: true, route: "/page" }),
-    );
-    expect(response).toBe(rendered);
-    await response.body?.cancel();
-  });
-
-  it("a probe stops reading a body that never ends at its deadline", async () => {
-    const { runWithPrerenderWorkUnit } =
-      await import("../packages/vinext/src/server/prerender-work-unit-setup.js");
-    const { runWithExecutionContext } =
-      await import("../packages/vinext/src/shims/request-context.js");
-    const { CACHEABILITY_REQUEST_STATE } =
-      await import("../packages/vinext/src/shims/cacheability-classification.js");
-    const probe = {
-      captureDeadlineAt: Date.now() + 50,
-      mode: "probe" as const,
-      route: { kind: "app-page" as const, pattern: "/page" },
-    };
-    const rendered = new Response(new ReadableStream<Uint8Array>({ pull() {} }));
-    const response = await runWithExecutionContext(
-      { [CACHEABILITY_REQUEST_STATE]: probe, waitUntil() {} },
-      () =>
-        runWithPrerenderWorkUnit(async () => rendered, { cacheComponents: true, route: "/page" }),
-    );
-    expect(response).toBe(rendered);
-    await response.body?.cancel();
-  });
 });
 
 describe("next/headers phase-aware cookies", () => {
@@ -10289,7 +10137,6 @@ describe('"use cache" runtime', () => {
           route: "/private",
           signalPrerenderBailout(expression) {
             bailoutExpression = expression;
-            return true;
           },
         },
         () => cached(),
@@ -10352,7 +10199,6 @@ describe('"use cache" runtime', () => {
             route: "/private",
             signalPrerenderBailout(expression) {
               bailoutExpression = expression;
-              return true;
             },
           },
           () => cached(),

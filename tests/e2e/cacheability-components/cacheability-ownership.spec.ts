@@ -75,6 +75,30 @@ test("preserves Cache Components ownership while probing inside workerd", async 
   });
   expect((await request.get("/dynamic-error")).status()).toBe(500);
 
+  // Next.js prerenders the whole page, so a request API read in a Suspense
+  // child that streams after the shell still makes the route dynamic.
+  const lateReadProbe = await request.get("/dynamic-in-suspense", { headers });
+  await expect(lateReadProbe.json()).resolves.toMatchObject({
+    kind: "app-page",
+    pattern: "/dynamic-in-suspense",
+    reason: "`headers()` requires request-time execution",
+    state: "dynamic",
+    version: 1,
+  });
+  expect(await (await request.get("/dynamic-in-suspense")).text()).toContain("has-user-agent");
+
+  // Next.js buffers a route handler's body inside its prerender
+  // (app-route/module.ts), so a request API read in the body still makes the
+  // route dynamic.
+  const lateRouteProbe = await request.get("/late-route", { headers });
+  await expect(lateRouteProbe.json()).resolves.toMatchObject({
+    kind: "app-route",
+    pattern: "/late-route",
+    state: "dynamic",
+    version: 1,
+  });
+  expect(await (await request.get("/late-route")).text()).toBe("start has-user-agent");
+
   const invalidNestingProbe = await request.get("/use-cache-invalid-nesting", { headers });
   await expect(invalidNestingProbe.json()).resolves.toMatchObject({
     kind: "app-page",
