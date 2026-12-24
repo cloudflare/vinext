@@ -86,3 +86,13 @@ __lint_rule_fixtures__-*
 tests/fixtures/client-reference-dedup-internals/node_modules/*
 !tests/fixtures/client-reference-dedup-internals/node_modules/fake-widget-lib/
 !tests/fixtures/client-reference-dedup-internals/node_modules/fake-widget-lib/**
+!tests/fixtures/app-resolve-alias-false/node_modules/
+tests/fixtures/app-resolve-alias-false/node_modules/*
+!tests/fixtures/app-resolve-alias-false/node_modules/optional-dep-user/
+!tests/fixtures/app-resolve-alias-false/node_modules/optional-dep-user/**
+!tests/fixtures/app-resolve-alias-false/node_modules/override-dep-user/
+!tests/fixtures/app-resolve-alias-false/node_modules/override-dep-user/**
+!tests/fixtures/app-resolve-alias-false/node_modules/partly-aliased-lib/
+!tests/fixtures/app-resolve-alias-false/node_modules/partly-aliased-lib/**
+!tests/fixtures/app-resolve-alias-false/node_modules/per-compiler-lib/
+!tests/fixtures/app-resolve-alias-false/node_modules/per-compiler-lib/**

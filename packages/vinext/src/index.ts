@@ -288,6 +288,12 @@ import {
 } from "./build/verify-typescript-version.js";
 import { renderVinextBuiltUrl } from "./utils/built-asset-url.js";
 import { asyncHooksStubPlugin } from "./plugins/async-hooks-stub.js";
+import {
+  createResolveAliasFalsePlugin,
+  createResolveAliasFalseWorkerPlugins,
+  EMPTY_ALIAS_TARGET,
+  falseAliasEntry,
+} from "./plugins/resolve-alias-false.js";
 import { createNitroDevDepsOptimizerGatePlugin } from "./plugins/nitro-dev-deps-optimizer-gate.js";
 import { createClientCompileHintsPlugin } from "./plugins/client-compile-hints.js";
 import { clientReferenceDedupPlugin } from "./plugins/client-reference-dedup.js";
@@ -1813,28 +1819,39 @@ function buildResolveAliasEntries(
       })),
   ];
   const passThrough = new Set(tsconfigPassThrough);
+  const entries = Object.entries(aliasMap);
   return [
+    // A `false` alias matches only its exact key (and a query or hash after
+    // it, where Turbopack ignores one), as Turbopack's `AliasPattern::Exact`
+    // does, where a string find would also match `key/...`. Turbopack's exact
+    // keys never overlap, so these go ahead of the broader string finds: an
+    // earlier `pkg` string alias doesn't take a `pkg/sub` set to `false`.
+    ...entries
+      .filter(([, replacement]) => replacement === EMPTY_ALIAS_TARGET)
+      .map(([find]) => falseAliasEntry(find)),
     ...exactEntries,
-    ...Object.entries(aliasMap).map(([find, replacement]) =>
-      passThrough.has(find) && !Object.hasOwn(explicitAliases, find)
-        ? {
-            // A `foo/*` key keeps its `/`, so it matches `foo/...` but not bare
-            // `foo`, which a string find would also match.
-            find: new RegExp(`^${escapeRegExp(find)}/`),
-            replacement: `${find}/`,
-            customResolver: resolveTsconfigPassThrough,
-          }
-        : Object.hasOwn(tsconfigPathAliases, find) && !Object.hasOwn(explicitAliases, find)
+    ...entries
+      .filter(([, replacement]) => replacement !== EMPTY_ALIAS_TARGET)
+      .map(([find, replacement]) =>
+        passThrough.has(find) && !Object.hasOwn(explicitAliases, find)
           ? {
-              find,
-              replacement,
-              customResolver: createTsconfigAliasCustomResolver(
-                replacement,
-                tsconfigPathFallbacks[find],
-              ),
+              // A `foo/*` key keeps its `/`, so it matches `foo/...` but not bare
+              // `foo`, which a string find would also match.
+              find: new RegExp(`^${escapeRegExp(find)}/`),
+              replacement: `${find}/`,
+              customResolver: resolveTsconfigPassThrough,
             }
-          : { find, replacement },
-    ),
+          : Object.hasOwn(tsconfigPathAliases, find) && !Object.hasOwn(explicitAliases, find)
+            ? {
+                find,
+                replacement,
+                customResolver: createTsconfigAliasCustomResolver(
+                  replacement,
+                  tsconfigPathFallbacks[find],
+                ),
+              }
+            : { find, replacement },
+      ),
   ];
 }
 
@@ -5094,6 +5111,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             plugins: () => [
               createWorkerImageImportsPlugin({ deploymentId: nextConfig.deploymentId }),
               createWorkerServerOnlyImportsPlugin(),
+              ...createResolveAliasFalseWorkerPlugins(nextConfig.aliases),
               ...(rscPluginModulePromise && resolvedRscPath
                 ? [
                     createWorkerUseServerPlugins({
@@ -7579,6 +7597,8 @@ export const loadServerActionClient = ${
       () => root,
       () => nextConfig.nextIntlCatalogLoader,
     ),
+    // `false` entries of turbopack/webpack aliases resolve to an empty module.
+    createResolveAliasFalsePlugin(() => nextConfig.aliases),
     {
       name: "vinext:instrumentation-client-inject",
       enforce: "pre",

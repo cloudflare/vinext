@@ -21,6 +21,7 @@ import { isUnknownRecord } from "../utils/record.js";
 import { escapeRegExp } from "../utils/regex.js";
 import { applyLocaleToRoutes, configSourceError, isExternalUrl } from "./config-matchers.js";
 import { loadTsconfigResolutionForRoot } from "./tsconfig-paths.js";
+import { EMPTY_ALIAS_TARGET, isSupportedFalseAliasKey } from "../plugins/resolve-alias-false.js";
 import { formatUnrecognizedNextConfigKeysWarning } from "./next-config-schema.js";
 import { loadCommonJsModule, shouldRetryAsCommonJs } from "../utils/commonjs-loader.js";
 import type { RelayLanguage, ResolvedRelayConfig } from "../plugins/relay.js";
@@ -681,7 +682,10 @@ export type ResolvedNextConfig = {
   mdx: MdxOptions | null;
   /** next-intl's message catalog loader rule from `createNextIntlPlugin`. */
   nextIntlCatalogLoader: NextIntlCatalogLoader | null;
-  /** Explicit module aliases preserved from wrapped next.config plugins. */
+  /**
+   * Explicit module aliases preserved from wrapped next.config plugins. An
+   * alias set to `false` maps to `EMPTY_ALIAS_TARGET`.
+   */
   aliases: Record<string, string>;
   /** Extra allowed origins for dev server access (from allowedDevOrigins). */
   allowedDevOrigins: string[];
@@ -2973,6 +2977,13 @@ function normalizeAliasEntries(
 
   const normalized: Record<string, string> = {};
   for (const [key, value] of Object.entries(aliases)) {
+    // `false` resolves every import of the specifier to an empty module
+    // (Turbopack `ImportMapping::Empty`, webpack `resolve.alias` `false`).
+    // Only plain module and path keys are supported; other keys are ignored.
+    if (value === false) {
+      if (isSupportedFalseAliasKey(key)) normalized[key] = EMPTY_ALIAS_TARGET;
+      continue;
+    }
     if (typeof value !== "string") continue;
     if (path.isAbsolute(value)) {
       normalized[key] = value;
@@ -2985,6 +2996,28 @@ function normalizeAliasEntries(
     }
   }
   return normalized;
+}
+
+/**
+ * Webpack's `resolve.alias` is per compiler: Next.js calls the `webpack` hook
+ * for the client, Node.js server and Edge server compilers, so a config may set
+ * a key to `false` for only some of them (`isServer`, `nextRuntime`). The client
+ * probe's aliases apply in every environment, so they keep a `false` key only
+ * when every other compiler's probe sets it to `false` too. A key set to
+ * `false` for some compilers only is ignored, as before `false` aliases were
+ * supported.
+ */
+function dropPartialFalseAliases(
+  clientAliases: Record<string, string>,
+  otherAliases: Record<string, string>[],
+): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(clientAliases).filter(
+      ([key, value]) =>
+        value !== EMPTY_ALIAS_TARGET ||
+        otherAliases.every((aliases) => aliases[key] === EMPTY_ALIAS_TARGET),
+    ),
+  );
 }
 
 function extractTurboAliases(config: NextConfig, root: string): Record<string, string> {
@@ -3075,6 +3108,10 @@ async function probeWebpackConfig(
       isServer: true,
       nextRuntime: "nodejs",
     });
+    // Next.js builds the client, Node.js and Edge server webpack configs
+    // together, before any loader runs, so the Edge probe runs before loader
+    // side effects too.
+    const aliases = await resolveWebpackAliases(config, root, dev, clientProbe, serverProbe);
     // Invoke loader callbacks for any side effects on `process.env`.
     // Next.js webpack loaders sometimes mutate `process.env.X = ...` at
     // compile time (see issue #1500), and vinext otherwise never sees the
@@ -3084,7 +3121,7 @@ async function probeWebpackConfig(
     // server-side code during the same build.
     invokeLoaderSideEffects(clientProbe.rules, root);
     return {
-      aliases: normalizeAliasEntries(clientProbe.config.resolve?.alias, root),
+      aliases,
       mdx: extractMdxOptionsFromRules(clientProbe.rules),
       nextIntlCatalogLoader: extractNextIntlCatalogLoader(clientProbe.rules),
       resolveExtensions: clientProbe.resolveExtensions,
@@ -3111,6 +3148,41 @@ async function probeWebpackConfig(
       instrumentationServerValueInjections: {},
     };
   }
+}
+
+/**
+ * The client probe's aliases, less any `false` alias that the Node.js or Edge
+ * server compiler doesn't also set to `false`. The Edge server compiler is
+ * probed only when a `false` alias is left to check, so configs without one
+ * run the `webpack` hook no more often than before. If that probe throws, the
+ * `false` aliases are dropped.
+ */
+async function resolveWebpackAliases(
+  config: NextConfig,
+  root: string,
+  dev: boolean,
+  // oxlint-disable-next-line typescript/no-explicit-any
+  clientProbe: { config: any },
+  // oxlint-disable-next-line typescript/no-explicit-any
+  serverProbe: { config: any },
+): Promise<Record<string, string>> {
+  const aliases = dropPartialFalseAliases(
+    normalizeAliasEntries(clientProbe.config.resolve?.alias, root),
+    [normalizeAliasEntries(serverProbe.config.resolve?.alias, root)],
+  );
+  if (!Object.values(aliases).includes(EMPTY_ALIAS_TARGET)) return aliases;
+  let edgeAliases: Record<string, string> = {};
+  try {
+    const edgeProbe = await runWebpackConfigProbe(config, root, {
+      dev,
+      isServer: true,
+      nextRuntime: "edge",
+    });
+    edgeAliases = normalizeAliasEntries(edgeProbe.config.resolve?.alias, root);
+  } catch {
+    // Keep `edgeAliases` empty, so every `false` alias is dropped below.
+  }
+  return dropPartialFalseAliases(aliases, [edgeAliases]);
 }
 
 // Sentry's unchanged `withSentryConfig` emits its route manifest through the

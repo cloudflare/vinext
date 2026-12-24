@@ -15,6 +15,7 @@ import {
   type ResolvedNextConfig,
 } from "../packages/vinext/src/config/next-config.js";
 import { parseCacheLifeProfiles } from "../packages/vinext/src/utils/cache-life-profiles.js";
+import { EMPTY_ALIAS_TARGET } from "../packages/vinext/src/plugins/resolve-alias-false.js";
 import type vinext from "../packages/vinext/src/index.js";
 import type { NextConfig as VinextNextConfig } from "../packages/vinext/src/index.js";
 import {
@@ -1963,6 +1964,78 @@ module.exports = function withManifest(config = {}) {
     expect(config.aliases["preact/compat"]).toBe("react");
   });
 
+  // Ported from Next.js: test/e2e/app-dir/turbopack-resolve-alias-false/next.config.js
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/turbopack-resolve-alias-false/next.config.js
+  // A `false` alias resolves the specifier to an empty module (Turbopack
+  // `ImportMapping::Empty`). tests/resolve-alias-false.test.ts covers the imports.
+  it("maps turbopack aliases set to false to the empty alias module", async () => {
+    tmpDir = makeTempDir();
+    fs.writeFileSync(
+      path.join(tmpDir, "next.config.mjs"),
+      `export default {
+        experimental: { turbo: { resolveAlias: { "legacy-lib": false } } },
+        turbopack: { resolveAlias: { "some-lib": false, "other-lib": "./other.ts" } }
+      };`,
+    );
+
+    const rawConfig = await loadNextConfig(tmpDir);
+    const config = await resolveNextConfig(rawConfig, tmpDir);
+
+    expect(config.aliases["some-lib"]).toBe(EMPTY_ALIAS_TARGET);
+    expect(config.aliases["legacy-lib"]).toBe(EMPTY_ALIAS_TARGET);
+    expect(config.aliases["other-lib"]).toBe(canonical(tmpDir, "other.ts"));
+  });
+
+  it("maps webpack aliases set to false to the empty alias module", async () => {
+    tmpDir = makeTempDir();
+    fs.writeFileSync(
+      path.join(tmpDir, "next.config.js"),
+      `module.exports = {
+        webpack(config, { isServer, nextRuntime }) {
+          config.resolve = config.resolve || {};
+          config.resolve.alias = config.resolve.alias || {};
+          config.resolve.alias["some-lib"] = false;
+          config.resolve.alias[isServer ? "server-lib" : "client-lib"] = false;
+          if (nextRuntime !== "edge") config.resolve.alias["not-edge-lib"] = false;
+          if (nextRuntime === "edge") config.resolve.alias["edge-lib"] = false;
+          return config;
+        }
+      };`,
+    );
+
+    const rawConfig = await loadNextConfig(tmpDir);
+    const config = await resolveNextConfig(rawConfig, tmpDir);
+
+    expect(config.aliases["some-lib"]).toBe(EMPTY_ALIAS_TARGET);
+    // A key set to `false` for only some of the client, Node.js server and
+    // Edge server compilers is ignored.
+    expect(config.aliases).not.toHaveProperty("client-lib");
+    expect(config.aliases).not.toHaveProperty("server-lib");
+    expect(config.aliases).not.toHaveProperty("not-edge-lib");
+    expect(config.aliases).not.toHaveProperty("edge-lib");
+  });
+
+  it("drops webpack false aliases when the Edge server probe throws", async () => {
+    tmpDir = makeTempDir();
+
+    const runtimes: unknown[] = [];
+    const rawConfig = {
+      webpack: (webpackConfig: any, options: any) => {
+        runtimes.push(options.nextRuntime);
+        if (options.nextRuntime === "edge") throw new Error("edge only");
+        webpackConfig.resolve.alias["some-lib"] = false;
+        webpackConfig.resolve.alias["wrapped/config"] = "./config/request.ts";
+        return webpackConfig;
+      },
+    };
+
+    const config = await resolveNextConfig(rawConfig, tmpDir);
+
+    expect(runtimes).toEqual([undefined, "nodejs", "edge"]);
+    expect(config.aliases).not.toHaveProperty("some-lib");
+    expect(config.aliases["wrapped/config"]).toBe(canonical(tmpDir, "config/request.ts"));
+  });
+
   it("does not attribute turbopack aliases to webpack support warnings", async () => {
     tmpDir = makeTempDir();
 
@@ -2040,6 +2113,43 @@ module.exports = function withManifest(config = {}) {
     } finally {
       if (previous === undefined) delete process.env.VINEXT_ISSUE_1500_LOADER_RAN;
       else process.env.VINEXT_ISSUE_1500_LOADER_RAN = previous;
+    }
+  });
+
+  it("probes every webpack compiler before invoking loader side effects", async () => {
+    // Next.js builds the client, Node.js and Edge server webpack configs
+    // together, before any loader runs, so no invocation of the hook sees a
+    // loader's `process.env` mutation.
+    tmpDir = makeTempDir();
+
+    const previous = process.env.VINEXT_PROBE_ORDER_LOADER_RAN;
+    delete process.env.VINEXT_PROBE_ORDER_LOADER_RAN;
+    try {
+      const rawConfig = {
+        webpack: (webpackConfig: any) => {
+          if (process.env.VINEXT_PROBE_ORDER_LOADER_RAN !== "yes") {
+            webpackConfig.resolve.alias["some-lib"] = false;
+          }
+          webpackConfig.module.rules.push({
+            test: /\.svg$/,
+            use: [
+              (source: string) => {
+                process.env.VINEXT_PROBE_ORDER_LOADER_RAN = "yes";
+                return source;
+              },
+            ],
+          });
+          return webpackConfig;
+        },
+      };
+
+      const config = await resolveNextConfig(rawConfig, tmpDir);
+
+      expect(process.env.VINEXT_PROBE_ORDER_LOADER_RAN).toBe("yes");
+      expect(config.aliases["some-lib"]).toBe(EMPTY_ALIAS_TARGET);
+    } finally {
+      if (previous === undefined) delete process.env.VINEXT_PROBE_ORDER_LOADER_RAN;
+      else process.env.VINEXT_PROBE_ORDER_LOADER_RAN = previous;
     }
   });
 
