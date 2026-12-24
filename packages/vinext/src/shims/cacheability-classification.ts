@@ -43,6 +43,12 @@ export type RouteCacheabilityState = {
   /** Private marker surrounding this render's injected client trace metadata. */
   clientTraceMetadataMarker?: string;
   completedResponseBody?: boolean;
+  /**
+   * The handler's own body ended while the route still streams it, waiting
+   * on deferred cleanup such as its revalidations, so a probe deadline then
+   * isn't an unfinished body.
+   */
+  responseBodyEnded?: boolean;
   /** Whether admission must translate a completed response through the active adapter. */
   applyCompletedResponsePolicy?: boolean;
   /** Core- or adapter-owned cache policy headers set by next.config, by lowercased name. */
@@ -207,6 +213,17 @@ export function markRouteCacheabilityResponseBodyComplete(): void {
   const state = readRouteCacheabilityState();
   if (!state) return;
   state.completedResponseBody = true;
+}
+
+/**
+ * Returns a recorder for the end of the handler's own body, which can come
+ * after the request's async context is gone.
+ */
+export function routeCacheabilityResponseBodyEndRecorder(): () => void {
+  const state = readRouteCacheabilityState();
+  return () => {
+    if (state?.mode === "probe") state.responseBodyEnded = true;
+  };
 }
 
 /** Record framework-owned policy so admission can identify policy added later. */

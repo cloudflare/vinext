@@ -295,12 +295,13 @@ async function runWithPrerenderWorkUnitOwner(
       // sibling rejection, `redirect()` or `notFound()`), or a redirect, an
       // access fallback or a server error. Neither the deadline nor the
       // bailout may hide it.
-      const answered = answeredAfterBailout || result.response.status >= 300;
-      if (deadlinePassed && !failedWith && !bailoutSignaled && !answered) {
+      const keepsAnswer = answeredAfterBailout || result.response.status >= 300;
+      if (deadlinePassed && !failedWith && !bailoutSignaled && !keepsAnswer) {
         void result.response.body?.cancel().catch(() => {});
-        return probeDeadlineResponse();
+        // Past a Route Handler's body, the cache work it left fails it.
+        return probeDeadlineResponse(answered && readingBodies === 0);
       }
-      if (!failedWith && (!bailoutSignaled || answered)) {
+      if (!failedWith && (!bailoutSignaled || keepsAnswer)) {
         lateReadsRecordDynamic = !bailoutSignaled && result.response.status < 500;
         return result.response;
       }

@@ -54,6 +54,7 @@ import {
   isRouteCacheabilityEvaluation,
   markRouteCacheabilityExplicitResponsePolicy,
   markRouteCacheabilityResponseBodyComplete,
+  routeCacheabilityResponseBodyEndRecorder,
   recordRouteCacheability,
 } from "vinext/shims/cacheability-classification";
 import {
@@ -192,6 +193,7 @@ function deferAppRouteHandlerCleanup(response: Response, cleanup: () => Promise<
     return response;
   }
 
+  const recordBodyEnd = routeCacheabilityResponseBodyEndRecorder();
   const reader = response.body.getReader();
   let cleaned = false;
   const cleanOnce = async () => {
@@ -206,12 +208,14 @@ function deferAppRouteHandlerCleanup(response: Response, cleanup: () => Promise<
         try {
           const result = await reader.read();
           if (result.done) {
+            recordBodyEnd();
             await cleanOnce();
             controller.close();
           } else {
             controller.enqueue(result.value);
           }
         } catch (error) {
+          recordBodyEnd();
           await cleanOnce();
           controller.error(error);
         }

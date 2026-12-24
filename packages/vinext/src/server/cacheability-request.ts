@@ -1069,7 +1069,12 @@ export async function finalizeWorkerCacheabilityResponse(
   // (such as a Route Handler's past its bounded completion) stays suspended,
   // so the body never ends, but it still makes the route dynamic.
   // Only a body left unfinished at the deadline: a body that failed is broken.
-  const lateBailout = drainFailure?.kind === "deadline" ? readProbeBailout(state) : undefined;
+  // A body that ended while the route still waits on its cleanup (such as
+  // revalidations it queued) is past that: the deadline fails the probe.
+  const lateBailout =
+    drainFailure?.kind === "deadline" && !state.responseBodyEnded
+      ? readProbeBailout(state)
+      : undefined;
   if (lateBailout) {
     return probeResponse(state, "dynamic", lateBailout.outcome, response.status);
   }

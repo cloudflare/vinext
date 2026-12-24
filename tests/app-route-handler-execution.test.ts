@@ -687,38 +687,41 @@ describe("app route handler execution helpers", () => {
     const request = new Request("https://example.com/api/report", {
       headers: { "x-test": "from-header" },
     });
-    const run = () =>
+    // The response stage finalizes a probe inside the request's context.
+    const run = (finalize: (response: Response) => Promise<Response> = async (r) => r) =>
       runWithRequestContext(
         createRequestContext({ headersContext: headersContextFromRequest(request) }),
-        () =>
-          runWithPrerenderWorkUnit(
-            () =>
-              executeAppRouteHandler({
-                buildPageCacheTags: (pathname, extraTags) => [pathname, ...extraTags],
-                cleanPathname: "/api/report",
-                clearRequestContext() {},
-                consumeDynamicUsage: () => false,
-                executionContext: null,
-                getAndClearPendingCookies: () => [],
-                getCollectedFetchTags: () => [],
-                getDraftModeCookieHeader: () => null,
-                handler: { dynamic },
-                handlerFn,
-                isAutoHead: false,
-                isProduction: true,
-                isrRouteKey: (pathname) => "route:" + pathname,
-                async isrSet() {},
-                markDynamicUsage() {},
-                method: "GET",
-                middlewareContext: { headers: null, status: null },
-                params: {},
-                reportRequestError,
-                request,
-                revalidateSeconds: null,
-                routePattern: "/api/report-" + Date.now(),
-                setHeadersAccessPhase: () => "render",
-              }),
-            { cacheComponents: true, route: "/api/report" },
+        async () =>
+          finalize(
+            await runWithPrerenderWorkUnit(
+              () =>
+                executeAppRouteHandler({
+                  buildPageCacheTags: (pathname, extraTags) => [pathname, ...extraTags],
+                  cleanPathname: "/api/report",
+                  clearRequestContext() {},
+                  consumeDynamicUsage: () => false,
+                  executionContext: null,
+                  getAndClearPendingCookies: () => [],
+                  getCollectedFetchTags: () => [],
+                  getDraftModeCookieHeader: () => null,
+                  handler: { dynamic },
+                  handlerFn,
+                  isAutoHead: false,
+                  isProduction: true,
+                  isrRouteKey: (pathname) => "route:" + pathname,
+                  async isrSet() {},
+                  markDynamicUsage() {},
+                  method: "GET",
+                  middlewareContext: { headers: null, status: null },
+                  params: {},
+                  reportRequestError,
+                  request,
+                  revalidateSeconds: null,
+                  routePattern: "/api/report-" + Date.now(),
+                  setHeadersAccessPhase: () => "render",
+                }),
+              { cacheComponents: true, route: "/api/report" },
+            ),
           ),
       );
     if (probeDeadlineMs === undefined) {
@@ -740,8 +743,11 @@ describe("app route handler execution helpers", () => {
       waitUntil() {},
     };
     return runWithExecutionContext(ctx, async () => {
-      const response = await run();
-      const finalized = await finalizeWorkerCacheabilityResponse(response, ctx);
+      let response!: Response;
+      const finalized = await run((owned) => {
+        response = owned;
+        return finalizeWorkerCacheabilityResponse(owned, ctx);
+      });
       return { response, probe: (await finalized.json()) as Record<string, unknown> };
     });
   }
@@ -1003,6 +1009,73 @@ describe("app route handler execution helpers", () => {
         ),
       () => {},
       50,
+    );
+    expect(probe).toMatchObject({
+      reason: "response body did not complete before the probe deadline",
+      state: "probe-failed",
+    });
+  });
+
+  it("fails a probe whose handler body ended after a late headers() read while a detached cache fill runs past the deadline", async () => {
+    const { workUnitAsyncStorage } =
+      await import("../packages/vinext/src/shims/internal/work-unit-async-storage.js");
+    const { probe } = await runRouteInOwner(
+      async () => {
+        const workUnit = workUnitAsyncStorage.getStore();
+        if (workUnit?.type === "prerender")
+          workUnit.trackPrerenderCacheRead?.(new Promise(() => {}));
+        return new Response(
+          // Pulled only once the route consumes it, after the handler answered.
+          new ReadableStream<Uint8Array>(
+            {
+              pull(controller) {
+                void headers().then(() => {});
+                controller.enqueue(new TextEncoder().encode("ok"));
+                controller.close();
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+        );
+      },
+      () => {},
+      50,
+    );
+    expect(probe).toMatchObject({
+      reason: "response body did not complete before the probe deadline",
+      state: "probe-failed",
+    });
+  });
+
+  it("fails a probe whose streamed handler body ended after a late headers() read while a failed revalidation waits for a slower one", async () => {
+    const { _queuePendingRevalidation } =
+      await import("../packages/vinext/src/shims/cache-request-state.js");
+    let pulls = 0;
+    const { probe } = await runRouteInOwner(
+      async () =>
+        new Response(
+          new ReadableStream<Uint8Array>(
+            {
+              pull(controller) {
+                pulls += 1;
+                if (pulls > 1) {
+                  controller.close();
+                  return;
+                }
+                void headers().then(() => {});
+                const failed = Promise.reject(new Error("revalidation-boom"));
+                failed.catch(() => {});
+                _queuePendingRevalidation(failed);
+                _queuePendingRevalidation(new Promise((resolve) => setTimeout(resolve, 200)));
+                // Over the capture limit, so the route streams the rest.
+                controller.enqueue(new Uint8Array(17 * 1024 * 1024));
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+        ),
+      () => {},
+      100,
     );
     expect(probe).toMatchObject({
       reason: "response body did not complete before the probe deadline",
