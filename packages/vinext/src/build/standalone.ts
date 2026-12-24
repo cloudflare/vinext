@@ -6,8 +6,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { assertOutputDirIsSafe } from "./clean-output.js";
+import { NATIVE_ADDON_LOADERS } from "../config/server-external-packages.js";
 import type { ServerExternalsManifest } from "../plugins/server-externals-manifest.js";
 import { isUnknownRecord } from "../utils/record.js";
+import { resolvePackageJsonPath } from "../utils/resolve-package-json.js";
 import { readJsonFile } from "../utils/safe-json-file.js";
 import { resolveVinextPackageRoot } from "../utils/vinext-root.js";
 import {
@@ -105,47 +107,6 @@ function readServerExternalsManifest(serverDir: string): ServerExternalsManifest
   return { packages: names(manifest.packages), unresolved: names(manifest.unresolved) };
 }
 
-function resolvePackageJsonPath(packageName: string, resolver: NodeRequire): string | null {
-  try {
-    return resolver.resolve(`${packageName}/package.json`);
-  } catch {
-    // Some packages only expose subpath exports (for example `rsc-html-stream`,
-    // which exports `./server` but not `.` or `./package.json`). resolver.resolve()
-    // cannot access those hidden paths, but Node still exposes the installed
-    // node_modules lookup locations via resolve.paths().
-    const lookupPaths = resolver.resolve.paths(packageName) ?? [];
-    for (const lookupPath of lookupPaths) {
-      const candidate = path.join(lookupPath, packageName, "package.json");
-      if (fs.existsSync(candidate)) {
-        const pkg = readPackageJson(candidate);
-        if (pkg.name === packageName) {
-          return candidate;
-        }
-      }
-    }
-
-    // Some packages do not export ./package.json via exports map.
-    // Fallback: resolve package entry and walk up to the nearest matching package.json.
-    try {
-      const entryPath = resolver.resolve(packageName);
-      let dir = path.dirname(entryPath);
-      while (dir !== path.dirname(dir)) {
-        const candidate = path.join(dir, "package.json");
-        if (fs.existsSync(candidate)) {
-          const pkg = readPackageJson(candidate);
-          if (pkg.name === packageName) {
-            return candidate;
-          }
-        }
-        dir = path.dirname(dir);
-      }
-    } catch {
-      // fallthrough to null
-    }
-    return null;
-  }
-}
-
 function copyPackageAndRuntimeDeps(
   root: string,
   targetNodeModulesDir: string,
@@ -162,6 +123,7 @@ function copyPackageAndRuntimeDeps(
   const rootPkg = readPackageJson(path.join(root, "package.json"));
   const rootRequired = new Set(Object.keys(rootPkg.dependencies ?? {}));
   const rootOptional = new Set(Object.keys(rootPkg.optionalDependencies ?? {}));
+  const rootDeps = new Set(runtimeDeps(rootPkg));
   const copied = alreadyCopied ?? new Set<string>();
   const queue: QueueEntry[] = initialPackages.map((packageName) => ({
     packageName,
@@ -216,13 +178,36 @@ function copyPackageAndRuntimeDeps(
     const packageResolver = createRequire(realPackageJsonPath);
     const pkg = readPackageJson(realPackageJsonPath);
     const optionalDeps = new Set(Object.keys(pkg.optionalDependencies ?? {}));
-    for (const depName of runtimeDeps(pkg)) {
+    const deps = runtimeDeps(pkg);
+    for (const depName of deps) {
       if (!copied.has(depName)) {
         queue.push({
           packageName: depName,
           resolver: packageResolver,
           optional: optionalDeps.has(depName),
         });
+      }
+    }
+
+    // A package node-gyp builds (it ships a binding.gyp) can require a loader
+    // it doesn't declare, resolving the one the app installs: Next.js's
+    // prerender-native-module fixture does this with `bindings`. Next.js
+    // traces standalone files with @vercel/nft (collect-build-traces.ts),
+    // which follows that require; this copier only follows declared
+    // dependencies, so it copies the app's own loaders for such a package.
+    // Node resolves that require from the addon's location, which can reach
+    // a different copy than the app root does, so resolve it from there too.
+    if (
+      fs.existsSync(path.join(packageRoot, "binding.gyp")) &&
+      !NATIVE_ADDON_LOADERS.some((loader) => deps.includes(loader))
+    ) {
+      for (const loader of NATIVE_ADDON_LOADERS) {
+        if (rootDeps.has(loader) && !copied.has(loader)) {
+          const resolver = resolvePackageJsonPath(loader, packageResolver)
+            ? packageResolver
+            : rootResolver;
+          queue.push({ packageName: loader, resolver, optional: true });
+        }
       }
     }
   }

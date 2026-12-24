@@ -163,6 +163,7 @@ import { loadDotenv, unloadDotenv } from "./config/dotenv.js";
 import type { RscPluginOptions } from "@vitejs/plugin-rsc";
 import { loadOrGenerateServerActionsEncryptionKey } from "./build/server-actions-encryption-key.js";
 import {
+  findNativeAddonPackages,
   findOpenTelemetryPackages,
   mergeServerExternalPackages,
 } from "./config/server-external-packages.js";
@@ -4836,10 +4837,17 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
               return false;
             }
           })();
+        // Native addons can't load on bundled runtimes (Cloudflare/Nitro
+        // bundle everything), so only Node targets keep them external. The
+        // scan runs for builds only, keeping dev start free of it.
+        const nativeAddonPackages =
+          env.command === "build" && !hasCloudflarePlugin && !hasNitroPlugin
+            ? findNativeAddonPackages(root)
+            : [];
         const nextServerExternal = mergeServerExternalPackages(
           nextConfig?.serverExternalPackages,
           serverTranspilePackages,
-          openTelemetryPackages,
+          [...openTelemetryPackages, ...nativeAddonPackages],
         );
         resolvedServerExternalPackages = nextServerExternal;
         // Detect if this is a multi-environment build (App Router or Cloudflare).
