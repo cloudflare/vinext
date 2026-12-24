@@ -21,7 +21,7 @@ import { isUnknownRecord } from "../utils/record.js";
 import { escapeRegExp } from "../utils/regex.js";
 import { applyLocaleToRoutes, configSourceError, isExternalUrl } from "./config-matchers.js";
 import { loadTsconfigResolutionForRoot } from "./tsconfig-paths.js";
-import { EMPTY_ALIAS_TARGET } from "../plugins/resolve-alias-false.js";
+import { EMPTY_ALIAS_TARGET, isSupportedFalseAliasKey } from "../plugins/resolve-alias-false.js";
 import { formatUnrecognizedNextConfigKeysWarning } from "./next-config-schema.js";
 import { loadCommonJsModule, shouldRetryAsCommonJs } from "../utils/commonjs-loader.js";
 import type { RelayLanguage, ResolvedRelayConfig } from "../plugins/relay.js";
@@ -2880,8 +2880,9 @@ function normalizeAliasEntries(
   for (const [key, value] of Object.entries(aliases)) {
     // `false` resolves every import of the specifier to an empty module
     // (Turbopack `ImportMapping::Empty`, webpack `resolve.alias` `false`).
+    // Only plain module and path keys are supported; other keys are ignored.
     if (value === false) {
-      normalized[key] = EMPTY_ALIAS_TARGET;
+      if (isSupportedFalseAliasKey(key)) normalized[key] = EMPTY_ALIAS_TARGET;
       continue;
     }
     if (typeof value !== "string") continue;

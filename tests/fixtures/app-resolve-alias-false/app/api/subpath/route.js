@@ -5,12 +5,9 @@ import * as root from "partly-aliased-lib";
 import * as queried from "partly-aliased-lib?query";
 import { rootValue as queriedNamed } from "partly-aliased-lib?query";
 import { subValue } from "partly-aliased-lib/sub";
-// 'partly-aliased-lib/sub?query' is a key of its own, set to `false`, which
-// Turbopack never matches: a module request's path ends at its query.
+// 'partly-aliased-lib/sub?query', a key with a query of its own, is set to
+// `false`, which vinext ignores.
 import { subValue as queriedSubValue } from "partly-aliased-lib/sub?query";
-// '#optional' is aliased to `false` too: a `#` that starts a specifier isn't a
-// hash.
-import { someExport as internalNamed } from "#optional";
 
 export function GET() {
   return Response.json({
@@ -19,6 +16,5 @@ export function GET() {
     queriedNamedIsUndefined: queriedNamed === undefined,
     subValue,
     queriedSubValue,
-    internalNamedIsUndefined: internalNamed === undefined,
   });
 }

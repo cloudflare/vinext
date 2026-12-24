@@ -12,9 +12,8 @@
 //   runs, above the import declarations and from a module cycle;
 // - `/api/escaped`: an escaped specifier;
 // - `/api/subpath`: a query on an aliased specifier, which is aliased too, and
-//   a subpath of an aliased package, which resolves as usual, and a `#optional`
-//   package-internal specifier aliased to `false`, and a key with a query of
-//   its own (`partly-aliased-lib/sub?query`), which matches nothing;
+//   a subpath of an aliased package, which resolves as usual, and a key with a
+//   query of its own (`partly-aliased-lib/sub?query`), which vinext ignores;
 // - `/api/overlap`: a `false` alias for `overlap-lib/sub` declared after a
 //   string alias for `overlap-lib`;
 // - `/client`: the same imports in a client component, a dependency
@@ -27,11 +26,8 @@
 // - `overridden-lib`: a `false` alias a user Vite alias overrides;
 // - `/api/per-compiler` and `/client`: webpack aliases set to `false` for one
 //   compiler only (`isServer`), which vinext ignores;
-// - `#optional?query`: a package-internal specifier is aliased only exactly;
-// - `/api/uri`: a URI specifier (`optional-uri:other?raw`) is aliased only
-//   exactly, its query included;
-// - `/api/data-uri`: a data URI specifier of another protocol
-//   (`optional-uri:text/plain,empty`) is aliased by its `data:` key;
+// - `#optional`, `optional-uri:lib` and the empty key: `false` keys that aren't
+//   plain module or path keys, which vinext ignores;
 // - `/api/mdx`: imports in MDX, which the production build compiles with a
 //   user MDX plugin listed after vinext().
 
@@ -41,9 +37,11 @@ import path from "node:path";
 import mdx from "@mdx-js/rollup";
 import { isRunnableDevEnvironment, type ViteDevServer } from "vite-plus";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import { loadNextConfig, resolveNextConfig } from "../packages/vinext/src/config/next-config.js";
 import {
+  EMPTY_ALIAS_TARGET,
   falseAliasEntry,
-  falseAliasFind,
+  isSupportedFalseAliasKey,
 } from "../packages/vinext/src/plugins/resolve-alias-false.js";
 import { buildAppFixture, fetchHtml, startFixtureServer } from "./helpers.js";
 
@@ -73,10 +71,8 @@ const SUBPATH_VALUES = {
   queried: {},
   queriedNamedIsUndefined: true,
   subValue: "from-subpath",
-  // A key with a query of its own never matches: a module request's path ends
-  // at its first `?` or `#` (`split_off_query_fragment`).
+  // vinext ignores a `false` key with a query of its own.
   queriedSubValue: "from-subpath",
-  internalNamedIsUndefined: true,
 };
 
 // `overlap-lib` is aliased to a directory, and `overlap-lib/sub`, declared
@@ -140,6 +136,22 @@ describe("resolve-alias-false alias entry", () => {
     expect("some-lib".replace(find, replacement)).toBe(target);
     expect("some-lib?raw".replace(find, replacement)).toBe(target);
   });
+
+  it("supports false only for plain module and path keys", async () => {
+    for (const key of ["some-lib", "@scope/lib/sub", "./lib/x", "../x", "/abs/x", "C:/x"]) {
+      expect(isSupportedFalseAliasKey(key), key).toBe(true);
+    }
+    for (const key of ["", "#optional", "node:fs", "data:text/plain,x", "//host/x", "lib?raw"]) {
+      expect(isSupportedFalseAliasKey(key), key).toBe(false);
+    }
+    // The fixture sets each unsupported shape to `false`; vinext drops them, as
+    // it dropped every `false` alias before supporting them.
+    const config = await resolveNextConfig(await loadNextConfig(FIXTURE_DIR), FIXTURE_DIR);
+    expect(config.aliases["some-lib"]).toBe(EMPTY_ALIAS_TARGET);
+    for (const key of ["#optional", "optional-uri:lib", "partly-aliased-lib/sub?query", ""]) {
+      expect(Object.hasOwn(config.aliases, key), key).toBe(false);
+    }
+  });
 });
 
 describe("resolve-alias-false (dev)", () => {
@@ -196,14 +208,15 @@ describe("resolve-alias-false (dev)", () => {
       expect(await getJson(baseUrl, "/api/subpath")).toEqual(SUBPATH_VALUES);
     });
 
-    it("never matches a key with a query or hash of its own", async () => {
+    it("ignores a false key with a query of its own", async () => {
+      // vinext supports `false` only for plain module and path keys, so the
+      // `partly-aliased-lib/sub?query` key is ignored.
       const importer = path.join(FIXTURE_DIR, "app/api/subpath/route.js");
       const resolve = async (id: string) =>
         (await server.environments.rsc.pluginContainer.resolveId(id, importer))?.id ?? null;
       expect(await resolve("partly-aliased-lib/sub?query")).toMatch(
         /\/partly-aliased-lib\/sub\.js\?query$/,
       );
-      expect(await resolve("partly-aliased-lib/sub#fragment")).not.toBe(EMPTY_ALIAS_MODULE_ID);
     });
 
     it("matches a false alias ahead of an earlier string alias of its parent", async () => {
@@ -211,94 +224,16 @@ describe("resolve-alias-false (dev)", () => {
     });
   });
 
-  describe("package-internal specifiers", () => {
-    it("aliases a package-internal specifier only exactly", async () => {
-      // Turbopack keeps a `#` request whole as its path
-      // (`Request::PackageInternal`, turbopack-core/src/resolve/parse.rs), so
-      // the exact `#optional` key doesn't match it with a query or fragment.
-      // The fixture has no `imports` field, so those stay unresolved.
+  describe("unsupported keys", () => {
+    it("ignores false aliases for keys that aren't plain module or path keys", async () => {
+      // The package-internal `#optional` key and the `optional-uri:lib` URI key
+      // are set to `false` and ignored, as before vinext supported `false`.
+      // The fixture has no `imports` field, so `#optional` stays unresolved.
       const importer = path.join(FIXTURE_DIR, "app/api/subpath/route.js");
       const resolve = async (id: string) =>
         (await server.environments.rsc.pluginContainer.resolveId(id, importer))?.id ?? null;
-      expect(await resolve("#optional")).toBe(EMPTY_ALIAS_MODULE_ID);
-      expect(await resolve("#optional?query")).toBeNull();
-      expect(await resolve("#optional#fragment")).toBeNull();
-    });
-
-    it("aliases the empty key only exactly", async () => {
-      // Turbopack parses the empty request as `Request::Empty`, a request that
-      // starts with `#` as `Request::PackageInternal` and one that starts with
-      // `?` as `Request::Unknown`, so the empty key matches only the empty
-      // request (`AliasMap::test_empty`, turbopack-core/src/resolve/alias_map.rs).
-      const importer = path.join(FIXTURE_DIR, "app/api/subpath/route.js");
-      const resolve = async (id: string) =>
-        (await server.environments.rsc.pluginContainer.resolveId(id, importer))?.id ?? null;
-      expect(await resolve("")).toBe(EMPTY_ALIAS_MODULE_ID);
-      expect(await resolve("#unaliased")).toBeNull();
-      // Vite's own resolver rejects an unaliased `?raw` request, so check the
-      // alias find for it.
-      expect(falseAliasFind("").test("")).toBe(true);
-      expect(falseAliasFind("").test("?raw")).toBe(false);
-      expect(falseAliasFind("").test("#optional")).toBe(false);
-    });
-  });
-
-  describe("URI specifiers", () => {
-    it("aliases a URI specifier only exactly, query included", async () => {
-      // Turbopack keeps a URI request whole as its path (`Request::Uri`,
-      // turbopack-core/src/resolve/parse.rs), so a key matches it only
-      // exactly. A query that makes a request a URI (`?a:b`) does too.
-      const importer = path.join(FIXTURE_DIR, "app/api/uri/route.js");
-      const resolve = async (id: string) =>
-        (await server.environments.rsc.pluginContainer.resolveId(id, importer))?.id ?? null;
-      expect(await resolve("optional-uri:lib")).toBe(EMPTY_ALIAS_MODULE_ID);
-      expect(await resolve("optional-uri:lib?query")).not.toBe(EMPTY_ALIAS_MODULE_ID);
-      expect(await resolve("optional-uri:lib#fragment")).not.toBe(EMPTY_ALIAS_MODULE_ID);
-      expect(await resolve("optional-uri:other?raw")).toBe(EMPTY_ALIAS_MODULE_ID);
-      expect(await resolve("optional-uri:other")).not.toBe(EMPTY_ALIAS_MODULE_ID);
-      expect(await resolve("partly-aliased-lib?query")).toBe(EMPTY_ALIAS_MODULE_ID);
-      expect(await resolve("partly-aliased-lib?a:b")).not.toBe(EMPTY_ALIAS_MODULE_ID);
-    });
-
-    it("resolves named and default imports of a URI key with a query", async () => {
-      expect(await getJson(baseUrl, "/api/uri")).toEqual(CLIENT_VALUES);
-    });
-
-    it("matches a data URI request on `data:` and its remainder", async () => {
-      // Turbopack parses a URI request whose remainder is a data URI's as
-      // `Request::DataUri`, whose pattern is `data:` and that remainder
-      // (`request_pattern` and `stringify_data_uri`,
-      // turbopack-core/src/resolve/parse.rs). So a `data:` key matches the
-      // remainder under any protocol, and another protocol's key matches
-      // nothing.
-      const importer = path.join(FIXTURE_DIR, "app/api/data-uri/route.js");
-      const resolve = async (id: string) =>
-        (await server.environments.rsc.pluginContainer.resolveId(id, importer))?.id ?? null;
-      expect(await resolve("data:text/plain,empty")).toBe(EMPTY_ALIAS_MODULE_ID);
-      expect(await resolve("optional-uri:text/plain,empty")).toBe(EMPTY_ALIAS_MODULE_ID);
-      expect(await resolve("optional-uri:text/plain,raw")).not.toBe(EMPTY_ALIAS_MODULE_ID);
-      expect(falseAliasFind("data:text/plain,empty").test("x:text/plain,empty")).toBe(true);
-      expect(falseAliasFind("data:text/plain,empty").test("#x:text/plain,empty")).toBe(false);
-      expect(falseAliasFind("data:text/plain,empty").test("data:text/plain,empty?q")).toBe(false);
-      expect(falseAliasFind("data:/x,y").test("C:/x,y")).toBe(false);
-      expect(falseAliasFind("data:/x,y").test("cd:/x,y")).toBe(true);
-      expect(
-        falseAliasFind("optional-uri:text/plain,raw").test("optional-uri:text/plain,raw"),
-      ).toBe(false);
-      // A remainder that isn't a data URI's keeps the request a `Request::Uri`.
-      expect(falseAliasFind("optional-uri:lib").test("optional-uri:lib")).toBe(true);
-      // A request that starts with `?` is a URI too when it matches `URI_PATH`,
-      // which Turbopack checks before falling back to `Request::Unknown`. So a
-      // `?proto:,x` request is a data URI: a `data:,x` key matches it, and a
-      // literal `?proto:,x` key doesn't.
-      expect(falseAliasFind("data:,x").test("?proto:,x")).toBe(true);
-      expect(falseAliasFind("?proto:,x").test("?proto:,x")).toBe(false);
-      expect(falseAliasFind("?proto:lib").test("?proto:lib")).toBe(true);
-      expect(falseAliasFind("?raw").test("?raw")).toBe(true);
-    });
-
-    it("resolves named and default imports of a data URI of another protocol", async () => {
-      expect(await getJson(baseUrl, "/api/data-uri")).toEqual(CLIENT_VALUES);
+      expect(await resolve("#optional")).toBeNull();
+      expect(await resolve("optional-uri:lib")).not.toBe(EMPTY_ALIAS_MODULE_ID);
     });
   });
 
@@ -551,14 +486,6 @@ describe("resolve-alias-false (production)", () => {
 
   it("resolves a specifier spelled with an escape to the empty module", async () => {
     expect(await getJson(baseUrl, "/api/escaped")).toEqual(CLIENT_VALUES);
-  });
-
-  it("resolves named and default imports of a URI key with a query", async () => {
-    expect(await getJson(baseUrl, "/api/uri")).toEqual(CLIENT_VALUES);
-  });
-
-  it("resolves imports of a data URI of another protocol through a data: key", async () => {
-    expect(await getJson(baseUrl, "/api/data-uri")).toEqual(CLIENT_VALUES);
   });
 
   it("resolves a source-phase import to undefined", async () => {

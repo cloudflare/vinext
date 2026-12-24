@@ -24,90 +24,40 @@ export const EMPTY_ALIAS_TARGET = toSlash(
   fileURLToPath(new URL("./empty-alias-module.css", import.meta.url)),
 );
 
-// Turbopack's `URI_PATH` and `WINDOWS_PATH` (turbopack-core/src/resolve/parse.rs).
-const URI_REQUEST_PATTERN = "[^/\\\\:]+:[^\\n]";
-const URI_REQUEST_RE = new RegExp(`^${URI_REQUEST_PATTERN}`);
-const WINDOWS_PATH_RE = /^[A-Za-z]:[/\\]|^\\\\/;
+const WINDOWS_PATH_RE = /^[A-Za-z]:[/\\]/;
 
 /**
- * The pattern of a `false` alias key, in a RegExp. Turbopack matches a key on
- * the request's path (`Request::request_pattern`,
- * turbopack-core/src/resolve/parse.rs). That is the whole request for a
- * package-internal (`#optional`) or URI (`node:fs`, `//host/x`, `data:…`)
- * request, so such a key matches only exactly, query and hash included
- * (except that a data URI matches on `data:` whatever its protocol:
- * `uriKeyPattern`).
- * So is a request that starts with `?` and isn't a URI, which has no module
- * name (`Request::Unknown`), and the empty request (`Request::Empty`, which the
- * empty key alone matches: `AliasMap::test_empty`,
- * turbopack-core/src/resolve/alias_map.rs). Otherwise it is the request up to its first `?` or `#`
- * (`split_off_query_fragment`), so the key matches with an optional query or
- * hash after it, unless that suffix makes the request a URI (`some-lib?a:b`),
- * and a key with a `?` or `#` of its own (`some-lib?raw`) matches nothing.
+ * Whether a `false` alias key is a plain module (`some-lib`, `@scope/lib/sub`)
+ * or path (`./lib/x`, `/abs/x`, `C:/x`) key without a query or hash of its own.
+ * vinext supports `false` only for these. Any other key (the empty key, a
+ * package-internal `#…` key, a URI or `data:` key, a key with a `?` or `#`)
+ * is ignored, as `false` aliases were before vinext supported them.
  */
-function falseAliasKeyPattern(key: string): string {
-  if (key === "" || key.startsWith("#") || key.startsWith("//")) return escapeRegExp(key);
-  const isPath =
+export function isSupportedFalseAliasKey(key: string): boolean {
+  if (key === "" || /[?#]/.test(key) || key.startsWith("//")) return false;
+  return (
     key.startsWith("/") ||
     key.startsWith("./") ||
     key.startsWith("../") ||
-    WINDOWS_PATH_RE.test(key);
-  if (!isPath && URI_REQUEST_RE.test(key)) return uriKeyPattern(key);
-  // Turbopack tries `URI_PATH` first, so this is a `?` request that isn't a URI.
-  if (key.startsWith("?")) return escapeRegExp(key);
-  if (/[?#]/.test(key)) return "(?!)";
-  const suffix = "(?:[?#].*)?";
-  return isPath
-    ? `${escapeRegExp(key)}${suffix}`
-    : `(?!${URI_REQUEST_PATTERN})${escapeRegExp(key)}${suffix}`;
+    WINDOWS_PATH_RE.test(key) ||
+    !key.includes(":")
+  );
 }
 
 /**
- * The pattern of a URI key (`protocol:remainder`). Turbopack parses a URI
- * request whose remainder matches `DATA_URI_REMAINDER` as `Request::DataUri`,
- * whose path is `data:` and that remainder whatever the request's protocol
- * (`request_pattern` and `stringify_data_uri`,
- * turbopack-core/src/resolve/parse.rs). So a `data:` key with such a
- * remainder matches the remainder under any protocol, and another protocol's
- * key with one matches nothing. Any other URI key matches only exactly.
+ * The pattern of a `false` alias key, in a RegExp: the exact key, as
+ * Turbopack's `AliasPattern::Exact` matches it (turbopack-core/src/resolve/alias_map.rs),
+ * with an optional query or hash after it, which Turbopack leaves out of the
+ * request's path (`split_off_query_fragment`, turbopack-core/src/resolve/parse.rs).
  */
-function uriKeyPattern(key: string): string {
-  const remainder = dataUriKeyRemainder(key);
-  if (remainder === null) return escapeRegExp(key);
-  if (!key.startsWith("data:")) return "(?!)";
-  // The request must parse as a URI too: not `#…` (`Request::PackageInternal`)
-  // and not a Windows path (`C:/…`), which Turbopack checks first.
-  const notWindowsPath = /^[/\\]/.test(remainder) ? "(?![A-Za-z]:)" : "";
-  return `(?!#)${notWindowsPath}[^/\\\\:\\n]+:${escapeRegExp(remainder)}`;
-}
-
-// Turbopack's `DATA_URI_REMAINDER`. A URI request's remainder never holds a
-// newline (`URI_PATH`).
-const DATA_URI_REMAINDER_RE = /^[^;,\n]*(?:;[^,\n]+)?,[^\n]*$/;
-
-/** The remainder of a URI key that Turbopack would parse as a data URI, or `null`. */
-function dataUriKeyRemainder(key: string): string | null {
-  const remainder = key.slice(key.indexOf(":") + 1);
-  return DATA_URI_REMAINDER_RE.test(remainder) ? remainder : null;
-}
-
-/**
- * The transform's hint for a key: the key as written, or, for a `data:` key
- * that matches its remainder under any protocol, that remainder after a
- * protocol.
- */
-function falseAliasHintPattern(key: string): string {
-  const remainder = URI_REQUEST_RE.test(key) ? dataUriKeyRemainder(key) : null;
-  return remainder !== null && key.startsWith("data:")
-    ? `[^"'\`\\r\\n]*:${escapeRegExp(remainder)}`
-    : escapeRegExp(key);
+function falseAliasKeyPattern(key: string): string {
+  return `${escapeRegExp(key)}(?:[?#].*)?`;
 }
 
 /**
  * The `resolve.alias` find of a `false` alias key. It matches only the exact
- * key, as Turbopack's `AliasPattern::Exact` does, where a string find would
- * also match `key/...`, and takes the query or hash Turbopack ignores with it,
- * so a stylesheet reads the target from disk.
+ * key, where a string find would also match `key/...`, and takes the query or
+ * hash with it, so a stylesheet reads the target from disk.
  */
 export function falseAliasFind(key: string): RegExp {
   return new RegExp(`^${falseAliasKeyPattern(key)}$`, "s");
@@ -207,7 +157,7 @@ function falseAliasSpecifiers(aliases: Record<string, string>): string[] {
 /** The plugin, or `null` when nothing is aliased to `false`. */
 function createEmptyAliasModulePlugin(specifiers: string[]): Plugin | null {
   if (specifiers.length === 0) return null;
-  const specifierPattern = `(?:${specifiers.map(falseAliasHintPattern).join("|")})`;
+  const specifierPattern = `(?:${specifiers.map(escapeRegExp).join("|")})`;
   const specifierRe = new RegExp(`^(?:${specifiers.map(falseAliasKeyPattern).join("|")})$`, "s");
   // A quoted aliased specifier. A static import or
   // re-export source with an escape (`from "some\u002dlib"`) may spell one
