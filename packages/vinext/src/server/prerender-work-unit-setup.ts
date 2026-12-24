@@ -51,6 +51,16 @@ function nextTick(callback: () => void): void {
   }
 }
 
+/**
+ * A body that never ends: a probe's read of it fails at its deadline, as a
+ * streamed render's did, with a retryable result.
+ */
+function probeDeadlineResponse(): Response {
+  return new Response(new ReadableStream<Uint8Array>(), {
+    headers: { "Cache-Control": NO_STORE_CACHE_CONTROL },
+  });
+}
+
 function runWithWorkUnit(
   fn: () => Promise<Response>,
   options?: { cacheComponents?: boolean; route?: string | (() => string) },
@@ -180,11 +190,7 @@ async function runWithPrerenderWorkUnitOwner(
     ]);
     if (result.kind === "deadline") {
       void render.then((response) => response.body?.cancel()).catch(() => {});
-      // A body that never ends: the probe's read of it fails at the deadline,
-      // as a streamed render's did, with a retryable result.
-      return new Response(new ReadableStream<Uint8Array>(), {
-        headers: { "Cache-Control": NO_STORE_CACHE_CONTROL },
-      });
+      return probeDeadlineResponse();
     }
     if (result.kind === "response") {
       // Like Next.js, which awaits `cacheSignal.cacheReady()` before it
@@ -198,13 +204,24 @@ async function runWithPrerenderWorkUnitOwner(
       // work React schedules once the shell is out, still ends the prerender.
       // (An App page's prerender resolves its response only once its RSC
       // render is done, so its Server Components read request APIs before.)
-      while (!failedWith && !bailoutSignaled) {
+      // A probe still stops at its deadline, even for a cache fill whose own
+      // timeout is later.
+      let deadlinePassed = false;
+      const stopAtDeadline = deadline?.then(() => {
+        deadlinePassed = true;
+      });
+      const stops = [failure, bailout, ...(stopAtDeadline ? [stopAtDeadline] : [])];
+      while (!failedWith && !bailoutSignaled && !deadlinePassed) {
         if (pendingReads.size > 0) {
-          await Promise.race([Promise.all(pendingReads), failure, bailout]);
+          await Promise.race([Promise.all(pendingReads), ...stops]);
           continue;
         }
-        await Promise.race([waitForImmediateThenTimer(), failure, bailout]);
+        await Promise.race([waitForImmediateThenTimer(), ...stops]);
         if (pendingReads.size === 0) break;
+      }
+      if (deadlinePassed && !failedWith && !bailoutSignaled) {
+        void result.response.body?.cancel().catch(() => {});
+        return probeDeadlineResponse();
       }
       // A render that already answered a failure with a server error, such as
       // a Route Handler whose body caught a rejection next to the request API,

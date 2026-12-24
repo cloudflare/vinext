@@ -370,6 +370,8 @@ export function finalizeRequestStageCacheabilityProbe(
   );
 }
 
+const PROBE_BODY_DEADLINE_FAILURE = "response body did not complete before the probe deadline";
+
 async function drainProbeBody(response: Response, deadlineAt: number): Promise<string | null> {
   if (!response.body) return null;
   const reader = response.body.getReader();
@@ -377,14 +379,11 @@ async function drainProbeBody(response: Response, deadlineAt: number): Promise<s
   try {
     while (true) {
       const remaining = deadlineAt - Date.now();
-      if (remaining <= 0) return "response body did not complete before the probe deadline";
+      if (remaining <= 0) return PROBE_BODY_DEADLINE_FAILURE;
       const result = await Promise.race([
         reader.read(),
         new Promise<never>((_, reject) => {
-          timeout = setTimeout(
-            () => reject(new Error("response body did not complete before the probe deadline")),
-            remaining,
-          );
+          timeout = setTimeout(() => reject(new Error(PROBE_BODY_DEADLINE_FAILURE)), remaining);
         }),
       ]);
       if (timeout !== undefined) {
@@ -1050,7 +1049,9 @@ export async function finalizeWorkerCacheabilityResponse(
   // A request API the body read after the render handed its response back
   // (such as a Route Handler's past its bounded completion) stays suspended,
   // so the body never ends, but it still makes the route dynamic.
-  const lateBailout = drainFailure ? readProbeBailout(state) : undefined;
+  // Only a body left unfinished at the deadline: a body that failed is broken.
+  const lateBailout =
+    drainFailure === PROBE_BODY_DEADLINE_FAILURE ? readProbeBailout(state) : undefined;
   if (lateBailout) {
     return probeResponse(state, "dynamic", lateBailout.outcome, response.status);
   }

@@ -5874,6 +5874,40 @@ describe("request APIs in a Cache Components prerender", () => {
     });
   });
 
+  it("a probe stops waiting for a cache read after the response at its deadline", async () => {
+    const { workUnitAsyncStorage } =
+      await import("../packages/vinext/src/shims/internal/work-unit-async-storage.js");
+    const { owned, result } = await probeInOwner(50, async () => {
+      const workUnit = workUnitAsyncStorage.getStore();
+      if (workUnit?.type === "prerender") workUnit.trackPrerenderCacheRead?.(new Promise(() => {}));
+      return new Response("rendered");
+    });
+    expect(owned.headers.get("cache-control")).toContain("no-store");
+    expect(result).toMatchObject({
+      reason: "response body did not complete before the probe deadline",
+      state: "probe-failed",
+    });
+  });
+
+  it("a body that fails next to a headers() read after the owner returns still fails the probe", async () => {
+    const { result } = await probeInOwner(
+      500,
+      async ({ headers }) =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            async start(controller) {
+              controller.enqueue(new TextEncoder().encode("start"));
+              await new Promise((resolve) => setTimeout(resolve, 50));
+              await Promise.all([headers(), Promise.reject(new Error("body-boom"))]).catch(
+                (error: unknown) => controller.error(error),
+              );
+            },
+          }),
+        ),
+    );
+    expect(result).toMatchObject({ reason: "body-boom", state: "probe-failed" });
+  });
+
   it("a render that answers a caught failure with a 500 keeps it over a read headers()", async () => {
     const { owned, result } = await probeInOwner(1_000, async ({ headers }) =>
       Promise.all([headers(), Promise.reject(new Error("body-boom"))]).then(
