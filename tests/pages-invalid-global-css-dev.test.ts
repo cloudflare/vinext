@@ -200,6 +200,24 @@ describe("Invalid Global CSS imported with ?transform-only (vinext dev)", () => 
   }, 60_000);
 });
 
+// Next.js has no counterpart for `?direct`. Vite's dev server adds no
+// stylesheet for it, but doesn't render the page either (its SSR fails to
+// parse the stylesheet as a module, a 500 before this check existed), and
+// `vinext build` rejects the import as global CSS: dev reports that error.
+describe("Invalid Global CSS imported with ?direct (vinext dev)", () => {
+  it("should show a build error", async () => {
+    await withIsolatedDevServer("pages-invalid-global-css-direct", async (_server, baseUrl) => {
+      const { status, html } = await fetchPage(baseUrl);
+      const message = reportedError(html);
+
+      expect(status).toBe(500);
+      expect(message).toContain(CSS_GLOBAL_TEXT);
+      expect(message).toContain("Location: pages/index.js");
+      expect(message).toContain("Import path: ../styles/global.scss");
+    });
+  }, 60_000);
+});
+
 // Vite invalidates the module graph only after its plugins' `watchChange`
 // hooks, so a request can walk the old graph after a file watcher has already
 // fired. A later request must not reuse that walk.

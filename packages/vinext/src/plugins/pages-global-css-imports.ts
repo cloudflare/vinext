@@ -223,9 +223,12 @@ export function createPagesDevGlobalCssImportCheck(
   getInstrumentationClientModule: () => string | null,
 ): PagesDevGlobalCssImportCheck {
   return {
-    // Unlike the build, the dev check doesn't skip `?transform-only`: Vite's
-    // dev server injects every stylesheet but an `?inline` one, and only its
-    // build leaves a `?transform-only` stylesheet out of the page.
+    // The dev check skips what the build skips, and no more. Vite's dev
+    // server injects a `?transform-only` stylesheet, which only its build
+    // leaves out of the page, so the dev check doesn't skip it. It doesn't
+    // skip `?direct` either: the dev server injects no stylesheet for it but
+    // can't render the page (its SSR fails to parse the stylesheet), and the
+    // build rejects it, so dev reports the build's error.
     check: (root, importer, resolvedId) => {
       const error = checkGlobalCssImport(options, root, importer, resolvedId);
       // Read the project layout only for an edge that would fail.
