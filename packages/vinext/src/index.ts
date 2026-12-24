@@ -471,6 +471,7 @@ import {
   isConditionalRequireScriptModuleId,
 } from "./plugins/require-condition-resolution.js";
 import { createExtensionlessDynamicImportPlugin } from "./plugins/extensionless-dynamic-import.js";
+import { createTrackDynamicImportsPlugin } from "./plugins/track-dynamic-imports.js";
 import { createWasmModuleImportPlugin } from "./plugins/wasm-module-import.js";
 import {
   consumerEnvironmentConditionFilter,
@@ -10124,6 +10125,9 @@ export const loadServerActionClient = ${
     createDynamicPreloadMetadataPlugin(() => nextConfig?.turbopackTranspilePackages ?? []),
     importMetaUrlCapability.vitePlugin,
     createExtensionlessDynamicImportPlugin(),
+    // Cache Components: report each SSR `import()` to the client prerender,
+    // which ends once they settle — see src/plugins/track-dynamic-imports.ts
+    createTrackDynamicImportsPlugin(() => nextConfig?.cacheComponents === true),
     // Expand Webpack's build-time `require.context(...)` into a static module
     // map backed by `import.meta.glob` — see src/plugins/require-context.ts
     createRequireContextPlugin(),

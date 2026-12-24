@@ -53,8 +53,9 @@ function afterTask(callback: () => void): void {
 // Like Next.js's module loading signal, the dynamic imports in flight in the
 // isolate, whichever render started them: an import shared across renders
 // delays each render that waits on it. next/dynamic reports its server loads
-// here (shims/dynamic.ts), as Next.js's `trackDynamicImport` reports each
-// `import()` of the SSR layer.
+// here (shims/dynamic.ts), and with Cache Components every `import()` of the
+// SSR environment does (plugins/track-dynamic-imports.ts), as Next.js's
+// `trackDynamicImport` reports each `import()` of its SSR layer.
 //
 // Ported from Next.js:
 // packages/next/src/server/app-render/module-loading/track-module-loading.instance.ts
@@ -74,8 +75,9 @@ function trackPendingImport(load: Promise<unknown>): void {
 }
 
 // Shims bundled for the browser too, such as next/dynamic, can't import this
-// module, so the tracker is published on a global symbol. Keep the key in sync
-// with shims/dynamic.ts.
+// module, and neither can the code the import tracking transform writes, so
+// the tracker is published on a global symbol. Keep the key in sync with
+// shims/dynamic.ts and plugins/track-dynamic-imports.ts.
 const TRACK_PENDING_IMPORT_KEY = Symbol.for("vinext.trackPendingImport");
 (globalThis as { [TRACK_PENDING_IMPORT_KEY]?: typeof trackPendingImport })[
   TRACK_PENDING_IMPORT_KEY
