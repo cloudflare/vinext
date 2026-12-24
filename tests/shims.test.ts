@@ -5569,7 +5569,22 @@ describe("request APIs in a Cache Components prerender", () => {
     },
   );
 
-  it("an unread connection() in an aborted fallback shell isn't an unhandled rejection", async () => {
+  it("an unread tracked request-API promise that rejects isn't an unhandled rejection", async () => {
+    const { trackPromiseUse } =
+      await import("../packages/vinext/src/shims/internal/track-promise-use.js");
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      void trackPromiseUse(Promise.reject(new Error("aborted")), () => {});
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("an unread connection() leaves a fallback shell static", async () => {
     const { connection } = await import("../packages/vinext/src/shims/server.js");
     const { createPprFallbackShellState, runWithPprFallbackShellState } =
       await import("../packages/vinext/src/shims/ppr-fallback-shell.js");
@@ -5591,9 +5606,10 @@ describe("request APIs in a Cache Components prerender", () => {
             await new Promise((resolve) => setTimeout(resolve, 0));
           }),
       );
+      // As canary's hanging promise, it only suspends the render that reads it.
+      expect(fallbackShell.hasDynamicBoundary).toBe(false);
       fallbackShell.abortController.abort();
       await new Promise((resolve) => setTimeout(resolve, 10));
-      expect(fallbackShell.hasDynamicBoundary).toBe(true);
       expect(unhandled).toEqual([]);
     } finally {
       process.off("unhandledRejection", onUnhandled);

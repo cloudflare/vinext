@@ -1481,18 +1481,25 @@ export function connection(): Promise<void> {
   // Thrown before returning, as Next.js does.
   const afterPhaseError = getAfterPhaseRequestApiError("connection");
   if (afterPhaseError) throw afterPhaseError;
-  // A Cache Components prerender ends once the caller reads the promise, as
-  // `cookies()` and `headers()` do, not when it only calls `connection()`.
-  const use: ConnectionUse = { read: false, bailout: null };
+  // A Cache Components prerender ends, and a fallback shell gets a dynamic
+  // boundary, once the caller reads the promise, as with canary's hanging
+  // promise, not when it only calls `connection()`.
+  const use: ConnectionUse = { read: false, onRead: null };
   return trackPromiseUse(connectionImpl(use), () => {
     use.read = true;
-    const bailout = use.bailout;
-    use.bailout = null;
-    bailout?.();
+    const onRead = use.onRead;
+    use.onRead = null;
+    onRead?.();
   });
 }
 
-type ConnectionUse = { read: boolean; bailout: (() => void) | null };
+type ConnectionUse = { read: boolean; onRead: (() => void) | null };
+
+/** Runs `effect` now if the promise was read, else once it is. */
+function onConnectionRead(use: ConnectionUse, effect: () => void): void {
+  if (use.read) effect();
+  else use.onRead = effect;
+}
 
 async function connectionImpl(use: ConnectionUse): Promise<void> {
   const [
@@ -1504,7 +1511,7 @@ async function connectionImpl(use: ConnectionUse): Promise<void> {
       suspendConnectionProbe,
       throwIfInsideCacheScope,
     },
-    { createPprFallbackShellSuspensePromise },
+    { createPprFallbackShellSuspensePromiseForState, getPprFallbackShellState },
   ] = await Promise.all([import("./headers.js"), import("./ppr-fallback-shell.js")]);
   const headersContext = getHeadersContext();
   if (headersContext?.staticParamsRoute !== undefined && headersContext.accessError) {
@@ -1518,18 +1525,27 @@ async function connectionImpl(use: ConnectionUse): Promise<void> {
   markRenderRequestApiUsage("connection");
   throwIfInsideCacheScope("connection()");
   markDynamicUsage();
-  // Like `cookies()` and `headers()`, it suspends into a fallback shell's
-  // Suspense fallbacks, so code after it stays out of the static shell.
-  const pendingProbe =
-    suspendConnectionProbe() ?? createPprFallbackShellSuspensePromise<never>("`connection()`");
+  const pendingProbe = suspendConnectionProbe();
   if (pendingProbe) {
     await pendingProbe;
     return;
   }
+  // Like `cookies()` and `headers()`, it suspends into a fallback shell's
+  // Suspense fallbacks, so code after it stays out of the static shell.
+  const fallbackShell = getPprFallbackShellState();
+  if (fallbackShell) {
+    await new Promise<never>((_resolve, reject) => {
+      onConnectionRead(use, () => {
+        createPprFallbackShellSuspensePromiseForState<never>(fallbackShell, "`connection()`").catch(
+          reject,
+        );
+      });
+    });
+    return;
+  }
   const bailout = preparePrerenderRequestApiBailout("connection");
   if (bailout) {
-    if (use.read) bailout();
-    else use.bailout = bailout;
+    onConnectionRead(use, bailout);
     await new Promise<never>(() => {});
   }
 }
