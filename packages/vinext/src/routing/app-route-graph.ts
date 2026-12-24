@@ -287,6 +287,16 @@ export type AppRoute = {
    * active children segments remain at the parent route.
    */
   childrenRouteSegments?: string[];
+  /**
+   * Layouts between the parent route's folder and the sibling catch-all page a
+   * synthetic slot-only route's children slot falls through to, outermost
+   * first. Next.js renders the children slot under them
+   * (server/lib/router-utils/normalize-catchall-routes.ts adds the catch-all
+   * page to the route's app paths), but vinext's synthetic route renders only
+   * the parent's `layouts`, so these are read for segment config only: the
+   * build prerender's bailout (resolveAppPagePrerenderDynamicBailout).
+   */
+  childrenConfigLayoutPaths?: string[];
   /** Tree position (directory depth from app/ root) for each template. */
   templateTreePositions?: number[];
   /**
@@ -1524,6 +1534,9 @@ function discoverSlotSubRoutes(
         segmentUnauthorizedTreePositions: parentRoute.segmentUnauthorizedTreePositions,
         routeSegments,
         childrenRouteSegments: childrenDefault ? parentRoute.routeSegments : undefined,
+        childrenConfigLayoutPaths: childrenCatchAll
+          ? findSlotConfigLayoutPaths(parentPageDir, childrenCatchAll, matcher)
+          : undefined,
         templateTreePositions: parentRoute.templateTreePositions,
         layoutTreePositions: parentRoute.layoutTreePositions,
         isDynamic: parentRoute.isDynamic || subIsDynamic,

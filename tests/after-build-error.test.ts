@@ -45,6 +45,10 @@ const REVALIDATE_FIXTURE = path.resolve(
   import.meta.dirname,
   "./fixtures/app-after-build-revalidate",
 );
+const CATCHALL_SLOT_FIXTURE = path.resolve(
+  import.meta.dirname,
+  "./fixtures/app-after-build-catchall-slot",
+);
 const USE_CACHE_TIMEOUT_FIXTURE = path.resolve(
   import.meta.dirname,
   "./fixtures/app-after-build-use-cache-timeout",
@@ -461,6 +465,42 @@ describe('after() work of a page whose "use cache" fill times out at build time'
       status: "error",
       fatal: true,
     });
+  });
+});
+
+// `/baz` has only a slot page, so its children slot falls through to the
+// sibling catch-all page, as in Next.js' parallel-routes-catchall test
+// ("explicit slot but no page"). Next.js' normalizeCatchAllRoutes
+// (server/lib/router-utils/normalize-catchall-routes.ts) adds
+// `/[...catchAll]/page` to `/baz`'s app paths, so its loader tree renders the
+// catch-all's folder with its layout, whose force-dynamic leaves `/baz`
+// dynamic: the build never runs the page's after() work.
+describe("after() work of a slot-only route whose children fall through to a catch-all", () => {
+  let outDir: string;
+  let result: PrerenderResult;
+  // The prerender server runs in this process: an after() task it ran without
+  // waiting for would be logged here.
+  const errorMessages: string[] = [];
+  const consoleError = vi.spyOn(console, "error");
+
+  beforeAll(async () => {
+    consoleError.mockImplementation((...args: unknown[]) => {
+      errorMessages.push(args.map(String).join(" "));
+    });
+    outDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-after-build-catchall-slot-"));
+    result = await prerenderFixture(CATCHALL_SLOT_FIXTURE, outDir);
+  }, 180_000);
+
+  afterAll(() => {
+    consoleError.mockRestore();
+    if (outDir) fs.rmSync(outDir, { recursive: true, force: true });
+  });
+
+  it("drops the after() work of /baz, which its catch-all layout leaves dynamic", () => {
+    const entry = result.routes.find((r) => r.route === "/baz");
+    expect(entry, JSON.stringify(result.routes, null, 2)).toBeDefined();
+    expect(entry, JSON.stringify(result.routes, null, 2)).not.toMatchObject({ status: "error" });
+    expect(errorMessages.filter((message) => message.includes('on route "/baz"'))).toEqual([]);
   });
 });
 

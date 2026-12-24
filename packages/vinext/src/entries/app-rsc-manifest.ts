@@ -536,6 +536,8 @@ ${interceptEntries.join(",\n")}
     __loadLayouts: ${layoutLoaders},
     routeSegments: ${JSON.stringify(route.routeSegments)},
     childrenRouteSegments: ${JSON.stringify(route.childrenRouteSegments ?? null)},
+    childrenConfigLayouts: ${moduleArray(route.childrenConfigLayoutPaths?.length ?? 0)},
+    __loadChildrenConfigLayouts: ${lazyLoaderArray(route.childrenConfigLayoutPaths ?? [], imports)},
     templateTreePositions: ${JSON.stringify(route.templateTreePositions)},
     layoutTreePositions: ${JSON.stringify(route.layoutTreePositions)},
     templates: ${moduleArray(route.templates.length)},

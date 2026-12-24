@@ -1802,7 +1802,9 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       dynamicParamsConfig: __segmentConfig.dynamicParamsConfig,
       resolvePrerenderDynamicBailout() {
         return __resolveAppPagePrerenderDynamicBailout({
-          layouts: route.layouts,
+          // A synthetic slot-only route's children slot renders a sibling
+          // catch-all page, which Next.js renders under its own layouts.
+          layouts: [...route.layouts, ...(route.childrenConfigLayouts ?? [])],
           page: route.page,
           parallelBranches: __segmentConfigBranches,
         });

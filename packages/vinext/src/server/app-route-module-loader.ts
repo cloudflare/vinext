@@ -106,6 +106,7 @@ export type LazyLoadableRoute = {
   page?: unknown;
   routeHandler?: unknown;
   layouts?: unknown[];
+  childrenConfigLayouts?: unknown[];
   templates?: unknown[];
   loadings?: unknown[];
   errors?: unknown[];
@@ -139,6 +140,8 @@ export type LazyLoadableRoute = {
   /** Lazy loader for the route-handler module; `null`/absent when none. */
   __loadRouteHandler?: LazyModuleThunk | null;
   __loadLayouts?: LazyModuleLoaderArray | null;
+  /** A synthetic slot-only route's catch-all layouts, read for segment config only. */
+  __loadChildrenConfigLayouts?: LazyModuleLoaderArray | null;
   __loadTemplates?: LazyModuleLoaderArray | null;
   __loadLoadings?: LazyModuleLoaderArray | null;
   __loadErrors?: LazyModuleLoaderArray | null;
@@ -447,6 +450,10 @@ function pushRouteSegmentLoads(
   }
   const layoutTreePositions = route.layoutTreePositions;
   pushArrayLoads(loads, route.layouts, keep(route.__loadLayouts, layoutTreePositions));
+  // Below the route's own folder, so never part of an owner-level load.
+  if (ownerTreePosition === undefined) {
+    pushArrayLoads(loads, route.childrenConfigLayouts, route.__loadChildrenConfigLayouts);
+  }
   pushArrayLoads(loads, route.templates, keep(route.__loadTemplates, route.templateTreePositions));
   pushArrayLoads(loads, route.loadings, keep(route.__loadLoadings, route.loadingTreePositions));
   pushArrayLoads(loads, route.errors, keep(route.__loadErrors, layoutTreePositions));
