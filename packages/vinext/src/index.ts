@@ -2356,6 +2356,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   const {
     supportsNativeTypeofWindowFolding: useNativeTypeofWindowFolding,
     supportsTopLevelTsconfig: canPassTsconfigToVite,
+    supportsQueryStylesheetPreload: versionStylesheetsInJs,
   } = assertSupportedViteVersion();
   // Reserve CLI ownership while evaluating the outer config, before an earlier
   // plugin's config hook can create a nested programmatic Vite server.
@@ -4507,6 +4508,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         defines["process.env.__VINEXT_DEPLOYMENT_ID"] = JSON.stringify(
           nextConfig.deploymentId ?? "",
         );
+        // Before Vite 8.3.2 a stylesheet URL in JavaScript stays unversioned
+        // (see renderVinextBuiltUrl), so the server's stylesheet links do too.
+        defines["process.env.__VINEXT_UNVERSIONED_STYLESHEETS"] = JSON.stringify(
+          versionStylesheetsInJs ? "" : "1",
+        );
         // Public `process.env.NEXT_DEPLOYMENT_ID` — Next.js statically inlines
         // this into client (and web worker) bundles via its DefinePlugin so
         // that user code like `new Worker(new URL('./w.ts', import.meta.url))`
@@ -5267,6 +5273,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                           nextConfig.deploymentId,
                           context.hostType,
                           context.hostId,
+                          versionStylesheetsInJs,
                         ),
                 },
               }
@@ -10683,6 +10690,9 @@ export const loadServerActionClient = ${
               assetPrefix: nextConfig.assetPrefix,
               includeClientEntry: !hasAppDir ? true : hasPagesDir ? "pages-client-entry" : false,
               sriAlgorithm: hasAppDir ? nextConfig.subresourceIntegrityAlgorithm : undefined,
+              // Flight rows name the stylesheets the server links, which stay
+              // unversioned before Vite 8.3.2 (see renderVinextBuiltUrl).
+              deploymentId: versionStylesheetsInJs ? nextConfig.deploymentId : undefined,
             });
 
             let ssrManifest: Record<string, string[]> | undefined;
