@@ -331,6 +331,11 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
   "experimental.disableOptimizedLoading": { status: "supported" },
   "experimental.gestureTransition": { status: "supported" },
   "experimental.appNavFailHandling": { status: "supported" },
+  "experimental.parallelRouteMetadata": {
+    status: "partial",
+    detail:
+      "intercepted renders, and the not-found, forbidden or unauthorized page a component's signal renders, keep one merged head for every slot",
+  },
   "experimental.rootParams": {
     status: "supported",
     detail: "no longer needed; root params are always available",

@@ -32,6 +32,8 @@ type HttpAccessFallbackMetadataPlanOptions<TModule extends AppPageHeadModule = A
     boundaryRouteSegments?: readonly string[] | null;
     /** Whether active branches may replace the fallback with their local not-found convention. */
     branchNotFoundConventions?: boolean;
+    /** Whether the route's `children` closes a leaf; `false` for a slot's branch alone. */
+    childrenLeaf?: boolean;
     errorConvention: "forbidden" | "not-found" | "unauthorized";
     layoutModules: readonly (TModule | null | undefined)[];
     layoutTreePositions?: readonly number[] | null;
@@ -172,7 +174,7 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
     });
   };
 
-  if (!options.primaryParallelBranch) {
+  if (!options.primaryParallelBranch && options.childrenLeaf !== false) {
     appendFallbackLeaf({ kind: "children", segments: routeSegments }, routeSegments);
   }
 
@@ -399,8 +401,27 @@ type RouteNotFoundHeadPlanRoute<TModule extends AppPageHeadModule> = {
   notFounds?: readonly (TModule | null | undefined)[] | null;
   notFoundTreePosition?: number | null;
   routeSegments?: readonly string[] | null;
+  segmentNotFounds?: readonly (TModule | null | undefined)[] | null;
   segmentNotFoundTreePositions?: readonly number[] | null;
 };
+
+/**
+ * The deepest not-found.tsx on the route's own folders at or above
+ * `forkDepth`, whether or not its segment has a layout, as Next.js's walk
+ * carries the nearest `errorLayer` down to a fork.
+ */
+function resolveSegmentNotFoundAtOrAbove<TModule extends AppPageHeadModule>(
+  route: RouteNotFoundHeadPlanRoute<TModule>,
+  forkDepth: number,
+): { module: TModule; treePosition: number } | null {
+  let deepest: { module: TModule; treePosition: number } | null = null;
+  for (const [index, module] of (route.segmentNotFounds ?? []).entries()) {
+    const treePosition = route.segmentNotFoundTreePositions?.[index];
+    if (!module || treePosition === undefined || treePosition > forkDepth) continue;
+    if (!deepest || treePosition > deepest.treePosition) deepest = { module, treePosition };
+  }
+  return deepest;
+}
 
 /**
  * The not-found head a route's own head falls back to. Like Next.js's
@@ -414,15 +435,43 @@ export function createRouteNotFoundHeadPlanOptions<TModule extends AppPageHeadMo
   primaryParallelBranch: ActiveParallelRouteHeadInput<TModule> | null;
   rootNotFoundModule?: TModule | null;
   route: RouteNotFoundHeadPlanRoute<TModule>;
+  /**
+   * With `experimental.parallelRouteMetadata`, the branch heading the route:
+   * `null` for `children`, or a slot's. Like Next.js's resolveMetadataForBranch,
+   * the not-found head then walks only that branch: the route's layouts down
+   * to the slot's fork, the slot's own, and the deepest not-found convention
+   * on that path at its leaf. Left out, every active branch takes part.
+   */
+  selectedParallelBranch?: ActiveParallelRouteHeadInput<TModule> | null;
 }): HttpAccessFallbackMetadataPlanOptions<TModule> {
-  const { route } = options;
+  const { route, selectedParallelBranch } = options;
   const routeSegments = route.routeSegments ?? [];
-  const layoutModules = route.layouts ?? [];
-  let boundaryModule = route.notFound ?? null;
+  const slotSegments = selectedParallelBranch?.head.slotSegments ?? null;
+  // A slot's branch shares the route's folders down to its fork.
+  const forkDepth = slotSegments ? slotSegments.length - 1 : null;
+  const onBranch = (treePosition: number | null | undefined) =>
+    forkDepth === null || (treePosition ?? 0) <= forkDepth;
+  const layoutModules = (route.layouts ?? []).map((layoutModule, index) =>
+    onBranch(route.layoutTreePositions?.[index]) ? layoutModule : null,
+  );
+  let boundaryModule = onBranch(route.notFoundTreePosition) ? (route.notFound ?? null) : null;
   let boundaryTreePosition = boundaryModule ? route.notFoundTreePosition : null;
+  if (!boundaryModule && forkDepth !== null) {
+    // The route's nearest not-found is below the slot's fork: the slot's
+    // branch takes the deepest one on the folders it shares, layout or not.
+    const segmentBoundary = resolveSegmentNotFoundAtOrAbove(route, forkDepth);
+    if (segmentBoundary) {
+      boundaryModule = segmentBoundary.module;
+      boundaryTreePosition = segmentBoundary.treePosition;
+    }
+  }
   if (!boundaryModule) {
     const parentBoundary = resolveAppPageParentHttpAccessBoundary({
-      layoutIndex: layoutModules.length,
+      layoutIndex:
+        forkDepth === null
+          ? layoutModules.length
+          : (route.layoutTreePositions ?? []).filter((treePosition) => treePosition <= forkDepth)
+              .length,
       // Segment data already holds the not-found files of the route's own
       // tree. The manifest's root file stands in only without it: with several
       // root layouts it can belong to another root layout's tree.
@@ -446,10 +495,16 @@ export function createRouteNotFoundHeadPlanOptions<TModule extends AppPageHeadMo
     errorConvention: "not-found",
     layoutModules,
     layoutTreePositions: route.layoutTreePositions,
-    parallelBranches: options.parallelBranches,
+    parallelBranches:
+      selectedParallelBranch === undefined
+        ? options.parallelBranches
+        : selectedParallelBranch
+          ? [selectedParallelBranch]
+          : [],
     params: options.params,
     primaryParallelBranch: options.primaryParallelBranch,
     routeSegments: route.routeSegments ?? null,
+    ...(selectedParallelBranch ? { childrenLeaf: false } : {}),
   };
 }
 
