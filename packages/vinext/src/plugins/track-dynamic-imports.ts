@@ -35,13 +35,17 @@ function uniqueTrackLocal(code: string): string {
  * `cacheComponents` (`track_dynamic_imports`).
  * https://github.com/vercel/next.js/blob/canary/crates/next-custom-transforms/src/transforms/track_dynamic_imports.rs
  */
-export function transformTrackDynamicImports(code: string): MagicStringTransformResult | null {
+export function transformTrackDynamicImports(
+  code: string,
+  lang?: "js" | "jsx",
+): MagicStringTransformResult | null {
   if (!mayContainDynamicImport(code)) return null;
 
   let ast: ESTree.Program;
   try {
-    // Plain JS only: this runs after Vite's JSX/TS strip.
-    ast = parseProgram(code);
+    // A script module arrives after Vite's JSX/TS strip; compiled MDX may
+    // still hold JSX.
+    ast = parseProgram(code, lang ? { lang } : undefined);
   } catch {
     return null;
   }
@@ -69,27 +73,54 @@ export function transformTrackDynamicImports(code: string): MagicStringTransform
   return magicStringTransformResult(output);
 }
 
+// CommonJS modules by extension, which Rolldown rejects ESM syntax in, so the
+// helper's import can't go into them.
+const COMMONJS_MODULE_ID_RE = /\.c[jt]s(?:[?#].*)?$/i;
+// MDX reaches this pass compiled to JavaScript (see the `:mdx` plugin below).
+const MDX_ID_RE = /\.mdx(?:[?#].*)?$/i;
+
 /**
  * Applies `transformTrackDynamicImports` to SSR modules of a `cacheComponents`
- * app, dependencies included, as Next.js does. Other apps and environments are
- * never transformed.
+ * app, dependencies and compiled MDX included, as Next.js does. Other apps and
+ * environments are never transformed.
  */
-export function createTrackDynamicImportsPlugin(getCacheComponents: () => boolean): Plugin {
-  return {
-    name: "vinext:track-dynamic-imports",
-    // Not `enforce: "pre"`: `parseProgram` needs the code after the JSX/TS strip.
-    applyToEnvironment(environment) {
-      return environment.name === "ssr";
-    },
-    transform: {
-      filter: {
-        id: SCRIPT_MODULE_ID_RE,
-        code: DYNAMIC_IMPORT_PRESCAN,
+export function createTrackDynamicImportsPlugins(getCacheComponents: () => boolean): Plugin[] {
+  const applyToEnvironment = (environment: { name: string }) => environment.name === "ssr";
+  return [
+    {
+      name: "vinext:track-dynamic-imports",
+      // Not `enforce: "pre"`: `parseProgram` needs the code after the JSX/TS strip.
+      applyToEnvironment,
+      transform: {
+        filter: {
+          id: SCRIPT_MODULE_ID_RE,
+          code: DYNAMIC_IMPORT_PRESCAN,
+        },
+        handler(code, id) {
+          if (id.startsWith("\0") || COMMONJS_MODULE_ID_RE.test(id) || !getCacheComponents()) {
+            return null;
+          }
+          return transformTrackDynamicImports(code);
+        },
       },
-      handler(code, id) {
-        if (id.startsWith("\0") || !getCacheComponents()) return null;
-        return transformTrackDynamicImports(code);
+    },
+    {
+      // The MDX compiler is vinext's own `pre` proxy or an `@mdx-js/rollup`
+      // the app registers anywhere in the plugin list, so this runs `post`,
+      // after any of them, as `vinext:relay:mdx` does.
+      name: "vinext:track-dynamic-imports:mdx",
+      enforce: "post",
+      applyToEnvironment,
+      transform: {
+        filter: {
+          id: MDX_ID_RE,
+          code: DYNAMIC_IMPORT_PRESCAN,
+        },
+        handler(code, id) {
+          if (id.startsWith("\0") || !getCacheComponents()) return null;
+          return transformTrackDynamicImports(code, "jsx");
+        },
       },
     },
-  };
+  ];
 }

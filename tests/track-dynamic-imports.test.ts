@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vite-plus/test";
-import { transformTrackDynamicImports } from "../packages/vinext/src/plugins/track-dynamic-imports.js";
+import {
+  createTrackDynamicImportsPlugins,
+  transformTrackDynamicImports,
+} from "../packages/vinext/src/plugins/track-dynamic-imports.js";
 
 const SOURCE = '"vinext/shims/internal/track-dynamic-import"';
 const TRACK_IMPORT = `import { trackDynamicImport as __vinext_trackDynamicImport__ } from ${SOURCE};`;
@@ -69,5 +72,35 @@ describe("transformTrackDynamicImports", () => {
     expect(
       transformTrackDynamicImports('export const url = import.meta.url; // import("x")'),
     ).toBeNull();
+  });
+
+  it("parses compiled MDX as JSX", () => {
+    const code = 'export const Lazy = lazy(() => import("./x"));\nexport default () => <Lazy />;';
+    expect(transformTrackDynamicImports(code, "jsx")?.code).toBe(
+      [
+        TRACK_IMPORT,
+        'export const Lazy = lazy(() => __vinext_trackDynamicImport__(import("./x")));',
+        "export default () => <Lazy />;",
+      ].join("\n"),
+    );
+  });
+});
+
+describe("createTrackDynamicImportsPlugins", () => {
+  type Handler = (code: string, id: string) => unknown;
+  const [scripts, mdx] = createTrackDynamicImportsPlugins(() => true);
+  const handlerOf = (plugin: typeof scripts): Handler =>
+    (plugin.transform as { handler: Handler }).handler;
+  const code = 'export const load = () => import("./x");';
+
+  it("leaves CommonJS modules alone, which can't take the helper's import", () => {
+    expect(handlerOf(scripts)(code, "/app/lib/load.cjs")).toBeNull();
+    expect(handlerOf(scripts)(code, "/app/lib/load.cts?v=1")).toBeNull();
+    expect(handlerOf(scripts)(code, "/app/lib/load.mjs")).not.toBeNull();
+  });
+
+  it("transforms compiled MDX after the MDX compiler", () => {
+    expect(mdx.enforce).toBe("post");
+    expect(handlerOf(mdx)(code, "/app/page.mdx")).not.toBeNull();
   });
 });

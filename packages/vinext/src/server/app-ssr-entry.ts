@@ -629,9 +629,8 @@ export async function handleSsr(
     // shows the same document as a warm one, except for those whose modules
     // evaluate asynchronously, which it streams like Next.js. A PPR fallback
     // shell aborts on the next tick, so it loads every reference first. A
-    // client prerender aborts what is still pending soon after its payload
-    // ends, so it waits for those that evaluate asynchronously too, as Next.js
-    // loads a prerender's modules before its final render.
+    // client prerender streams them too, and waits for those its payload names
+    // before it aborts (see `wrapClientReferenceRequire`).
     const resolvedReferences = options?.pprFallbackShellSignal
       ? undefined
       : resolveRouteClientReferences(routeClientReferences, options?.preloadRoutePattern);
@@ -646,7 +645,7 @@ export async function handleSsr(
     );
     await clientReferencePreloader.preload(
       routeReferences?.references,
-      clientPrerender ? undefined : streamedReferences?.streamed,
+      streamedReferences?.streamed,
     );
 
     setNavigationContext(ssrNavigationContext);

@@ -340,7 +340,7 @@ import {
 import { assertPartytownInstalled } from "./build/verify-partytown-setup.js";
 import { createOptimizeImportsPlugin } from "./plugins/optimize-imports.js";
 import { createDynamicPreloadMetadataPlugin } from "./plugins/dynamic-preload-metadata.js";
-import { createTrackDynamicImportsPlugin } from "./plugins/track-dynamic-imports.js";
+import { createTrackDynamicImportsPlugins } from "./plugins/track-dynamic-imports.js";
 import { createOgInlineFetchAssetsPlugin, createOgAssetsPlugin } from "./plugins/og-assets.js";
 import { createOgHarfbuzzPlugin } from "./plugins/og-harfbuzz.js";
 import { createUseCacheCallablePlugin } from "./plugins/use-cache-callable.js";
@@ -10192,10 +10192,10 @@ export const loadServerActionClient = ${
     // IDs through Vite's build manifest so it can emit boundary-scoped preload
     // hints with the request CSP nonce.
     createDynamicPreloadMetadataPlugin(() => nextConfig?.turbopackTranspilePackages ?? []),
-    // With cacheComponents, records the modules that SSR next/dynamic()
-    // loaders import, for the client prerender to wait for (see
+    // With cacheComponents, records the modules every SSR import() loads,
+    // for the client prerender to wait for (see
     // src/plugins/track-dynamic-imports.ts).
-    createTrackDynamicImportsPlugin(() => nextConfig?.cacheComponents === true),
+    ...createTrackDynamicImportsPlugins(() => nextConfig?.cacheComponents === true),
     importMetaUrlCapability.vitePlugin,
     createExtensionlessDynamicImportPlugin(),
     // Expand Webpack's build-time `require.context(...)` into a static module
