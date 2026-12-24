@@ -27,7 +27,8 @@ import {
   FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
   createPendingNavigationCommit,
   createPendingNavigationCommitFromElements,
-  resolveActiveRoutePaths,
+  resolveActiveSlotPaths,
+  type ActiveSlotPath,
   type AppNavigationPayloadOrigin,
   type AppRouterState,
   type OperationLane,
@@ -90,7 +91,7 @@ type QueuedNavigationCommitEffect = {
 };
 
 type BrowserNavigationCommitEffectFactory = (options: {
-  activeRoutePaths: readonly string[];
+  activeSlotPaths: readonly ActiveSlotPath[];
   bfcacheIds: Readonly<Record<string, string>>;
   href: string;
   historyUpdateMode: HistoryUpdateMode | undefined;
@@ -127,6 +128,8 @@ type BrowserNavigationControllerDeps = {
   syncHistoryStatePreviousNextUrl?: (
     previousNextUrl: string | null,
     bfcacheIds?: Readonly<Record<string, string>> | null,
+    // The state the commit makes visible, whose active slots the entry records.
+    visibleState?: Pick<AppRouterState, "navigationSnapshot" | "slotBindings">,
   ) => void;
   // A navigation's new router state was dispatched; React may still be
   // rendering it.
@@ -398,6 +401,9 @@ export function createAppBrowserNavigationController(
   >();
   const pendingNavigationFailureTargets = new Map<number, URL>();
   const pendingNavigationPrePaintEffects = new Map<number, QueuedNavigationCommitEffect>();
+  // History metadata writes of renders that are not navigations (a same-URL
+  // server action's), run only when React starts committing that render.
+  const pendingRenderHistoryMetadataWrites = new Map<number, () => void>();
   // Renders whose activateNavigationSnapshot() has not been balanced yet.
   const snapshotRenderIds = new Set<number>();
   // The visible URL of the pending user navigation's optimistic shell, once
@@ -786,6 +792,21 @@ export function createAppBrowserNavigationController(
     }
     clearCommittedNavigationFailureTargets(renderId);
     writeNavigationRenderHistory(renderId);
+    writeRenderHistoryMetadata(renderId);
+  }
+
+  /**
+   * Runs the history metadata write of the render React is committing, and
+   * drops those of the older renders it superseded. Unlike a navigation's URL
+   * effect, nothing else runs it: a render the dev recovery boundary replaced
+   * never became visible, so it never describes the entry.
+   */
+  function writeRenderHistoryMetadata(renderId: number): void {
+    for (const [pendingId, writeHistoryMetadata] of pendingRenderHistoryMetadataWrites) {
+      if (pendingId > renderId) continue;
+      pendingRenderHistoryMetadataWrites.delete(pendingId);
+      if (pendingId === renderId) writeHistoryMetadata();
+    }
   }
 
   function commitNavigationRender(renderId: number): void {
@@ -1241,7 +1262,7 @@ export function createAppBrowserNavigationController(
       const approvedVisibleState = applyApprovedVisibleCommit(getBaseState(), approvedCommit);
 
       const commitEffect = options.createNavigationCommitEffect({
-        activeRoutePaths: resolveActiveRoutePaths(approvedVisibleState.slotBindings),
+        activeSlotPaths: resolveActiveSlotPaths(approvedVisibleState.slotBindings),
         bfcacheIds: approvedVisibleState.bfcacheIds,
         href: options.targetHref,
         historyUpdateMode: options.historyUpdateMode,
@@ -1426,6 +1447,20 @@ export function createAppBrowserNavigationController(
           getStateForServerActionCommit(),
           approvedRevalidationCommit,
         );
+        // The entry records the slots the action's render makes visible, as a
+        // navigation commit does, so a later traversal refetches each from the
+        // URL it now shows. Like a navigation's history write, that runs when
+        // React starts committing this render: a render that suspends or is
+        // superseded never shows, so it never describes the entry. Its BFCache
+        // IDs come from the same merged state: the action's own map lacks the
+        // slots the planner preserved, so it would not match those slot paths.
+        pendingRenderHistoryMetadataWrites.set(dispatchedState.renderId, () => {
+          syncHistoryStatePreviousNextUrl(
+            approvedRevalidationCommit.previousNextUrl,
+            dispatchedState.bfcacheIds,
+            dispatchedState,
+          );
+        });
         startTransition(() => {
           getBrowserRouterStateSetter()(dispatchedState);
         });

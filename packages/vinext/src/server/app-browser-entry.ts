@@ -131,11 +131,13 @@ import {
   requireCompleteSupplementalRefresh,
   resolvePersistedRefreshInterceptions,
   resolvePersistedSourcePageRefreshes,
+  resolveHistoryKeptSlots,
   resolveKeptSlots,
   resolveServerActionSupplementalRefresh,
   resolveSupplementalRefreshes,
   supplyRetainedElements,
   takesSupplementalRefreshes,
+  withShownUrlSlotBindings,
 } from "./app-browser-supplemental-refresh.js";
 import { createAppBrowserNavigationAbortCoordinator } from "./app-browser-navigation-abort.js";
 import {
@@ -148,7 +150,7 @@ import { stripBasePath } from "../utils/base-path.js";
 import { isUnknownRecord } from "../utils/record.js";
 import {
   AppElementsWire,
-  bindAppElementsSlotRefreshPathname,
+  bindAppElementsSlotRefreshPathAndSearch,
   getMountedSlotIdsHeader,
   resolveVisitedResponseInterceptionContext,
   type AppElements,
@@ -163,12 +165,14 @@ import {
   isCacheRestorableAppPayloadMetadata,
   isCompleteAppPayloadMetadata,
   isExternalHistoryState,
-  readHistoryStateActiveRoutePaths,
   readHistoryStatePreviousNextUrl,
-  resolveActiveRoutePaths,
+  readHistoryStateTraversalKeptSlotPaths,
+  readHistoryStateTraversalSourcePaths,
+  resolveActiveSlotPaths,
   resolveInterceptionContextFromPreviousNextUrl,
   resolveNavigationInterceptionSource,
   type AppNavigationPayloadOrigin,
+  type ActiveSlotPath,
   type AppRouterState,
   type HistoryTraversalIntent,
   type OperationLane,
@@ -391,6 +395,7 @@ function isStaticExportPayloadDeploymentCompatible(elements: AppElements): boole
 }
 
 const MAX_HISTORY_STATE_SNAPSHOTS = 50;
+
 const historyController = new AppBrowserHistoryController({
   initialHistoryState: window.history.state,
   maxHistoryStateSnapshots: MAX_HISTORY_STATE_SNAPSHOTS,
@@ -403,7 +408,7 @@ const historyController = new AppBrowserHistoryController({
     if (!hasBrowserRouterState()) return null;
     const routerState = getBrowserRouterState();
     return {
-      activeRoutePaths: resolveActiveRoutePaths(routerState.slotBindings),
+      activeSlotPaths: resolveActiveSlotPaths(routerState.slotBindings),
       bfcacheIds: routerState.bfcacheIds,
       previousNextUrl: routerState.previousNextUrl,
     };
@@ -421,8 +426,12 @@ const browserNavigationController = createAppBrowserNavigationController({
     }
     navigateDocumentDirectly(href, mode);
   },
-  syncHistoryStatePreviousNextUrl: (previousNextUrl, bfcacheIds) =>
-    historyController.syncCurrentHistoryStatePreviousNextUrl(previousNextUrl, bfcacheIds),
+  syncHistoryStatePreviousNextUrl: (previousNextUrl, bfcacheIds, visibleState) =>
+    historyController.syncCurrentHistoryStatePreviousNextUrl(
+      previousNextUrl,
+      bfcacheIds,
+      visibleState === undefined ? undefined : resolveActiveSlotPaths(visibleState.slotBindings),
+    ),
   onNavigationPayloadDispatched: (navId) => serverActionQueue.markNavigationDispatched(navId),
 });
 const serverActionQueue: ServerActionQueue = hasServerActions
@@ -738,7 +747,7 @@ function resolveUnheldSourcePageRefreshes(
     return [];
   }
   return resolvePersistedSourcePageRefreshes({
-    activeRoutePaths: [],
+    activeSlotPaths: [],
     basePath: __basePath,
     refreshUrl: targetUrl,
     state: { previousNextUrl, slotBindings: [] },
@@ -793,9 +802,10 @@ async function decodeSupplementalRefresh(
   );
   // The slots it rendered are refetched at the URL it was fetched from, like
   // the slots a navigation commits.
-  return bindAppElementsSlotRefreshPathname(
+  const targetUrl = new URL(targetPathname, window.location.origin);
+  return bindAppElementsSlotRefreshPathAndSearch(
     elements,
-    stripBasePath(new URL(targetPathname, window.location.origin).pathname, __basePath),
+    `${stripBasePath(targetUrl.pathname, __basePath)}${targetUrl.search}`,
   );
 }
 
@@ -920,7 +930,7 @@ function createActionInitiationSnapshot(queue: ServerActionQueueControl) {
 type ActionInitiationSnapshot = ReturnType<typeof createActionInitiationSnapshot>;
 
 function createNavigationCommitEffect(options: {
-  activeRoutePaths: readonly string[];
+  activeSlotPaths: readonly ActiveSlotPath[];
   bfcacheIds: Readonly<Record<string, string>>;
   href: string;
   historyUpdateMode: HistoryUpdateMode | undefined;
@@ -933,7 +943,7 @@ function createNavigationCommitEffect(options: {
   publish(commit: { releaseSnapshot: boolean }): void;
 } {
   const {
-    activeRoutePaths,
+    activeSlotPaths,
     bfcacheIds,
     href,
     historyUpdateMode,
@@ -951,7 +961,7 @@ function createNavigationCommitEffect(options: {
       if (!browserNavigationController.isCurrentNavigation(navId)) return;
 
       historyController.commitNavigationHistory({
-        activeRoutePaths,
+        activeSlotPaths,
         bfcacheIds,
         href,
         // Without an update mode the current entry keeps its URL and only
@@ -1075,17 +1085,25 @@ async function commitSameUrlNavigatePayload(
       actionInitiation.routerState.previousNextUrl,
       __basePath,
     );
+    // The revalidation requests the URL shown when the action started, which a
+    // shallow history write can have moved since the state's page was
+    // committed.
+    const refreshState = withShownUrlSlotBindings(
+      actionInitiation.routerState,
+      refreshUrl,
+      __basePath,
+    );
     const persistedInterceptions = resolvePersistedRefreshInterceptions({
       basePath: __basePath,
       refreshUrl,
       requestInterceptionContext,
       routeManifest: getBrowserRouteManifest(),
-      state: actionInitiation.routerState,
+      state: refreshState,
     });
     const sourcePageRefreshes = resolvePersistedSourcePageRefreshes({
       basePath: __basePath,
       refreshUrl,
-      state: actionInitiation.routerState,
+      state: refreshState,
     });
     if (persistedInterceptions.length > 0 || sourcePageRefreshes.length > 0) {
       supplementalHandle = serverActionSupplementalRefreshCoordinator.begin({
@@ -1097,7 +1115,7 @@ async function commitSameUrlNavigatePayload(
       // only when the server rendered it as an intercept from that source.
       const sourcePageRefreshMerge = createInterceptionSourceRefreshMerge({
         basePath: __basePath,
-        keptSlots: resolveKeptSlots(actionInitiation.routerState.slotBindings),
+        keptSlots: resolveKeptSlots(refreshState.slotBindings),
         previousNextUrl: actionInitiation.routerState.previousNextUrl,
         refreshUrl,
       });
@@ -1584,7 +1602,10 @@ function BrowserRoot({
   const resolvedElements = use(initialElements);
   // The slots the document rendered are refetched at the document's URL.
   const initialMetadata = AppElementsWire.readMetadata(
-    bindAppElementsSlotRefreshPathname(resolvedElements, initialNavigationSnapshot.pathname),
+    bindAppElementsSlotRefreshPathAndSearch(
+      resolvedElements,
+      createSnapshotPathAndSearch(initialNavigationSnapshot),
+    ),
   );
   const [treeStateValue, setTreeStateValue] = useState<
     AppRouterState | Promise<AppRouterState> | MpaNavigationState
@@ -1766,7 +1787,7 @@ function BrowserRoot({
     }
 
     historyController.writeHydratedHistoryMetadata({
-      activeRoutePaths: resolveActiveRoutePaths(treeState.slotBindings),
+      activeSlotPaths: resolveActiveSlotPaths(treeState.slotBindings),
       bfcacheIds: treeState.bfcacheIds,
       previousNextUrl: treeState.previousNextUrl,
     });
@@ -2687,6 +2708,16 @@ function bootstrapHydration(
       // authoritative payload arrives. Keep every candidate in this navigation
       // anchored to the same pre-navigation identity base.
       const navigationInitiationState = getBrowserRouterState();
+      // A refresh requests the URL shown now, which a shallow history write
+      // can have moved since the state's page was committed.
+      const refreshInitiationState =
+        navigationKind === "refresh"
+          ? withShownUrlSlotBindings(
+              navigationInitiationState,
+              new URL(href, window.location.origin),
+              __basePath,
+            )
+          : navigationInitiationState;
       const mountedSlotsHeader = getMountedSlotIdsHeader(navigationInitiationState.elements);
       // Only a push or replace names the layouts it holds, as only it keeps
       // them: a refresh re-renders every layout, as in Next.js.
@@ -2723,21 +2754,32 @@ function bootstrapHydration(
                 refreshUrl: url,
                 requestInterceptionContext,
                 routeManifest: getBrowserRouteManifest(),
-                state: navigationInitiationState,
+                state: refreshInitiationState,
               })
             : [];
+        // A traversal starts from another entry: the slots that entry kept,
+        // each with the URL it was rendered at, come from its history state,
+        // unless a raw history write made it (see
+        // readHistoryStateTraversalKeptSlotPaths).
+        const traversalActiveSlotPaths =
+          navigationKind === "traverse"
+            ? readHistoryStateTraversalKeptSlotPaths(activeTraversalIntent?.historyState)
+            : null;
         const persistedSourcePageRefreshes = shouldSupplementVisibleBranches
           ? resolvePersistedSourcePageRefreshes({
-              activeRoutePaths:
+              activeSlotPaths:
                 navigationKind === "traverse"
-                  ? (readHistoryStateActiveRoutePaths(activeTraversalIntent?.historyState) ?? [])
+                  ? (readHistoryStateTraversalSourcePaths(
+                      activeTraversalIntent?.historyState,
+                      url.search,
+                    ) ?? [])
                   : undefined,
               basePath: __basePath,
               refreshUrl: url,
               state:
                 navigationKind === "traverse"
                   ? { previousNextUrl: requestPreviousNextUrl, slotBindings: [] }
-                  : navigationInitiationState,
+                  : refreshInitiationState,
             })
           : [];
         const hasSupplementalRefresh =
@@ -2746,7 +2788,7 @@ function bootstrapHydration(
           historyController.syncCurrentHistoryStatePreviousNextUrl(
             requestPreviousNextUrl,
             getBrowserRouterState().bfcacheIds,
-            resolveActiveRoutePaths(getBrowserRouterState().slotBindings),
+            resolveActiveSlotPaths(getBrowserRouterState().slotBindings),
           );
         }
 
@@ -3345,8 +3387,8 @@ function bootstrapHydration(
             basePath: __basePath,
             keptSlots:
               navigationKind === "traverse"
-                ? null
-                : resolveKeptSlots(navigationInitiationState.slotBindings),
+                ? resolveHistoryKeptSlots(traversalActiveSlotPaths)
+                : resolveKeptSlots(refreshInitiationState.slotBindings),
             previousNextUrl:
               navigationKind === "traverse"
                 ? requestPreviousNextUrl

@@ -13,9 +13,12 @@ import {
   createHistoryStateWithNavigationMetadata,
   createHistoryStateWithTreeSnapshotId,
   isExternalHistoryState,
-  readHistoryStateActiveRoutePaths,
+  readHistoryStateActiveSlotPaths,
   readHistoryStateTraversalIndex,
+  readHistoryStateTraversalKeptSlotPaths,
+  readHistoryStateTraversalSourcePaths,
   readHistoryStateTreeSnapshotId,
+  type ActiveSlotPath,
 } from "../packages/vinext/src/server/app-history-state.js";
 import {
   AppElementsWire,
@@ -42,8 +45,14 @@ function readWrittenState(write: HistoryWrite | undefined): Record<string, unkno
   return record;
 }
 
+const sideSlotPath = (pathAndSearch: string): ActiveSlotPath => ({
+  intercepted: false,
+  pathAndSearch,
+  slotId: "slot:side:/",
+});
+
 type VisibleNavigationMetadata = {
-  activeRoutePaths: readonly string[] | null;
+  activeSlotPaths: readonly ActiveSlotPath[] | null;
   bfcacheIds: Readonly<Record<string, string>> | null;
   previousNextUrl: string | null;
 };
@@ -294,7 +303,7 @@ describe("AppBrowserHistoryController writes made by history wrappers", () => {
 
     const navigate = (historyUpdateMode: "push" | "replace", href: string) => {
       controller.commitNavigationHistory({
-        activeRoutePaths: [],
+        activeSlotPaths: [],
         bfcacheIds: {},
         href,
         historyUpdateMode,
@@ -583,7 +592,7 @@ describe("AppBrowserHistoryController raw pushes from entries without a live tre
       targetHistoryIndex?: number;
     }) =>
       controller.commitNavigationHistory({
-        activeRoutePaths: [],
+        activeSlotPaths: [],
         bfcacheIds: {},
         historyUpdateMode: undefined,
         previousNextUrl: null,
@@ -627,7 +636,7 @@ describe("AppBrowserHistoryController raw pushes from entries without a live tre
     controller.rememberHistoryStateSnapshot(createRouterState({ routeId: "route:/a" }));
     const firstEntryState = store.state;
     controller.commitNavigationHistory({
-      activeRoutePaths: [],
+      activeSlotPaths: [],
       bfcacheIds: {},
       href: "/b",
       historyUpdateMode: "push",
@@ -658,7 +667,7 @@ describe("AppBrowserHistoryController raw pushes from entries without a live tre
     controller.rememberHistoryStateSnapshot(restoredTree);
     const pushedEntryState = store.state;
     controller.commitNavigationHistory({
-      activeRoutePaths: [],
+      activeSlotPaths: [],
       bfcacheIds: {},
       href: "/c",
       historyUpdateMode: "push",
@@ -689,7 +698,7 @@ describe("AppBrowserHistoryController raw pushes from entries without a live tre
     });
     const navigate = (href: string, routeId: string) => {
       controller.commitNavigationHistory({
-        activeRoutePaths: [],
+        activeSlotPaths: [],
         bfcacheIds: {},
         href,
         historyUpdateMode: "push",
@@ -703,7 +712,7 @@ describe("AppBrowserHistoryController raw pushes from entries without a live tre
     // A layout effect on /a captures the router entry's state and pushes from
     // it before the root remembers the /a tree.
     controller.commitNavigationHistory({
-      activeRoutePaths: [],
+      activeSlotPaths: [],
       bfcacheIds: {},
       href: "/a",
       historyUpdateMode: "push",
@@ -764,7 +773,7 @@ describe("AppBrowserHistoryController raw pushes from entries without a live tre
     const hydratedTree = createRouterState();
     controller.rememberHistoryStateSnapshot(hydratedTree);
     controller.writeHydratedHistoryMetadata({
-      activeRoutePaths: [],
+      activeSlotPaths: [],
       bfcacheIds: {},
       previousNextUrl: null,
     });
@@ -772,7 +781,7 @@ describe("AppBrowserHistoryController raw pushes from entries without a live tre
 
     // The copied entry keeps the hydrated tree after a later navigation.
     controller.commitNavigationHistory({
-      activeRoutePaths: [],
+      activeSlotPaths: [],
       bfcacheIds: {},
       href: "/b",
       historyUpdateMode: "push",
@@ -792,6 +801,63 @@ describe("AppBrowserHistoryController raw pushes from entries without a live tre
     expect(restored).toBe(hydratedTree);
   });
 
+  // A child's layout effect runs before the root's hydration write. The entry
+  // its raw write made moved the URL without a render, so the hydrated slots'
+  // URLs are not the ones it shows: a traversal reads it as any raw-write
+  // entry, refetching its slots' pathnames with the traversal's search.
+  it("keeps an entry a layout effect writes during hydration external", () => {
+    for (const historyUpdateMode of ["push", "replace"] as const) {
+      const { controller, store } = createController({
+        initialHref: "https://example.com/one?value=first",
+        initialState: createHistoryStateWithNavigationMetadata(null, {
+          previousNextUrl: null,
+          traversalIndex: 0,
+        }),
+      });
+      const initialEntryState = store.state;
+      const shallowEntryState = createExternalHistoryStatePreservingMetadata({}, initialEntryState);
+      if (historyUpdateMode === "push") {
+        store.pushHistoryState(shallowEntryState, "/one?value=new");
+      } else {
+        store.replaceHistoryState(shallowEntryState, "/one?value=new");
+      }
+      controller.claimCurrentHistoryTreeSnapshot(historyUpdateMode, initialEntryState);
+      controller.rememberHistoryStateSnapshot(createRouterState());
+      controller.writeHydratedHistoryMetadata({
+        activeSlotPaths: [sideSlotPath("/one?value=first")],
+        bfcacheIds: {},
+        previousNextUrl: null,
+      });
+
+      expect(isExternalHistoryState(store.state)).toBe(true);
+      expect(readHistoryStateActiveSlotPaths(store.state)).toEqual([
+        sideSlotPath("/one?value=first"),
+      ]);
+      expect(readHistoryStateTraversalKeptSlotPaths(store.state)).toBeNull();
+      expect(readHistoryStateTraversalSourcePaths(store.state, "?value=new")).toEqual([
+        { pathAndSearch: "/one?value=new" },
+      ]);
+    }
+  });
+
+  it("makes the hydrated entry app-owned when no layout effect wrote it", () => {
+    const { controller, store } = createController({
+      initialHref: "https://example.com/one?value=first",
+    });
+    controller.writeBootstrapHistoryMetadata();
+    controller.rememberHistoryStateSnapshot(createRouterState());
+    controller.writeHydratedHistoryMetadata({
+      activeSlotPaths: [sideSlotPath("/one?value=first")],
+      bfcacheIds: {},
+      previousNextUrl: null,
+    });
+
+    expect(isExternalHistoryState(store.state)).toBe(false);
+    expect(readHistoryStateTraversalKeptSlotPaths(store.state)).toEqual([
+      sideSlotPath("/one?value=first"),
+    ]);
+  });
+
   it("does not give a later navigation's tree to an entry whose tree was released", () => {
     const { controller, store } = createController({
       initialState: createHistoryStateWithNavigationMetadata(null, {
@@ -801,7 +867,7 @@ describe("AppBrowserHistoryController raw pushes from entries without a live tre
     });
     const navigate = (href: string, routeId: string) => {
       controller.commitNavigationHistory({
-        activeRoutePaths: [],
+        activeSlotPaths: [],
         bfcacheIds: {},
         href,
         historyUpdateMode: "push",
@@ -879,7 +945,7 @@ describe("AppBrowserHistoryController hash-only navigation", () => {
   it("pushes a fresh history entry and advances the traversal index on a hash-only push", () => {
     const { controller, store } = createController({
       initialState: {
-        __vinext_activeRoutePaths: ["/detail-page"],
+        __vinext_activeSlotPaths: [sideSlotPath("/detail-page")],
         __vinext_scrollY: 10,
         __vinext_historyIndex: 0,
       },
@@ -891,7 +957,7 @@ describe("AppBrowserHistoryController hash-only navigation", () => {
     const writtenState = readWrittenState(store.pushed[0]);
     // A push starts from a null base, so prior scroll metadata never carries.
     expect("__vinext_scrollY" in writtenState).toBe(false);
-    expect(readHistoryStateActiveRoutePaths(writtenState)).toEqual(["/detail-page"]);
+    expect(readHistoryStateActiveSlotPaths(writtenState)).toEqual([sideSlotPath("/detail-page")]);
     expect(readHistoryStateTraversalIndex(writtenState)).toBe(1);
     expect(controller.currentHistoryTraversalIndex).toBe(1);
   });
@@ -908,7 +974,11 @@ describe("AppBrowserHistoryController hash-only navigation", () => {
           traversalIndex: 0,
         },
       ),
-      visibleMetadata: { activeRoutePaths: ["/shallow-test"], bfcacheIds, previousNextUrl: null },
+      visibleMetadata: {
+        activeSlotPaths: [sideSlotPath("/shallow-test")],
+        bfcacheIds,
+        previousNextUrl: null,
+      },
     });
 
     controller.commitHashOnlyNavigation("/shallow-test/sub#content", "push", true);
@@ -943,14 +1013,16 @@ describe("AppBrowserHistoryController history metadata sync", () => {
     const { controller, store } = createController();
 
     controller.writeHydratedHistoryMetadata({
-      activeRoutePaths: ["/detail-page"],
+      activeSlotPaths: [sideSlotPath("/detail-page")],
       bfcacheIds: {},
       previousNextUrl: null,
     });
 
     expect(store.replaced).toHaveLength(1);
     expect(store.replaced[0]?.href).toBeUndefined();
-    expect(readHistoryStateActiveRoutePaths(store.replaced[0]?.state)).toEqual(["/detail-page"]);
+    expect(readHistoryStateActiveSlotPaths(store.replaced[0]?.state)).toEqual([
+      sideSlotPath("/detail-page"),
+    ]);
   });
 
   it("stores target active routes on pushed navigation entries", () => {
@@ -959,7 +1031,7 @@ describe("AppBrowserHistoryController history metadata sync", () => {
     });
 
     controller.commitNavigationHistory({
-      activeRoutePaths: ["/detail-page"],
+      activeSlotPaths: [sideSlotPath("/detail-page")],
       bfcacheIds: {},
       href: "https://example.com/detail-page",
       historyUpdateMode: "push",
@@ -968,7 +1040,9 @@ describe("AppBrowserHistoryController history metadata sync", () => {
     });
 
     expect(store.pushed).toHaveLength(1);
-    expect(readHistoryStateActiveRoutePaths(store.pushed[0]?.state)).toEqual(["/detail-page"]);
+    expect(readHistoryStateActiveSlotPaths(store.pushed[0]?.state)).toEqual([
+      sideSlotPath("/detail-page"),
+    ]);
   });
 
   it("omits the URL from current-entry metadata synchronization", () => {
@@ -1019,15 +1093,19 @@ describe("AppBrowserHistoryController history metadata sync", () => {
   it("rewrites the current entry when its active route evidence is stale", () => {
     const { controller, store } = createController({
       initialState: createHistoryStateWithNavigationMetadata(null, {
-        activeRoutePaths: ["/refreshing"],
+        activeSlotPaths: [sideSlotPath("/refreshing")],
         previousNextUrl: null,
       }),
     });
 
-    controller.syncCurrentHistoryStatePreviousNextUrl(null, undefined, ["/detail-page"]);
+    controller.syncCurrentHistoryStatePreviousNextUrl(null, undefined, [
+      sideSlotPath("/detail-page"),
+    ]);
 
     expect(store.replaced).toHaveLength(1);
-    expect(readHistoryStateActiveRoutePaths(store.replaced[0]?.state)).toEqual(["/detail-page"]);
+    expect(readHistoryStateActiveSlotPaths(store.replaced[0]?.state)).toEqual([
+      sideSlotPath("/detail-page"),
+    ]);
   });
 });
 
@@ -1169,7 +1247,7 @@ describe("AppBrowserHistoryController snapshot restore", () => {
     });
     seedSnapshotAtIndex(controller, 0, replacementState);
     setVisibleMetadata({
-      activeRoutePaths: [],
+      activeSlotPaths: [],
       bfcacheIds: replacementState.bfcacheIds,
       previousNextUrl: null,
     });
@@ -1341,7 +1419,7 @@ describe("AppBrowserHistoryController snapshot restore", () => {
       overwrittenTreeSnapshotIds.push(readHistoryStateTreeSnapshotId(store.state));
       controller.claimCurrentHistoryTreeSnapshot("replace", store.state);
       controller.commitNavigationHistory({
-        activeRoutePaths: [],
+        activeSlotPaths: [],
         bfcacheIds: {},
         href: `/cycle-${render}`,
         historyUpdateMode: "replace",
@@ -1420,7 +1498,7 @@ describe("AppBrowserHistoryController snapshot restore", () => {
       store.setState(sourceHistoryState);
       controller.commitTraversalIndexFromHistoryState(sourceHistoryState);
       controller.commitNavigationHistory({
-        activeRoutePaths: [],
+        activeSlotPaths: [],
         bfcacheIds: {},
         href: `/source-${render + 1}`,
         historyUpdateMode: "replace",
@@ -1506,7 +1584,7 @@ describe("AppBrowserHistoryController snapshot restore", () => {
     store.setState(firstEntryState);
     controller.commitTraversalIndexFromHistoryState(firstEntryState);
     controller.commitNavigationHistory({
-      activeRoutePaths: [],
+      activeSlotPaths: [],
       bfcacheIds: {},
       href: "/d",
       historyUpdateMode: "replace",
@@ -1537,7 +1615,7 @@ describe("AppBrowserHistoryController snapshot restore", () => {
     controller.claimCurrentHistoryTreeSnapshot("push", store.state);
     controller.claimCurrentHistoryTreeSnapshot("push", store.state);
     controller.commitNavigationHistory({
-      activeRoutePaths: [],
+      activeSlotPaths: [],
       bfcacheIds: {},
       href: "/about",
       historyUpdateMode: "replace",

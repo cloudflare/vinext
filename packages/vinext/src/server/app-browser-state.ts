@@ -2,7 +2,7 @@ import { restoreBasePath, stripBasePath } from "../utils/base-path.js";
 import type { BrowserRouteManifest } from "../routing/browser-route-manifest.js";
 import {
   AppElementsWire,
-  bindAppElementsSlotRefreshPathname,
+  bindAppElementsSlotRefreshPathAndSearch,
   getMountedSlotIds,
   getMountedSlotIdsHeader,
   type AppElements,
@@ -64,11 +64,14 @@ export {
   isHistoryStateBfcacheVersionCurrent,
   readHistoryStateBfcacheIds,
   readHistoryStateBfcacheVersion,
-  readHistoryStateActiveRoutePaths,
+  readHistoryStateActiveSlotPaths,
   readHistoryStatePreviousNextUrl,
   readHistoryStateTraversalIndex,
-  resolveActiveRoutePaths,
+  readHistoryStateTraversalKeptSlotPaths,
+  readHistoryStateTraversalSourcePaths,
+  resolveActiveSlotPaths,
   resolveHistoryTraversalIntent,
+  type ActiveSlotPath,
   type HistoryTraversalIntent,
 } from "./app-history-state.js";
 
@@ -799,10 +802,10 @@ export function createPendingNavigationCommitFromElements(
   options: CreatePendingNavigationCommitOptions & { nextElements: AppElements },
 ): PendingNavigationCommit {
   // The slots this response rendered are refetched at the URL it was
-  // committed for, the snapshot's pathname.
-  const elements = bindAppElementsSlotRefreshPathname(
+  // committed for, the snapshot's pathname and search.
+  const elements = bindAppElementsSlotRefreshPathAndSearch(
     options.nextElements,
-    options.navigationSnapshot.pathname,
+    createSnapshotPathAndSearch(options.navigationSnapshot),
   );
   // Before any merge into the visible tree: a page still streaming when a
   // later navigation keeps its branch first renders under that navigation,

@@ -12,7 +12,7 @@ import {
   type AppElementsSlotBinding,
 } from "./app-elements.js";
 import { rendersSiblingIntercept, type AppRouterState } from "./app-browser-state.js";
-import { resolveActiveRoutePaths } from "./app-history-state.js";
+import { resolveActiveSlotPaths, type ActiveSlotPath } from "./app-history-state.js";
 import { isRouteMissInterceptionSource } from "./app-interception-context-header.js";
 import { isNestedBfcacheSlotSegmentIdFor } from "./bfcache-identity.js";
 import type {
@@ -103,7 +103,8 @@ export function takesSupplementalRefreshes(elements: AppElements): boolean {
  */
 type KeptSlot = {
   intercepted: boolean;
-  pathname: string;
+  /** The path and search, without basePath, it was rendered at. */
+  pathAndSearch: string;
 };
 
 /**
@@ -121,21 +122,65 @@ export function resolveKeptSlots(
     if (route?.kind === "route") {
       keptSlots.set(binding.slotId, {
         intercepted: binding.interceptionId != null,
-        pathname: binding.refreshPathname ?? route.path,
+        pathAndSearch: binding.refreshPathAndSearch ?? route.path,
       });
     }
   }
   return keptSlots;
 }
 
+/**
+ * A state's bindings as of the URL it is shown at. A shallow history write (a
+ * raw pushState or replaceState) moves the URL without a render, as Next.js'
+ * ACTION_RESTORE moves its canonical URL and keeps the tree, so the slots the
+ * state's page rendered still carry the URL it was committed at. They move to
+ * the shown URL, which a refresh or a server action's revalidation requests
+ * itself, as Next.js refreshes a segment with no refresh URL of its own at the
+ * canonical URL. A slot an earlier page left keeps the URL it was rendered at.
+ */
+export function withShownUrlSlotBindings<
+  T extends Pick<AppRouterState, "navigationSnapshot" | "slotBindings">,
+>(state: T, shownUrl: URL, basePath: string): T {
+  const committedPathAndSearch =
+    state.navigationSnapshot.pathname + state.navigationSnapshot.search;
+  const shownPathAndSearch = `${stripBasePath(shownUrl.pathname, basePath)}${shownUrl.search}`;
+  if (committedPathAndSearch === shownPathAndSearch) return state;
+  let changed = false;
+  const slotBindings = state.slotBindings.map((binding) => {
+    if (binding.state !== "active" || binding.refreshPathAndSearch !== committedPathAndSearch) {
+      return binding;
+    }
+    changed = true;
+    return { ...binding, refreshPathAndSearch: shownPathAndSearch };
+  });
+  return changed ? { ...state, slotBindings } : state;
+}
+
+/**
+ * The slots a history entry's state kept, each with the URL it was rendered
+ * at, for a traversal that starts from another entry; null when the entry names
+ * none.
+ */
+export function resolveHistoryKeptSlots(
+  activeSlotPaths: readonly ActiveSlotPath[] | null,
+): ReadonlyMap<string, KeptSlot> | null {
+  if (activeSlotPaths === null) return null;
+  return new Map(
+    activeSlotPaths.map(({ intercepted, pathAndSearch, slotId }) => [
+      slotId,
+      { intercepted, pathAndSearch },
+    ]),
+  );
+}
+
 function keptFrom(
   keptSlots: ReadonlyMap<string, KeptSlot>,
   slotId: string,
-  pathname: string,
+  pathAndSearch: string,
   intercepted: boolean,
 ): boolean {
   const keptSlot = keptSlots.get(slotId);
-  return keptSlot?.pathname === pathname && keptSlot.intercepted === intercepted;
+  return keptSlot?.pathAndSearch === pathAndSearch && keptSlot.intercepted === intercepted;
 }
 
 // The whole intercepting route keeps nothing of another render but the slots
@@ -158,11 +203,11 @@ function mergeLeftMountedSlots(
       leftSlotIds.has(binding.slotId) &&
       (interceptedSlotId === null || binding.slotId === interceptedSlotId) &&
       (keptSlots === null ||
-        (binding.refreshPathname !== undefined &&
+        (binding.refreshPathAndSearch !== undefined &&
           keptFrom(
             keptSlots,
             binding.slotId,
-            binding.refreshPathname,
+            binding.refreshPathAndSearch,
             interceptedSlotId !== null,
           ))) &&
       Object.hasOwn(refreshedElements, binding.slotId),
@@ -199,12 +244,20 @@ export function mergeRefreshedParallelSlot(
   if (interception === null) {
     const currentMetadata = AppElementsWire.readMetadata(currentElements);
     // The slot an intercepted payload shows its intercept in stays its own,
-    // whatever the source matches there from its own URL.
+    // whatever the source matches there from its own URL. When the state names
+    // the URL each slot was kept from, a render fills only the slots kept from
+    // the URL it was fetched from: the slots the refreshed URL rendered stay
+    // its own, as Next.js fills only the segments it reused from that URL.
+    // Ref: packages/next/src/client/components/render-tree.ts
+    // (accumulateRefreshUrl)
     const interceptedSlotId = currentMetadata.interception?.slotId ?? null;
     const refreshedBindings = refreshedMetadata.slotBindings.filter(
       (binding) =>
         binding.state === "active" &&
         binding.slotId !== interceptedSlotId &&
+        (keptSlots === null ||
+          (binding.refreshPathAndSearch !== undefined &&
+            keptFrom(keptSlots, binding.slotId, binding.refreshPathAndSearch, false))) &&
         Object.hasOwn(refreshedElements, binding.slotId),
     );
     if (refreshedBindings.length === 0) {
@@ -251,8 +304,8 @@ export function mergeRefreshedParallelSlot(
               {
                 ...promotableChildrenBindings[0],
                 activeRouteId: refreshedChildrenBindings[0].activeRouteId,
-                ...(refreshedChildrenBindings[0].refreshPathname !== undefined
-                  ? { refreshPathname: refreshedChildrenBindings[0].refreshPathname }
+                ...(refreshedChildrenBindings[0].refreshPathAndSearch !== undefined
+                  ? { refreshPathAndSearch: refreshedChildrenBindings[0].refreshPathAndSearch }
                   : {}),
                 state: "active",
               },
@@ -321,9 +374,14 @@ export function mergeRefreshedParallelSlot(
       refreshedBindings.map((binding) => binding.slotId),
     );
     // An intercepted payload's own entries stay its own: the source's render
-    // fills only the ones it left out.
+    // fills only the ones it left out. So do the current route's: a render of
+    // the same route at another URL, a retained slot's search, fills only the
+    // slots kept from that URL, never the page the current URL rendered.
     copyRefreshedBranchElements(merged, refreshedElements, {
-      overwrite: currentMetadata.retainedElementIds.length === 0,
+      overwrite:
+        currentMetadata.retainedElementIds.length === 0 &&
+        (currentMetadata.interception !== null ||
+          refreshedMetadata.routeId !== currentMetadata.routeId),
     });
     return supplyRetainedElements(merged, refreshedElements);
   }
@@ -382,9 +440,12 @@ export function mergeInterceptionSourceRefresh(
   sourceElements: AppElements,
   keptSlots: ReadonlyMap<string, KeptSlot> | null = null,
 ): AppElements {
-  return rendersWholeInterceptingRoute(currentElements) ||
-    isInterceptionSourceRender(currentElements, sourceElements)
-    ? mergeRefreshedParallelSlot(currentElements, sourceElements, keptSlots)
+  if (rendersWholeInterceptingRoute(currentElements)) {
+    return mergeLeftMountedSlots(currentElements, sourceElements, keptSlots);
+  }
+  // The source page goes beneath the intercept whole.
+  return isInterceptionSourceRender(currentElements, sourceElements)
+    ? mergeRefreshedParallelSlot(currentElements, sourceElements)
     : currentElements;
 }
 
@@ -399,8 +460,9 @@ export function createInterceptionSourceRefreshMerge(options: {
   basePath?: string;
   /**
    * The slots of the state the fan-out refreshes, each with the URL it was kept
-   * from and whether it showed an intercept (see resolveKeptSlots), or null
-   * when the fan-out starts from another entry.
+   * from and whether it showed an intercept (see resolveKeptSlots and, for a
+   * traversal, resolveHistoryKeptSlots), or null when the fan-out starts from
+   * an entry whose history state names none.
    */
   keptSlots?: ReadonlyMap<string, KeptSlot> | null;
   previousNextUrl: string | null;
@@ -459,8 +521,8 @@ export function createInterceptionSourceRefreshMerge(options: {
   const untakenPayloads = new WeakSet<AppElements>();
   // Whether the render fetched from this path can fill a slot the whole
   // intercepting route left: the render of the URL the client kept the slot
-  // from or, for a fan-out that starts from another entry, which names no such
-  // URL, the render of the source's.
+  // from or, for a fan-out that starts from an entry that names no such URL,
+  // the render of the source's.
   const fillsLeftSlot = (
     pathAndSearch: string,
     primary: AppElements,
@@ -473,9 +535,10 @@ export function createInterceptionSourceRefreshMerge(options: {
     if (keptSlots === null) {
       return interceptedSlotId === null && pathAndSearch === sourcePathAndSearch;
     }
-    const pathname = stripBasePath(new URL(pathAndSearch, options.refreshUrl).pathname, basePath);
+    const url = new URL(pathAndSearch, options.refreshUrl);
+    const keptPathAndSearch = `${stripBasePath(url.pathname, basePath)}${url.search}`;
     return leftSlotIds.some((slotId) =>
-      keptFrom(keptSlots, slotId, pathname, interceptedSlotId !== null),
+      keptFrom(keptSlots, slotId, keptPathAndSearch, interceptedSlotId !== null),
     );
   };
   const takes = (pathAndSearch: string, primary: AppElements): boolean =>
@@ -694,13 +757,15 @@ function copyRefreshedBranchElements(
 }
 
 export function resolvePersistedSourcePageRefreshes(options: {
-  activeRoutePaths?: readonly string[];
+  activeSlotPaths?: readonly Pick<ActiveSlotPath, "pathAndSearch">[];
   basePath: string;
   refreshUrl: URL;
   state: Pick<AppRouterState, "previousNextUrl" | "slotBindings"> &
     Partial<Pick<AppRouterState, "elements">>;
 }): string[] {
-  const sourceUrlsByPathname = new Map<string, URL>();
+  // Each unique URL is refetched once, as Next.js accumulates a set of the
+  // canonical URLs it refetches reused segments from.
+  const sourceUrls = new Set<string>();
   const refreshRoutePathname = removeTrailingSlash(
     normalizePath(
       normalizePathnameForRouteMatch(stripBasePath(options.refreshUrl.pathname, options.basePath)),
@@ -718,7 +783,7 @@ export function resolvePersistedSourcePageRefreshes(options: {
         !rendersSiblingIntercept(AppElementsWire.readMetadata(options.state.elements))))
   ) {
     const sourceUrl = new URL(options.state.previousNextUrl, options.refreshUrl);
-    sourceUrlsByPathname.set(sourceUrl.pathname, sourceUrl);
+    sourceUrls.add(`${sourceUrl.pathname}${sourceUrl.search}`);
   }
 
   // The browser pathname of the refresh, compared as it is with the refresh
@@ -727,14 +792,23 @@ export function resolvePersistedSourcePageRefreshes(options: {
     stripBasePath(options.refreshUrl.pathname, options.basePath),
   );
 
-  // Each path is a binding's refresh pathname, the URL of the navigation that
-  // rendered the slot, or its route path when it has none. The slots the
-  // current page rendered carry the refresh URL itself, so the last filter
-  // below leaves them to the refresh request, as Next.js refetches only a
-  // reused segment's URL that differs from the current one.
-  const activeRoutePaths =
-    options.activeRoutePaths ?? resolveActiveRoutePaths(options.state.slotBindings);
-  for (const activeRoutePath of activeRoutePaths) {
+  // Each path is a binding's refresh path and search, the URL of the
+  // navigation that rendered the slot, or its route path when it has none.
+  // A retained slot is refetched with the search it was rendered with, never
+  // the current URL's, as Next.js refetches a reused segment at the canonical
+  // URL of the route it came from. The slots the current page rendered carry
+  // the refresh URL itself, so the last filter below leaves them to the
+  // refresh request, as Next.js refetches only a reused segment's URL that
+  // differs from the current one.
+  const activeSlotPaths =
+    options.activeSlotPaths ?? resolveActiveSlotPaths(options.state.slotBindings);
+  const activeRoutePaths = new Set(activeSlotPaths.map((slotPath) => slotPath.pathAndSearch));
+  for (const activeRoutePathAndSearch of activeRoutePaths) {
+    const searchIndex = activeRoutePathAndSearch.indexOf("?");
+    const activeRoutePath =
+      searchIndex === -1
+        ? activeRoutePathAndSearch
+        : activeRoutePathAndSearch.slice(0, searchIndex);
     // A deeper children route can remain in the merged client tree after the
     // user navigates back to its ancestor for cache reuse. It is not a visible
     // parallel branch of that ancestor, so refreshing it would hold the real
@@ -746,22 +820,18 @@ export function resolvePersistedSourcePageRefreshes(options: {
     ) {
       continue;
     }
-    const pathname = restoreBasePath(activeRoutePath, options.basePath);
-    if (sourceUrlsByPathname.has(pathname)) continue;
-    const sourceUrl = new URL(pathname, options.refreshUrl);
+    const sourceUrl = new URL(
+      restoreBasePath(activeRoutePath, options.basePath),
+      options.refreshUrl,
+    );
     // History state is page-writable: never refetch another origin.
     if (sourceUrl.origin !== options.refreshUrl.origin) continue;
-    sourceUrl.search = options.refreshUrl.search;
-    sourceUrlsByPathname.set(pathname, sourceUrl);
+    sourceUrl.search = searchIndex === -1 ? "" : activeRoutePathAndSearch.slice(searchIndex);
+    sourceUrls.add(`${sourceUrl.pathname}${sourceUrl.search}`);
   }
 
   const refreshPathAndSearch = `${options.refreshUrl.pathname}${options.refreshUrl.search}`;
-  const resolved: string[] = [];
-  for (const sourceUrl of sourceUrlsByPathname.values()) {
-    const pathAndSearch = `${sourceUrl.pathname}${sourceUrl.search}`;
-    if (pathAndSearch !== refreshPathAndSearch) resolved.push(pathAndSearch);
-  }
-  return resolved;
+  return [...sourceUrls].filter((pathAndSearch) => pathAndSearch !== refreshPathAndSearch);
 }
 
 function isDescendantPathname(pathname: string, ancestor: string): boolean {
@@ -810,13 +880,13 @@ export function resolvePersistedRefreshInterceptions(options: {
       ) !== null
         ? state.interception
         : null;
-    // The URL the slot was intercepted at, which the refresh asks for again
-    // with the same interception context, as resolvePersistedSourcePageRefreshes
-    // names the same slot. A matched or route path would be rewritten again,
-    // or decoded once more.
-    const targetPathname =
-      binding.refreshPathname ?? retainedInterception?.targetMatchedUrl ?? activeRoute.path;
-    const targetParts = splitPathnameForRouteMatch(getMatchedUrlPathname(targetPathname));
+    // The URL the slot was intercepted at, search included, which the refresh
+    // asks for again with the same interception context, as
+    // resolvePersistedSourcePageRefreshes names the same slot. A matched or
+    // route path would be rewritten again, or decoded once more.
+    const targetPathAndSearch =
+      binding.refreshPathAndSearch ?? retainedInterception?.targetMatchedUrl ?? activeRoute.path;
+    const targetParts = splitPathnameForRouteMatch(getMatchedUrlPathname(targetPathAndSearch));
     const isPrimaryRefreshInterception =
       requestInterceptionContext !== null &&
       state.interception?.slotId === binding.slotId &&
@@ -824,9 +894,8 @@ export function resolvePersistedRefreshInterceptions(options: {
       matchRoutePattern(targetParts, match.targetPatternParts) !== null;
     if (isPrimaryRefreshInterception) continue;
 
-    const targetUrl = new URL(targetPathname, refreshUrl);
+    const targetUrl = new URL(targetPathAndSearch, refreshUrl);
     targetUrl.pathname = restoreBasePath(targetUrl.pathname, basePath);
-    targetUrl.search = refreshUrl.search;
     resolved.push({
       interception: match,
       interceptionContext:
