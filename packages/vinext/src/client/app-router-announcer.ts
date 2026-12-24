@@ -54,9 +54,7 @@ export function AppRouterAnnouncer({ tree }: { tree: unknown }) {
       currentTitle = document.title;
     } else {
       const pageHeader = document.querySelector("h1");
-      if (pageHeader) {
-        currentTitle = pageHeader.innerText || pageHeader.textContent || "";
-      }
+      currentTitle = pageHeader?.innerText || pageHeader?.textContent || window.location.pathname;
     }
 
     // Only announce the title change, but not for the first load because screen
