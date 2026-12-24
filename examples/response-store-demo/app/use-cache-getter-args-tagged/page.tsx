@@ -8,16 +8,19 @@ import { connection } from "next/server";
 const pageRequest = new AsyncLocalStorage<string>();
 
 // Flight serializes a getter's value, so the Response Store regenerates this value by
-// calling the function with the encoded argument. It stays fresh for five minutes,
+// calling the function with the encoded arguments. It stays fresh for five minutes,
 // longer than a deployed KV test takes even with the colo caching each read for a
-// minute, so only revalidating its tag makes it stale within a test.
+// minute, so only revalidating its tag makes it stale within a test. With `short`,
+// it keeps the one-minute profile instead, for a deployment whose edge copy can only
+// go stale when its max-age ends.
 // The value carries when it was produced, and by which request, so a test can tell
 // how old a cached value is and whether the request that returned it produced it.
 async function getValue(
   value: { id: string },
+  short: boolean,
 ): Promise<{ value: string; producedAt: number; producedBy: string | null }> {
   "use cache: remote";
-  cacheLife({ revalidate: 300, expire: 600 });
+  cacheLife(short ? { revalidate: 60, expire: 120 } : { revalidate: 300, expire: 600 });
   cacheTag(value.id);
   return {
     value: `${value.id}:${crypto.randomUUID()}`,
@@ -29,12 +32,12 @@ async function getValue(
 export default async function UseCacheGetterArgsTaggedPage({
   searchParams,
 }: {
-  searchParams: Promise<{ run?: string | string[] }>;
+  searchParams: Promise<{ run?: string | string[]; short?: string | string[] }>;
 }) {
   await connection();
   // A test passes a `run` of its own, so each attempt gets its own cache entry and
   // tag, which no earlier revalidation or regeneration can touch.
-  const { run } = await searchParams;
+  const { run, short } = await searchParams;
   const id =
     typeof run === "string" && /^[\w-]{1,64}$/.test(run)
       ? `getter-args-tagged:${run}`
@@ -47,7 +50,7 @@ export default async function UseCacheGetterArgsTaggedPage({
   const requestId = crypto.randomUUID();
   const requestedAt = Date.now();
   const { value, producedAt, producedBy } = await pageRequest.run(requestId, () =>
-    getValue(input),
+    getValue(input, short === "1"),
   );
   return (
     <output

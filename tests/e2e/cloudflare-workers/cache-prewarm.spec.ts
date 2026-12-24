@@ -421,12 +421,14 @@ test("revalidateTag with a cacheLife profile serves the stale value while it reg
   // Workers Cache revalidates through the edge purge API, whose rate limit is
   // shared with production, so deployed E2Es never call it.
   test.skip(backend === "workers-cache", "Workers Cache revalidation purges the edge");
+  if (!baseURL) throw new Error("deployed test requires a base URL");
   // For the same reason the PR's Response Store service runs with
   // WORKERS_RESPONSE_STORE_E2E_EDGE_PURGE_MODE=disabled, so its edge keeps
-  // serving the stored value until its max-age ends, and a revalidated tag can't
-  // be seen. The Response Store adapter test covers its stale-while-revalidate.
-  test.skip(backend === "response-store", "Response Store revalidation invalidates the edge");
-  if (!baseURL) throw new Error("deployed test requires a base URL");
+  // serving the stored value until its max-age ends, which is the entry's
+  // revalidate time. There the page keeps the one-minute profile, so the edge
+  // copy goes stale within the test, and the Response Store then serves the
+  // old value stale while it regenerates the new one.
+  const short = backend === "response-store";
   test.setTimeout(270_000);
 
   // Each attempt, a retry included, reads a cache entry and tag of its own, so
@@ -434,7 +436,9 @@ test("revalidateTag with a cacheLife profile serves the stale value while it reg
   const run = randomUUID();
   const tag = `getter-args-tagged:${run}`;
   const read = async () => {
-    const response = await request.get(`${baseURL}/use-cache-getter-args-tagged?run=${run}`);
+    const response = await request.get(
+      `${baseURL}/use-cache-getter-args-tagged?run=${run}${short ? "&short=1" : ""}`,
+    );
     const headers = response.headers();
     expect(response.ok(), JSON.stringify({ backend, headers })).toBe(true);
     const match =
@@ -493,7 +497,8 @@ test("revalidateTag with a cacheLife profile serves the stale value while it reg
   // reads cached the tag's absent marker in this colo for up to 60 seconds, and
   // the entry for as long, so a read that never saw the marker returns the same
   // value. Keep reading until the value changes: up to a minute for the colo to
-  // see the marker, and up to another for it to see the regenerated entry.
+  // see the marker, and up to another for it to see the regenerated entry. On
+  // the Response Store, up to a minute for the edge copy to go stale.
   await expect
     .poll(
       async () => {
@@ -503,9 +508,9 @@ test("revalidateTag with a cacheLife profile serves the stale value while it reg
       { intervals: [1_000], timeout: 150_000 },
     )
     .not.toBe(before);
-  // The value stays fresh for five minutes, so only the revalidated tag can have
-  // made it stale. The first new value proves a read saw the marker and served
-  // the old value stale: it was produced after the warm-up, and not by the read
+  // On KV the value stays fresh for five minutes, so only the revalidated tag
+  // can have made it stale. The first new value proves a read found the old
+  // value stale and served it: it was produced after the warm-up, and not by the read
   // that first returned it, so in the background of an earlier read, which
   // returned the old value. A read that treated the tag as expired would block
   // on the regeneration and return a value it produced itself. The page tells
