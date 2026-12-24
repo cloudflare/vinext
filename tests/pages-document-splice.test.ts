@@ -27,7 +27,7 @@ describe("Pages Document splicing", () => {
       prefix:
         `<html>${forged}<head lang="en"><meta open><title>t</title><link close></head>` +
         `<body>${forged}<div id="__next">`,
-      suffix: "</div><span><script scripts></script></span></body></html>",
+      suffix: "</div><script scripts></script></body></html>",
     });
   });
 
@@ -58,5 +58,12 @@ describe("Pages Document splicing", () => {
   it("puts the body after a Document without Main, like Next.js", () => {
     const html = `<html>${forged}<body>${forged}</body></html>`;
     expect(splitDocumentAtMain(html, token)).toEqual({ prefix: html, suffix: "" });
+  });
+
+  it("keeps a span that is not the NextScript wrapper", () => {
+    const html = "<body><span>x<!--__NEXT_SCRIPTS__:token--></span></body>";
+    expect(spliceDocumentScripts(html, token, "<script></script>")).toBe(
+      "<body><span>x<script></script></span></body>",
+    );
   });
 });
