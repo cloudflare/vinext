@@ -241,7 +241,14 @@ export class AppBrowserHistoryController {
         : null;
   }
 
-  rememberHistoryStateSnapshot(state: AppRouterState): void {
+  /**
+   * `writeHistoryState: false` keeps the tree snapshot id off the current
+   * history entry, for a render whose history write is skipped.
+   */
+  rememberHistoryStateSnapshot(
+    state: AppRouterState,
+    options: { writeHistoryState?: boolean } = {},
+  ): void {
     // An authoritative render completes the optimistic shell its navigation
     // committed first. In Next.js both share one tree whose data fills in, so
     // every entry that remembered the shell (including the shell's own entry
@@ -302,6 +309,7 @@ export class AppBrowserHistoryController {
     ) {
       this.#treeSnapshots.delete(previousTreeSnapshotId);
     }
+    if (options.writeHistoryState === false) return;
     if (claimsTree) {
       this.#replaceHistoryState(
         createHistoryStateWithTreeSnapshotClaim(

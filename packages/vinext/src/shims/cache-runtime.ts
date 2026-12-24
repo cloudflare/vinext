@@ -853,9 +853,10 @@ export type RegisterCachedFunctionOptions = {
 };
 
 // Like Next.js, an entry past its `expire` is a miss: it is regenerated, never served. A
-// stale entry is served only by a dynamic render, which regenerates it in the background;
-// static generation (a prerender, a cacheability probe, an ISR regeneration) regenerates it
-// first. The request's revalidation mode is set before its prerender work unit, so check
+// stale entry is served only to a dynamic render outside any cache scope, which regenerates
+// it in the background; static generation (a prerender, a cacheability probe, an ISR
+// regeneration) and an enclosing "use cache" or unstable_cache, which would persist it,
+// regenerate it first. The request's revalidation mode is set before its prerender work unit, so check
 // the prerender conditions too.
 function isServableCacheState(cacheState: string | undefined): boolean {
   if (cacheState === "expired") return false;
@@ -2279,6 +2280,14 @@ async function runCachedFunctionWithContext<
   // only the revalidate error is thrown (the expire branch is unreachable),
   // matching Next.js which surfaces `revalidate: 0` first.
   //
+  // Like Next.js (`shouldReportNestedCacheError` in use-cache-wrapper.ts),
+  // the error is only reported when the app's `default` profile is itself
+  // prerenderable. When next.config makes it dynamic (`revalidate: 0` or an
+  // `expire` under 5 minutes), Next.js already leaves every cache out of the
+  // static shell by default, so a nested short-lived cache is just a dynamic
+  // hole there. vinext has no static shell with holes to store yet, so it
+  // still prerenders such an entry; this gate only stops the error.
+  //
   // The throw is gated on either the build's prerender phase
   // (`VINEXT_PRERENDER=1`, set by build/prerender.ts when running prerender)
   // or development mode. This matches Next.js, which only throws when the
@@ -2294,7 +2303,12 @@ async function runCachedFunctionWithContext<
   const shouldThrow =
     typeof process !== "undefined" &&
     (process.env.VINEXT_PRERENDER === "1" || process.env.NODE_ENV === "development");
-  if (shouldThrow && ctx.dynamicNestedCacheError) {
+  const defaultCacheLife = cacheLifeProfiles.default;
+  const shouldReportNestedCacheError =
+    ctx.dynamicNestedCacheError !== undefined &&
+    defaultCacheLife.revalidate !== 0 &&
+    (defaultCacheLife.expire === undefined || defaultCacheLife.expire >= DYNAMIC_EXPIRE);
+  if (shouldThrow && shouldReportNestedCacheError) {
     if (effectiveLife.revalidate === 0 && !ctx.hasExplicitRevalidate) {
       throw new Error(getNestedCacheZeroRevalidateErrorMessage(), {
         cause: ctx.dynamicNestedCacheError,

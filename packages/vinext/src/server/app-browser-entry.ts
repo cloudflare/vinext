@@ -47,6 +47,8 @@ import {
   disableNavigationResponsePrefetchCacheReuse,
   DYNAMIC_NAVIGATION_CACHE_TTL,
   PREFETCH_CACHE_TTL,
+  findPrefetchedHead,
+  waitForPrefetchedHead,
   getMountedSlotsHeader,
   getPrefetchCache,
   hasPrefetchCacheEntryForNavigation,
@@ -111,13 +113,18 @@ import {
 } from "./app-browser-interception-context.js";
 import { getRouteMissInterceptionSourceHref } from "./app-interception-context-header.js";
 import {
-  createDiscardedServerActionRefreshScheduler,
   createServerActionInitiationSnapshot,
   resolveServerActionOperationLane,
   resolveServerActionReturnValue,
+  shouldScheduleRefreshForDiscardedServerAction,
   type ServerActionRevalidationKind,
   type AppBrowserServerActionResult,
 } from "./app-browser-action-result.js";
+import {
+  createServerActionQueue,
+  type ServerActionQueue,
+  type ServerActionQueueControl,
+} from "./app-browser-server-action-queue.js";
 import {
   createInterceptionSourceRefreshMerge,
   createSupplementalRefreshCoordinator,
@@ -185,6 +192,9 @@ import {
 } from "./app-visited-response-cache.js";
 import {
   createPopstateRestoreHandler,
+  hasMissedTraversal,
+  readMissedTraversalActivationHref,
+  stopTrackingRawHistoryEntries,
   restoreSynchronousPopstateScrollPosition,
   shouldCommitPopstateUrlWithoutNavigation,
 } from "./app-browser-popstate.js";
@@ -240,6 +250,7 @@ import {
   isOptimisticRoutePredictionMismatch,
   getOptimisticRouteTemplateKey,
   keepOptimisticStreamingMetadata,
+  keepPrefetchedHeadMetadata,
   resolveOptimisticNavigationParamsForHref,
   resolveOptimisticNavigationPayload,
   type LearnedOptimisticRouteTemplate,
@@ -421,9 +432,10 @@ const browserNavigationController = createAppBrowserNavigationController({
       bfcacheIds,
       visibleState === undefined ? undefined : resolveActiveSlotPaths(visibleState.slotBindings),
     ),
+  onNavigationPayloadDispatched: (navId) => serverActionQueue.markNavigationDispatched(navId),
 });
-const discardedServerActionRefreshScheduler = hasServerActions
-  ? createDiscardedServerActionRefreshScheduler({
+const serverActionQueue: ServerActionQueue = hasServerActions
+  ? createServerActionQueue({
       runRefresh() {
         clearClientNavigationCaches();
         void getNavigationRuntime()?.functions.navigate?.(
@@ -437,9 +449,13 @@ const discardedServerActionRefreshScheduler = hasServerActions
       },
     })
   : {
+      discardInFlight() {},
+      discardNavigation() {},
+      markNavigationDispatched() {},
       markNavigationSettled() {},
       markNavigationStart() {},
-      schedule() {},
+      run: (start) => start({ hold() {}, release() {}, isDiscarded: () => false }),
+      scheduleRefresh() {},
     };
 const serverActionSupplementalRefreshCoordinator = createSupplementalRefreshCoordinator();
 const NavigationCommitSignal = browserNavigationController.NavigationCommitSignal;
@@ -542,6 +558,12 @@ let latestRscHmrUpdateId = 0;
 // navigation. This is intentionally not a per-navigation set — a future
 // asynchronous scroll restore for an older navId is already stale.
 let synchronousPopstateScrollRestoreNavigationId: number | null = null;
+// A Back/Forward press before the popstate listener heard it is replayed once
+// the initial render commits, like Next.js's checkedMissedTraversalBeforeReplay.
+// A popstate the listener does hear brings the router to the current entry, so
+// it settles the check too.
+let checkedMissedTraversalBeforeReplay = false;
+let replayMissedTraversal: (() => void) | null = null;
 // Publishes a restored history entry's URL state and releases its render
 // snapshot, while that entry's synchronous commit hasn't done so yet.
 let pendingHistoryRestoreCommit: (() => void) | null = null;
@@ -834,6 +856,25 @@ async function learnOptimisticRouteTemplateFromPrefetch(options: {
   };
 }
 
+/**
+ * The elements of a prefetched loading shell, which carry the route's head,
+ * once its response has arrived, or null when it failed or came from another
+ * deployment.
+ */
+async function decodePrefetchedHead(
+  entry: PrefetchCacheEntry,
+  isCurrentNavigation: () => boolean,
+): Promise<AppElements | null> {
+  await waitForPrefetchedHead(entry, isCurrentNavigation);
+  const snapshot = entry.snapshot;
+  if (snapshot === undefined || !isRscResponseCompatible(snapshot.compatibilityIdHeader)) {
+    return null;
+  }
+  return decodeAppElementsPromise(
+    createFromFetch<AppWireElements>(Promise.resolve(restoreRscResponse(snapshot))),
+  );
+}
+
 async function learnOptimisticRouteTemplatesFromPrefetchCache(options: {
   interceptionContext: string | null;
   mountedSlotsHeader: string | null;
@@ -870,13 +911,20 @@ async function learnOptimisticRouteTemplatesFromPrefetchCache(options: {
   await Promise.allSettled(learning);
 }
 
-function createActionInitiationSnapshot() {
-  const routerState = getBrowserRouterState();
-  return createServerActionInitiationSnapshot({
-    href: window.location.href,
-    navigationId: browserNavigationController.getActiveNavigationId(),
-    routerState,
-  });
+function createActionInitiationSnapshot(queue: ServerActionQueueControl) {
+  // A state a navigation or an earlier action dispatched, which React may not
+  // have committed yet, is what the action runs against, as Next.js' action
+  // queue state.
+  const initiation = browserNavigationController.getActionInitiationState();
+  return {
+    ...createServerActionInitiationSnapshot({
+      href: initiation.href,
+      navigationId: browserNavigationController.getActiveNavigationId(),
+      routerState: initiation.state,
+    }),
+    queue,
+    uncommitted: initiation.uncommitted,
+  };
 }
 
 type ActionInitiationSnapshot = ReturnType<typeof createActionInitiationSnapshot>;
@@ -949,6 +997,9 @@ type RenderNavigationPayloadOptions = {
   navigationSnapshot: ClientNavigationRenderSnapshot;
   navId: number;
   onCommittedState?: (state: AppRouterState) => void;
+  onVisibleCommitDispatched?: () => void;
+  isDiscarded?: () => boolean;
+  serverActionRedirect?: boolean;
   operationLane?: OperationLane;
   params: Record<string, string | string[]>;
   payload: Promise<AppElements> | AppElements;
@@ -980,6 +1031,9 @@ async function renderNavigationPayload(
     navId: options.navId,
     nextElements: options.payload,
     onCommittedState: options.onCommittedState,
+    onVisibleCommitDispatched: options.onVisibleCommitDispatched,
+    isDiscarded: options.isDiscarded,
+    serverActionRedirect: options.serverActionRedirect,
     operationLane: options.operationLane ?? "navigation",
     params: options.params,
     payloadOrigin: options.payloadOrigin,
@@ -1017,9 +1071,11 @@ async function commitSameUrlNavigatePayload(
     // the commit below, which discards it.
     if (
       !routeManifestLoaded &&
-      browserNavigationController.isCurrentNavigation(actionInitiation.navigationId)
+      browserNavigationController.isCurrentNavigation(actionInitiation.navigationId) &&
+      !actionInitiation.queue.isDiscarded()
     ) {
       browserNavigationController.performHardNavigation(actionInitiation.href);
+      actionInitiation.queue.release();
       return resolveServerActionReturnValue(returnValue);
     }
   }
@@ -1130,16 +1186,18 @@ async function commitSameUrlNavigatePayload(
       returnValue,
       actionInitiation.routerState,
       {
+        isDiscarded: actionInitiation.queue.isDiscarded,
         onDiscardedRevalidation() {
-          discardedServerActionRefreshScheduler.schedule();
+          serverActionQueue.scheduleRefresh();
         },
+        onRouterStateReady: actionInitiation.queue.release,
         revalidation,
         startedNavigationId: actionInitiation.navigationId,
         targetHref: actionInitiation.href,
       },
     );
     if (shouldRetrySupplementalRefresh) {
-      discardedServerActionRefreshScheduler.schedule();
+      serverActionQueue.scheduleRefresh();
     }
     return result;
   } finally {
@@ -1533,10 +1591,13 @@ function BrowserRoot({
   hydrationCachePublication,
   initialElements,
   initialNavigationSnapshot,
+  skipInitialHistoryWrite,
 }: {
   hydrationCachePublication: HydrationCachePublication;
   initialElements: Promise<AppElements>;
   initialNavigationSnapshot: ClientNavigationRenderSnapshot;
+  /** The initial render belongs to another history entry than the current one. */
+  skipInitialHistoryWrite: boolean;
 }) {
   const resolvedElements = use(initialElements);
   // The slots the document rendered are refetched at the document's URL.
@@ -1625,6 +1686,11 @@ function BrowserRoot({
     mpaNavigationTree = currentMpaNavigationTree;
     registerNavigationRuntimeFunctions({
       navigateExternal: (href, historyUpdateMode) => {
+        // An external or document navigation is an ACTION_NAVIGATE in
+        // Next.js too: it discards the action in flight before its MPA state,
+        // which commits in a transition, so the action can't apply its tree
+        // or redirect over it.
+        preemptServerActionInFlight();
         setMpaNavigationState(href, historyUpdateMode);
         return waitForMpaNavigationRestore();
       },
@@ -1642,6 +1708,28 @@ function BrowserRoot({
     };
   }, [hydrationCachePublication, setTreeStateValue]);
 
+  // Next.js replays a missed traversal synchronously from the Router's effect,
+  // after its popstate listener exists and after descendant effects ran. A
+  // history write those effects make lands first and turns the replay off; a
+  // navigation or history write they queue in a microtask lands after it. The
+  // listener here is installed before hydration starts; this effect is the
+  // matching point.
+  useEffect(() => {
+    if (!checkedMissedTraversalBeforeReplay) {
+      checkedMissedTraversalBeforeReplay = true;
+      if (hasMissedTraversal()) {
+        replayMissedTraversal?.();
+      } else if (skipInitialHistoryWrite) {
+        // A history write during hydration turned the replay off, so the
+        // router stays on the entry the browser is on: adopt its traversal
+        // index, which bootstrap left unset, so later router writes keep it.
+        historyController.commitTraversalIndexFromHistoryState(window.history.state);
+      }
+    }
+    // The last missed-traversal check has run.
+    stopTrackingRawHistoryEntries();
+  }, [skipInitialHistoryWrite]);
+
   // Next.js publishes its deploy-test hydration marker from a passive effect in
   // app-index's Root wrapper. Keep the same timing: route client effects have
   // committed, so callers that mutate the document after __NEXT_HYDRATED_CB
@@ -1656,15 +1744,22 @@ function BrowserRoot({
   }, [hydrationCachePublication]);
 
   // This effect snapshots treeState against the controller's current traversal
-  // index but only depends on [treeState]. The ordering works because the
-  // traversal-index commit runs inside the navigation commit effect (before
-  // setTreeStateValue fires), so the index is already current when this layout
-  // effect runs for the new treeState. If the commit ordering ever changes, the
-  // snapshot index may not match the traversed history entry, causing
-  // resolveRestore to read the wrong index on back.
+  // index but only depends on treeState (skipInitialHistoryWrite is fixed for
+  // the document). The ordering works because the traversal-index commit runs
+  // inside the navigation commit effect (before setTreeStateValue fires), so
+  // the index is already current when this layout effect runs for the new
+  // treeState. If the commit ordering ever changes, the snapshot index may not
+  // match the traversed history entry, causing resolveRestore to read the wrong
+  // index on back.
+  //
+  // After a missed traversal the current entry is the traversed-to one, so the
+  // initial render keeps its tree snapshot id off it, like its other history
+  // writes (see writeHydratedHistoryMetadata below).
   useLayoutEffect(() => {
-    historyController.rememberHistoryStateSnapshot(treeState);
-  }, [treeState]);
+    historyController.rememberHistoryStateSnapshot(treeState, {
+      writeHistoryState: treeState.renderId !== 0 || !skipInitialHistoryWrite,
+    });
+  }, [skipInitialHistoryWrite, treeState]);
 
   useEffect(() => {
     setWindowNextInternalSourcePage(AppElementsWire.readMetadata(treeState.elements).sourcePage);
@@ -1687,7 +1782,7 @@ function BrowserRoot({
   }, [treeState.elements]);
 
   useLayoutEffect(() => {
-    if (treeState.renderId !== 0) {
+    if (treeState.renderId !== 0 || skipInitialHistoryWrite) {
       return;
     }
 
@@ -1696,7 +1791,13 @@ function BrowserRoot({
       bfcacheIds: treeState.bfcacheIds,
       previousNextUrl: treeState.previousNextUrl,
     });
-  }, [treeState.bfcacheIds, treeState.previousNextUrl, treeState.renderId, treeState.slotBindings]);
+  }, [
+    skipInitialHistoryWrite,
+    treeState.bfcacheIds,
+    treeState.previousNextUrl,
+    treeState.renderId,
+    treeState.slotBindings,
+  ]);
 
   const routeTree = createElement(
     RedirectBoundary,
@@ -1801,9 +1902,17 @@ function restoreEmbeddedHydrationNavigationContext(
 ): void {
   restoreHydrationNavigationContext(
     pathname,
-    searchParamsFromBrowser ? window.location.search : searchParams,
+    searchParamsFromBrowser ? readHydrationDocumentLocation().search : searchParams,
     params,
   );
+}
+
+/**
+ * The URL the document was rendered for: the entry it was activated on while
+ * a Back/Forward the router has not heard yet moved the browser off it.
+ */
+function readHydrationDocumentLocation(): URL {
+  return new URL(readMissedTraversalActivationHref() ?? window.location.href);
 }
 
 /**
@@ -1982,9 +2091,10 @@ async function readInitialRscStream(): Promise<ReadableStream<Uint8Array> | null
     return createProgressiveRscStream();
   }
 
+  const documentLocation = readHydrationDocumentLocation();
   const rscHeaders = createRscRequestHeaders();
   const rscResponse = await fetch(
-    await createRscRequestUrl(window.location.pathname + window.location.search, rscHeaders),
+    await createRscRequestUrl(documentLocation.pathname + documentLocation.search, rscHeaders),
     { credentials: "include", headers: rscHeaders },
   );
 
@@ -2031,7 +2141,7 @@ async function readInitialRscStream(): Promise<ReadableStream<Uint8Array> | null
     parseRenderedPathAndSearchHeader(
       rscResponse.headers.get(VINEXT_RENDERED_PATH_AND_SEARCH_HEADER),
     ),
-    window.location,
+    documentLocation,
   );
   restoreHydrationNavigationContext(rendered.pathname, rendered.search, params);
 
@@ -2054,88 +2164,151 @@ function applyRuntimeRscBootstrap(rsc: NavigationRuntimeRscBootstrap): void {
   }
 }
 
+/**
+ * A URL-only navigation (a hash change, a raw history.pushState/replaceState,
+ * a same-route traversal) discards the Server Action in flight, as Next.js'
+ * ACTION_NAVIGATE / ACTION_RESTORE do: its result is no longer applied. It
+ * leaves the navigation id alone, so a navigation whose state was dispatched
+ * but not committed keeps its own history write.
+ */
+function preemptServerActionInFlight(): void {
+  serverActionQueue.discardInFlight();
+}
+
 function registerServerActionCallback(): void {
   setServerCallback((id, args) => {
     const releaseCacheInvalidationGuard = historyController.beginCacheInvalidationGuard();
-    const actionInitiation = createActionInitiationSnapshot();
-    return loadServerActionClient!()
-      .then(({ invokeClientServerAction }) =>
-        invokeClientServerAction(id, args, actionInitiation, {
-          basePath: __basePath,
-          clearClientNavigationCaches,
-          clearDynamicClientNavigationCaches,
-          clientRscCompatibilityId,
-          commitSameUrlNavigatePayload,
-          navigationPlanner,
-          performHardNavigation: (url, historyMode) =>
-            browserNavigationController.performHardNavigation(url, historyMode),
-          renderRedirectPayload(elements, target, actionInitiation, revalidation) {
-            // Action redirects bypass navigateClientSide. Reset the previous
-            // link's pending indicator when this action still owns navigation;
-            // a stale action must not clear a newer link's pending state.
-            if (browserNavigationController.isCurrentNavigation(actionInitiation.navigationId)) {
-              getNavigationRuntime()?.functions.notifyLinkNavigationStart?.();
-            }
-            const hashIdx = target.href.indexOf("#");
-            const hash = hashIdx !== -1 ? target.href.slice(hashIdx) : "";
-            const actionScrollIntent = beginAppRouterScrollIntent(hash || null);
-            if (target.type === "push") saveScrollPosition();
-            // The redirect's render intercepts from the context the action
-            // sent, like a navigation's, and fetches the source page beneath
-            // it when the current state doesn't show that page.
-            let payload = Promise.resolve(elements);
-            const sourcePageRefreshes = resolveUnheldSourcePageRefreshes(
-              elements,
-              new URL(target.href, window.location.href),
-              actionInitiation.routerState.previousNextUrl,
-            );
-            if (sourcePageRefreshes.length > 0) {
-              const sourcePageHandle = serverActionSupplementalRefreshCoordinator.begin({
-                activeNavigationId: browserNavigationController.getActiveNavigationId(),
-                startedNavigationId: actionInitiation.navigationId,
-              });
-              payload = supplyUnheldSourcePages(
-                payload,
-                sourcePageRefreshes,
-                sourcePageHandle.signal,
-              )
-                .finally(() => sourcePageHandle.finish())
-                .then(requireCompleteSupplementalRefresh);
-            }
-            void renderNavigationPayload({
-              actionType: target.type === "push" ? "navigate" : "replace",
-              historyUpdateMode: target.type === "push" ? "push" : "replace",
-              navigationInitiationState: actionInitiation.routerState,
-              navigationSnapshot: createClientNavigationRenderSnapshot(
-                target.href,
-                actionInitiation.routerState.navigationSnapshot.params,
-                target.renderedPathAndSearch,
-              ),
-              navId: actionInitiation.navigationId,
-              operationLane: resolveServerActionOperationLane(revalidation),
-              params: {},
-              payload,
-              payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
-              pendingRouterState: null,
-              // The action, and so its redirect's render, sent the context of
-              // the state it began in. Like Next.js, the redirect's entry keeps
-              // it when that render intercepted; any other render clears it.
-              previousNextUrl: actionInitiation.routerState.previousNextUrl,
-              scrollIntent: actionScrollIntent,
-              targetHref: target.href,
-            }).catch(() => {
-              // A newer navigation aborts the source page's fetch, and owns
-              // the document now.
-              if (browserNavigationController.isCurrentNavigation(actionInitiation.navigationId)) {
-                browserNavigationController.performHardNavigation(target.href);
+    // Like Next.js' router action queue, an action starts once every earlier
+    // action and any pending navigation settled, from the state they left.
+    return serverActionQueue
+      .run((queue) => {
+        const actionInitiation = createActionInitiationSnapshot(queue);
+        // Like Next.js' needsRefresh: a discarded action that revalidated
+        // refreshes the page left showing, once the queue is idle.
+        const scheduleRefreshIfDiscarded = (revalidation: ServerActionRevalidationKind) => {
+          if (queue.isDiscarded() && shouldScheduleRefreshForDiscardedServerAction(revalidation)) {
+            serverActionQueue.scheduleRefresh();
+          }
+        };
+        return loadServerActionClient!().then(({ invokeClientServerAction }) =>
+          invokeClientServerAction(id, args, actionInitiation, {
+            basePath: __basePath,
+            clearClientNavigationCaches,
+            clearDynamicClientNavigationCaches,
+            clientRscCompatibilityId,
+            commitSameUrlNavigatePayload,
+            navigationPlanner,
+            onOutcomeDropped: scheduleRefreshIfDiscarded,
+            onRouterStateReady: queue.release,
+            performHardNavigation: (url, historyMode, revalidation = "none") => {
+              // A discarded action's outcome is not applied, a document load
+              // included.
+              if (queue.isDiscarded()) {
+                scheduleRefreshIfDiscarded(revalidation);
+                return;
               }
-            });
-          },
-          syncCurrentHistoryState: (previousNextUrl, bfcacheIds) =>
-            historyController.syncCurrentHistoryStatePreviousNextUrl(previousNextUrl, bfcacheIds),
-          syncServerActionHttpFallbackHead,
-        }),
-      )
+              browserNavigationController.performHardNavigation(url, historyMode);
+            },
+            renderRedirectPayload(elements, target, actionInitiation, revalidation) {
+              // Action redirects bypass navigateClientSide. Reset the previous
+              // link's pending indicator when this action still owns navigation;
+              // a stale action must not clear a newer link's pending state.
+              if (
+                browserNavigationController.isCurrentNavigation(actionInitiation.navigationId) &&
+                !queue.isDiscarded()
+              ) {
+                getNavigationRuntime()?.functions.notifyLinkNavigationStart?.();
+              }
+              const hashIdx = target.href.indexOf("#");
+              const hash = hashIdx !== -1 ? target.href.slice(hashIdx) : "";
+              const actionScrollIntent = beginAppRouterScrollIntent(hash || null);
+              if (target.type === "push") saveScrollPosition();
+              // The redirect's render intercepts from the context the action
+              // sent, like a navigation's, and fetches the source page beneath
+              // it when the current state doesn't show that page.
+              let payload = Promise.resolve(elements);
+              // The caller rejects with the redirect error right away, but
+              // the action keeps the head of the queue until the redirect's
+              // state is dispatched: the next action runs against it.
+              let releaseQueue!: () => void;
+              queue.hold(
+                new Promise<void>((resolve) => {
+                  releaseQueue = resolve;
+                }),
+              );
+              const sourcePageRefreshes = resolveUnheldSourcePageRefreshes(
+                elements,
+                new URL(target.href, window.location.href),
+                actionInitiation.routerState.previousNextUrl,
+              );
+              if (sourcePageRefreshes.length > 0) {
+                const sourcePageHandle = serverActionSupplementalRefreshCoordinator.begin({
+                  activeNavigationId: browserNavigationController.getActiveNavigationId(),
+                  startedNavigationId: actionInitiation.navigationId,
+                });
+                payload = supplyUnheldSourcePages(
+                  payload,
+                  sourcePageRefreshes,
+                  sourcePageHandle.signal,
+                )
+                  .finally(() => sourcePageHandle.finish())
+                  .then(requireCompleteSupplementalRefresh);
+              }
+              void renderNavigationPayload({
+                actionType: target.type === "push" ? "navigate" : "replace",
+                historyUpdateMode: target.type === "push" ? "push" : "replace",
+                navigationInitiationState: actionInitiation.routerState,
+                navigationSnapshot: createClientNavigationRenderSnapshot(
+                  target.href,
+                  actionInitiation.routerState.navigationSnapshot.params,
+                  target.renderedPathAndSearch,
+                ),
+                navId: actionInitiation.navigationId,
+                operationLane: resolveServerActionOperationLane(revalidation),
+                params: {},
+                payload,
+                payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
+                pendingRouterState: null,
+                // The action, and so its redirect's render, sent the context of
+                // the state it began in. Like Next.js, the redirect's entry keeps
+                // it when that render intercepted; any other render clears it.
+                previousNextUrl: actionInitiation.routerState.previousNextUrl,
+                scrollIntent: actionScrollIntent,
+                targetHref: target.href,
+                isDiscarded: queue.isDiscarded,
+                // Approved against, and applied to, the state the previous
+                // queued action dispatched, which this action started from.
+                serverActionRedirect: true,
+                onVisibleCommitDispatched: releaseQueue,
+              })
+                .then((outcome) => {
+                  if (outcome === "no-commit") scheduleRefreshIfDiscarded(revalidation);
+                })
+                .catch(() => {
+                  // A newer navigation aborts the source page's fetch, and owns
+                  // the document now. A URL-only navigation discarded the
+                  // action: nothing loads, but its revalidation still refreshes.
+                  if (queue.isDiscarded()) {
+                    scheduleRefreshIfDiscarded(revalidation);
+                  } else if (
+                    browserNavigationController.isCurrentNavigation(actionInitiation.navigationId)
+                  ) {
+                    browserNavigationController.performHardNavigation(target.href);
+                  }
+                })
+                .finally(releaseQueue);
+            },
+            syncCurrentHistoryState: (previousNextUrl, bfcacheIds) => {
+              // The state the action used isn't committed yet (the current
+              // entry can still be the page a navigation leaves); its own
+              // commit writes its metadata.
+              if (actionInitiation.uncommitted) return;
+              historyController.syncCurrentHistoryStatePreviousNextUrl(previousNextUrl, bfcacheIds);
+            },
+            syncServerActionHttpFallbackHead,
+          }),
+        );
+      })
       .finally(releaseCacheInvalidationGuard);
   });
 }
@@ -2149,18 +2322,16 @@ function ReplayInitialDevServerErrors({ report }: { report: () => void }): null 
 
 async function main(): Promise<void> {
   if (!claimInitialAppRouterBootstrap()) return;
-  // Fetch the RouteManifest chunk alongside bootstrap and hydration rather than
-  // in the entry chunk. Navigations and prefetches wait for it before reading it.
-  void loadNavigationRuntimeRouteManifest();
-
-  if (hasServerActions) registerServerActionCallback();
-  installAppNavigationFailureListeners();
-  if (HAS_CLIENT_REWRITES) await preloadHybridClientRouteOwner();
 
   let devErrorOverlay: DevErrorOverlayModule | null = null;
   if (import.meta.env.DEV) {
     devErrorOverlay = await import("../client/dev-error-overlay.js");
     devErrorOverlay.installDevErrorOverlay();
+    // Before any other startup work and before hydration, as Next.js's
+    // app-dev-overlay-setup runs first: startup work can log through
+    // console.error (a failed route manifest load), and React reports an
+    // attribute-only hydration mismatch through console.error alone.
+    devErrorOverlay.interceptDevConsoleErrors();
     devErrorOverlay.installViteHmrErrorHandler(import.meta.hot);
     // Rendering the error document clears the body the overlay mounts in, so
     // the document's root reports them once it commits.
@@ -2168,6 +2339,14 @@ async function main(): Promise<void> {
       devErrorOverlay.reportInitialDevServerErrors();
     }
   }
+
+  // Fetch the RouteManifest chunk alongside bootstrap and hydration rather than
+  // in the entry chunk. Navigations and prefetches wait for it before reading it.
+  void loadNavigationRuntimeRouteManifest();
+
+  if (hasServerActions) registerServerActionCallback();
+  installAppNavigationFailureListeners();
+  if (HAS_CLIENT_REWRITES) await preloadHybridClientRouteOwner();
 
   const initialRscBootstrap = getNavigationRuntime()?.bootstrap.rsc;
   const rscStream = await readInitialRscStream();
@@ -2190,9 +2369,16 @@ function bootstrapHydration(
   const hydrationCachePublication = createHydrationCachePublication();
   const cacheGeneration = clientNavigationCacheGeneration;
   const [reactBranch, cacheBranch] = rscStream.tee();
+  // Like Next.js's checkedMissedTraversalBeforeHistoryWrite, checked once
+  // before the first history write. When Back/Forward moved the browser off
+  // the document's entry unheard, the document still renders the entry it was
+  // activated on: describe the render by that entry's URL, and leave the
+  // current entry's state alone until the traversal is replayed.
+  const missedTraversalActivationHref = readMissedTraversalActivationHref();
+  const skipInitialHistoryWrite = missedTraversalActivationHref !== null;
   const initialNavigationSnapshot = withLateRenderedSearch(
     createClientNavigationRenderSnapshot(
-      window.location.href,
+      missedTraversalActivationHref ?? window.location.href,
       latestClientParams,
       getHydrationRenderedPathAndSearch(),
     ),
@@ -2276,7 +2462,14 @@ function bootstrapHydration(
       });
     })
     .catch(() => {});
-  historyController.writeBootstrapHistoryMetadata();
+  if (skipInitialHistoryWrite) {
+    // The activation entry's traversal index is unknown here. Without one,
+    // the initial tree is not remembered as the current entry's, which the
+    // replayed traversal would otherwise restore.
+    historyController.commitHistoryTraversalIndex(null);
+  } else {
+    historyController.writeBootstrapHistoryMetadata();
+  }
 
   const reportUncaughtError = createOnUncaughtError({ coerceToError: import.meta.env.DEV });
   const onUncaughtError = (...args: Parameters<typeof reportUncaughtError>) => {
@@ -2315,6 +2508,7 @@ function bootstrapHydration(
     hydrationCachePublication,
     initialElements: root,
     initialNavigationSnapshot,
+    skipInitialHistoryWrite,
   });
   const errorShellStyles = document.querySelectorAll("style[data-vinext-error-shell-style]");
   if (document.documentElement.id === "__next_error__") {
@@ -2375,7 +2569,7 @@ function bootstrapHydration(
     // Hoist navId above try so the catch and finally blocks can reference it.
     const navId = browserNavigationController.beginNavigation();
     const navigationCacheGeneration = clientNavigationCacheGeneration;
-    discardedServerActionRefreshScheduler.markNavigationStart();
+    serverActionQueue.markNavigationStart(navId);
 
     // Loop variables for inline redirect following. On a redirect, these are
     // updated and the loop continues without returning or re-entering navigateRsc,
@@ -3311,6 +3505,41 @@ function bootstrapHydration(
 
         if (!browserNavigationController.isCurrentNavigation(navId)) return;
 
+        // The head a prefetched loading shell carries shows until this
+        // payload's own metadata streams in. A consumed prefetch already
+        // holds its metadata, and an optimistic shell shows the metadata it
+        // carries.
+        const prefetchedHeadEntry =
+          navigationKind === "navigate" &&
+          !shouldBypassNavigationCache &&
+          consumedPrefetchSnapshot === undefined &&
+          optimisticShellElements === null
+            ? findPrefetchedHead(
+                rscUrl,
+                requestInterceptionContext,
+                mountedSlotsHeader,
+                additionalPrefetchRscUrls,
+              )
+            : null;
+        const keepPrefetchedHead = (
+          payload: Promise<AppElements> | AppElements,
+        ): Promise<AppElements> | AppElements => {
+          if (prefetchedHeadEntry === null) return payload;
+          const prefetchedHead = decodePrefetchedHead(prefetchedHeadEntry, () =>
+            browserNavigationController.isCurrentNavigation(navId),
+          );
+          // The payload's own metadata replaces it.
+          void prefetchedHead.catch(() => {});
+          return Promise.resolve(payload).then((elements) =>
+            keepPrefetchedHeadMetadata(
+              elements,
+              prefetchedHead,
+              String(navId),
+              navigationInitiationState.routeId,
+            ),
+          );
+        };
+
         let committedState: AppRouterState | null = null;
         const renderOutcome = await renderNavigationPayload({
           actionType: toActionType(navigationKind),
@@ -3338,7 +3567,7 @@ function bootstrapHydration(
           },
           operationLane: toOperationLane(navigationKind),
           params: navParams,
-          payload: keepOptimisticShellMetadata(rscPayload),
+          payload: keepOptimisticShellMetadata(keepPrefetchedHead(rscPayload)),
           payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
           pendingRouterState: detachedNavigationCommits ? null : pendingRouterState,
           previousNextUrl: requestPreviousNextUrl,
@@ -3500,7 +3729,7 @@ function bootstrapHydration(
       // checks, and error paths. The finally runs even when the catch returns.
       // settlePendingBrowserRouterState is idempotent via the settled flag.
       browserNavigationController.finalizeNavigation(navId, pendingRouterState);
-      discardedServerActionRefreshScheduler.markNavigationSettled();
+      serverActionQueue.markNavigationSettled(navId);
       releaseNavigationInFlight();
       if (startedHardNavigation) {
         await waitForMpaNavigationRestore();
@@ -3512,8 +3741,13 @@ function bootstrapHydration(
   // the browser entry share a single App Router capability contract.
   registerNavigationRuntimeFunctions({
     clearNavigationCaches: clearClientNavigationCaches,
-    commitHashNavigation: (href, historyUpdateMode, scroll) =>
-      historyController.commitHashOnlyNavigation(href, historyUpdateMode, scroll),
+    commitHashNavigation: (href, historyUpdateMode, scroll) => {
+      // The hash is written first: a queued action the preemption starts
+      // runs against the new URL, as against the state ACTION_NAVIGATE
+      // returned in Next.js.
+      historyController.commitHashOnlyNavigation(href, historyUpdateMode, scroll);
+      preemptServerActionInFlight();
+    },
     getPrefetchRouterState: () => {
       if (!browserNavigationController.hasBrowserRouterState()) {
         return initialPrefetchRouterState;
@@ -3558,7 +3792,14 @@ function bootstrapHydration(
         // Only cancels a request still waiting for its response; a Flight body
         // React is already decoding has released its abort handle.
         navigationAbortCoordinator.abortActive();
+        // The history write takes the discarded navigation's place at the
+        // head and discards the action in flight in one step, as
+        // ACTION_RESTORE replaces the pending node and keeps its queued
+        // actions: the action it starts runs, and is not discarded too.
+        serverActionQueue.discardNavigation();
+        return;
       }
+      preemptServerActionInFlight();
     },
     flushCommittingNavigationUrl: () => {
       flushPendingHistoryRestoreCommit();
@@ -3589,7 +3830,9 @@ function bootstrapHydration(
     shouldSkipScrollRestore: (navId) => synchronousPopstateScrollRestoreNavigationId === navId,
   });
 
-  window.addEventListener("popstate", (event) => {
+  // Handles a popstate event, or a traversal the listener missed before it was
+  // installed, like Next.js's handlePopState(state).
+  const handleAppRouterPopstate = (historyState: unknown, canRestoreSnapshot = true): void => {
     // The browser has already applied the history entry by the time popstate
     // fires. App Router state does not include hashes, so matching the
     // committed pathname/search proves this traversal does not need a new RSC
@@ -3597,50 +3840,77 @@ function bootstrapHydration(
     // Notify the transition start so observers still see the URL change, then
     // restore scroll directly and skip the RSC dispatch.
     const href = window.location.href;
-    const isExternalHistoryEntry = isExternalHistoryState(event.state);
+    const isExternalHistoryEntry = isExternalHistoryState(historyState);
     if (
       shouldCommitPopstateUrlWithoutNavigation({
-        historyState: event.state,
-        isCurrentExternalHistoryTree: historyController.isCurrentExternalHistoryTree(event.state),
+        historyState,
+        isCurrentExternalHistoryTree: historyController.isCurrentExternalHistoryTree(historyState),
         isSameAppRouteTarget: isSameAppRoutePopstateTarget(href),
       })
     ) {
       notifyAppRouterTransitionStart(href, "traverse");
-      historyController.commitTraversalIndexFromHistoryState(event.state);
+      preemptServerActionInFlight();
+      historyController.commitTraversalIndexFromHistoryState(historyState);
       commitClientNavigationState();
-      restorePopstateScrollPosition(event.state);
+      restorePopstateScrollPosition(historyState);
       return;
     }
-    const snapshotNavigationId = browserNavigationController.beginNavigation();
-    if (
-      restoreHistoryStateSnapshot(
-        event.state,
-        snapshotNavigationId,
-        () => {
-          navigationAbortCoordinator.abortActive();
-          notifyAppRouterTransitionStart(href, "traverse");
-        },
-        isExternalHistoryEntry,
-      )
-    ) {
-      window.__VINEXT_RSC_PENDING__ = null;
-      restoreSynchronousPopstateScrollPosition(
-        {
-          getActiveNavigationId: () => browserNavigationController.getActiveNavigationId(),
-          isCurrentNavigation: (navId) => browserNavigationController.isCurrentNavigation(navId),
-          markScrollRestoreConsumed: (navId) => {
-            synchronousPopstateScrollRestoreNavigationId = navId;
-          },
-          restorePopstateScrollPosition,
-        },
-        event.state,
-      );
-      browserNavigationController.finalizeNavigation(snapshotNavigationId, null);
+    if (canRestoreSnapshot) {
+      const snapshotNavigationId = browserNavigationController.beginNavigation();
+      // A traversal discards the Server Action in flight, as any navigation
+      // does, and queued actions run once it has restored its entry (or once
+      // the RSC traversal below has started, which holds the queue itself).
+      serverActionQueue.markNavigationStart(snapshotNavigationId);
+      try {
+        if (
+          restoreHistoryStateSnapshot(
+            historyState,
+            snapshotNavigationId,
+            () => {
+              navigationAbortCoordinator.abortActive();
+              notifyAppRouterTransitionStart(href, "traverse");
+            },
+            isExternalHistoryEntry,
+          )
+        ) {
+          window.__VINEXT_RSC_PENDING__ = null;
+          restoreSynchronousPopstateScrollPosition(
+            {
+              getActiveNavigationId: () => browserNavigationController.getActiveNavigationId(),
+              isCurrentNavigation: (navId) =>
+                browserNavigationController.isCurrentNavigation(navId),
+              markScrollRestoreConsumed: (navId) => {
+                synchronousPopstateScrollRestoreNavigationId = navId;
+              },
+              restorePopstateScrollPosition,
+            },
+            historyState,
+          );
+          browserNavigationController.finalizeNavigation(snapshotNavigationId, null);
+          return;
+        }
+        browserNavigationController.finalizeNavigation(snapshotNavigationId, null);
+        handlePopstate(historyState);
+      } finally {
+        serverActionQueue.markNavigationSettled(snapshotNavigationId);
+      }
       return;
     }
-    browserNavigationController.finalizeNavigation(snapshotNavigationId, null);
-    handlePopstate(event);
+    handlePopstate(historyState);
+  };
+
+  window.addEventListener("popstate", (event) => {
+    checkedMissedTraversalBeforeReplay = true;
+    handleAppRouterPopstate(event.state);
   });
+  // Runs inside BrowserRoot's passive effect, where React rejects the
+  // snapshot restore's flushSync. A missed traversal lands on an entry this
+  // document never rendered, and tree snapshots are kept per document, so
+  // there is no snapshot to restore: the replay goes straight to the RSC
+  // traversal, synchronously, like Next.js's.
+  replayMissedTraversal = () => {
+    handleAppRouterPopstate(window.history.state, false);
+  };
 
   if (import.meta.env.DEV && import.meta.hot) {
     const applyRscHmrUpdate = async (updateId: number): Promise<void> => {

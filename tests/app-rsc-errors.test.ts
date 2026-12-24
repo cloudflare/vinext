@@ -3,6 +3,7 @@ import {
   createRscOnErrorHandler,
   errorDigest,
   getDigestForWellKnownError,
+  isRscErrorReported,
   PRODUCTION_SERVER_COMPONENTS_ERROR_MESSAGE,
   sanitizeErrorForClient,
 } from "../packages/vinext/src/server/app-rsc-errors.js";
@@ -100,6 +101,71 @@ describe("app RSC error primitives", () => {
     expect(sanitized).toBeInstanceOf(Error);
     expect(expectDigestError(sanitized).digest).toMatch(/^\d+$/);
     expect(expectDigestError(sanitized).digest).not.toBe(errorDigest("[object Object]"));
+  });
+
+  // Background regeneration skips reporting a fallback's failure again only
+  // when the fallback's handler reported it, so the two must agree.
+  it.each([
+    { name: "an Error", nodeEnv: "production", error: new Error("boom"), reported: true },
+    {
+      name: "a non-signal digest",
+      nodeEnv: "production",
+      error: Object.assign(new Error("boom"), { digest: "custom" }),
+      reported: true,
+    },
+    {
+      name: "a sanitized error",
+      nodeEnv: "production",
+      error: sanitizeErrorForClient(new Error("secret"), "production"),
+      reported: true,
+    },
+    { name: "a thrown string", nodeEnv: "production", error: "boom", reported: false },
+    {
+      name: "a sanitized thrown string",
+      nodeEnv: "production",
+      error: sanitizeErrorForClient("boom", "production"),
+      reported: false,
+    },
+    {
+      name: "a malformed navigation digest",
+      nodeEnv: "production",
+      error: Object.assign(new Error("broken"), { digest: "NEXT_REDIRECT;broken" }),
+      reported: false,
+    },
+    {
+      name: "a cancellation",
+      nodeEnv: "production",
+      error: Object.assign(new Error("aborted"), { name: "AbortError" }),
+      reported: false,
+    },
+    {
+      name: "a serialization error in development",
+      nodeEnv: "development",
+      error: new Error(
+        "Only plain objects, and a few built-ins, can be passed to Client Components",
+      ),
+      reported: false,
+    },
+    {
+      name: "a serialization error in production",
+      nodeEnv: "production",
+      error: new Error(
+        "Only plain objects, and a few built-ins, can be passed to Client Components",
+      ),
+      reported: true,
+    },
+  ])("isRscErrorReported matches the handler for $name", ({ error, nodeEnv, reported }) => {
+    const reportRequestError = vi.fn();
+    const onError = createRscOnErrorHandler({
+      errorContext: renderErrorContext("/page"),
+      nodeEnv,
+      reportRequestError,
+      requestInfo: { path: "/page", method: "GET", headers: {} },
+    });
+
+    onError(error);
+    expect(reportRequestError.mock.calls.length > 0).toBe(reported);
+    expect(isRscErrorReported(error, nodeEnv)).toBe(reported);
   });
 
   it("returns existing digest strings from the RSC onError path", () => {
@@ -384,10 +450,14 @@ describe("app RSC error primitives", () => {
         onError(error);
         onError(error);
 
-        expect(consoleError).toHaveBeenCalledExactlyOnceWith(
-          '[vinext] Error prerendering route "/posts/intro":',
-          original,
-        );
+        // Worded as `next build` reports a failed page.
+        // https://github.com/vercel/next.js/blob/canary/packages/next/src/export/worker.ts
+        expect(consoleError.mock.calls).toEqual([
+          [
+            'Error occurred prerendering page "/posts/intro". Read more: https://nextjs.org/docs/messages/prerender-error',
+          ],
+          [original],
+        ]);
         // Terminal diagnostics must not alter production error sanitization.
         expect(expectDigestError(sanitizeErrorForClient(original, "production")).message).toBe(
           PRODUCTION_SERVER_COMPONENTS_ERROR_MESSAGE,
@@ -398,6 +468,76 @@ describe("app RSC error primitives", () => {
       }
     },
   );
+
+  it("logs a failed page once when the RSC and SSR passes both see its error during prerender", () => {
+    // Next.js's export worker logs a failed page once, from its outer catch.
+    // https://github.com/vercel/next.js/blob/canary/packages/next/src/export/worker.ts
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const loggedErrors = new WeakSet<object>();
+      const handler = () =>
+        createRscOnErrorHandler({
+          errorContext: renderErrorContext("/posts/[slug]"),
+          loggedErrors,
+          nodeEnv: "production",
+          reportRequestError() {},
+          requestInfo: { path: "/posts/intro", method: "GET", headers: {} },
+        });
+      const onRscError = handler();
+      const onSsrError = handler();
+      const error = new Error("boom");
+
+      onRscError(error);
+      onSsrError(error);
+
+      expect(consoleError.mock.calls).toEqual([
+        [
+          'Error occurred prerendering page "/posts/intro". Read more: https://nextjs.org/docs/messages/prerender-error',
+        ],
+        [error],
+      ]);
+    } finally {
+      consoleError.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  // Next.js's export worker logs any thrown value, which its RSC error handler
+  // turned into an Error (getProperError), and the export path without the
+  // slash `trailingSlash` adds to the request URL.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/export/worker.ts
+  it.each([
+    ["a string", "boom", "boom"],
+    ["null", null, "null"],
+    ["undefined", undefined, "undefined"],
+    ["zero", 0, "0"],
+  ])("logs a thrown %s as an Error during production prerender", (_kind, thrown, message) => {
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const onError = createRscOnErrorHandler({
+        errorContext: renderErrorContext("/posts/[slug]"),
+        nodeEnv: "production",
+        reportRequestError() {},
+        requestInfo: { path: "/posts/intro/", method: "GET", headers: {} },
+      });
+
+      onError(thrown);
+      onError(thrown);
+
+      expect(consoleError).toHaveBeenCalledTimes(2);
+      expect(consoleError.mock.calls[0]).toEqual([
+        'Error occurred prerendering page "/posts/intro". Read more: https://nextjs.org/docs/messages/prerender-error',
+      ]);
+      const logged = consoleError.mock.calls[1]?.[0];
+      expect(logged).toBeInstanceOf(Error);
+      expect((logged as Error).message).toBe(message);
+    } finally {
+      consoleError.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
 
   it("keeps navigation, dynamic bailouts and aborts quiet during prerender", () => {
     vi.stubEnv("VINEXT_PRERENDER", "1");

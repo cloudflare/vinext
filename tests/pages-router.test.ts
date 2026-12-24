@@ -232,8 +232,8 @@ function writePagesAppGlobalCssFixture(rootDir: string): PagesAppGlobalCssFixtur
   );
   fs.writeFileSync(path.join(stylesDir, "page.module.css"), ".pageText { margin-left: 29px; }\n");
   fs.writeFileSync(
-    path.join(stylesDir, "side-effect.css"),
-    ".side-effect-text { margin-bottom: 37px; }\n",
+    path.join(stylesDir, "side-effect.module.css"),
+    ".sideEffectText { margin-bottom: 37px; }\n",
   );
   fs.writeFileSync(
     path.join(stylesDir, "type-only.module.css"),
@@ -260,7 +260,15 @@ function writePagesAppGlobalCssFixture(rootDir: string): PagesAppGlobalCssFixtur
     path.join(libDir, "reexport.ts"),
     'export { transitiveClassName } from "./transitive";\n',
   );
-  fs.writeFileSync(path.join(libDir, "side-effect.ts"), 'import "../styles/side-effect.css";\n');
+  // A Pages-only app may import global CSS only from pages/_app (Next.js
+  // css-global error), so the page's side-effect module uses a CSS Module.
+  fs.writeFileSync(
+    path.join(libDir, "side-effect.ts"),
+    'import sideEffectStyles from "../styles/side-effect.module.css";\n' +
+      'if (typeof document !== "undefined") {\n' +
+      "  document.documentElement.classList.add(sideEffectStyles.sideEffectText);\n" +
+      "}\n",
+  );
   fs.writeFileSync(
     path.join(libDir, "type-only.ts"),
     'import "../styles/type-only.module.css";\n' +
@@ -321,7 +329,7 @@ function writePagesAppGlobalCssFixture(rootDir: string): PagesAppGlobalCssFixtur
       "/styles/app.module.css",
       "/styles/transitive.module.css",
       "/styles/page.module.css",
-      "/styles/side-effect.css",
+      "/styles/side-effect.module.css",
     ],
     isrDevStylesheetHrefs: [
       "/styles/global%20style.css",
@@ -340,7 +348,7 @@ function writePagesAppGlobalCssFixture(rootDir: string): PagesAppGlobalCssFixtur
       "styles/app.module.css",
       "styles/transitive.module.css",
     ],
-    pageManifestAssets: ["styles/page.module.css", "styles/side-effect.css"],
+    pageManifestAssets: ["styles/page.module.css", "styles/side-effect.module.css"],
     isrManifestAssets: ["styles/isr.module.css"],
     errorManifestAssets: ["styles/error.module.css"],
     cssMarkers: [
@@ -1126,6 +1134,14 @@ describe("Pages Router integration", () => {
     // Cookie set via res.setHeader("set-cookie", ...)
     const setCookie = res.headers.get("set-cookie");
     expect(setCookie).toContain("gssp_token=abc123");
+
+    // The page's data response keeps gSSP's status too.
+    const data = await fetch(`${baseUrl}/_next/data/test-build-id/ssr-headers.json`);
+    expect(data.status).toBe(201);
+    expect(data.headers.get("x-custom-header")).toBe("hello-from-gssp");
+    await expect(data.json()).resolves.toMatchObject({
+      pageProps: { greeting: "Headers were set" },
+    });
   });
 
   // Regression for #1461: gSSP responses must carry the default Cache-Control
@@ -1627,6 +1643,114 @@ describe("Pages Router integration", () => {
     expect(await res.text()).toContain("404 - Page Not Found");
   });
 
+  // Next.js base-server.ts: a direct /404 render outside a data request
+  // answers a non-HTML `Sec-Fetch-Dest` GET/HEAD with the plain-text 404
+  // (`isNonHtmlSecFetchDest()`), without rendering pages/404.
+  it("returns a plain-text 404 for subresource requests to /404 in dev", async () => {
+    for (const dest of ["image", "font", "manifest"]) {
+      for (const method of ["GET", "HEAD"]) {
+        const res = await fetch(`${baseUrl}/404`, { method, headers: { "sec-fetch-dest": dest } });
+        expect(res.status, `${method} ${dest}`).toBe(404);
+        expect(res.headers.get("content-type"), `${method} ${dest}`).toBe(
+          "text/plain; charset=utf-8",
+        );
+        expect(res.headers.get("cache-control"), `${method} ${dest}`).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
+        expect(await res.text()).toBe(method === "GET" ? "Not Found" : "");
+      }
+    }
+
+    // Documents, frames and fetch() requests still get the 404 page.
+    for (const dest of ["document", "iframe", "empty"]) {
+      const res = await fetch(`${baseUrl}/404`, { headers: { "sec-fetch-dest": dest } });
+      expect(res.status, dest).toBe(404);
+      expect(await res.text()).toContain("404 - Page Not Found");
+    }
+
+    // An RSC request is exempt, as in Next.js.
+    const rsc = await fetch(`${baseUrl}/404`, { headers: { "sec-fetch-dest": "image", rsc: "1" } });
+    expect(rsc.headers.get("content-type")).toContain("text/html");
+    expect(await rsc.text()).toContain("404 - Page Not Found");
+    // Next.js counts the request as RSC when it has `RSC: 1` before or after
+    // middleware, so a request-header override that deletes or adds it still
+    // renders the page.
+    const rscOverride = await fetch(`${baseUrl}/subresource-404/mw-override-404`, {
+      headers: { "sec-fetch-dest": "image", rsc: "1" },
+    });
+    expect(rscOverride.headers.get("content-type")).toContain("text/html");
+    expect(await rscOverride.text()).toContain("404 - Page Not Found");
+    const rscAdded = await fetch(`${baseUrl}/subresource-404/mw-add-rsc-404`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(rscAdded.headers.get("content-type")).toContain("text/html");
+    expect(await rscAdded.text()).toContain("404 - Page Not Found");
+
+    // A getServerSideProps or getStaticProps notFound reaches the same check
+    // through Next.js's render404(). The getServerSideProps headers stay,
+    // under the plain-text 404's Content-Type and Cache-Control.
+    const gsspNotFound = await fetch(`${baseUrl}/posts/missing`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(gsspNotFound.status).toBe(404);
+    expect(gsspNotFound.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(gsspNotFound.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+    expect(gsspNotFound.headers.get("set-cookie")).toContain("missing=two; Path=/");
+    expect(gsspNotFound.headers.get("surrogate-control")).toBe("max-age=600s, delta=noop");
+    expect(await gsspNotFound.text()).toBe("Not Found");
+    const gspNotFound = await fetch(`${baseUrl}/subresource-404/gsp-not-found`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(gspNotFound.status).toBe(404);
+    expect(gspNotFound.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await gspNotFound.text()).toBe("Not Found");
+    // A document request still gets the 404 page, from the stored notFound.
+    const gspDocument = await fetch(`${baseUrl}/subresource-404/gsp-not-found`, {
+      headers: { "sec-fetch-dest": "document" },
+    });
+    expect(gspDocument.status).toBe(404);
+    expect(gspDocument.headers.has("x-vinext-pages-not-found-render")).toBe(false);
+    expect(await gspDocument.text()).toContain("404 - Page Not Found");
+    // An image request after the document request still gets the plain-text
+    // 404, and a middleware rewrite's status and content type yield to it.
+    const gspAfterDocument = await fetch(`${baseUrl}/subresource-404/gsp-not-found`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(gspAfterDocument.status).toBe(404);
+    expect(gspAfterDocument.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(gspAfterDocument.headers.has("x-vinext-pages-not-found-render")).toBe(false);
+    expect(await gspAfterDocument.text()).toBe("Not Found");
+    for (const rewritten of ["mw-rewrite-gsp-not-found.png", "mw-rewrite-gssp-not-found.png"]) {
+      const response = await fetch(`${baseUrl}/subresource-404/${rewritten}`, {
+        headers: { "sec-fetch-dest": "image" },
+      });
+      expect(response.status, rewritten).toBe(404);
+      expect(response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+      expect(response.headers.get("x-subresource-mw")).toBe("1");
+      expect(response.headers.has("x-vinext-pages-not-found-render")).toBe(false);
+      expect(await response.text()).toBe("Not Found");
+      // Next.js sets the notFound 404 after middleware's status
+      // (pages-handler.ts), so a document request gets 404 too.
+      const document = await fetch(`${baseUrl}/subresource-404/${rewritten}`, {
+        headers: { "sec-fetch-dest": "document" },
+      });
+      expect(document.status, rewritten).toBe(404);
+      expect(await document.text()).toContain("404 - Page Not Found");
+    }
+
+    // A middleware rewrite to /404 gets it too, and its status and content
+    // type yield to the 404's, as in Next.js; its other headers stay.
+    const rewritten = await fetch(`${baseUrl}/subresource-404/mw-rewrite-404.png`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(rewritten.status).toBe(404);
+    expect(rewritten.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(rewritten.headers.get("x-subresource-mw")).toBe("1");
+    expect(await rewritten.text()).toBe("Not Found");
+  });
+
   // Ported from Next.js: test/integration/500-page/test/index.test.ts
   // https://github.com/vercel/next.js/blob/canary/test/integration/500-page/test/index.test.ts
   it("answers a direct /500 request with 500 in dev", async () => {
@@ -1641,6 +1765,9 @@ describe("Pages Router integration", () => {
     const res = await fetch(`${baseUrl}/_next/data/test-build-id/500.json`);
     expect(res.status).toBe(500);
     expect(res.headers.get("content-type")).toContain("text/html");
+    // Next.js's base-server.ts sets the matched path while the status is still
+    // 200, before it gives a direct /500 request its status.
+    expect(res.headers.get("x-nextjs-matched-path")).toBe("/500");
     expect(await res.text()).toContain("custom pages/500");
   });
 
@@ -2113,6 +2240,7 @@ export default function About({ source }) { return <h1>{source}</h1>; }
       response.text(),
     );
     expect(hydrationProxy).toContain("dev-error-overlay");
+    expect(hydrationProxy).toContain("overlay.interceptPagesDevConsoleErrors()");
     expect(hydrationProxy).toContain("overlay.installDevErrorOverlay()");
     expect(hydrationProxy).toContain("overlay.installViteHmrErrorHandler(import.meta.hot)");
     expect(hydrationProxy).toContain("overlay.reportInitialDevServerErrors()");
@@ -3856,6 +3984,83 @@ export const config = { matcher: "${matcher}" };
       expect(res.headers.get("content-type")).toContain("application/json");
       const json = (await res.json()) as { pageProps: { message: string } };
       expect(json.pageProps.message).toBe("Hello from getServerSideProps");
+    });
+
+    // Next.js gives getServerSideProps the real response and never resets
+    // `res.statusCode` for a data request (pages-handler.ts
+    // `sendRenderResult`), so the data response keeps the gSSP status and
+    // each cookie, like the HTML response for the same page.
+    it("keeps the getServerSideProps status and each cookie on the data response", async () => {
+      const document = await fetch(`${baseUrl}/gssp-status-cookies`);
+      expect(document.status).toBe(401);
+      expect(document.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+
+      const data = await fetch(`${baseUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json`);
+      expect(data.status).toBe(401);
+      expect(data.headers.get("content-type")).toContain("application/json");
+      // Next.js decides the matched path before the page renders, so the
+      // status getServerSideProps sets keeps it.
+      expect(data.headers.get("x-nextjs-matched-path")).toBe("/gssp-status-cookies");
+      expect(data.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+      // getServerSideProps sees it on `res`, as Next.js sets it in the route
+      // module's `prepare`.
+      await expect(data.json()).resolves.toMatchObject({
+        pageProps: { gated: true, matchedPath: "/gssp-status-cookies" },
+      });
+
+      // A status that carries no body (204, 205, 304) can't be paired with the
+      // JSON payload in a fetch Response. Node drops the body for it, so the
+      // data response keeps the status and the cookies with an empty body.
+      const noContent = await fetch(
+        `${baseUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json?status=204`,
+      );
+      expect(noContent.status).toBe(204);
+      expect(noContent.headers.get("content-type")).toContain("application/json");
+      expect(noContent.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+      expect(await noContent.text()).toBe("");
+
+      // Next.js ends a data redirect on the same res too, so the status
+      // getServerSideProps set before returning `{ redirect }` is kept.
+      const redirect = await fetch(
+        `${baseUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json?redirect=1`,
+      );
+      expect(redirect.status).toBe(401);
+      expect(redirect.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+      await expect(redirect.json()).resolves.toMatchObject({
+        pageProps: { __N_REDIRECT: "/about", __N_REDIRECT_STATUS: 307 },
+      });
+
+      // Node sends a body with 205, and fetch hides it, so read it raw. The
+      // dev data response drops it, as the production fetch response does,
+      // with the framing headers getServerSideProps set: a Content-Length
+      // left behind makes the client wait for bytes that never arrive. Node
+      // frames the empty body itself, with a zero-length chunk.
+      const getRaw = (query: string) =>
+        new Promise<{ status: number; body: string; length?: string; encoding?: string }>(
+          (resolve, reject) => {
+            const req = httpGet(
+              `${baseUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json?${query}`,
+              (res) => {
+                const chunks: Buffer[] = [];
+                res.on("data", (chunk: Buffer) => chunks.push(chunk));
+                res.on("end", () =>
+                  resolve({
+                    status: res.statusCode ?? 0,
+                    body: Buffer.concat(chunks).toString(),
+                    length: res.headers["content-length"],
+                    encoding: res.headers["content-encoding"],
+                  }),
+                );
+                res.on("error", reject);
+              },
+            ).on("error", reject);
+            req.setTimeout(5000, () => req.destroy(new Error(`timed out: ${query}`)));
+          },
+        );
+      const bodyless = { status: 205, body: "", length: undefined, encoding: undefined };
+      await expect(getRaw("status=205")).resolves.toEqual(bodyless);
+      await expect(getRaw("status=205&framing=1")).resolves.toEqual(bodyless);
+      await expect(getRaw("status=205&framing=1&redirect=1")).resolves.toEqual(bodyless);
     });
 
     it("returns { pageProps } JSON for a getStaticProps page", async () => {
@@ -8412,6 +8617,182 @@ describe("Production server middleware (Pages Router)", () => {
     expect(followed.headers.getSetCookie()).toEqual(["mw=1; Path=/", "h=1; Path=/"]);
   });
 
+  // The Pages Router counterpart of Next.js' test/e2e/og-api/index.test.ts
+  // ("should work in app route in node runtime after image optimization"):
+  // Next.js runs a local source through its own request handler
+  // (fetchInternalImage), so an API route's body is optimized like a file.
+  it("serves a /_next/image source an API route sends, without the route's cookie", async () => {
+    const res = await fetch(`${prodUrl}/_next/image?url=%2Fapi%2Fpixel%2Fsource-1&w=640&q=75`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("image/png");
+    expect(res.headers.get("x-nextjs-cache")).toBe("MISS");
+    expect(res.headers.get("set-cookie")).toBeNull();
+    const body = Buffer.from(await res.arrayBuffer());
+    expect(body.subarray(0, 4)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  });
+
+  // Next.js answers the image's ETag with a 304 (sendEtagResponse), from the
+  // request headers after middleware's overrides, so a validator middleware
+  // removes yields a 200. fetch() adds `Cache-Control: no-cache` to a
+  // conditional request, so these go over raw HTTP like a browser's.
+  it("checks an API route /_next/image source's ETag against middleware's request headers", async () => {
+    const imageUrl = new URL(`${prodUrl}/_next/image?url=%2Fapi%2Fpixel%2Fetag&w=640&q=75`);
+    const first = await fetch(imageUrl);
+    expect(first.status).toBe(200);
+    const etag = first.headers.get("etag");
+    expect(etag).toMatch(/^[\w-]+$/);
+    await first.arrayBuffer();
+
+    const revalidate = (headers: Record<string, string>) =>
+      new Promise<number>((resolve, reject) => {
+        httpGet(imageUrl, { headers: { "If-None-Match": etag!, ...headers } }, (response) => {
+          response.resume();
+          response.on("end", () => resolve(response.statusCode ?? 0));
+        }).on("error", reject);
+      });
+    expect(await revalidate({})).toBe(304);
+    expect(await revalidate({ "x-mw-drop-if-none-match": "1" })).toBe(200);
+  });
+
+  // Next.js's optimizer fetches a public file through its static handler and
+  // serves it with that response's ETag base64url-encoded (extractEtag),
+  // unquoted, answering it with a 304 (sendEtagResponse).
+  it("sends a public /_next/image source's ETag encoded and answers it with a 304", async () => {
+    const direct = await fetch(`${prodUrl}/heart.png`);
+    const fileEtag = direct.headers.get("etag");
+    expect(fileEtag).toMatch(/^W\/"/);
+    await direct.arrayBuffer();
+
+    const imageUrl = new URL(`${prodUrl}/_next/image?url=%2Fheart.png&w=64&q=75`);
+    const first = await fetch(imageUrl);
+    expect(first.status).toBe(200);
+    const etag = first.headers.get("etag");
+    expect(etag).toBe(Buffer.from(fileEtag!).toString("base64url"));
+    expect(first.headers.get("last-modified")).toBeNull();
+    await first.arrayBuffer();
+
+    const revalidate = (url: URL, headers: Record<string, string>) =>
+      new Promise<number>((resolve, reject) => {
+        httpGet(url, { headers }, (response) => {
+          response.resume();
+          response.on("end", () => resolve(response.statusCode ?? 0));
+        }).on("error", reject);
+      });
+    expect(await revalidate(imageUrl, { "If-None-Match": etag! })).toBe(304);
+    expect(await revalidate(imageUrl, { "If-None-Match": `W/${etag}` })).toBe(304);
+    // The 304 has only the headers Next.js sets before sendEtagResponse ends it.
+    const notModifiedHeaders = await new Promise<Record<string, unknown>>((resolve, reject) => {
+      httpGet(imageUrl, { headers: { "If-None-Match": etag! } }, (response) => {
+        response.resume();
+        response.on("end", () => resolve(response.headers));
+      }).on("error", reject);
+    });
+    expect(notModifiedHeaders.etag).toBe(etag);
+    expect(notModifiedHeaders.vary).toBe("Accept");
+    expect(notModifiedHeaders["cache-control"]).toBe(first.headers.get("cache-control"));
+    for (const name of [
+      "content-security-policy",
+      "content-disposition",
+      "x-content-type-options",
+      "content-type",
+      "accept-ranges",
+    ]) {
+      expect(notModifiedHeaders[name], name).toBeUndefined();
+    }
+    expect(await revalidate(imageUrl, { "If-None-Match": fileEtag! })).toBe(200);
+    // Next.js's image response has no Last-Modified, so fresh() never matches
+    // If-Modified-Since, even beside a matching If-None-Match.
+    const lastModified = direct.headers.get("last-modified")!;
+    expect(await revalidate(imageUrl, { "If-Modified-Since": lastModified })).toBe(200);
+    expect(
+      await revalidate(imageUrl, { "If-None-Match": etag!, "If-Modified-Since": lastModified }),
+    ).toBe(200);
+    // The image handler reads the request headers after middleware's overrides.
+    expect(
+      await revalidate(imageUrl, { "If-None-Match": etag!, "x-mw-drop-if-none-match": "1" }),
+    ).toBe(200);
+
+    // Next.js's static handler keeps an ETag `headers()` set, and extractEtag
+    // encodes that one.
+    const stagedUrl = new URL(`${prodUrl}/_next/image?url=%2Fheart.png%3Fetag%3Dstaged&w=64&q=75`);
+    const staged = await fetch(stagedUrl);
+    expect(staged.status).toBe(200);
+    const stagedEtag = staged.headers.get("etag");
+    expect(stagedEtag).toBe(Buffer.from('"staged-source-etag"').toString("base64url"));
+    await staged.arrayBuffer();
+    expect(await revalidate(stagedUrl, { "If-None-Match": stagedEtag! })).toBe(304);
+  });
+
+  // Next.js' fetchInternalImage runs the source with the image request's
+  // method, and HEAD as GET.
+  it("runs an API route /_next/image source with the image request's method", async () => {
+    const imageUrl = `${prodUrl}/_next/image?url=%2Fapi%2Fimage-route-source%2Fmethod&w=64&q=75`;
+    const post = await fetch(imageUrl, { method: "POST" });
+    expect(post.status).toBe(200);
+    expect(post.headers.get("content-type")).toBe("image/png");
+    await post.arrayBuffer();
+
+    for (const method of ["GET", "HEAD"]) {
+      const res = await fetch(imageUrl, { method });
+      expect(res.status, method).toBe(400);
+      await res.arrayBuffer();
+    }
+  });
+
+  // Next.js' fetchInternalImage reads any 2xx source, and refuses one with no
+  // body as an invalid internal response.
+  it("refuses an API route's empty success as an invalid internal /_next/image source", async () => {
+    for (const status of [200, 204, 205]) {
+      const res = await fetch(
+        `${prodUrl}/_next/image?url=%2Fapi%2Fimage-route-source-empty%2F${status}&w=64&q=75`,
+      );
+      expect(res.status, String(status)).toBe(400);
+      expect(await res.text(), String(status)).toBe(
+        '"url" parameter is valid but internal response is invalid',
+      );
+    }
+  });
+
+  it("refuses an API route's SVG and a page's HTML as a /_next/image source", async () => {
+    const svg = await fetch(
+      `${prodUrl}/_next/image?url=%2Fapi%2Fimage-route-source%2Fsvg&w=64&q=75`,
+    );
+    expect(svg.status).toBe(400);
+    expect(await svg.text()).toBe('"url" parameter is valid but image type is not allowed');
+
+    const html = await fetch(`${prodUrl}/_next/image?url=%2Fabout&w=64&q=75`);
+    expect(html.status).toBe(400);
+    expect(html.headers.get("content-type") ?? "").not.toContain("text/html");
+    expect(await html.text()).toBe("The requested resource isn't a valid image.");
+  });
+
+  // Ported from Next.js: test/e2e/image-optimizer/util.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/image-optimizer/util.ts
+  // ("should error if the resource isn't a valid image", "should not allow html
+  // because detectContentType returns null").
+  it("refuses a public file that is no image as an invalid /_next/image source", async () => {
+    for (const source of ["/dedupe-script.js", "/html-alias.html"]) {
+      const res = await fetch(`${prodUrl}/_next/image?url=${encodeURIComponent(source)}&w=64&q=75`);
+      expect(res.status, source).toBe(400);
+      expect(await res.text(), source).toBe("The requested resource isn't a valid image.");
+    }
+
+    const svg = await fetch(`${prodUrl}/_next/image?url=%2Flogo.svg&w=64&q=75`);
+    expect(svg.status).toBe(400);
+    expect(await svg.text()).toBe('"url" parameter is valid but image type is not allowed');
+  });
+
+  // Next.js' detectContentType types a source by its bytes, not its name.
+  it("answers a refused public file as its bytes are typed, not its extension", async () => {
+    const svgAsText = await fetch(`${prodUrl}/_next/image?url=%2Fsvg-as-text.txt&w=64&q=75`);
+    expect(svgAsText.status).toBe(400);
+    expect(await svgAsText.text()).toBe('"url" parameter is valid but image type is not allowed');
+
+    const textAsSvg = await fetch(`${prodUrl}/_next/image?url=%2Ftext-as-image.svg&w=64&q=75`);
+    expect(textAsSvg.status).toBe(400);
+    expect(await textAsSvg.text()).toBe("The requested resource isn't a valid image.");
+  });
+
   it("rejects res.appendHeader after the API route wrote its headers in production", async () => {
     const res = await fetch(`${prodUrl}/api/append-header-after-write`);
     expect(res.status).toBe(200);
@@ -8946,6 +9327,114 @@ describe("Production server middleware (Pages Router)", () => {
     expect(res.headers.get("location")).toContain("/gssp-redirect-target");
   });
 
+  // Ported from Next.js: fetchInternalImage follows a local source's redirect
+  // (packages/next/src/server/image-optimizer.ts).
+  // A source with no image extension is routed before its type is checked.
+  // Ported from Next.js: test/e2e/image-optimizer-internal-redirect
+  // ("should follow a relative redirect from a relative image src").
+  it("follows a redirect middleware answers an image source with", async () => {
+    for (const source of ["/image-source-redirect.png", "/image-source-redirect"]) {
+      const res = await fetch(
+        `${prodUrl}/_next/image?url=${encodeURIComponent(source)}&w=640&q=75`,
+        { headers: { accept: "image/webp" } },
+      );
+      expect(res.status, source).toBe(200);
+      expect(res.headers.get("content-type"), source).toContain("image/png");
+      await res.arrayBuffer();
+    }
+  });
+
+  // Next.js reads `isStatic`, which makes the image immutable, from the
+  // requested URL in validateParams, before fetchInternalImage follows a
+  // redirect (packages/next/src/server/image-optimizer.ts). A URL that
+  // redirects to a build asset keeps a must-revalidate policy.
+  it("serves a build asset an image source redirects to without the immutable policy", async () => {
+    const page = await (await fetch(`${prodUrl}/image-source-redirect-asset`)).text();
+    const asset = page.match(/src="(\/_next\/static\/media\/[^"]+\.png)"/)?.[1];
+    expect(asset).toBeTruthy();
+    const imagePath = (source: string) =>
+      `${prodUrl}/_next/image?url=${encodeURIComponent(source)}&w=640&q=75`;
+
+    const direct = await fetch(imagePath(asset!));
+    expect(direct.status).toBe(200);
+    expect(direct.headers.get("cache-control")).toBe("public, max-age=315360000, immutable");
+    await direct.arrayBuffer();
+
+    // Next.js serves a static file to GET and HEAD only (router-server.ts
+    // answers any other method with 405), and fetchInternalImage keeps that
+    // status, so a POST's build asset source is refused with it.
+    const post = await fetch(imagePath(asset!), { method: "POST" });
+    expect(post.status).toBe(405);
+    expect(post.headers.get("allow")).toBeNull();
+    expect(await post.text()).toBe('"url" parameter is valid but internal response is invalid');
+
+    const redirected = await fetch(imagePath(`/image-source-redirect-to${asset}`));
+    expect(redirected.status).toBe(200);
+    expect(redirected.headers.get("content-type")).toContain("image/png");
+    expect(redirected.headers.get("cache-control")).toBe(
+      "public, max-age=31536000, must-revalidate",
+    );
+    await redirected.arrayBuffer();
+
+    // The inverse: a build asset URL that redirects to a public file stays
+    // immutable, as `isStatic` is read from the URL requested.
+    const alias = await fetch(imagePath("/_next/static/media/image-source-alias.png"));
+    expect(alias.status).toBe(200);
+    expect(alias.headers.get("content-type")).toContain("image/png");
+    expect(alias.headers.get("cache-control")).toBe("public, max-age=315360000, immutable");
+    await alias.arrayBuffer();
+
+    // Next.js' `isStatic` covers the build's media output only, so another
+    // static-shaped URL that redirects keeps the must-revalidate policy.
+    const nonMediaAlias = await fetch(imagePath("/_next/static/image-source-alias.png"));
+    expect(nonMediaAlias.status).toBe(200);
+    expect(nonMediaAlias.headers.get("cache-control")).toMatch(/must-revalidate$/);
+    await nonMediaAlias.arrayBuffer();
+  });
+
+  // Ported from Next.js: fetchInternalImage rejects a source's status outside
+  // 200-299 before it checks the type (packages/next/src/server/image-optimizer.ts).
+  it("keeps the 404 of a missing build asset source with a non-image extension", async () => {
+    const res = await fetch(
+      `${prodUrl}/_next/image?url=${encodeURIComponent("/_next/static/missing.js")}&w=640&q=75`,
+      { headers: { accept: "image/webp" } },
+    );
+    expect(res.status).toBe(404);
+    expect(await res.text()).toBe('"url" parameter is valid but internal response is invalid');
+  });
+
+  // Ported from Next.js: fetchInternalImage runs the route a local source
+  // reaches and rejects its status outside 200-299
+  // (packages/next/src/server/image-optimizer.ts).
+  it("keeps the status a page or API route answers an image source with", async () => {
+    for (const [source, status] of [
+      // getServerSideProps returns `notFound: true`.
+      ["/posts/missing", 404],
+      // The API route answers 400 without a `kind`.
+      ["/api/custom-revalidate-cache", 400],
+    ] as const) {
+      const res = await fetch(
+        `${prodUrl}/_next/image?url=${encodeURIComponent(source)}&w=640&q=75`,
+        { headers: { accept: "image/webp" } },
+      );
+      expect(res.status, source).toBe(status);
+      expect(await res.text(), source).toBe(
+        '"url" parameter is valid but internal response is invalid',
+      );
+    }
+  });
+
+  it("does not answer an image source with middleware's status when a matched page overrides it", async () => {
+    // Middleware's 404 is not final: the page's getServerSideProps redirect
+    // keeps its 307, which is followed to an HTML page, an invalid image.
+    const res = await fetch(
+      `${prodUrl}/_next/image?url=${encodeURIComponent("/middleware-status-gssp-redirect.png")}&w=640&q=75`,
+      { headers: { accept: "image/webp" } },
+    );
+    expect(res.status).toBe(400);
+    expect(await res.text()).toBe("The requested resource isn't a valid image.");
+  });
+
   // Ported from Next.js: test/e2e/middleware-rewrites/test/index.test.ts
   // https://github.com/vercel/next.js/blob/canary/test/e2e/middleware-rewrites/test/index.test.ts
   it("preserves upstream status for external middleware rewrites in production", async () => {
@@ -9434,6 +9923,114 @@ describe("Production server middleware (Pages Router)", () => {
     expect(matched.headers.get("content-type")).toContain("text/html");
   });
 
+  // Next.js base-server.ts: a direct /404 render outside a data request
+  // answers a non-HTML `Sec-Fetch-Dest` GET/HEAD with the plain-text 404
+  // (`isNonHtmlSecFetchDest()`), without rendering pages/404.
+  it("returns a plain-text 404 for subresource requests to /404 in production", async () => {
+    for (const dest of ["image", "font", "manifest"]) {
+      for (const method of ["GET", "HEAD"]) {
+        const res = await fetch(`${prodUrl}/404`, { method, headers: { "sec-fetch-dest": dest } });
+        expect(res.status, `${method} ${dest}`).toBe(404);
+        expect(res.headers.get("content-type"), `${method} ${dest}`).toBe(
+          "text/plain; charset=utf-8",
+        );
+        expect(res.headers.get("cache-control"), `${method} ${dest}`).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
+        expect(await res.text()).toBe(method === "GET" ? "Not Found" : "");
+      }
+    }
+
+    // Documents, frames and fetch() requests still get the 404 page.
+    for (const dest of ["document", "iframe", "empty"]) {
+      const res = await fetch(`${prodUrl}/404`, { headers: { "sec-fetch-dest": dest } });
+      expect(res.status, dest).toBe(404);
+      expect(await res.text()).toContain("404 - Page Not Found");
+    }
+
+    // An RSC request is exempt, as in Next.js.
+    const rsc = await fetch(`${prodUrl}/404`, { headers: { "sec-fetch-dest": "image", rsc: "1" } });
+    expect(rsc.headers.get("content-type")).toContain("text/html");
+    expect(await rsc.text()).toContain("404 - Page Not Found");
+    // Next.js counts the request as RSC when it has `RSC: 1` before or after
+    // middleware, so a request-header override that deletes or adds it still
+    // renders the page.
+    const rscOverride = await fetch(`${prodUrl}/subresource-404/mw-override-404`, {
+      headers: { "sec-fetch-dest": "image", rsc: "1" },
+    });
+    expect(rscOverride.headers.get("content-type")).toContain("text/html");
+    expect(await rscOverride.text()).toContain("404 - Page Not Found");
+    const rscAdded = await fetch(`${prodUrl}/subresource-404/mw-add-rsc-404`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(rscAdded.headers.get("content-type")).toContain("text/html");
+    expect(await rscAdded.text()).toContain("404 - Page Not Found");
+
+    // A getServerSideProps or getStaticProps notFound reaches the same check
+    // through Next.js's render404(). The getServerSideProps headers stay,
+    // under the plain-text 404's Content-Type and Cache-Control.
+    const gsspNotFound = await fetch(`${prodUrl}/posts/missing`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(gsspNotFound.status).toBe(404);
+    expect(gsspNotFound.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(gsspNotFound.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+    expect(gsspNotFound.headers.get("set-cookie")).toContain("missing=two; Path=/");
+    expect(gsspNotFound.headers.get("surrogate-control")).toBe("max-age=600s, delta=noop");
+    expect(await gsspNotFound.text()).toBe("Not Found");
+    const gspNotFound = await fetch(`${prodUrl}/subresource-404/gsp-not-found`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(gspNotFound.status).toBe(404);
+    expect(gspNotFound.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await gspNotFound.text()).toBe("Not Found");
+    // A document request still gets the 404 page, from the stored notFound.
+    const gspDocument = await fetch(`${prodUrl}/subresource-404/gsp-not-found`, {
+      headers: { "sec-fetch-dest": "document" },
+    });
+    expect(gspDocument.status).toBe(404);
+    expect(gspDocument.headers.has("x-vinext-pages-not-found-render")).toBe(false);
+    expect(await gspDocument.text()).toContain("404 - Page Not Found");
+    // An image request after the document request still gets the plain-text
+    // 404, and a middleware rewrite's status and content type yield to it.
+    const gspAfterDocument = await fetch(`${prodUrl}/subresource-404/gsp-not-found`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(gspAfterDocument.status).toBe(404);
+    expect(gspAfterDocument.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(gspAfterDocument.headers.has("x-vinext-pages-not-found-render")).toBe(false);
+    expect(await gspAfterDocument.text()).toBe("Not Found");
+    for (const rewritten of ["mw-rewrite-gsp-not-found.png", "mw-rewrite-gssp-not-found.png"]) {
+      const response = await fetch(`${prodUrl}/subresource-404/${rewritten}`, {
+        headers: { "sec-fetch-dest": "image" },
+      });
+      expect(response.status, rewritten).toBe(404);
+      expect(response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+      expect(response.headers.get("x-subresource-mw")).toBe("1");
+      expect(response.headers.has("x-vinext-pages-not-found-render")).toBe(false);
+      expect(await response.text()).toBe("Not Found");
+      // Next.js sets the notFound 404 after middleware's status
+      // (pages-handler.ts), so a document request gets 404 too.
+      const document = await fetch(`${prodUrl}/subresource-404/${rewritten}`, {
+        headers: { "sec-fetch-dest": "document" },
+      });
+      expect(document.status, rewritten).toBe(404);
+      expect(await document.text()).toContain("404 - Page Not Found");
+    }
+
+    // A middleware rewrite to /404 gets it too, and its status and content
+    // type yield to the 404's, as in Next.js; its other headers stay.
+    const rewritten = await fetch(`${prodUrl}/subresource-404/mw-rewrite-404.png`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(rewritten.status).toBe(404);
+    expect(rewritten.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(rewritten.headers.get("x-subresource-mw")).toBe("1");
+    expect(await rewritten.text()).toBe("Not Found");
+  });
+
   // Next.js has no `.html` route aliases: `/about.html` is its own path.
   // Routing it as `/about` would bypass middleware gated on `/about`.
   it("routes .html request paths as written in production", async () => {
@@ -9491,6 +10088,73 @@ describe("Production server middleware (Pages Router)", () => {
       expect(res.headers.get("content-type")).toContain("application/json");
       const json = (await res.json()) as { pageProps: { message: string } };
       expect(json.pageProps.message).toBe("Hello from getServerSideProps");
+    });
+
+    // Next.js gives getServerSideProps the real response and never resets
+    // `res.statusCode` for a data request (pages-handler.ts
+    // `sendRenderResult`), so the data response keeps the gSSP status and
+    // each cookie, like the HTML response for the same page.
+    it("keeps the getServerSideProps status and each cookie on the data response", async () => {
+      const document = await fetch(`${prodUrl}/gssp-status-cookies`);
+      expect(document.status).toBe(401);
+      expect(document.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+
+      const data = await fetch(`${prodUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json`);
+      expect(data.status).toBe(401);
+      expect(data.headers.get("content-type")).toContain("application/json");
+      // Next.js decides the matched path before the page renders, so the
+      // status getServerSideProps sets keeps it.
+      expect(data.headers.get("x-nextjs-matched-path")).toBe("/gssp-status-cookies");
+      expect(data.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+      // getServerSideProps sees it on `res`, as Next.js sets it in the route
+      // module's `prepare`.
+      await expect(data.json()).resolves.toMatchObject({
+        pageProps: { gated: true, matchedPath: "/gssp-status-cookies" },
+      });
+
+      // A status that carries no body (204, 205, 304) can't be paired with the
+      // JSON payload in a fetch Response. Node drops the body for it, so the
+      // data response keeps the status and the cookies with an empty body.
+      const noContent = await fetch(
+        `${prodUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json?status=204`,
+      );
+      expect(noContent.status).toBe(204);
+      expect(noContent.headers.get("content-type")).toContain("application/json");
+      expect(noContent.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+      expect(await noContent.text()).toBe("");
+
+      // Next.js ends a data redirect on the same res too, so the status
+      // getServerSideProps set before returning `{ redirect }` is kept.
+      const redirect = await fetch(
+        `${prodUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json?redirect=1`,
+      );
+      expect(redirect.status).toBe(401);
+      expect(redirect.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+      await expect(redirect.json()).resolves.toMatchObject({
+        pageProps: { __N_REDIRECT: "/about", __N_REDIRECT_STATUS: 307 },
+      });
+
+      // Next.js serializes the props before it drops the payload, so props
+      // JSON can't serialize still fail the request with no body to send.
+      const unserializable = await fetch(
+        `${prodUrl}/_next/data/${BUILD_ID}/gssp-status-cookies.json?status=204&bigint=1`,
+      );
+      expect(unserializable.status).toBe(500);
+    });
+
+    // Next.js's base-server.ts sets the matched path while the status is still
+    // 200, before it gives a direct `/500` request its status, so its data URL
+    // (answered with the HTML document) keeps it, as in dev.
+    it("decides the matched path for the /500 and /404 data responses", async () => {
+      const page = await fetch(`${prodUrl}/_next/data/${BUILD_ID}/500.json`);
+      expect(page.status).toBe(500);
+      expect(page.headers.get("content-type")).toContain("text/html");
+      expect(page.headers.get("x-nextjs-matched-path")).toBe("/500");
+
+      // Next.js sets a direct `/404` request's status only when it is not a
+      // data request (base-server.ts), so the `/404` data URL keeps it, as in dev.
+      const notFoundPage = await fetch(`${prodUrl}/_next/data/${BUILD_ID}/404.json`);
+      expect(notFoundPage.headers.get("x-nextjs-matched-path")).toBe("/404");
     });
 
     it("returns { pageProps } JSON for a getStaticProps page (bypasses HTML cache)", async () => {
@@ -11796,12 +12460,13 @@ describe("Pages production asset manifest reuse", () => {
         await fsp.writeFile(
           path.join(root, "pages", "index.tsx"),
           `
-import "./style.css";
+import styles from "./style.module.css";
 export const getServerSideProps = () => ({ props: {} });
-export default function Page() { return <p>manifest reuse</p>; }
+export default function Page() { return <p className={styles.text}>manifest reuse</p>; }
 `,
         );
-        await fsp.writeFile(path.join(root, "pages", "style.css"), "p { color: red }");
+        // A CSS Module: a Pages-only app may import global CSS only from _app.
+        await fsp.writeFile(path.join(root, "pages", "style.module.css"), ".text { color: red }");
         await fsp.copyFile(
           path.join(root, "pages", "index.tsx"),
           path.join(root, "pages", "other.tsx"),
@@ -11926,4 +12591,29 @@ describe("Pages Router declaration special files", () => {
       fs.rmSync(path.dirname(path.dirname(entryPath)), { recursive: true, force: true });
     }
   }, 120_000);
+});
+
+// Next.js answers getServerSideProps and getStaticProps `notFound` with
+// render404(), which loads the 404 page (findPageComponents) before its
+// base-server.ts `is404Page` subresource check. A custom 404 that fails to
+// load must surface, not hide behind the plain-text 404.
+describe("Pages Router dev custom 404 load failure", () => {
+  const fixtureDir = path.resolve(import.meta.dirname, "fixtures/pages-broken-404");
+
+  it.each(["/gssp-not-found", "/gsp-not-found"])(
+    "loads the custom 404 before answering an image request for %s",
+    async (pathname) => {
+      const { server, baseUrl } = await startFixtureServer(fixtureDir);
+      try {
+        const res = await fetch(`${baseUrl}${pathname}`, {
+          headers: { "Sec-Fetch-Dest": "image" },
+        });
+        expect(res.status).toBe(500);
+        expect(await res.text()).not.toBe("Not Found");
+      } finally {
+        await server.close();
+      }
+    },
+    60_000,
+  );
 });

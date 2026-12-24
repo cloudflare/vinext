@@ -63,7 +63,25 @@ export type ClientServerActionDeps = {
     renderedPathAndSearch: string | null,
   ): Promise<unknown>;
   navigationPlanner: typeof import("./navigation-planner.js").navigationPlanner;
-  performHardNavigation(url: string, historyMode?: "assign" | "replace"): void;
+  /**
+   * The action's router state is known though its caller may not have settled
+   * yet (a thrown value still streaming): the action queue may move on.
+   */
+  onRouterStateReady?(): void;
+  /**
+   * The action's outcome is not applied (a redirect to a blocked scheme). A
+   * discarded action that revalidated still refreshes the page.
+   */
+  onOutcomeDropped?(revalidation: ServerActionRevalidationKind): void;
+  /**
+   * Loads `url` as a document. `revalidation` is the action's: one whose
+   * outcome is discarded still refreshes the page when it revalidated.
+   */
+  performHardNavigation(
+    url: string,
+    historyMode?: "assign" | "replace",
+    revalidation?: ServerActionRevalidationKind,
+  ): void;
   renderRedirectPayload(
     elements: AppElements,
     target: ActionRedirectTarget,
@@ -77,10 +95,17 @@ export type ClientServerActionDeps = {
   syncServerActionHttpFallbackHead(status: number | null): void;
 };
 
+/**
+ * `baseHref` is the URL of the state the action ran against, which can be a
+ * navigation's not yet in the address bar: like Next.js, which resolves the
+ * redirect against the queue state's canonical URL, a relative target is
+ * resolved against it.
+ */
 function resolveActionRedirectTarget(
   response: Response,
   basePath: string,
-  performHardNavigation: ClientServerActionDeps["performHardNavigation"],
+  baseHref: string,
+  performHardNavigation: (url: string) => void,
 ): ActionRedirectTarget | null {
   const actionRedirect = response.headers.get(ACTION_REDIRECT_HEADER);
   if (!actionRedirect) return null;
@@ -94,9 +119,9 @@ function resolveActionRedirectTarget(
   let redirectUrl: URL;
   try {
     if (actionRedirect.startsWith("/") || /^[a-z]+:/i.test(actionRedirect)) {
-      redirectUrl = new URL(actionRedirect, window.location.href);
+      redirectUrl = new URL(actionRedirect, baseHref);
     } else {
-      const baseParsed = new URL(window.location.href);
+      const baseParsed = new URL(baseHref);
       let baseDir = baseParsed.pathname;
       if (!baseDir.endsWith("/")) baseDir += "/";
       redirectUrl = new URL(actionRedirect, `${baseParsed.origin}${baseDir}${baseParsed.search}`);
@@ -106,6 +131,9 @@ function resolveActionRedirectTarget(
     throw new ServerActionRedirectError({ href: actionRedirect, type }, basePath);
   }
 
+  // A document load goes to the target as resolved: the raw header would
+  // resolve against the address bar, which can show another page.
+  const resolvedHref = redirectUrl.href;
   // A same-origin target is followed and committed with its canonical
   // pathname, as a navigation to it is.
   if (redirectUrl.origin === window.location.origin) {
@@ -117,7 +145,7 @@ function resolveActionRedirectTarget(
   ) {
     // As in Next.js, the caller's promise rejects with the redirect error
     // while the document navigates.
-    performHardNavigation(actionRedirect);
+    performHardNavigation(resolvedHref);
     throw new ServerActionRedirectError({ href: redirectUrl.href, type }, basePath);
   }
   return {
@@ -199,14 +227,23 @@ export async function invokeClientServerAction(
 
   throwOnServerActionNotFound(fetchResponse, id);
 
+  // Read before any hard navigation: a discarded action that revalidated
+  // still refreshes the page instead of loading the document.
+  const revalidation = parseServerActionRevalidationHeader(fetchResponse.headers);
+  const performHardNavigation = (url: string, historyMode?: "assign" | "replace") =>
+    deps.performHardNavigation(url, historyMode, revalidation);
   const hasActionRedirect = fetchResponse.headers.has(ACTION_REDIRECT_HEADER);
   const actionRedirectTarget = resolveActionRedirectTarget(
     fetchResponse,
     deps.basePath,
-    (url, historyMode) => deps.performHardNavigation(url, historyMode),
+    actionInitiation.href,
+    performHardNavigation,
   );
   // A redirect to a blocked scheme is dropped.
-  if (hasActionRedirect && !actionRedirectTarget) return undefined;
+  if (hasActionRedirect && !actionRedirectTarget) {
+    deps.onOutcomeDropped?.(revalidation);
+    return undefined;
+  }
 
   const actionResultFacts = createServerActionResultFacts({
     actionRedirectHref: actionRedirectTarget?.href ?? null,
@@ -224,7 +261,7 @@ export async function invokeClientServerAction(
     applyServerActionResultDecision(
       actionResultDecision,
       () => deps.clearClientNavigationCaches(),
-      (url, historyMode) => deps.performHardNavigation(url, historyMode),
+      performHardNavigation,
     );
   if (actionResultDecision.kind === "hardNavigate") {
     // A response from another build loads the page as a document. The action
@@ -242,11 +279,12 @@ export async function invokeClientServerAction(
       );
     } finally {
       applyHardNavigationDecision();
+      // The router state is decided; the caller's value may still stream.
+      deps.onRouterStateReady?.();
     }
     return readServerActionReturnValue(skewedResult, fetchResponse.status);
   }
 
-  const revalidation = parseServerActionRevalidationHeader(fetchResponse.headers);
   // Like Next.js, `refresh()` alone keeps the static prefetches.
   if (revalidation === "staticAndDynamic") deps.clearClientNavigationCaches();
   else if (revalidation === "dynamicOnly") deps.clearDynamicClientNavigationCaches();
@@ -256,7 +294,7 @@ export async function invokeClientServerAction(
   );
   if (invalidResponseError) throw invalidResponseError;
   if (actionRedirectTarget && !fetchResponseIsRsc) {
-    deps.performHardNavigation(actionRedirectTarget.href);
+    performHardNavigation(actionRedirectTarget.href);
     throw new ServerActionRedirectError(actionRedirectTarget, deps.basePath);
   }
 
@@ -290,7 +328,7 @@ export async function invokeClientServerAction(
       );
       throw new ServerActionRedirectError(actionRedirectTarget, deps.basePath);
     }
-    deps.performHardNavigation(actionRedirectTarget.href);
+    performHardNavigation(actionRedirectTarget.href);
     throw new ServerActionRedirectError(actionRedirectTarget, deps.basePath);
   }
 
@@ -321,6 +359,8 @@ export async function invokeClientServerAction(
         renderedPathAndSearch,
       );
     }
+    // No tree to commit: the router state stays as it is.
+    deps.onRouterStateReady?.();
     return readServerActionReturnValue(result, fetchResponse.status);
   }
 
