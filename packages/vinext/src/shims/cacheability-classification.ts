@@ -278,6 +278,10 @@ export function recordRouteCacheability(outcome: RouteCacheabilityOutcome): void
   state.complete?.(resolvedOutcome);
 }
 
+/** A probe's reason for a response body still unfinished at its deadline. */
+export const PROBE_BODY_DEADLINE_FAILURE =
+  "response body did not complete before the probe deadline";
+
 export function recordRouteCacheabilityProbeBailout(
   kind: "private-cache" | "request-api" | "late-request-api",
   outcome: RouteCacheabilityOutcome,

@@ -44,7 +44,7 @@ export type PrerenderStore = {
    * Holds a bailout signaled meanwhile until `settled` resolves, so the
    * render's answer to an error it is still reporting (a Route Handler's 500
    * after an async `onRequestError`) isn't hidden by a request API read next
-   * to the error.
+   * to the error. A probe deadline reached meanwhile fails the probe.
    */
   readonly holdPrerenderBailout?: (settled: Promise<unknown>) => void;
   /**

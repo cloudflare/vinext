@@ -15,6 +15,7 @@ import { runInWorkStoreScope } from "vinext/shims/internal/work-store-scope";
 import {
   getRouteCacheabilityCaptureOptions,
   isRouteCacheabilityProbe,
+  PROBE_BODY_DEADLINE_FAILURE,
 } from "vinext/shims/cacheability-classification";
 import { NO_STORE_CACHE_CONTROL } from "./cache-control.js";
 import { applyPrerenderCacheLifeHeader } from "./prerender-cache-life-header.js";
@@ -55,10 +56,15 @@ function nextTick(callback: () => void): void {
  * A body that never ends: a probe's read of it fails at its deadline, as a
  * streamed render's did, with a retryable result.
  */
-function probeDeadlineResponse(): Response {
-  return new Response(new ReadableStream<Uint8Array>(), {
-    headers: { "Cache-Control": NO_STORE_CACHE_CONTROL },
-  });
+function probeDeadlineResponse(failed = false): Response {
+  // A failed body is classified as the failure it is, even next to a request
+  // API read that would make a body left unfinished dynamic.
+  const body = new ReadableStream<Uint8Array>(
+    failed
+      ? { start: (controller) => controller.error(new Error(PROBE_BODY_DEADLINE_FAILURE)) }
+      : {},
+  );
+  return new Response(body, { headers: { "Cache-Control": NO_STORE_CACHE_CONTROL } });
 }
 
 function runWithWorkUnit(
@@ -115,6 +121,15 @@ async function runWithPrerenderWorkUnitOwner(
       () => void bailoutHolds.delete(held),
     );
     bailoutHolds.add(held);
+  };
+  // Route Handler errors still being reported: the render is building a
+  // 500, so a deadline that comes first fails the probe.
+  let pendingErrorAnswers = 0;
+  const holdForErrorAnswer = (settled: Promise<unknown>) => {
+    pendingErrorAnswers += 1;
+    const settle = () => void (pendingErrorAnswers -= 1);
+    void settled.then(settle, settle);
+    holdPrerenderBailout(settled);
   };
   const waitForBailoutHolds = async () => {
     while (bailoutHolds.size > 0) await Promise.all(bailoutHolds);
@@ -191,7 +206,7 @@ async function runWithPrerenderWorkUnitOwner(
       route,
       signalPrerenderBailout: signalBailout,
       signalPrerenderError: signalError,
-      holdPrerenderBailout,
+      holdPrerenderBailout: holdForErrorAnswer,
       markPrerenderAnswer,
       trackPrerenderCacheRead,
       trackPrerenderCacheLookup,
@@ -295,7 +310,7 @@ async function runWithPrerenderWorkUnitOwner(
 
     if (result.kind === "deadline") {
       void render.then((response) => response.body?.cancel()).catch(() => {});
-      return probeDeadlineResponse();
+      return probeDeadlineResponse(pendingErrorAnswers > 0);
     }
 
     if (result.kind === "error") {

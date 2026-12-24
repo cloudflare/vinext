@@ -933,6 +933,31 @@ describe("app route handler execution helpers", () => {
     });
   });
 
+  it("fails a probe whose body read headers() and failed while onRequestError never finishes reporting it", async () => {
+    const { probe } = await runRouteInOwner(
+      async () =>
+        new Response(
+          // Pulled only once the route consumes it, after the handler answered.
+          new ReadableStream<Uint8Array>(
+            {
+              async pull(controller) {
+                await Promise.all([headers(), Promise.reject(new Error("body-boom"))]).catch(
+                  (error: unknown) => controller.error(error),
+                );
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+        ),
+      () => new Promise<void>(() => {}),
+      50,
+    );
+    expect(probe).toMatchObject({
+      reason: "response body did not complete before the probe deadline",
+      state: "probe-failed",
+    });
+  });
+
   it("fails a probe whose body already failed when its deadline passed after a late headers() read", async () => {
     const ctx = {
       [CACHEABILITY_REQUEST_STATE]: {

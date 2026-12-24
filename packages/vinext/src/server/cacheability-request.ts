@@ -4,6 +4,7 @@ import {
   recordConfigCdnCachePolicyHeader,
   type RouteCacheabilityOutcome,
   type RouteCacheabilityState,
+  PROBE_BODY_DEADLINE_FAILURE,
 } from "vinext/shims/cacheability-classification";
 import { hasSharedCacheCredentials } from "vinext/shims/cdn-cache";
 import {
@@ -369,8 +370,6 @@ export function finalizeRequestStageCacheabilityProbe(
     }),
   );
 }
-
-const PROBE_BODY_DEADLINE_FAILURE = "response body did not complete before the probe deadline";
 
 type ProbeBodyFailure = { kind: "deadline" | "error"; reason: string };
 
