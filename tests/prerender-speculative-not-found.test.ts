@@ -11,6 +11,14 @@ import { describe, it, expect, beforeAll, afterAll } from "vite-plus/test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+// The in-process prerender's SSR bundle loads react-dom/static on its first
+// Cache Components prerender, after Vite's build has set NODE_ENV to
+// production. Importing vinext's source here already loaded react and
+// react-dom/server under the test environment's NODE_ENV, so load
+// react-dom/static with them: a production Fizz build would run on a
+// development React. A real `vite build` sets NODE_ENV before it loads the
+// config, so before React.
+import "react-dom/static";
 import { buildAppFixture } from "./helpers.js";
 import type { PrerenderRouteResult } from "../packages/vinext/src/build/prerender.js";
 

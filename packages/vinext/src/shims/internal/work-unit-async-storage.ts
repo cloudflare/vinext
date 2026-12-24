@@ -49,6 +49,12 @@ export type PrerenderStore = {
    * after a microtask and a tick, like Next.js's `cacheSignal.inputReady()`.
    */
   readonly prerenderCacheInputReady?: () => Promise<void>;
+  /**
+   * Aborts the React prerender this work unit owns. A `prerender-client`
+   * render aborts it when a Client Component reads synchronous platform I/O,
+   * such as the current time (see `server/sync-platform-io.ts`).
+   */
+  readonly controller?: AbortController;
 };
 
 export type CacheStore = {

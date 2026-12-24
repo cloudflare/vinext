@@ -1519,6 +1519,8 @@ importers:
 
   tests/fixtures/app-cache-components-static: {}
 
+  tests/fixtures/app-cache-components-sync-io-client: {}
+
   tests/fixtures/app-cache-consumer-foreground-revalidate: {}
 
   tests/fixtures/app-cache-stages: {}

@@ -31,6 +31,18 @@ export type QueuedFlightRuns = {
    * waits too, so a consumer that stopped reading releases the source.
    */
   afterCurrentRun<T>(root: PromiseLike<T>): Promise<T>;
+  /**
+   * Settles once the consumer has been handed every chunk: the stream ended,
+   * failed or was cancelled.
+   */
+  ended: Promise<void>;
+  /**
+   * Settles as {@link ended} does, and from now on waits for every run, so a
+   * consumer that stops reading in any run, as React's Flight client does
+   * when it fails to decode a chunk, is detected as in a waited-for run: the
+   * source is cancelled and this settles.
+   */
+  untilEnded(): Promise<void>;
 };
 
 /**
@@ -72,9 +84,16 @@ export function trackQueuedFlightRuns(stream: ReadableStream<Uint8Array>): Queue
   let enqueues = 0;
   let stallTimer: ReturnType<typeof setTimeout> | null = null;
 
+  let settleEnded = noop;
+  const ended = new Promise<void>((resolve) => {
+    settleEnded = resolve;
+  });
+
   let settleRun = noop;
   let run: Promise<void> | null = null;
   let runWaitedFor = false;
+  // Whether every run is waited for, until the end (see `untilEnded`).
+  let waitedToEnd = false;
   const openRun = (): Promise<void> =>
     (run ??= new Promise<void>((resolve) => {
       settleRun = () => {
@@ -111,6 +130,7 @@ export function trackQueuedFlightRuns(stream: ReadableStream<Uint8Array>): Queue
       // of it doesn't keep queuing the rest of the payload here.
       cancelled = true;
       endRun();
+      settleEnded();
       const reason = new Error("The SSR Flight client stopped reading the RSC stream.");
       reader.cancel(reason).catch(noop);
       controller.error(reason);
@@ -143,6 +163,7 @@ export function trackQueuedFlightRuns(stream: ReadableStream<Uint8Array>): Queue
           first = await (pendingRead ?? reader.read());
         } catch (error) {
           endRun();
+          settleEnded();
           throw error;
         } finally {
           pendingRead = null;
@@ -150,10 +171,12 @@ export function trackQueuedFlightRuns(stream: ReadableStream<Uint8Array>): Queue
         if (cancelled) return;
         if (first.done) {
           endRun();
+          settleEnded();
           controller.close();
           return;
         }
         startRun();
+        if (waitedToEnd) runWaitedFor = true;
         controller.enqueue(first.value);
         const read = reader.read();
         read.catch(noop);
@@ -169,6 +192,7 @@ export function trackQueuedFlightRuns(stream: ReadableStream<Uint8Array>): Queue
       cancel(reason) {
         cancelled = true;
         endRun();
+        settleEnded();
         return reader.cancel(reason);
       },
     },
@@ -187,6 +211,16 @@ export function trackQueuedFlightRuns(stream: ReadableStream<Uint8Array>): Queue
   return {
     stream: tracked,
     currentRunConsumed,
+    ended,
+    untilEnded() {
+      waitedToEnd = true;
+      // A run in progress is waited for from now on.
+      if (settleRun !== noop) {
+        runWaitedFor = true;
+        watchForStall();
+      }
+      return ended;
+    },
     afterCurrentRun(root) {
       return Promise.resolve(root).then(
         (value) => currentRunConsumed().then(() => value),

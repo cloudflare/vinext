@@ -42,6 +42,7 @@ import { createElement, type ReactNode } from "react";
 import * as ReactDOM from "react-dom";
 import { setOnClientReference } from "@vitejs/plugin-rsc/ssr";
 import { getOrCreateAls } from "vinext/shims/internal/als-registry";
+import { trackPendingServerLoad } from "vinext/shims/internal/track-dynamic-import";
 import {
   elementKey,
   payloadElementKey,
@@ -181,6 +182,7 @@ export function wrapClientReferenceRequire(
   // module's load state on. Every render in the isolate awaits it, so it
   // carries the tag of the request that starts the load.
   const loads = new Map<string, Promise<unknown>>();
+  const settledLoads = new Set<string>();
   const wrapped: ClientReferenceRequire = (id) => {
     // The Flight client asks for a module as it reads the row naming it.
     const render = renderStorage.getStore();
@@ -217,7 +219,17 @@ export function wrapClientReferenceRequire(
         ),
       );
       loads.set(id, loading);
+      const markSettled = (): void => {
+        settledLoads.add(id);
+      };
+      loading.then(markSettled, markSettled);
     }
+    // A Cache Components client prerender waits for the modules its payload
+    // names, and only those, before it aborts what is still pending, as
+    // Next.js tracks the module loads its Flight client starts
+    // (`trackPendingModules`). A route reference the render never names isn't
+    // waited for, however long its module takes to evaluate.
+    if (render && !settledLoads.has(id)) trackPendingServerLoad(loading);
     return loading;
   };
   Object.defineProperty(wrapped, WRAPPED, { value: true });
