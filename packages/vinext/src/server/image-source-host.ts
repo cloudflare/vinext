@@ -52,6 +52,21 @@ export function attachNodeImageSourceHost(req: IncomingMessage, host: NodeImageS
   Object.defineProperty(req, NODE_IMAGE_SOURCE_HOST, { configurable: true, value: host });
 }
 
+const STATIC_FILE_SOURCE = Symbol.for("vinext.node-static-file-source");
+
+/**
+ * Mark a source that one of Vite's static file middlewares served from a file,
+ * as opposed to what a proxy, a middleware or a route answered for its URL.
+ */
+export function markStaticFileSource(response: Response): Response {
+  Reflect.set(response, STATIC_FILE_SOURCE, true);
+  return response;
+}
+
+function isStaticFileSource(response: Response): boolean {
+  return Reflect.get(response, STATIC_FILE_SOURCE) === true;
+}
+
 function cancelResponseBody(response: Response): void {
   const body = response.body;
   if (!body || body.locked) return;
@@ -125,13 +140,16 @@ export function serveNodeHostImageOptimization(
         if (response === null) return invalidImageSourceResponse();
         let source: Response;
         if (isRouteImageSourceStatus(response.status)) {
+          // In `vite preview`, Vite serves the client build output with
+          // `no-cache`. As the Worker marks what its asset binding serves, a
+          // `_next/static` file Vite served, and nothing else answered for that
+          // path, keeps the immutable max-age Next.js' static server sends it
+          // with when a redirect reaches it. Dev serves no build output, and
+          // revalidates a source that isn't static.
+          const buildAsset =
+            !options.isDev && isStaticFileSource(response) && isBuildOutputPath(imageUrl, options);
           source = routeResponseImageSource(response);
-          // In `vite preview`, `_next/static` is the client build output, which
-          // Vite serves with `no-cache`. As the Worker marks what its asset
-          // binding serves there, a build asset a redirect reaches keeps the
-          // immutable max-age Next.js' static server sends it with. Dev serves
-          // no build output, and revalidates a source that isn't static.
-          if (!options.isDev && isBuildOutputPath(imageUrl, options)) {
+          if (buildAsset) {
             markImageBuildAsset(source);
           }
         } else {

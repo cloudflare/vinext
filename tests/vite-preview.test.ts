@@ -10,6 +10,12 @@ const APP_IMAGE_FIXTURE_DIR = path.resolve(
   "./fixtures/encoded-unreserved-app",
 );
 
+// A 1x1 PNG.
+const PIXEL_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+  "base64",
+);
+
 async function startPreview(
   root: string,
   config: InlineConfig = {},
@@ -142,7 +148,23 @@ describe("vite preview (App Router, Node)", () => {
     await builder.buildApp();
 
     let port: number;
-    ({ server, port } = await startPreview(tmpDir, { plugins: [vinext({ appDir: tmpDir })] }));
+    ({ server, port } = await startPreview(tmpDir, {
+      plugins: [
+        vinext({ appDir: tmpDir }),
+        {
+          // Answers a /_next/static path the build has no file for before
+          // Vite's client build middleware, as a proxy or middleware may.
+          name: "dynamic-build-path",
+          configurePreviewServer(previewServer) {
+            previewServer.middlewares.use((req, res, next) => {
+              if (req.url !== "/_next/static/media/dynamic.png") return next();
+              res.writeHead(200, { "Content-Type": "image/png" });
+              res.end(PIXEL_PNG);
+            });
+          },
+        },
+      ],
+    }));
     baseUrl = `http://127.0.0.1:${port}`;
   }, 120_000);
 
@@ -184,6 +206,18 @@ describe("vite preview (App Router, Node)", () => {
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toBe("image/png");
     expect(res.headers.get("cache-control")).toBe("public, max-age=31536000, must-revalidate");
+    await res.arrayBuffer();
+  });
+
+  // Only a file Vite's client build middleware serves is a build asset: what
+  // answers a /_next/static path dynamically keeps images.minimumCacheTTL.
+  it("keeps the minimum TTL for a /_next/static path a middleware answers", async () => {
+    const res = await fetch(`${baseUrl}/_next/image?url=%2Fdynamic-build-path&w=64&q=75`, {
+      redirect: "manual",
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("image/png");
+    expect(res.headers.get("cache-control")).toBe("public, max-age=14400, must-revalidate");
     await res.arrayBuffer();
   });
 

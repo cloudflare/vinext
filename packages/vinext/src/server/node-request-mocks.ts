@@ -14,7 +14,7 @@ import {
 } from "node:http";
 import type { Socket } from "node:net";
 import { Readable, Writable } from "node:stream";
-import type { NodeImageSourceHost } from "./image-source-host.js";
+import { markStaticFileSource, type NodeImageSourceHost } from "./image-source-host.js";
 
 class MockedRequest extends Readable {
   url: string;
@@ -93,8 +93,9 @@ class MockedResponse extends Writable {
   // leave a file open.
   readonly #sources = new Set<Readable>();
 
-  // Whether a Vite static file middleware is handling this request, for a
-  // method Next.js answers a static file with 405.
+  // Whether a Vite static file middleware is handling this request: a file it
+  // serves is a 405 for a method other than GET or HEAD, as in Next.js, and
+  // otherwise a source marked as a file.
   #inStaticFileMiddleware = false;
 
   constructor(
@@ -364,7 +365,9 @@ class MockedResponse extends Writable {
     // before the head is sent, so the caller may repair it.
     validateHeaderValue("statusMessage", this.statusMessage);
     this.headersSent = true;
-    if (this.#inStaticFileMiddleware && this.statusCode >= 200 && this.statusCode < 300) {
+    const servesFile =
+      this.#inStaticFileMiddleware && this.statusCode >= 200 && this.statusCode < 300;
+    if (servesFile && this.req.method !== "GET" && this.req.method !== "HEAD") {
       // Like Next.js' router (router-server.ts), a static file answers GET and
       // HEAD only, where Vite's static middlewares serve it to any method.
       // Only a file it serves is replaced: its own answers, such as the 403
@@ -403,7 +406,7 @@ class MockedResponse extends Writable {
       this.#fail();
       return;
     }
-    this.#onHead(response);
+    this.#onHead(servesFile ? markStaticFileSource(response) : response);
   }
 }
 
@@ -418,14 +421,15 @@ type ConnectHandler = (
  * root or `/@fs/` in dev, over the client build in preview), which serve a
  * file to any method. Like Next.js' router (router-server.ts), which answers a
  * static file to GET and HEAD only, an image source dispatched with another
- * method that this middleware serves a file to is a 405. Whatever answers
- * before it (a proxy, a middleware, a route), and any other answer of its own,
- * such as Vite's 403 for a denied file, is the source, as for a direct request.
+ * method that this middleware serves a file to is a 405, and a file it serves
+ * to GET is marked as one. Whatever answers before it (a proxy, a middleware, a
+ * route), and any other answer of its own, such as Vite's 403 for a denied
+ * file, is the source, as for a direct request.
  */
 export function guardStaticFileMiddleware(handle: ConnectHandler): ConnectHandler {
   const guarded: ConnectHandler = (req, res, next) => {
     const mocked: unknown = res;
-    if (!(mocked instanceof MockedResponse) || req.method === "GET" || req.method === "HEAD") {
+    if (!(mocked instanceof MockedResponse)) {
       handle(req, res, next);
       return;
     }
