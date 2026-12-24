@@ -7,8 +7,28 @@ import { createIsolatedFixture, removeIsolatedFixture } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/pages-isr-query-context");
 const BASE_PATH = "/app";
+const TEST_REVALIDATE_SECRET = "33".repeat(32);
+const PROD_ERR = {
+  name: "Internal Server Error.",
+  message: "500 - Internal Server Error.",
+  statusCode: 500,
+};
 
 async function buildPagesFixture(root: string, outDir: string): Promise<void> {
+  const previousRevalidateSecret = process.env.__VINEXT_SHARED_REVALIDATE_SECRET;
+  process.env.__VINEXT_SHARED_REVALIDATE_SECRET = TEST_REVALIDATE_SECRET;
+  try {
+    await buildPagesFixtureEnvironments(root, outDir);
+  } finally {
+    if (previousRevalidateSecret === undefined) {
+      delete process.env.__VINEXT_SHARED_REVALIDATE_SECRET;
+    } else {
+      process.env.__VINEXT_SHARED_REVALIDATE_SECRET = previousRevalidateSecret;
+    }
+  }
+}
+
+async function buildPagesFixtureEnvironments(root: string, outDir: string): Promise<void> {
   await build({
     root,
     configFile: false,
@@ -45,10 +65,14 @@ async function fetchCacheHit(url: string): Promise<{ response: Response; html: s
   throw new Error(`Timed out waiting for an ISR cache hit from ${url}`);
 }
 
-function nextDataRouteUrl(html: string): unknown {
+function nextData(html: string): any {
   const match = html.match(/<script id="__NEXT_DATA__"[^>]*>([^<]*)<\/script>/);
   if (!match) throw new Error("Missing __NEXT_DATA__");
-  return JSON.parse(match[1]).__vinext?.routeUrl;
+  return JSON.parse(match[1]);
+}
+
+function nextDataRouteUrl(html: string): unknown {
+  return nextData(html).__vinext?.routeUrl;
 }
 
 function expectSharedStatusDocument(html: string, statusPathname: string, token: string): void {
@@ -238,16 +262,85 @@ describe("Pages ISR request query context in production", () => {
     const cached = await fetchCacheHit(`${baseUrl}${BASE_PATH}/nl/500`);
     expect(cached.response.status).toBe(500);
     expect(cached.html).toContain("Shared ISR 500");
+
+    // A throwing request replays the stored document, rendered without an
+    // error, so it has no `err` (Next.js's response cache serves the hit).
+    const replay = await fetch(`${baseUrl}${BASE_PATH}/nl/throws/replay`);
+    expect(replay.status).toBe(500);
+    expect(replay.headers.get("x-vinext-cache")).toBe("HIT");
+    expect(nextData(await replay.text())).not.toHaveProperty("err");
+  });
+
+  // Next.js's stale regeneration runs pages-handler.ts `doRender` on the
+  // triggering request, which passes it `err: getRequestMeta(req, "invokeError")`.
+  it("regenerates a stale /500 document with the triggering render error", async () => {
+    // Seed the entry here too, so the test doesn't depend on the one above.
+    await fetchCacheHit(`${baseUrl}${BASE_PATH}/nl/500`);
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    const trigger = await fetch(`${baseUrl}${BASE_PATH}/nl/throws/stale`);
+    expect(trigger.status).toBe(500);
+    expect(trigger.headers.get("x-vinext-cache")).toBe("STALE");
+    expect(nextData(await trigger.text())).not.toHaveProperty("err");
+
+    const regenerated = await fetchCacheHit(`${baseUrl}${BASE_PATH}/nl/500`);
+    expect(regenerated.html).toContain("Shared ISR 500");
+    expect(nextData(regenerated.html).err).toEqual(PROD_ERR);
   });
 
   it("does not store the failing request's path in the shared /500 document", async () => {
     const token = "SHARED_500_PATH_TOKEN";
     const victim = await fetch(`${baseUrl}${BASE_PATH}/throws/${token}`);
     expect(victim.status).toBe(500);
-    expectSharedStatusDocument(await victim.text(), "/500", token);
+    const victimHtml = await victim.text();
+    expectSharedStatusDocument(victimHtml, "/500", token);
+    // A cold miss renders /500 with the error, as Next.js's response cache
+    // does on a miss (pages-handler.ts passes `invokeError` to `doRender`).
+    expect(nextData(victimHtml).err).toEqual(PROD_ERR);
 
     const attacker = await fetchCacheHit(`${baseUrl}${BASE_PATH}/throws/attacker`);
     expect(attacker.response.status).toBe(500);
     expectSharedStatusDocument(attacker.html, "/500", token);
+  });
+
+  // Draft mode bypasses the stored /500 document: Next.js's pages-handler.ts
+  // builds no cache key under `isDraftMode`, and its fresh render passes the
+  // error to render.tsx, which serializes the generic production `err`.
+  it("serializes the production error into a draft-mode /500 render", async () => {
+    const preview = await fetch(`${baseUrl}${BASE_PATH}/api/preview`);
+    expect(preview.status).toBe(200);
+    const cookie = preview.headers
+      .getSetCookie()
+      .map((value) => value.split(";")[0])
+      .join("; ");
+    expect(cookie).toContain("__prerender_bypass=");
+
+    const res = await fetch(`${baseUrl}${BASE_PATH}/throws/draft`, { headers: { cookie } });
+    const html = await res.text();
+    expect(res.status).toBe(500);
+    expect(html).toContain("Shared ISR 500");
+    expect(html).not.toContain("Pages ISR query context fixture error");
+    const data = nextData(html);
+    expect(data.page).toBe("/500");
+    expect(data.isPreview).toBe(true);
+    expect(data.err).toEqual(PROD_ERR);
+  });
+
+  // An authorized on-demand revalidation bypasses the stored /500 document too:
+  // Next.js's response cache re-renders under `isOnDemandRevalidate`, and the
+  // render gets `err: getRequestMeta(req, "invokeError")` (pages-handler.ts).
+  // Last in this file, since that render replaces the stored /500 document.
+  it("serializes the production error into an on-demand /500 render", async () => {
+    const res = await fetch(`${baseUrl}${BASE_PATH}/throws/on-demand`, {
+      headers: { "x-prerender-revalidate": TEST_REVALIDATE_SECRET },
+    });
+    const html = await res.text();
+    expect(res.status).toBe(500);
+    expect(res.headers.get("x-nextjs-cache")).toBe("REVALIDATED");
+    expect(html).toContain("Shared ISR 500");
+    expect(html).not.toContain("Pages ISR query context fixture error");
+    const data = nextData(html);
+    expect(data.page).toBe("/500");
+    expect(data).not.toHaveProperty("isPreview");
+    expect(data.err).toEqual(PROD_ERR);
   });
 });

@@ -38,6 +38,7 @@ import { symlinkDir } from "./symlink-dir.js";
 import { registerFrameworkTracingIntegration } from "../packages/vinext/src/server/tracer.js";
 import type { ResolvedFrameworkSpanDescriptor } from "../packages/vinext/src/server/framework-tracer.js";
 import { SSR_MANIFEST_SHARED_CHUNKS_KEY } from "../packages/vinext/src/utils/manifest-paths.js";
+import { getRevalidateSecret } from "../packages/vinext/src/server/revalidation-request.js";
 
 let captureFrameworkSpans = false;
 const capturedFrameworkSpans: ResolvedFrameworkSpanDescriptor[] = [];
@@ -8277,6 +8278,28 @@ export default function CounterPage() {
       const gsspThrowHtml = await gsspThrowRes.text();
       expect(gsspThrowHtml).toContain("custom pages/500");
       expect(gsspThrowHtml).not.toBe("Internal Server Error");
+      // Next.js serves a static pages/500 as its prerendered document, whose
+      // __NEXT_DATA__ has no `err` (next start, webpack and Turbopack).
+      const gsspThrowNextData = JSON.parse(
+        gsspThrowHtml.match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/)?.[1] ?? "{}",
+      );
+      expect(gsspThrowNextData.page).toBe("/500");
+      expect(gsspThrowNextData).not.toHaveProperty("err");
+      // An auto-exported pages/500 is served as its prerendered HTML even for
+      // an authorized on-demand revalidation (base-server.ts serves a string
+      // `Component` before any revalidation), so it has no `err` either.
+      const onDemandThrowRes = await fetch(`${prodUrl}/gssp-throw`, {
+        headers: { "x-prerender-revalidate": getRevalidateSecret() },
+      });
+      expect(onDemandThrowRes.status).toBe(500);
+      const onDemandThrowHtml = await onDemandThrowRes.text();
+      expect(onDemandThrowHtml).toContain("custom pages/500");
+      const onDemandThrowNextData = JSON.parse(
+        onDemandThrowHtml.match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/)?.[1] ??
+          "{}",
+      );
+      expect(onDemandThrowNextData.page).toBe("/500");
+      expect(onDemandThrowNextData).not.toHaveProperty("err");
     } finally {
       httpServer.close();
     }

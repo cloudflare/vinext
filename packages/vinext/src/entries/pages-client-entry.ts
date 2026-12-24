@@ -297,9 +297,12 @@ async function hydrate() {
     const appModule = await appLoader();
     const AppComponent = appModule.default;
     window.__VINEXT_APP__ = AppComponent;
+    // Next.js client/index.tsx hydrates _app with the server render's error
+    // (initialData.err, set on an error page's __NEXT_DATA__) as its err prop.
     element = React.createElement(AppComponent, {
       ...props,
       Component: PageComponent,
+      err: nextData.err,
       router: Router,
     });
   } catch {

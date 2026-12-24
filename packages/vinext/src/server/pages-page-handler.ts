@@ -44,6 +44,7 @@ import { pagesNoFallbackHeaderValue, withoutPagesNoFallbackHeader } from "./page
 import {
   applyPagesPrerenderRevalidateHeader,
   renderPagesPageResponse,
+  serializePagesProductionError,
 } from "./pages-page-response.js";
 import { tracePagesDocumentStream, traceFindPageComponents } from "./pages-execution-tracing.js";
 import { buildPagesReadinessNextData } from "./pages-readiness.js";
@@ -487,6 +488,46 @@ type RenderPageOptions = {
   isRscRequest?: boolean;
   err?: unknown;
 };
+
+/**
+ * Whether Next.js answers this status page render with the document its
+ * build prerendered, whose `__NEXT_DATA__` has no `err`, instead of
+ * rendering the page with the render error.
+ *
+ * build/index.ts prerenders an auto-exported pages/404 or pages/500, and
+ * builds 404.html and 500.html from a static `_error`: one with no custom
+ * getInitialProps (`hasCustomGetInitialProps`) and no getServerSideProps
+ * (`hasNonStaticErrorPage`; getStaticProps keeps it static), under an `_app`
+ * with no custom getInitialProps. Its pages manifest always
+ * lists that 404, but lists the 500 only per locale, under i18n
+ * (`updatePagesManifestForExportedPage` skips an unused status page).
+ * Without i18n, base-server.ts finds no /500 and renders `_error` with the
+ * error.
+ */
+function servesPrerenderedPagesStatusDocument(options: {
+  routePattern: string;
+  renderStatusCode: number | undefined;
+  autoExport: boolean;
+  pageModule: PagesPageModule;
+  appComponent: unknown;
+  hasI18n: boolean;
+}): boolean {
+  const { routePattern, renderStatusCode, pageModule } = options;
+  if (routePattern === "/404" || routePattern === "/500") return options.autoExport;
+  if (routePattern !== "/_error") return false;
+  if (renderStatusCode !== 404 && !(renderStatusCode === 500 && options.hasI18n)) return false;
+  if (pageModule.getServerSideProps) return false;
+  const page = pageModule.default as
+    | { getInitialProps?: unknown; origGetInitialProps?: unknown }
+    | null
+    | undefined;
+  if (page?.getInitialProps !== page?.origGetInitialProps) return false;
+  const app = options.appComponent as {
+    getInitialProps?: unknown;
+    origGetInitialProps?: unknown;
+  } | null;
+  return !app || app.getInitialProps === app.origGetInitialProps;
+}
 
 // ---------------------------------------------------------------------------
 // Helper: build i18n render context for resolvePagesPageData / renderPagesPageResponse
@@ -1119,6 +1160,30 @@ export function createPagesPageHandler(
         );
         const serializedPagesNextData = {
           ...pagesNextData,
+          // Next.js puts a generic error into the data of the error page it
+          // renders for a render error (render.tsx `serializeError`), on every
+          // render it does: pages-handler.ts passes `invokeError` to each
+          // getStaticProps /500 render (miss, stale, on-demand, draft), and a
+          // cache hit replays the stored HTML without reaching this object.
+          // That error stays on the request for a getStaticProps /500 that
+          // returns notFound, so the 404 page rendered for it has it too. A
+          // prerendered status document is served as is (base-server.ts
+          // serves a string `Component`), which has none. An edge-runtime
+          // page's entry renders its error page without `renderOpts.err`
+          // (build/templates/edge-ssr.ts), so that one has none either.
+          err:
+            err instanceof Error &&
+            !isEdgeRuntime &&
+            !servesPrerenderedPagesStatusDocument({
+              routePattern,
+              renderStatusCode,
+              autoExport: pagesReadiness.autoExport === true,
+              pageModule,
+              appComponent: AppComponent,
+              hasI18n: !!i18nConfig,
+            })
+              ? serializePagesProductionError()
+              : undefined,
           __vinext: {
             ...pagesNextData.__vinext,
             pageModuleUrl,
@@ -1524,6 +1589,16 @@ export function createPagesPageHandler(
                 __notFoundExpireSeconds: pageDataResult.expireSeconds,
                 __notFoundCachePathname: isrCachePathname,
                 __notFoundSourceHeaders: pageDataResult.responseHeaders,
+                // Next.js keeps a render error on the request it renders the
+                // 404 page with (base-server.ts `invokeError`).
+                err,
+                // Reached from the forced /500 render, the 404 page is still
+                // part of that error render: if it throws too, answer the
+                // plain 500 instead of rendering /500 again. It keeps the
+                // failing page's runtime too: an edge page's error render
+                // has no `err` (build/templates/edge-ssr.ts).
+                __isInternalErrorRender: isInternalErrorRender,
+                __isEdgeRuntime: isInternalErrorRender ? isEdgeRuntime : undefined,
               },
               initialResponseHeaders,
             );

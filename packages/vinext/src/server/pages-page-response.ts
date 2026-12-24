@@ -133,12 +133,29 @@ export type PagesNextDataExtras = Pick<
   | "__vinext"
   | "appGip"
   | "autoExport"
+  | "err"
   | "gip"
   | "gsp"
   | "gssp"
   | "isExperimentalCompile"
   | "nextExport"
 >;
+
+/**
+ * The production shape of a render error in `__NEXT_DATA__.err`: a generic
+ * error, so nothing of the thrown error reaches the page.
+ *
+ * Ported from Next.js: `serializeError(dev = false)` in
+ * `packages/next/src/server/render.tsx`. The development shape is
+ * `serializeDevPagesError` in `dev-server.ts`.
+ */
+export function serializePagesProductionError(): NonNullable<PagesNextDataExtras["err"]> {
+  return {
+    name: "Internal Server Error.",
+    message: "500 - Internal Server Error.",
+    statusCode: 500,
+  };
+}
 
 export type PagesI18nRenderContext = {
   locale?: string;
