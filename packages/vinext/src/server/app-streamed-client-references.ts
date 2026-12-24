@@ -42,6 +42,7 @@ import { createElement, type ReactNode } from "react";
 import * as ReactDOM from "react-dom";
 import { setOnClientReference } from "@vitejs/plugin-rsc/ssr";
 import { getOrCreateAls } from "vinext/shims/internal/als-registry";
+import { trackPrerenderStaticShellModuleLoad } from "vinext/shims/prerender-static-shell";
 import {
   elementKey,
   payloadElementKey,
@@ -191,8 +192,9 @@ export function wrapClientReferenceRequire(
     let loading = loads.get(id);
     if (!loading) {
       const loader = asyncIds.has(id) ? getLoader(id) : undefined;
+      // A build prerender's static shell validation waits for the load.
       loading = tagPromiseWithRequest(
-        Promise.all([load(id), loader?.()]).then(
+        trackPrerenderStaticShellModuleLoad(Promise.all([load(id), loader?.()])).then(
           ([mod, exports]) =>
             new Proxy(mod as object, {
               get(target, key, receiver) {

@@ -164,30 +164,29 @@ describe("instant validation", () => {
     expect(output).toContain(
       'Route "/client-fetch": Next.js encountered uncached or runtime data during prerendering.',
     );
-    // A no-store fetch at the top of a Client Component module.
-    expect(output).toContain(
-      'Route "/client-module-fetch": Next.js encountered uncached or runtime data during prerendering.',
-    );
     // The not-found boundary that replaces a page calling notFound() renders
     // in the same prerender.
     expect(output).toContain(
       'Route "/not-found-hole": Next.js encountered uncached or runtime data during prerendering.',
     );
-    expect(output).toContain("Prerender failed: 17 routes errored during static generation.");
+    expect(output).toContain("Prerender failed: 16 routes errored during static generation.");
   }, 240_000);
 });
 
 describe("instant validation with the app's own @vitejs/plugin-rsc", () => {
-  // With `vinext({ rsc: false })`, SSR waits for every client reference, also
-  // a module whose top-level `await` is on a `no-store` fetch, which never
-  // finishes loading in a validated render.
-  it("fails a route that renders a client module waiting on a hole, without waiting on it", async () => {
+  // With `vinext({ rsc: false })`, SSR waits for every client reference before
+  // the HTML render. Like Next.js's prerender, which waits for every pending
+  // module load (`trackPendingModules`), a slow module doesn't fail a route
+  // whose only hole is inside <Suspense>, also beside a module whose top-level
+  // code reads uncached data.
+  it("waits for slow client modules, and fails only the route reading request data outside Suspense", async () => {
     const { exitCode, output } = await buildFixture("app-instant-validation-rsc-false");
     expect(output, "the prerender must have run").toContain("Pre-rendering all routes");
     expect(exitCode, `the build should fail, but it printed:\n${output.slice(-3000)}`).not.toBe(0);
     expect(output).toContain(
-      'Route "/": Next.js encountered uncached or runtime data during prerendering.',
+      'Route "/blocking": Next.js encountered uncached or runtime data during prerendering.',
     );
+    expect(output).not.toContain('Route "/": Next.js encountered');
     expect(output).toContain("Prerender failed: 1 route errored during static generation.");
   }, 240_000);
 });

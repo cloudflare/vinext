@@ -65,20 +65,6 @@ export type PrerenderStaticShellRender = {
    * which end with this render's request.
    */
   readonly htmlRenders: PrerenderStaticShellRender[];
-  /**
-   * Whether SSR is still loading the route's client references in this HTML
-   * validation: its holes count, but nothing aborts a render not yet started.
-   * Once loading goes quiet with a hole open, `onLoadingQuiet` is called
-   * instead (see `beginPrerenderStaticShellHtml`).
-   */
-  loading: boolean;
-  onLoadingQuiet: (() => void) | null;
-  /**
-   * The validation the HTML render runs in, once it started in another one:
-   * a hole opened here, such as by a client module that finished evaluating
-   * late, counts there.
-   */
-  inheritor: PrerenderStaticShellRender | null;
 };
 
 export type PrerenderStaticShellOwner = {
@@ -151,6 +137,7 @@ export function disposePrerenderStaticShellOwner(owner: PrerenderStaticShellOwne
 }
 
 function endRender(render: PrerenderStaticShellRender): void {
+  moduleLoads.subscribers.delete(render);
   if (render.abortTimer) {
     clearTimeout(render.abortTimer);
     render.abortTimer = null;
@@ -187,9 +174,6 @@ function createRender(route: string): PrerenderStaticShellRender {
     pendingTasks: 0,
     abortTimer: null,
     htmlRenders: [],
-    loading: false,
-    onLoadingQuiet: null,
-    inheritor: null,
   };
 }
 
@@ -276,12 +260,6 @@ function scheduleAbortCheck(render: PrerenderStaticShellRender): void {
       scheduleAbortCheck(render);
       return;
     }
-    // SSR is still loading client modules, and one of them waits on a hole:
-    // there is no render to abort yet.
-    if (render.loading) {
-      render.onLoadingQuiet?.();
-      return;
-    }
     // Like Next.js's prerender, which stops at its abort signal, the render
     // ends here in one step: React marks every waiting task aborted at once.
     render.abortController.abort(new PrerenderStaticShellAbort());
@@ -323,24 +301,18 @@ export function suspendForPrerenderStaticShell<T>(expression: string): Promise<T
   render.hasHole = true;
   for (const task of taskStackAls.getStore() ?? []) task.settle();
   scheduleAbortCheck(render);
-  const inheritor = render.inheritor;
-  if (inheritor && isRenderValidating(inheritor)) {
-    inheritor.hasHole = true;
-    scheduleAbortCheck(inheritor);
-  }
   return makeHangingPromise<T>(render.lifetime.signal, render.route, expression);
 }
 
 export type PrerenderStaticShellHtml = {
   /**
-   * Runs SSR's setup, such as loading the route's client references, in the
-   * HTML render's validation: a client module's top-level code (a fetch at
-   * module scope) suspends as the render's own code does. Resolves when the
-   * setup does, or once it has gone quiet waiting on a hole, such as a module
-   * whose top-level `await` is on a `no-store` fetch: that module never
-   * finishes loading, and the render suspends on it like on any hole.
+   * Runs SSR's setup, such as loading the route's client references, outside
+   * the validation: a client module's top-level code reads data as it does
+   * outside a prerender, so its load always finishes. The HTML render waits
+   * for loads still in flight when it starts (see
+   * `trackPrerenderStaticShellModuleLoad`).
    */
-  readonly load: (fn: () => Promise<void>) => Promise<void>;
+  readonly load: <T>(fn: () => T) => T;
   /**
    * Runs an HTML render of the page, or a caught not-found document's
    * re-render, in the validation, with its abort signal.
@@ -355,8 +327,7 @@ export type PrerenderStaticShellHtml = {
  * Starts validating the page's HTML render, like Next.js's `prerender-client`
  * work unit: a Client Component's request data access (a page's
  * `searchParams`, a fetch) suspends there as it does in the Flight render.
- * Call it before SSR loads the route's client references, so their modules
- * evaluate in it too. Returns null when the request doesn't validate.
+ * Returns null when the request doesn't validate.
  *
  * While the Flight render still validates, the HTML render gets its abort
  * signal, so React aborts both in the same step, before any hole rejects.
@@ -369,52 +340,27 @@ export type PrerenderStaticShellHtml = {
  * (app-render/app-render.tsx). Once the request is done, the HTML render runs
  * as before.
  *
- * A hole a client module opened while loading counts for whichever render
- * starts, but can't abort anything before one has. A load that waits on such
- * a hole stops being waited for once it goes quiet, so the render starts.
+ * Either way, the validation the HTML render runs in waits for every client
+ * module load in flight, as Next.js's client prerender does through
+ * `trackPendingModules` (app-render/module-loading/track-module-loading.instance.ts).
  */
 export function beginPrerenderStaticShellHtml(): PrerenderStaticShellHtml | null {
   const flight = ownerAls.getStore()?.render;
   if (!flight || flight.ended) return null;
-  const loading = createRender(flight.route);
-  loading.loading = true;
-  flight.htmlRenders.push(loading);
-  let started = false;
   return {
-    load(fn) {
-      const loaded = ssrAls.run(loading, fn);
-      const quiet = new Promise<void>((resolve) => {
-        loading.onLoadingQuiet = resolve;
-      });
-      // A hole opened synchronously in `fn` scheduled its check already.
-      scheduleAbortCheck(loading);
-      return Promise.race([loaded, quiet]).finally(() => {
-        loading.onLoadingQuiet = null;
-      });
-    },
+    load: (fn) => renderAls.exit(() => ssrAls.exit(fn)),
     render(signal, renderHtml) {
       if (flight.ended) return renderHtml(signal);
       let render: PrerenderStaticShellRender;
       if (isRenderValidating(flight)) {
         render = flight;
-      } else if (!started) {
-        render = loading;
       } else {
-        // A caught not-found document's re-render starts a fresh validation.
+        // The HTML render, or a caught not-found document's re-render, after
+        // the Flight render was aborted: a fresh validation of its own.
         render = createRender(flight.route);
         flight.htmlRenders.push(render);
       }
-      started = true;
-      loading.loading = false;
-      // A quiet window that started while loading doesn't count for the render.
-      if (loading.abortTimer !== null) {
-        clearTimeout(loading.abortTimer);
-        loading.abortTimer = null;
-      }
-      if (render !== loading) {
-        loading.inheritor = render;
-        if (loading.hasHole) render.hasHole = true;
-      }
+      subscribeToModuleLoads(render);
       scheduleAbortCheck(render);
       const abortSignal = render.abortController.signal;
       return ssrAls.run(render, () =>
@@ -422,6 +368,61 @@ export function beginPrerenderStaticShellHtml(): PrerenderStaticShellHtml | null
       );
     },
   };
+}
+
+/**
+ * The client module loads in flight in build prerenders, and the validations
+ * waiting for them, like Next.js's module loading signal
+ * (app-render/module-loading/track-module-loading.instance.ts). Kept on
+ * `globalThis`, as SSR's copy of this module tracks the loads and starts the
+ * validations it shares with Flight's.
+ */
+type ModuleLoads = { count: number; readonly subscribers: Set<PrerenderStaticShellRender> };
+
+const MODULE_LOADS_KEY = Symbol.for("vinext.prerenderStaticShell.moduleLoads");
+const moduleLoads: ModuleLoads = ((globalThis as Record<symbol, unknown>)[MODULE_LOADS_KEY] ??= {
+  count: 0,
+  subscribers: new Set(),
+}) as ModuleLoads;
+
+/**
+ * Makes `render` wait for every client module load in flight, those already
+ * started included, as Next.js's `trackPendingModules` subscribes its cache
+ * signal to the module loading signal.
+ */
+function subscribeToModuleLoads(render: PrerenderStaticShellRender): void {
+  if (moduleLoads.subscribers.has(render)) return;
+  moduleLoads.subscribers.add(render);
+  render.pendingTasks += moduleLoads.count;
+}
+
+/**
+ * Tracks a client module load started in a build prerender, like Next.js's
+ * `trackPendingImport`: the HTML render's validation waits for it as for a
+ * fetch, so a module whose top-level `await` takes a while doesn't leave the
+ * shell suspended when the render is aborted. Returns `loading`.
+ */
+export function trackPrerenderStaticShellModuleLoad<T>(loading: Promise<T>): Promise<T> {
+  if (!ownerAls.getStore()) return loading;
+  moduleLoads.count++;
+  for (const render of moduleLoads.subscribers) {
+    render.pendingTasks++;
+    render.activity++;
+    if (render.abortTimer !== null) {
+      clearTimeout(render.abortTimer);
+      render.abortTimer = null;
+    }
+  }
+  const settle = () => {
+    moduleLoads.count--;
+    for (const render of moduleLoads.subscribers) {
+      render.pendingTasks--;
+      render.activity++;
+      scheduleAbortCheck(render);
+    }
+  };
+  loading.then(settle, settle);
+  return loading;
 }
 
 /**
