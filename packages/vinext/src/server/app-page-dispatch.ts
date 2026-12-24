@@ -434,9 +434,9 @@ export type DispatchAppPageOptions<TRoute extends AppPageDispatchRoute> = {
   /**
    * Whether Next.js' build prerender bails out of the page on its segment
    * config (`force-dynamic`, or `revalidate = 0` above any `force-static`),
-   * before any component renders.
+   * before any component renders. Called only on a build prerender's request.
    */
-  prerenderDynamicBailout?: boolean;
+  resolvePrerenderDynamicBailout?: () => boolean;
   /**
    * Hydrate a source route's lazy page/route-handler modules before reading
    * `route.page` (e.g. for fetch-cache-mode resolution) on intercept and ISR
@@ -1010,8 +1010,9 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   // prerender's after() work instead.
   // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/create-component-tree.tsx
   if (
-    (options.prerenderDynamicBailout === true || options.isStaticGenerationEdgeRuntime === true) &&
-    getRequestExecutionContext()?.isBuildPrerender === true
+    getRequestExecutionContext()?.isBuildPrerender === true &&
+    (options.isStaticGenerationEdgeRuntime === true ||
+      options.resolvePrerenderDynamicBailout?.() === true)
   ) {
     getRequestContext().afterContext.cancelled = true;
   }

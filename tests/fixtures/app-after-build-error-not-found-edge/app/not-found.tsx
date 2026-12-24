@@ -1,11 +1,11 @@
 import { after } from "next/server";
 
-// The root layout leaves /_not-found dynamic, so Next.js never runs this
-// after() work at build. Every page's payload renders this component too,
-// and the root layout leaves each page dynamic as well.
+// The build prerenders /_not-found, so it runs this after() work, and its
+// error fails the build. Every page's payload renders this component too, but
+// the root layout leaves each page dynamic.
 export default function NotFound() {
   after(() => {
-    throw new Error("after() on the 404 page of an edge root layout must not run");
+    throw new Error('My cool error thrown inside after on route "/_not-found"');
   });
   return <div>Not found with after()</div>;
 }

@@ -8,13 +8,15 @@ async function LateDynamic() {
   return <p>Rendered after the shell</p>;
 }
 
-// The dynamic API runs inside a Suspense boundary, after the shell. The build
-// leaves the page dynamic, but its after() work still runs, as it did before
-// the build waited for after() work: the failed task is logged and doesn't
-// fail the build (see /late-dynamic-page-hangs-in-after for the limitation).
+// The dynamic API runs inside a Suspense boundary, after the shell. Next.js
+// only digests the DynamicServerError there (create-error-handler.tsx), so its
+// export (export/routes/app-page.ts) still awaits executeAfter() before it
+// leaves the page dynamic, and the failed task fails the build.
 export default function Index() {
   after(() => {
-    throw new Error('after() ran on route "/late-dynamic-page-throws-in-after"');
+    throw new Error(
+      'My cool error thrown inside after on route "/late-dynamic-page-throws-in-after"',
+    );
   });
   return (
     <Suspense fallback={<p>Loading</p>}>

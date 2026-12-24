@@ -154,6 +154,10 @@ describe("after() errors at build time fail the build", () => {
     // An unmatched slot's layout isn't in the rendered tree, so its
     // force-dynamic doesn't leave the page dynamic.
     "/default-slot-force-dynamic",
+    // Its dynamic API runs only inside Suspense, after the shell: Next.js'
+    // exportAppPage still awaits executeAfter() before it leaves the page
+    // dynamic (export/routes/app-page.ts).
+    "/late-dynamic-page-throws-in-after",
   ]) {
     it(`fails ${route} as fatal when an after() task throws`, () => {
       const entry = result.routes.find((r) => r.route === route);
@@ -224,10 +228,22 @@ describe("after() errors at build time fail the build", () => {
     });
   }
 
-  it("leaves a dynamic page whose after() work throws dynamic", () => {
+  it("leaves a dynamic page whose after() work throws dynamic, still running and logging that work", async () => {
     expect(result.routes.find((r) => r.route === "/dynamic-page-throws-in-after")).toMatchObject({
       status: "skipped",
       reason: "dynamic",
+    });
+    // Its dynamic API ran in the shell, so the build doesn't wait for its
+    // after() work, which runs once the body closes, as before the build
+    // waited for after() work.
+    await vi.waitFor(() => {
+      expect(
+        errorMessages.some(
+          (message) =>
+            message.startsWith("[vinext] after() task failed:") &&
+            message.includes('after on route "/dynamic-page-throws-in-after"'),
+        ),
+      ).toBe(true);
     });
   });
 
@@ -277,32 +293,6 @@ describe("after() errors at build time fail the build", () => {
     expect(result.routes.find((r) => r.route === "/dynamic-page-hangs-in-after")).toMatchObject({
       status: "skipped",
       reason: "dynamic",
-    });
-  });
-
-  it("leaves a page whose dynamic API runs inside Suspense dynamic, without waiting for its after() work (known limitation)", () => {
-    // Next.js waits for this page's after() work (see the page's comment).
-    // vinext can't tell a dynamic API inside Suspense from one in the shell,
-    // so it doesn't wait, as for the shell, where Next.js doesn't either.
-    // beforeAll would time out if the build waited for this page's after()
-    // work, which never settles.
-    expect(
-      result.routes.find((r) => r.route === "/late-dynamic-page-hangs-in-after"),
-    ).toMatchObject({ status: "skipped", reason: "dynamic" });
-  });
-
-  it("still runs the after() work of a page whose dynamic API runs inside Suspense, logging its failure", async () => {
-    expect(
-      result.routes.find((r) => r.route === "/late-dynamic-page-throws-in-after"),
-    ).toMatchObject({ status: "skipped", reason: "dynamic" });
-    await vi.waitFor(() => {
-      expect(
-        errorMessages.some(
-          (message) =>
-            message.startsWith("[vinext] after() task failed:") &&
-            message.includes('after() ran on route "/late-dynamic-page-throws-in-after"'),
-        ),
-      ).toBe(true);
     });
   });
 
@@ -362,35 +352,69 @@ describe("after() errors in the 404 page at build time fail the build", () => {
 // Next.js builds the route-miss 404 page as /_not-found, the root layout over
 // not-found.tsx, so the root layout's config leaves it dynamic as it does any
 // page: its after() work never runs at build.
-for (const variant of ["force-dynamic", "edge"] as const) {
-  describe(`after() work of the 404 page under a ${variant} root layout at build time`, () => {
-    let outDir: string;
-    let result: PrerenderResult;
+describe("after() work of the 404 page under a force-dynamic root layout at build time", () => {
+  let outDir: string;
+  let result: PrerenderResult;
 
-    beforeAll(async () => {
-      outDir = fs.mkdtempSync(path.join(os.tmpdir(), `vinext-after-build-not-found-${variant}-`));
-      result = await prerenderFixture(
-        path.resolve(import.meta.dirname, `./fixtures/app-after-build-error-not-found-${variant}`),
-        outDir,
-      );
-    }, 180_000);
+  beforeAll(async () => {
+    outDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-after-build-not-found-force-dynamic-"));
+    result = await prerenderFixture(
+      path.resolve(import.meta.dirname, "./fixtures/app-after-build-error-not-found-force-dynamic"),
+      outDir,
+    );
+  }, 180_000);
 
-    afterAll(() => {
-      if (outDir) fs.rmSync(outDir, { recursive: true, force: true });
-    });
+  afterAll(() => {
+    if (outDir) fs.rmSync(outDir, { recursive: true, force: true });
+  });
 
-    it("doesn't run it or fail /404", () => {
-      // Whether the build then writes 404.html is outside this test.
-      const entry = result.routes.find((r) => r.route === "/404");
-      expect(entry, JSON.stringify(result.routes, null, 2)).toBeDefined();
-      expect(entry?.status).not.toBe("error");
-      expect(result.routes.find((r) => r.route === "/")).toMatchObject({
-        status: "skipped",
-        reason: "dynamic",
-      });
+  it("doesn't run it or fail /404", () => {
+    // Whether the build then writes 404.html is outside this test.
+    const entry = result.routes.find((r) => r.route === "/404");
+    expect(entry, JSON.stringify(result.routes, null, 2)).toBeDefined();
+    expect(entry?.status).not.toBe("error");
+    expect(result.routes.find((r) => r.route === "/")).toMatchObject({
+      status: "skipped",
+      reason: "dynamic",
     });
   });
-}
+});
+
+// An edge root layout leaves its pages dynamic, but not /_not-found: its page
+// file is Next.js' built-in one (build/route-discovery.ts), which inherits
+// nothing from the app's layouts (build/get-static-info-including-layouts.ts),
+// so the build prerenders it, runs its after() work and fails on its error.
+describe("after() errors in the 404 page under an edge root layout at build time fail the build", () => {
+  let outDir: string;
+  let result: PrerenderResult;
+
+  beforeAll(async () => {
+    outDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-after-build-not-found-edge-"));
+    result = await prerenderFixture(
+      path.resolve(import.meta.dirname, "./fixtures/app-after-build-error-not-found-edge"),
+      outDir,
+    );
+  }, 180_000);
+
+  afterAll(() => {
+    if (outDir) fs.rmSync(outDir, { recursive: true, force: true });
+  });
+
+  it("fails /404 as fatal, leaving the edge page dynamic", () => {
+    const entry = result.routes.find((r) => r.route === "/404");
+    expect(entry, JSON.stringify(result.routes, null, 2)).toMatchObject({
+      status: "error",
+      fatal: true,
+    });
+    if (entry?.status === "error") {
+      expect(entry.error).toBe('My cool error thrown inside after on route "/_not-found"');
+    }
+    expect(result.routes.find((r) => r.route === "/")).toMatchObject({
+      status: "skipped",
+      reason: "dynamic",
+    });
+  });
+});
 
 // Next.js ignores a runtime export in global-not-found: /_not-found still
 // builds as a Node page and is prerendered, so its after() work runs and a

@@ -1,7 +1,7 @@
-// `runtime = "edge"` in the root layout leaves the 404 page dynamic:
-// /_not-found inherits it from app/layout
-// (build/get-static-info-including-layouts.ts), and Next.js' build never
-// exports an edge-runtime page (build/index.ts).
+// `runtime = "edge"` in the root layout leaves its pages dynamic, but not the
+// 404 page: /_not-found is an entry of its own whose page file is Next.js'
+// built-in one (build/route-discovery.ts), which inherits nothing from the
+// app's layouts (build/get-static-info-including-layouts.ts).
 export const runtime = "edge";
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {

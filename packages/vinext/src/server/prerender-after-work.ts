@@ -31,16 +31,23 @@ const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[
  * {@link VINEXT_PRERENDER_AFTER_ERROR_HEADER} and no body (see
  * afterErrorResponse).
  *
- * A render that used a dynamic API is left as it was: its `after()` work still
- * runs once the body closes, but the build doesn't wait for it, and a failed
- * task is only logged. In Next.js a dynamic API in the shell interrupts the
- * route's prerender (`isDynamicUsageError`) before `executeAfter()`, while for
- * a page whose dynamic API ran only inside a Suspense boundary (the error is
- * digested there) it still awaits `executeAfter()` (export/routes/app-page.ts).
- * vinext's dynamic APIs don't throw, so it can't tell those pages apart (a
- * known limitation). The request's render dynamic latch is the signal, not the
- * response's Cache-Control: a stored metadata route or a middleware response
- * can carry `no-store` of its own.
+ * A page whose dynamic API ran only inside a Suspense boundary still waits:
+ * Next.js digests the error there and its export still awaits
+ * `executeAfter()` before it leaves the page dynamic
+ * (export/routes/app-page.ts). vinext's dynamic APIs don't throw, so such a
+ * page is one whose render dynamic latch was set only after its HTML shell was
+ * ready (markRenderShellReady).
+ *
+ * Any other render that used a dynamic API is left as it was: its `after()`
+ * work still runs once the body closes, but the build doesn't wait for it, and
+ * a failed task is only logged. In Next.js a dynamic API in the shell
+ * interrupts the route's prerender (`isDynamicUsageError`) before
+ * `executeAfter()`. That covers a route handler and an RSC-only render, which
+ * have no HTML shell, and also a page whose dynamic API ran inside a Suspense
+ * boundary before the shell was ready, which vinext can't tell from one in the
+ * shell (a known limitation). The request's render dynamic latch is the
+ * signal, not the response's Cache-Control: a stored metadata route or a
+ * middleware response can carry `no-store` of its own.
  *
  * A page whose segment config makes it dynamic (`force-dynamic`, or
  * `revalidate = 0` without `force-static`) has its `after()` work dropped too:
@@ -69,7 +76,10 @@ export async function finishBuildPrerenderResponse(
     // The page's segment config left it dynamic (app-page-dispatch.ts).
     ctx.afterContext.cancelled === true ||
     (isRouteHandler && response.status >= 400 && response.status !== 404);
-  if (dropped || ensureRenderDynamicLatch(ctx).dynamic) {
+  const latch = ensureRenderDynamicLatch(ctx);
+  // Only a render whose shell was ready before it used a dynamic API waits.
+  const dynamicInShell = latch.dynamic && latch.dynamicAtShell !== false;
+  if (dropped || dynamicInShell) {
     if (dropped) runner.cancel();
     if (!BUILD_AFTER_HEADERS.some((name) => response.headers.has(name))) {
       return response;

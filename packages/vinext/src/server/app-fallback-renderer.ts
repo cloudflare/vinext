@@ -248,10 +248,9 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
   function dropDynamicNotFoundPageAfterWork(
     layouts: readonly (TModule | null | undefined)[],
     page: TModule | null | undefined,
-    isGlobalNotFound = false,
   ): void {
     if (getRequestExecutionContext()?.isBuildPrerender !== true) return;
-    if (isAppNotFoundPagePrerenderDynamic(layouts, page ?? null, isGlobalNotFound)) {
+    if (isAppNotFoundPagePrerenderDynamic(layouts, page ?? null)) {
       getRequestContext().afterContext.cancelled = true;
     }
   }
@@ -335,7 +334,7 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
         const globalNotFoundModule = await resolveGlobalNotFoundModule();
         const globalNotFoundComponent = globalNotFoundModule?.default ?? null;
         if (globalNotFoundComponent) {
-          dropDynamicNotFoundPageAfterWork([], globalNotFoundModule, true);
+          dropDynamicNotFoundPageAfterWork([], globalNotFoundModule);
           return renderAppPageHttpAccessFallback({
             applyFileBasedMetadata,
             basePath,

@@ -19,12 +19,6 @@ type EffectiveAppPageSegmentConfig = {
   dynamicParamsConfig?: boolean;
   dynamicStaleTimeSeconds?: number;
   fetchCache?: FetchCacheMode;
-  /**
-   * Whether Next.js' build prerender bails out of the page on its segment
-   * config, before any component renders (see
-   * {@link bailsOutOfPrerenderOnSegmentConfig}).
-   */
-  prerenderDynamicBailout?: true;
   revalidateSeconds: number | null;
   runtime?: "edge" | "experimental-edge" | "nodejs";
 };
@@ -138,7 +132,7 @@ function getParallelSegments(
  * https://github.com/vercel/next.js/blob/v16.2.7/crates/next-core/src/app_structure.rs#L1515-L1548
  */
 function getRenderedParallelSegments(
-  options: ResolveAppPageSegmentConfigOptions,
+  options: Pick<ResolveAppPageSegmentConfigOptions, "parallelBranches" | "parallelSegments">,
 ): readonly (AppRouteSegmentConfigModule | null | undefined)[] {
   if (!options.parallelBranches) return options.parallelSegments ?? [];
   return options.parallelBranches.flatMap((branch) => {
@@ -251,6 +245,32 @@ function bailsOutOfPrerenderOnSegmentConfig(
     if (segment.revalidate === 0 && !forceStatic) return true;
   }
   return false;
+}
+
+/**
+ * Whether Next.js' build prerender bails out of an App page on its segment
+ * config, before any component renders: `force-dynamic` in any segment, or a
+ * `revalidate = 0` no segment above set `force-static` for
+ * ({@link bailsOutOfPrerenderOnSegmentConfig}). Next.js bails out only on the
+ * segments its loader tree renders, so an unmatched slot's layouts count for
+ * neither, unlike the route-wide `dynamicConfig` of
+ * {@link resolveAppPageSegmentConfig}. Only the build prerender reads it.
+ */
+export function resolveAppPagePrerenderDynamicBailout(
+  options: Pick<
+    ResolveAppPageSegmentConfigOptions,
+    "layouts" | "page" | "parallelBranches" | "parallelSegments"
+  >,
+): boolean {
+  const renderedSegments = [
+    ...(options.layouts ?? []),
+    options.page,
+    ...getRenderedParallelSegments(options),
+  ];
+  return (
+    renderedSegments.some((segment) => segment?.dynamic === "force-dynamic") ||
+    bailsOutOfPrerenderOnSegmentConfig(renderedSegments)
+  );
 }
 
 /**
@@ -387,17 +407,6 @@ export function resolveAppPageSegmentConfig(
   if (config.dynamicConfig === "force-dynamic") {
     config.revalidateSeconds = 0;
   }
-  // Next.js bails out only on the segments its loader tree renders, so an
-  // unmatched slot's layouts count for neither `force-dynamic` nor
-  // `revalidate = 0` here, unlike the route-wide `dynamicConfig` above.
-  const renderedSegments = [...segments, ...getRenderedParallelSegments(options)];
-  if (
-    renderedSegments.some((segment) => segment?.dynamic === "force-dynamic") ||
-    bailsOutOfPrerenderOnSegmentConfig(renderedSegments)
-  ) {
-    config.prerenderDynamicBailout = true;
-  }
-
   // Static-only dynamic modes supply fetchCache defaults unless a segment does.
   // `dynamic = "force-dynamic"` is handled at the fetch decision layer: it
   // defaults no-config fetches to no-store but must not override explicit
@@ -438,31 +447,21 @@ export function isEdgeRuntime(runtime: string | undefined): boolean {
  * Whether Next.js' build leaves the route-miss 404 page (/_not-found) dynamic,
  * so it never runs that page's `after()` work. Next.js builds the page as
  * `layouts` over the not-found `page`. Their config bails out of the prerender
- * as any page's does (server/app-render/create-component-tree.tsx). A user's
- * not-found file also inherits `runtime` from its layouts, though a built-in
- * page (`page` null) doesn't (build/get-static-info-including-layouts.ts), and
- * the build never exports an edge-runtime page (build/index.ts). A
- * global-not-found page's `runtime` is ignored (`ignoreRuntime`): Next.js
- * still builds and prerenders it as a Node page
- * (test/production/segment-config-precedence/segment-config-precedence-global-not-found.test.ts).
+ * as any page's does (server/app-render/create-component-tree.tsx). Their
+ * `runtime` doesn't count: /_not-found is an entry of its own whose page file
+ * is Next.js' built-in one (build/route-discovery.ts), which inherits nothing
+ * from the app's layouts (build/get-static-info-including-layouts.ts), so it
+ * is prerendered as a Node page.
  */
 export function isAppNotFoundPagePrerenderDynamic(
   layouts: readonly (Readonly<Record<string, unknown>> | null | undefined)[],
   page: Readonly<Record<string, unknown>> | null,
-  ignoreRuntime = false,
 ): boolean {
   const segments: (AppRouteSegmentConfigModule | null | undefined)[] = [...layouts, page];
-  if (
+  return (
     segments.some((segment) => segment?.dynamic === "force-dynamic") ||
     bailsOutOfPrerenderOnSegmentConfig(segments)
-  ) {
-    return true;
-  }
-  if (ignoreRuntime) return false;
-  const runtime = resolveAppPageStaticGenerationRuntime(
-    (page === null ? [] : segments).map((segment) => segment?.runtime),
   );
-  return isEdgeRuntime(runtime);
 }
 
 /**

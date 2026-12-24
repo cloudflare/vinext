@@ -31,7 +31,7 @@ import {
 } from "vinext/shims/navigation-server";
 import { runWithNavigationContext } from "vinext/shims/navigation-state";
 import { startCandidateSearchParamsGate } from "./app-ssr-search-params-gate.js";
-import { onRenderDynamicLatched } from "vinext/shims/internal/headers-state";
+import { markRenderShellReady, onRenderDynamicLatched } from "vinext/shims/internal/headers-state";
 import { createClientPageSsrSearchParamsSource } from "./app-page-search-params-observation.js";
 import { runWithRootParamsScope, type RootParams } from "vinext/shims/root-params";
 import { isOpenRedirectShaped, repeatedSlashRedirectResponse } from "./open-redirect.js";
@@ -1092,6 +1092,9 @@ export async function handleSsr(
               }),
             );
             renderComplete = streamingHtmlStream.allReady;
+            // The build waits for the after() work of a page whose dynamic API
+            // ran only inside Suspense (prerender-after-work.ts).
+            if (options?.isStaticGeneration === true) markRenderShellReady();
 
             if (options?.waitForAllReady === true) {
               await streamingHtmlStream.allReady;
@@ -1113,6 +1116,7 @@ export async function handleSsr(
                   caughtHtmlStream = await runWithStreamedClientReferences(streamedReferences, () =>
                     renderToReadableStream(root, renderOptions),
                   );
+                  if (options?.isStaticGeneration === true) markRenderShellReady();
                   if (options?.waitForAllReady === true) await caughtHtmlStream.allReady;
                   renderComplete = caughtHtmlStream.allReady;
                   shouldDelayInitialHtmlPull = options?.waitForAllReady !== true;
