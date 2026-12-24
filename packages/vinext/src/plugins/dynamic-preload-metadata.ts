@@ -25,7 +25,7 @@ function isNextDynamicSource(source: string | null): boolean {
   return source === "next/dynamic" || source === "next/dynamic.js";
 }
 
-export function collectDynamicImportLocals(ast: ESTree.Program): Set<string> {
+function collectDynamicImportLocals(ast: ESTree.Program): Set<string> {
   const locals = new Set<string>();
   for (const node of ast.body) {
     if (node.type !== "ImportDeclaration") continue;
@@ -162,7 +162,7 @@ function visitChildren(
   forEachAstChild(node, (child) => visitDynamicCalls(child, dynamicLocals, visitor));
 }
 
-export function visitDynamicCalls(
+function visitDynamicCalls(
   value: ESTree.Node,
   dynamicLocals: Set<string>,
   visitor: (node: ESTree.CallExpression) => void,
@@ -275,7 +275,7 @@ function findObjectProperty(node: ESTree.Node, name: string): ESTree.ObjectPrope
   return objectProperties(node).find((property) => propertyKeyName(property) === name) ?? null;
 }
 
-export function dynamicLoaderNode(firstArg: ESTree.Node | undefined): ESTree.Node | undefined {
+function dynamicLoaderNode(firstArg: ESTree.Node | undefined): ESTree.Node | undefined {
   if (firstArg?.type !== "ObjectExpression") return firstArg;
   // For the object form `dynamic({ loader })`, scan the `loader` value. The
   // `modules` fallback mirrors Next.js's react-loadable babel plugin, which

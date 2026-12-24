@@ -93,6 +93,15 @@ it("leaves a Client Component that reads the time or waits on io() out of the pr
     expect(slowDynamicHtml).toContain('<div id="slow-inner">slow inner content</div>');
     expect(slowDynamicHtml).not.toContain('"BAILOUT_TO_CLIENT_SIDE_RENDERING"');
 
+    // A next/dynamic() whose loader is declared apart from the call, and a
+    // React.lazy(), have their slow modules waited for too.
+    const boundHtml = readPrerenderedHtml(root, files, "dynamic-loader-binding");
+    expect(boundHtml).toContain('<div id="bound-slow">bound slow content</div>');
+    expect(boundHtml).not.toContain('"BAILOUT_TO_CLIENT_SIDE_RENDERING"');
+    const reactLazyHtml = readPrerenderedHtml(root, files, "react-lazy");
+    expect(reactLazyHtml).toContain('<div id="react-lazy-slow">react lazy content</div>');
+    expect(reactLazyHtml).not.toContain('"BAILOUT_TO_CLIENT_SIDE_RENDERING"');
+
     // A next/dynamic() loader that waits on io() before its import never
     // loads: only the import is waited for, so the prerender still ends and
     // the browser renders it.

@@ -1,66 +1,71 @@
 import type { ESTree, Plugin } from "vite";
 import MagicString from "magic-string";
-import { parseProgram, walkAst } from "./ast-utils.js";
 import {
-  collectDynamicImportLocals,
-  dynamicLoaderNode,
-  visitDynamicCalls,
-} from "./dynamic-preload-metadata.js";
+  DYNAMIC_IMPORT_PRESCAN,
+  SCRIPT_MODULE_ID_RE,
+  mayContainDynamicImport,
+  parseProgram,
+  walkAst,
+} from "./ast-utils.js";
 import { magicStringTransformResult, type MagicStringTransformResult } from "./transform-result.js";
 
-const TRACK_LOCAL = "__vinext_trackDynamicImport__";
-const TRACK_IMPORT = `import { trackDynamicImport as ${TRACK_LOCAL} } from "vinext/shims/internal/track-dynamic-import";\n`;
+const TRACK_SOURCE = "vinext/shims/internal/track-dynamic-import";
 
-/** Offset after the directive prologue (`"use client"`), where an import can go. */
-function afterDirectivePrologue(ast: ESTree.Program): number {
-  let end = 0;
-  for (const statement of ast.body) {
-    if (statement.type !== "ExpressionStatement" || typeof statement.directive !== "string") break;
-    end = statement.end;
+/**
+ * A local name for the helper that appears nowhere in `code`, so it can't
+ * collide with or be shadowed by any of the module's own bindings (Next.js
+ * uses a private identifier).
+ */
+function uniqueTrackLocal(code: string): string {
+  let local = "__vinext_trackDynamicImport__";
+  for (let suffix = 1; code.includes(local); suffix++) {
+    local = `__vinext_trackDynamicImport${suffix}__`;
   }
-  return end;
+  return local;
 }
 
 /**
- * Wraps each `import()` in a `next/dynamic()` loader in `trackDynamicImport`,
- * so a Cache Components client prerender waits for the module, and only the
- * module, before it aborts: the rest of the loader is app code, which may wait
- * on prerender I/O that only the abort ends.
+ * Wraps each `import()` in `trackDynamicImport`, so a Cache Components client
+ * prerender waits for the modules a render imports, such as a `next/dynamic()`
+ * or `React.lazy()` component's, before it aborts what is still pending. Only
+ * the import is tracked, never the code around it, which may wait on
+ * prerender I/O that only the abort ends.
  *
- * Next.js wraps every server `import()` (`track_dynamic_imports`) under
- * `cacheComponents`; vinext only needs the ones `next/dynamic()` loads.
+ * Ported from Next.js, which wraps every server `import()` under
+ * `cacheComponents` (`track_dynamic_imports`).
  * https://github.com/vercel/next.js/blob/canary/crates/next-custom-transforms/src/transforms/track_dynamic_imports.rs
  */
 export function transformTrackDynamicImports(code: string): MagicStringTransformResult | null {
-  if (!code.includes("next/dynamic")) return null;
+  if (!mayContainDynamicImport(code)) return null;
 
   let ast: ESTree.Program;
   try {
-    // Plain JS only: like dynamic-preload-metadata, this runs after Vite's
-    // JSX/TS strip.
+    // Plain JS only: this runs after Vite's JSX/TS strip.
     ast = parseProgram(code);
   } catch {
     return null;
   }
 
-  const dynamicLocals = collectDynamicImportLocals(ast);
-  if (dynamicLocals.size === 0) return null;
-
+  const local = uniqueTrackLocal(code);
   const output = new MagicString(code);
   let changed = false;
-  visitDynamicCalls(ast, dynamicLocals, (call) => {
-    const loader = dynamicLoaderNode(call.arguments[0]);
-    if (!loader) return;
-    walkAst(loader, (node) => {
-      if (node.type !== "ImportExpression") return;
-      output.appendLeft(node.start, `${TRACK_LOCAL}(`);
-      output.appendRight(node.end, ")");
-      changed = true;
-    });
+  walkAst(ast, (node) => {
+    if (node.type !== "ImportExpression") return;
+    output.appendLeft(node.start, `${local}(`);
+    output.appendRight(node.end, ")");
+    changed = true;
   });
-
   if (!changed) return null;
-  output.appendLeft(afterDirectivePrologue(ast), TRACK_IMPORT);
+
+  // After the hashbang and the directive prologue ("use client"), as Next.js
+  // prepends its import.
+  let insertAt = ast.hashbang?.end ?? 0;
+  for (const statement of ast.body) {
+    if (statement.type !== "ExpressionStatement" || typeof statement.directive !== "string") break;
+    insertAt = statement.end;
+  }
+  const declaration = `import { trackDynamicImport as ${local} } from ${JSON.stringify(TRACK_SOURCE)};`;
+  output.appendLeft(insertAt, insertAt === 0 ? `${declaration}\n` : `\n${declaration}\n`);
   return magicStringTransformResult(output);
 }
 
@@ -78,8 +83,8 @@ export function createTrackDynamicImportsPlugin(getCacheComponents: () => boolea
     },
     transform: {
       filter: {
-        id: /\.(tsx?|jsx?|mjs)$/,
-        code: "next/dynamic",
+        id: SCRIPT_MODULE_ID_RE,
+        code: DYNAMIC_IMPORT_PRESCAN,
       },
       handler(code, id) {
         if (id.startsWith("\0") || !getCacheComponents()) return null;
