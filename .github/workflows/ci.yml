@@ -513,6 +513,10 @@ jobs:
             label: app-router-encoded-basepath-i18n
             shardIndex: 1
             shardTotal: 1
+          - project: app-router-import-meta-env
+            label: app-router-import-meta-env
+            shardIndex: 1
+            shardTotal: 1
           - project: use-params-app-pages
             label: use-params-app-pages
             shardIndex: 1

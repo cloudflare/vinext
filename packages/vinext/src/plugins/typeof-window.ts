@@ -8,6 +8,7 @@ import {
   forEachAstChild,
   isIdentifierNamed,
   stringLiteralValue,
+  unwrapExpression,
 } from "./ast-utils.js";
 import {
   collectDirectScopeBindings,
@@ -57,7 +58,26 @@ export type ConsumerEnvironmentReplacements = {
    * runtime branches out of the module graph, as webpack's DefinePlugin does.
    */
   nextRuntime?: string;
+  /**
+   * Compile-time `import.meta.env` values by key, as Vite inlines them for the
+   * environment. Turbopack folds the same keys during graph analysis, so a
+   * `require()` under `if (!import.meta.env.SSR)` is never resolved on the
+   * server. Keys left out are not folded.
+   */
+  importMetaEnv?: Readonly<Record<string, string | boolean>>;
+  /**
+   * `importMetaEnv` keys folded only when read as `import.meta.env.KEY` or
+   * `import.meta.env?.KEY`, not as `import.meta.env["KEY"]`.
+   */
+  importMetaEnvPropertyOnly?: ReadonlySet<string>;
   pruneUnreachableImports?: boolean;
+  /**
+   * Like `pruneUnreachableImports`, but only in `if` and ternary tests, where
+   * just the truthiness is observed: `x && <false>` is falsy and `x || <true>`
+   * truthy whichever side the environment value is on, as in Turbopack's
+   * analyzer. `x` is kept for its side effects.
+   */
+  pruneUnreachableTests?: boolean;
   /**
    * Return null without walking the AST when folding cannot change the module's
    * scanned imports. Only valid for import-scan builds.
@@ -70,6 +90,64 @@ type EnvironmentLike = {
     consumer: "client" | "server";
   };
 };
+
+type ImportMetaEnvEnvironment = {
+  config: {
+    consumer: "client" | "server";
+    env: Record<string, unknown>;
+    define?: Record<string, unknown>;
+    isBundled?: boolean;
+  };
+};
+
+/** Matches source that may read `import.meta.env` or `import.meta?.env`. */
+export const IMPORT_META_ENV_RE = /\bimport\s*\.\s*meta\s*(?:\?\s*)?\.\s*env\b/;
+
+// The keys Turbopack's analyzer folds (turbopack-ecmascript
+// analyzer/well_known/mod.rs, `WellKnownObjectKind::ImportMetaEnv`). Other
+// keys stay unfolded: Vite also exposes `VITE_*` and user env keys there.
+const FOLDED_IMPORT_META_ENV_KEYS = ["DEV", "PROD", "MODE", "BASE_URL", "SSR"] as const;
+
+/**
+ * The `import.meta.env` values Vite inlines for `environment`: `DEV`, `PROD`,
+ * `MODE` and `BASE_URL` from the resolved `env`, and `SSR` from the consumer.
+ * They follow Vite's define plugin (`plugins/define.ts`) and, in unbundled
+ * environments, the `import.meta.env` object `vite:import-analysis` injects:
+ *
+ * - A key the user's `define` overrides is left out.
+ * - A user-defined `SSR` is still the consumer's value as
+ *   `import.meta.env.SSR`, which the define plugin sets after the user's
+ *   defines, except on an unbundled client, which the define plugin skips.
+ *   `import.meta.env["SSR"]` reads the env object, where the user's value wins,
+ *   so a user-defined `SSR` is only folded in its property forms.
+ * - In an unbundled environment, a user define of the whole `import.meta.env`
+ *   object replaces every read, so nothing is folded. Bundled builds overwrite
+ *   that define with their own object. A define of `import.meta` itself turns
+ *   the fold off everywhere.
+ */
+export function getImportMetaEnvReplacement(
+  environment: ImportMetaEnvEnvironment,
+): Pick<ConsumerEnvironmentReplacements, "importMetaEnv" | "importMetaEnvPropertyOnly"> {
+  const { consumer, env, define = {}, isBundled = false } = environment.config;
+  // A define of `import.meta` itself can replace every read too.
+  if (Object.hasOwn(define, "import.meta")) return {};
+  if (!isBundled && Object.hasOwn(define, "import.meta.env")) return {};
+  const values: Record<string, string | boolean> = {};
+  for (const key of FOLDED_IMPORT_META_ENV_KEYS) {
+    if (key === "SSR") continue;
+    const value = env[key];
+    if (typeof value !== "string" && typeof value !== "boolean") continue;
+    if (Object.hasOwn(define, `import.meta.env.${key}`)) continue;
+    values[key] = value;
+  }
+  if (!Object.hasOwn(define, "import.meta.env.SSR")) {
+    values.SSR = consumer === "server";
+    return { importMetaEnv: values };
+  }
+  if (!isBundled && consumer === "client") return { importMetaEnv: values };
+  values.SSR = consumer === "server";
+  return { importMetaEnv: values, importMetaEnvPropertyOnly: new Set(["SSR"]) };
+}
 
 function createChildScope(node: ESTree.Node, parent: AstScope): AstScope | null {
   if (
@@ -227,6 +305,87 @@ function evaluateNextRuntimeComparison(
   return node.operator === "==" || node.operator === "===" ? equal : !equal;
 }
 
+/**
+ * `importMetaEnvPropertyOnly` keys, with the module source to check their
+ * spelling against.
+ */
+type PropertyOnlyKeys = { keys: ReadonlySet<string>; source: string };
+
+/**
+ * The key of an `import.meta.env.KEY` or `import.meta.env["KEY"]` read, or
+ * null. A key in `propertyOnly` is only matched when spelled directly
+ * (`import.meta.env.KEY`, with optional `?.`), the spellings Vite's define
+ * plugin matches textually before it replaces them.
+ */
+function importMetaEnvKey(node: ESTree.Node, propertyOnly?: PropertyOnlyKeys): string | null {
+  const candidate = node.type === "ChainExpression" ? node.expression : node;
+  if (candidate.type !== "MemberExpression") return null;
+  const env =
+    candidate.object.type === "ChainExpression" ? candidate.object.expression : candidate.object;
+  if (env.type !== "MemberExpression" || env.computed || !isIdentifierNamed(env.property, "env")) {
+    return null;
+  }
+  const meta = env.object;
+  if (
+    meta.type !== "MetaProperty" ||
+    !isIdentifierNamed(meta.meta, "import") ||
+    !isIdentifierNamed(meta.property, "meta")
+  ) {
+    return null;
+  }
+  if (candidate.computed) {
+    const key = stringLiteralValue(candidate.property);
+    return key !== null && propertyOnly?.keys.has(key) ? null : key;
+  }
+  if (candidate.property.type !== "Identifier") return null;
+  const key = candidate.property.name;
+  if (!propertyOnly?.keys.has(key)) return key;
+  const spelling = propertyOnly.source.slice(candidate.start, candidate.end);
+  return DIRECT_IMPORT_META_ENV_READ_RE.exec(spelling)?.[1] === key ? key : null;
+}
+
+// Vite's define plugin prefilters modules with each key's dots made optional
+// chains (`import\??\.meta\??\.env\??\.KEY`), so only these spellings are
+// certain to be replaced.
+const DIRECT_IMPORT_META_ENV_READ_RE = /^import\??\.meta\??\.env\??\.([A-Za-z_$][\w$]*)$/;
+
+function evaluateImportMetaEnvCondition(
+  node: ESTree.Node,
+  replacement: Readonly<Record<string, string | boolean>>,
+  propertyOnly: PropertyOnlyKeys | undefined,
+  isTest: boolean,
+): boolean | null {
+  const key = importMetaEnvKey(node, propertyOnly);
+  if (key !== null) {
+    if (!Object.hasOwn(replacement, key)) return null;
+    const value = replacement[key];
+    // A boolean read is its own value. A string read is only folded where
+    // just its truthiness is observed.
+    if (typeof value === "boolean") return value;
+    return isTest ? value !== "" : null;
+  }
+  if (node.type === "UnaryExpression" && node.operator === "!") {
+    const value = evaluateImportMetaEnvCondition(node.argument, replacement, propertyOnly, true);
+    return value === null ? null : !value;
+  }
+  if (node.type !== "BinaryExpression") return null;
+  if (!["==", "===", "!=", "!=="].includes(String(node.operator))) return null;
+
+  const leftKey = importMetaEnvKey(node.left, propertyOnly);
+  const rightKey = leftKey === null ? importMetaEnvKey(node.right, propertyOnly) : null;
+  const memberKey = leftKey ?? rightKey;
+  if (memberKey === null || !Object.hasOwn(replacement, memberKey)) return null;
+  const value = replacement[memberKey];
+  const other = leftKey !== null ? node.right : node.left;
+  // Only a literal of the value's own type, so loose equality can't coerce.
+  const comparedValue =
+    typeof value === "boolean" ? booleanLiteralValue(other) : stringLiteralValue(other);
+  if (comparedValue === null) return null;
+
+  const equal = value === comparedValue;
+  return node.operator === "==" || node.operator === "===" ? equal : !equal;
+}
+
 type EvaluatedCondition = {
   value: boolean;
   effects: ESTree.Node[];
@@ -246,17 +405,43 @@ function combineConditions(
 }
 
 /**
+ * Whether `node` evaluates to a reference (a binding or a property), or is an
+ * anonymous function, arrow or class that a binding would name, through
+ * syntax-only wrappers such as `as` and `!` that type erasure removes.
+ */
+function isReferenceOrAnonymousDefinition(node: ESTree.Node): boolean {
+  const expression = unwrapExpression(node);
+  if (!expression) return false;
+  if (
+    expression.type === "Identifier" ||
+    expression.type === "MemberExpression" ||
+    expression.type === "ArrowFunctionExpression"
+  ) {
+    return true;
+  }
+  return (
+    (expression.type === "FunctionExpression" || expression.type === "ClassExpression") &&
+    expression.id === null
+  );
+}
+
+/** The replacements, with the source of the module being folded. */
+type EvaluationReplacements = ConsumerEnvironmentReplacements & { source: string };
+
+/**
  * Evaluates `node` when the consumer environment decides it. `isTest` is true
  * where only the result's truthiness is observed (an `if` or ternary test,
  * and the `&&`/`||` operands within one).
  */
 function evaluateConsumerCondition(
   node: ESTree.Node,
-  replacements: ConsumerEnvironmentReplacements,
+  replacements: EvaluationReplacements,
   scope: AstScope,
   isTest: boolean,
 ): EvaluatedCondition | null {
   if (node.type === "LogicalExpression") {
+    const pruneUnknownLeft =
+      replacements.pruneUnreachableImports || (isTest && replacements.pruneUnreachableTests);
     const left = evaluateConsumerCondition(node.left, replacements, scope, isTest);
     if (node.operator === "&&") {
       if (left?.value === false) return left;
@@ -266,7 +451,7 @@ function evaluateConsumerCondition(
       }
       const right = evaluateConsumerCondition(node.right, replacements, scope, isTest);
       if (
-        replacements.pruneUnreachableImports &&
+        pruneUnknownLeft &&
         right?.value === false &&
         right.environment &&
         right.effects.length === 0
@@ -281,14 +466,16 @@ function evaluateConsumerCondition(
       }
       const right = evaluateConsumerCondition(node.right, replacements, scope, isTest);
       if (
-        replacements.pruneUnreachableImports &&
+        pruneUnknownLeft &&
         right?.value === true &&
         right.environment &&
         right.effects.length === 0
       ) {
         return { value: true, effects: [node.left], environment: true };
       }
-    } else if (node.operator === "??" && left !== null) {
+    } else if (node.operator === "??" && left !== null && left.effects.length === 0) {
+      // A left side that keeps an operand, such as `x && false`, is nullish
+      // when `x` is, so `??` may still select its right side.
       return left;
     }
     return null;
@@ -302,6 +489,17 @@ function evaluateConsumerCondition(
   }
   if (replacements.nextRuntime !== undefined) {
     const result = evaluateNextRuntimeComparison(node, replacements.nextRuntime, scope, isTest);
+    if (result !== null) return { value: result, effects: [], environment: true };
+  }
+  if (replacements.importMetaEnv !== undefined) {
+    const result = evaluateImportMetaEnvCondition(
+      node,
+      replacements.importMetaEnv,
+      replacements.importMetaEnvPropertyOnly
+        ? { keys: replacements.importMetaEnvPropertyOnly, source: replacements.source }
+        : undefined,
+      isTest,
+    );
     if (result !== null) return { value: result, effects: [], environment: true };
   }
   if (replacements.processBrowser === undefined) return null;
@@ -320,7 +518,7 @@ function hoistedVarDeclaration(discarded: ESTree.Node | null | undefined): strin
 /** Like {@link evaluateConsumerCondition}, but only results the environment decided. */
 function evaluateEnvironmentCondition(
   node: ESTree.Node,
-  replacements: ConsumerEnvironmentReplacements,
+  replacements: EvaluationReplacements,
   scope: AstScope,
   isTest: boolean,
 ): EvaluatedCondition | null {
@@ -375,10 +573,19 @@ export function replaceConsumerEnvironmentConditions(
     ((/\bprocess\b/.test(code) && /\bbrowser\b/.test(code)) || sourceEscapePattern.test(code));
   const mayContainNextRuntime =
     replacements.nextRuntime !== undefined && /\bNEXT_RUNTIME\b/.test(code);
-  if (!mayContainTypeofWindow && !mayContainProcessBrowser && !mayContainNextRuntime) return null;
+  const mayContainImportMetaEnv =
+    replacements.importMetaEnv !== undefined && IMPORT_META_ENV_RE.test(code);
+  if (
+    !mayContainTypeofWindow &&
+    !mayContainProcessBrowser &&
+    !mayContainNextRuntime &&
+    !mayContainImportMetaEnv
+  ) {
+    return null;
+  }
 
   const extension = path.extname(stripViteModuleQuery(id));
-  const lang =
+  let lang: "ts" | "tsx" | "jsx" | "js" =
     extension === ".ts" || extension === ".mts" || extension === ".cts"
       ? "ts"
       : extension === ".tsx"
@@ -386,7 +593,12 @@ export function replaceConsumerEnvironmentConditions(
         : extension === ".jsx"
           ? "jsx"
           : "js";
-  const parsed = parseSync(id, code, { lang, preserveParens: false });
+  let parsed = parseSync(id, code, { lang, preserveParens: false });
+  if (parsed.errors.length > 0 && lang === "js") {
+    // This runs before `vinext:jsx-in-js`, and `.js` files may contain JSX.
+    lang = "jsx";
+    parsed = parseSync(id, code, { lang, preserveParens: false });
+  }
   if (parsed.errors.length > 0) return null;
   if (
     replacements.onlyIfScannedImportsChange &&
@@ -395,13 +607,27 @@ export function replaceConsumerEnvironmentConditions(
     return null;
   }
   const ast = parsed.program;
+  const evaluation: EvaluationReplacements = { ...replacements, source: code };
 
   const output = new MagicString(code);
   let changed = false;
 
+  // Folds compose: a node's own edits are made before its parent's, and each
+  // fold edits only the gaps around the nodes it keeps. An empty gap's text is
+  // attached to the kept node it touches, so a parent's overwrite of its own
+  // gap next to that node cannot drop it.
   function overwriteGap(start: number, end: number, content: string): void {
     if (start === end) {
       output.appendLeft(start, content);
+    } else {
+      output.overwrite(start, end, content);
+    }
+  }
+
+  /** Like {@link overwriteGap}, for the gap before a kept node starting at `end`. */
+  function overwriteOpeningGap(start: number, end: number, content: string): void {
+    if (start === end) {
+      output.prependRight(end, content);
     } else {
       output.overwrite(start, end, content);
     }
@@ -443,7 +669,7 @@ export function replaceConsumerEnvironmentConditions(
     const scope = createChildScope(node, parentScope) ?? parentScope;
 
     if (node.type === "IfStatement") {
-      const result = evaluateEnvironmentCondition(node.test, replacements, scope, true);
+      const result = evaluateEnvironmentCondition(node.test, evaluation, scope, true);
       if (result !== null) {
         const selected = result.value ? node.consequent : node.alternate;
         // A discarded branch's `var` bindings are hoisted out of it, so they
@@ -484,27 +710,38 @@ export function replaceConsumerEnvironmentConditions(
     }
 
     if (node.type === "ConditionalExpression") {
-      const result = evaluateEnvironmentCondition(node.test, replacements, scope, true);
+      const result = evaluateEnvironmentCondition(node.test, evaluation, scope, true);
       const selected = result?.value ? node.consequent : node.alternate;
       if (result !== null) {
         if (result.effects.length > 0) {
           const effects = result.effects;
           for (const effect of effects) visit(effect, scope);
           visit(selected, scope);
-          overwriteGap(node.start, effects[0].start, "((");
+          overwriteOpeningGap(node.start, effects[0].start, "((");
           for (let index = 1; index < effects.length; index++) {
             overwriteGap(effects[index - 1].end, effects[index].start, "), (");
           }
           overwriteGap(effects.at(-1)!.end, selected.start, "), (");
           overwriteGap(selected.end, node.end, "))");
         } else {
-          output.overwrite(node.start, selected.start, "(");
+          // Fold the selected arm first: a nested ternary that ends where this
+          // one does would otherwise overwrite the `)` appended below.
+          visit(selected, scope);
+          // A conditional yields the value of its arm, never a reference, so
+          // `delete (c ? obj.x : 0)` must not delete and
+          // `(c ? obj.method : f)()` must not bind `obj`. Nor is it an
+          // anonymous function definition, so `const f = c ? () => {} : 0`
+          // leaves `f.name` empty.
+          output.overwrite(
+            node.start,
+            selected.start,
+            isReferenceOrAnonymousDefinition(selected) ? "(0, " : "(",
+          );
           if (selected.end < node.end) {
             output.overwrite(selected.end, node.end, ")");
           } else {
             output.appendLeft(selected.end, ")");
           }
-          visit(selected, scope);
         }
         changed = true;
         return;
@@ -512,12 +749,12 @@ export function replaceConsumerEnvironmentConditions(
     }
 
     if (node.type === "LogicalExpression") {
-      const result = evaluateEnvironmentCondition(node, replacements, scope, false);
+      const result = evaluateEnvironmentCondition(node, evaluation, scope, false);
       if (result !== null) {
         const effects = result.effects;
         if (effects.length > 0) {
           for (const effect of effects) visit(effect, scope);
-          overwriteGap(node.start, effects[0].start, "((");
+          overwriteOpeningGap(node.start, effects[0].start, "((");
           for (let index = 1; index < effects.length; index++) {
             overwriteGap(effects[index - 1].end, effects[index].start, "), (");
           }

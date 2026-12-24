@@ -720,6 +720,21 @@ const projectServers = {
       timeout: 120_000,
     },
   },
+  // Production build + start, as the Next.js deploy suite runs
+  // test/e2e/import-meta-env. The build itself checks that requires under
+  // unreachable `import.meta.env` branches are never resolved.
+  "app-router-import-meta-env": {
+    testDir: "./tests/e2e/app-router-import-meta-env",
+    use: { baseURL: "http://localhost:4239" },
+    server: {
+      command:
+        "npx vp run vinext#build && node ../../../packages/vinext/dist/cli.js build && node ../../../packages/vinext/dist/cli.js start --port 4239",
+      cwd: "./tests/fixtures/app-import-meta-env",
+      port: 4239,
+      reuseExistingServer: !process.env.CI,
+      timeout: 120_000,
+    },
+  },
   "app-router-encoded-basepath-i18n": {
     testDir: "./tests/e2e/app-router-encoded-basepath-i18n",
     use: { baseURL: "http://localhost:4196" },
