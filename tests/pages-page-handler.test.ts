@@ -947,8 +947,7 @@ describe("createPagesPageHandler — prerender render errors", () => {
       expect(res.status).toBe(500);
       expect(res.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("page-render");
       expect(
-        (res as Response & { __vinextStreamedHtmlResponse?: boolean })
-          .__vinextStreamedHtmlResponse,
+        (res as Response & { __vinextStreamedHtmlResponse?: boolean }).__vinextStreamedHtmlResponse,
       ).toBe(true);
     } finally {
       consoleError.mockRestore();
