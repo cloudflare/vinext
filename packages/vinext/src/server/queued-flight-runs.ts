@@ -36,6 +36,13 @@ export type QueuedFlightRuns = {
    * failed or was cancelled.
    */
   ended: Promise<void>;
+  /**
+   * Settles as {@link ended} does, and from now on waits for every run, so a
+   * consumer that stops reading in any run, as React's Flight client does
+   * when it fails to decode a chunk, is detected as in a waited-for run: the
+   * source is cancelled and this settles.
+   */
+  untilEnded(): Promise<void>;
 };
 
 /**
@@ -85,6 +92,8 @@ export function trackQueuedFlightRuns(stream: ReadableStream<Uint8Array>): Queue
   let settleRun = noop;
   let run: Promise<void> | null = null;
   let runWaitedFor = false;
+  // Whether every run is waited for, until the end (see `untilEnded`).
+  let waitedToEnd = false;
   const openRun = (): Promise<void> =>
     (run ??= new Promise<void>((resolve) => {
       settleRun = () => {
@@ -167,6 +176,7 @@ export function trackQueuedFlightRuns(stream: ReadableStream<Uint8Array>): Queue
           return;
         }
         startRun();
+        if (waitedToEnd) runWaitedFor = true;
         controller.enqueue(first.value);
         const read = reader.read();
         read.catch(noop);
@@ -202,6 +212,15 @@ export function trackQueuedFlightRuns(stream: ReadableStream<Uint8Array>): Queue
     stream: tracked,
     currentRunConsumed,
     ended,
+    untilEnded() {
+      waitedToEnd = true;
+      // A run in progress is waited for from now on.
+      if (settleRun !== noop) {
+        runWaitedFor = true;
+        watchForStall();
+      }
+      return ended;
+    },
     afterCurrentRun(root) {
       return Promise.resolve(root).then(
         (value) => currentRunConsumed().then(() => value),

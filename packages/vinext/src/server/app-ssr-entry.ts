@@ -748,7 +748,7 @@ export async function handleSsr(
             // queued with the one that completed it, so the tree it renders
             // doesn't stop at a chunk of the same flush (#4770).
             const flight = trackQueuedFlightRuns(ssrStream);
-            if (flightComplete) void flight.ended.then(settleFlightComplete);
+            if (flightComplete) void flight.untilEnded().then(settleFlightComplete);
             flightRoot = flight.afterCurrentRun(
               createFromReadableStream<AppWireElements>(flight.stream, SSR_FLIGHT_OPTIONS),
             );
