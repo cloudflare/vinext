@@ -22,6 +22,7 @@ import {
   VINEXT_INTERCEPTION_ID_HEADER,
   VINEXT_MW_CTX_HEADER,
   VINEXT_PARAMS_HEADER,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_RENDERED_PATH_AND_SEARCH_HEADER,
   VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER,
   VINEXT_ROUTE_MISS_HEADER,
@@ -1425,38 +1426,6 @@ describe("createAppRscHandler", () => {
       expect(new URL(request.url).searchParams.get("tab")).toBe("1");
       expect(request.headers.get("x-vinext-rsc-render-mode")).toBe("prefetch-dynamic-shell");
       expect(props).toMatchObject({ renderMode: "prefetch-dynamic-shell" });
-    }
-  });
-
-  it("marks the prerender 404 request rewritten when a rewrite sends it to another route", async () => {
-    const notFoundRequest = () =>
-      new Request("https://example.test/docs/__vinext_nonexistent_for_404__", {
-        headers: { "x-vinext-prerender-not-found": "1" },
-      });
-    // The rewritten route's render fails; the not-found page never renders.
-    const rewritten = createHandler({
-      configRewrites: {
-        afterFiles: [],
-        beforeFiles: [],
-        fallback: [{ source: "/:path*", destination: "/about" }],
-      },
-      dispatchMatchedPage: async () => new Response("route error", { status: 500 }),
-    });
-    const unrewritten = createHandler({
-      renderNotFound: async () => new Response("not-found error", { status: 500 }),
-    });
-
-    try {
-      vi.stubEnv("VINEXT_PRERENDER", "1");
-      const rewrittenResponse = await rewritten(notFoundRequest(), null);
-      expect(await rewrittenResponse.text()).toBe("route error");
-      expect(rewrittenResponse.headers.get("x-vinext-prerender-rewritten")).toBe("1");
-
-      const notFoundResponse = await unrewritten(notFoundRequest(), null);
-      expect(await notFoundResponse.text()).toBe("not-found error");
-      expect(notFoundResponse.headers.has("x-vinext-prerender-rewritten")).toBe(false);
-    } finally {
-      vi.unstubAllEnvs();
     }
   });
 
@@ -6117,6 +6086,53 @@ describe("createAppRscHandler", () => {
           cookies: ["middleware-cookie=1", "upstream-cookie=1"],
           ...expected,
         });
+      } finally {
+        upstream.closeAllConnections();
+        await new Promise<void>((resolve) => upstream.close(() => resolve()));
+      }
+    },
+  );
+
+  // The build's prerender reads this marker as its own render's error, so a
+  // proxied upstream can't set it, as next.config headers and middleware can't.
+  it.each(["beforeFiles", "afterFiles", "fallback", "middleware"] as const)(
+    "drops vinext's prerender render error marker from a %s external rewrite's upstream",
+    async (rewrite) => {
+      const upstream = createServer((_req, res) => {
+        res.statusCode = 500;
+        res.setHeader(VINEXT_PRERENDER_RENDER_ERROR_HEADER, "not-found");
+        res.setHeader("x-upstream-header", "1");
+        res.end("upstream error");
+      });
+      await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+      const destination = `http://127.0.0.1:${(upstream.address() as AddressInfo).port}/proxy`;
+      const configRewrite = [{ source: "/outside", destination }];
+
+      try {
+        const handler = createHandler({
+          configHeaders: [],
+          configRewrites: {
+            beforeFiles: rewrite === "beforeFiles" ? configRewrite : [],
+            afterFiles: rewrite === "afterFiles" ? configRewrite : [],
+            fallback: rewrite === "fallback" ? configRewrite : [],
+          },
+          middlewareModule: {
+            default() {
+              const headers = new Headers();
+              if (rewrite === "middleware") headers.set("x-middleware-rewrite", destination);
+              else headers.set("x-middleware-next", "1");
+              return new Response(null, { headers });
+            },
+          },
+          matchRoute: () => null,
+        });
+
+        const response = await handler(new Request("https://example.test/docs/outside"), null);
+
+        expect(response.status).toBe(500);
+        expect(await response.text()).toBe("upstream error");
+        expect(response.headers.get("x-upstream-header")).toBe("1");
+        expect(response.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
       } finally {
         upstream.closeAllConnections();
         await new Promise<void>((resolve) => upstream.close(() => resolve()));

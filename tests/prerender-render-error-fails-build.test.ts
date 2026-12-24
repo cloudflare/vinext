@@ -73,7 +73,7 @@ it("fails `vinext build` when a prerendered page throws while it renders (defaul
   for (const route of failedRoutes) {
     expect(output).toMatch(new RegExp(`\\n\\s+${route}: `));
   }
-  expect(output).toContain("/404: RSC handler returned 500 for the not-found page");
+  expect(output).toMatch(/\n\s+\/404: RSC handler returned 500\n/);
   expect(output).toMatch(/\n\s+\/404: renderPage returned 500 for \/404/);
   // A page without segment config is prerendered speculatively, and skipped
   // when its render fails.

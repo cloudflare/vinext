@@ -8,7 +8,7 @@
  * Previously housed in server/app-dev-server.ts.
  */
 import fs from "node:fs";
-import { buildAppRscManifestCode } from "./app-rsc-manifest.js";
+import { buildAppRscManifestCode, type AppRootSegmentPaths } from "./app-rsc-manifest.js";
 import { resolveEntryPath } from "./runtime-entry-module.js";
 import { VIRTUAL_USE_CACHE_MEMORY_SIZE } from "./use-cache-memory-size-module.js";
 import { toSlash } from "pathslash";
@@ -221,6 +221,8 @@ type AppRouterConfig = {
   inlineCss?: boolean;
   /** Enable standalone route-miss 404 handling (from experimental.globalNotFound). */
   globalNotFound?: boolean;
+  /** Load forbidden and unauthorized files (from experimental.authInterrupts). */
+  authInterrupts?: boolean;
   /** Enables Next.js Cache Components semantics for App Router document HTML. */
   cacheComponents?: boolean;
   /** Reads an MDX source's ESM exports, as the prerender listing does. */
@@ -243,6 +245,8 @@ type AppRouterConfig = {
   globalNotFoundPath?: string | null;
   /** Absolute path to `app/not-found.{tsx,ts,js,jsx}` when present. */
   appNotFoundPath?: string | null;
+  /** The app directory's own error, loading, forbidden and unauthorized files. */
+  appRootSegmentPaths?: AppRootSegmentPaths | null;
   /**
    * When true, the project has a `pages/` directory alongside the App Router.
    * The generated RSC entry exposes `/__vinext/prerender/pages-static-paths`
@@ -904,6 +908,7 @@ export function generateRscEntry(
     globalNotFoundPath:
       config?.globalNotFound === true ? (config.globalNotFoundPath ?? null) : null,
     appNotFoundPath: config?.appNotFoundPath ?? null,
+    appRootSegmentPaths: config?.appRootSegmentPaths ?? null,
     projectRoot: config?.projectRoot,
   });
   const {
@@ -919,6 +924,7 @@ export function generateRscEntry(
     rootLayoutVars,
     hasAppRootLayout,
     appNotFoundVar,
+    appRootSegmentLoaderVars,
     globalErrorVar,
     globalNotFoundImportSpecifier,
   } = manifestCode;
@@ -1490,8 +1496,16 @@ function __createFallbackRenderer() {
   globalErrorModule: ${globalErrorVar ? globalErrorVar : "null"},
   loadGlobalNotFoundModule: __loadGlobalNotFoundModule,
   globalNotFoundEnabled: ${config?.globalNotFound === true},
+  authInterrupts: ${config?.authInterrupts === true},
   hasAppRootLayout: ${hasAppRootLayout},
   appNotFoundModule: ${appNotFoundVar ?? "null"},
+  appRootSegmentLoaders: {
+    layout: ${appRootSegmentLoaderVars.layout ?? "null"},
+    error: ${appRootSegmentLoaderVars.error ?? "null"},
+    loading: ${appRootSegmentLoaderVars.loading ?? "null"},
+    forbidden: ${appRootSegmentLoaderVars.forbidden ?? "null"},
+    unauthorized: ${appRootSegmentLoaderVars.unauthorized ?? "null"},
+  },
   metadataRoutes,
   ssrLoader() {
     return import.meta.viteRsc.loadModule("ssr", "index");
@@ -1571,6 +1585,7 @@ async function buildPageElements(route, params, routePath, pageRequest, displayP
     rootNotFoundModule: ${rootNotFoundVar ? rootNotFoundVar : "null"},
     rootForbiddenModule: ${rootForbiddenVar ? rootForbiddenVar : "null"},
     rootUnauthorizedModule: ${rootUnauthorizedVar ? rootUnauthorizedVar : "null"},
+    authInterrupts: ${config?.authInterrupts === true},
     metadataRoutes,
     basePath: __basePath,
     trailingSlash: __trailingSlash,
@@ -1763,6 +1778,7 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
           observePageSearchParamsAccess: buildOptions?.observePageSearchParamsAccess === true,
           isForceStatic: buildOptions?.isForceStatic === true,
           isUncacheableRender: buildOptions?.isUncacheableRender === true,
+          isStorableRender: buildOptions?.isStorableRender,
           routeTreeOnlyPrefetchShell: buildOptions?.routeTreeOnlyPrefetchShell === true,
           mountedLayouts: buildOptions?.mountedLayouts ?? null,
           serveStreamingMetadata: buildOptions?.serveStreamingMetadata,

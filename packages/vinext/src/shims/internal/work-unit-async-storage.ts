@@ -26,6 +26,29 @@ export type PrerenderStore = {
   readonly route?: string;
   /** Interrupts the owning prerender without exposing a catchable error to user code. */
   readonly signalPrerenderBailout?: (expression: string) => void;
+  /**
+   * Fails the owning prerender with `error`, whatever user code does with it,
+   * like Next.js's `workStore.invalidDynamicUsageError`.
+   */
+  readonly signalPrerenderError?: (error: Error) => void;
+  /**
+   * Keeps the owning prerender open until `settled` resolves, so a `"use
+   * cache"` call that times out fails it even when the page didn't wait on the
+   * call, like the `cacheSignal` reads Next.js waits for (`cacheReady()`)
+   * before it accepts a prerender.
+   */
+  readonly trackPrerenderCacheRead?: (settled: Promise<void>) => void;
+  /**
+   * Counts a `"use cache"` call's read from once its key is built until
+   * `settled` resolves, like Next.js's `cacheSignal.beginRead()` and
+   * `endRead()`, for `prerenderCacheInputReady`.
+   */
+  readonly trackPrerenderCacheLookup?: (settled: Promise<void>) => void;
+  /**
+   * Resolves once no read counted by `trackPrerenderCacheLookup` is pending,
+   * after a microtask and a tick, like Next.js's `cacheSignal.inputReady()`.
+   */
+  readonly prerenderCacheInputReady?: () => Promise<void>;
 };
 
 export type CacheStore = {

@@ -442,6 +442,11 @@ export type NextConfig = {
   /** Maximum age in seconds for stale ISR entries before blocking regeneration. */
   expireTime?: number;
   /**
+   * Seconds a page may take to prerender. vinext reads it only to clamp the
+   * `"use cache"` fill timeout during prerendering. Defaults to 60.
+   */
+  staticPageGenerationTimeout?: number;
+  /**
    * Maximum total length (in characters) of the preload `Link` header emitted
    * during App Router SSR. React drops whole entries once the limit is
    * exceeded; `0` disables emission entirely. Defaults to 6000.
@@ -530,6 +535,12 @@ export type NextConfig = {
      * Deprecated in Next.js in favour of `cacheComponents`.
      */
     useCache?: boolean;
+    /**
+     * How long a `"use cache"` fill may run, in seconds, before it fails with a
+     * timeout error. Defaults to 90% of `staticPageGenerationTimeout`. In a
+     * prerender it is clamped to that value.
+     */
+    useCacheTimeout?: number;
     /**
      * Subresource Integrity: production builds add `integrity` to the App
      * Router's framework scripts.
@@ -698,12 +709,24 @@ export type ResolvedNextConfig = {
   nextScriptWorkers: boolean;
   /** Enable standalone route-miss 404 handling (from experimental.globalNotFound). */
   globalNotFound: boolean;
+  /**
+   * `experimental.authInterrupts`. Next.js loads forbidden and unauthorized
+   * files only when it is on, so only then are their default exports checked.
+   */
+  authInterrupts: boolean;
   /** Parsed body size limit for server actions in bytes (from experimental.serverActions.bodySizeLimit). Defaults to 1MB. */
   serverActionsBodySizeLimit: number;
   /** Verbatim body size limit config value (e.g. "2mb") for the "Body exceeded {limit} limit" error. Defaults to "1 MB". */
   serverActionsBodySizeLimitLabel: string;
   /** Route-level expire fallback in seconds for ISR entries with numeric revalidate. */
   expireTime: number;
+  /** `staticPageGenerationTimeout` in seconds. Defaults to 60. */
+  staticPageGenerationTimeout: number;
+  /**
+   * `experimental.useCacheTimeout` in seconds: how long a `"use cache"` fill
+   * may run. Defaults to 90% of `staticPageGenerationTimeout`.
+   */
+  useCacheTimeout: number;
   /**
    * Maximum total length (in characters) of the preload `Link` header emitted
    * during App Router SSR. `0` disables emission. Defaults to 6000.
@@ -894,7 +917,34 @@ const CONFIG_FILES = [
   "next.config.cjs",
 ];
 const DEFAULT_EXPIRE_TIME = 31_536_000;
+// Next.js's `defaultConfig.staticPageGenerationTimeout`, in seconds.
+const DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT = 60;
 const DEFAULT_TRANSPILED_PACKAGES = ["geist"];
+
+function readConfiguredSeconds(value: unknown): number | undefined {
+  return value === undefined || value === null ? undefined : Number(value);
+}
+
+/**
+ * Resolve `staticPageGenerationTimeout` and `experimental.useCacheTimeout`,
+ * in seconds. Like Next.js (server/config.ts), an unset `useCacheTimeout`
+ * defaults to 90% of `staticPageGenerationTimeout`.
+ */
+function resolveUseCacheTimeouts(
+  staticPageGenerationTimeoutConfig: unknown,
+  useCacheTimeoutConfig: unknown,
+): { staticPageGenerationTimeout: number; useCacheTimeout: number } {
+  // Like Next.js, a configured value is kept, even zero, negative, `Infinity`,
+  // NaN or a non-number: its config schema only warns about those, and its
+  // defaults apply only to unset (`undefined` or `null`) values. Next.js's
+  // timer arithmetic coerces a non-number, as `Number()` does here.
+  const staticPageGenerationTimeout =
+    readConfiguredSeconds(staticPageGenerationTimeoutConfig) ??
+    DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT;
+  const useCacheTimeout =
+    readConfiguredSeconds(useCacheTimeoutConfig) ?? staticPageGenerationTimeout * 0.9;
+  return { staticPageGenerationTimeout, useCacheTimeout };
+}
 
 /**
  * Default cap for the App Router preload `Link` header length, matching the
@@ -1001,7 +1051,11 @@ function warnConfigLoadFailure(filename: string, err: Error): void {
  * config that mutates it cannot leak into later loads.
  */
 function createFunctionConfigDefaults(): NextConfig {
-  return { pageExtensions: [...DEFAULT_PAGE_EXTENSIONS], compress: true };
+  return {
+    pageExtensions: [...DEFAULT_PAGE_EXTENSIONS],
+    compress: true,
+    staticPageGenerationTimeout: DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT,
+  };
 }
 
 /**
@@ -2323,9 +2377,11 @@ export async function resolveNextConfig(
       inlineCss: false,
       nextScriptWorkers: false,
       globalNotFound: false,
+      authInterrupts: false,
       serverActionsBodySizeLimit: 1 * 1024 * 1024,
       serverActionsBodySizeLimitLabel: "1 MB",
       expireTime: DEFAULT_EXPIRE_TIME,
+      ...resolveUseCacheTimeouts(undefined, undefined),
       reactMaxHeadersLength: DEFAULT_REACT_MAX_HEADERS_LENGTH,
       htmlLimitedBots: undefined,
       serverExternalPackages: [],
@@ -2546,6 +2602,7 @@ export async function resolveNextConfig(
   const inlineCss = experimental?.inlineCss === true;
   const nextScriptWorkers = Boolean(experimental?.nextScriptWorkers);
   const globalNotFound = experimental?.globalNotFound === true;
+  const authInterrupts = experimental?.authInterrupts === true;
   const prefetchInlining = normalizePrefetchInliningConfig(experimental?.prefetchInlining);
 
   // Validate experimental.appShells co-flags. Next.js requires all of the
@@ -2798,9 +2855,11 @@ export async function resolveNextConfig(
     inlineCss,
     nextScriptWorkers,
     globalNotFound,
+    authInterrupts,
     serverActionsBodySizeLimit,
     serverActionsBodySizeLimitLabel,
     expireTime,
+    ...resolveUseCacheTimeouts(config.staticPageGenerationTimeout, experimental?.useCacheTimeout),
     reactMaxHeadersLength:
       typeof config.reactMaxHeadersLength === "number"
         ? config.reactMaxHeadersLength
