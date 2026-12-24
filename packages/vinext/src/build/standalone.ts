@@ -75,7 +75,7 @@ function runtimeDeps(pkg: PackageJson): string[] {
  * The manifest (`dist/server/vinext-externals.json`) contains the exact set of
  * npm packages that the bundler left external in the SSR/RSC output — i.e.
  * packages that the server bundle actually imports at runtime — and which of
- * them the config externalizes explicitly. Using this
+ * them it couldn't resolve. Using this
  * instead of scanning emitted files with regexes or seeding from
  * `package.json#dependencies` avoids both false negatives (missed imports) and
  * false positives (client-only deps that are never loaded server-side).
@@ -84,7 +84,7 @@ function runtimeDeps(pkg: PackageJson): string[] {
  * running against a build that predates this feature).
  */
 function readServerExternalsManifest(serverDir: string): ServerExternalsManifest {
-  const empty: ServerExternalsManifest = { packages: [], explicit: [] };
+  const empty: ServerExternalsManifest = { packages: [], unresolved: [] };
   const manifestPath = path.join(serverDir, "vinext-externals.json");
   if (!fs.existsSync(manifestPath)) {
     return empty;
@@ -101,7 +101,7 @@ function readServerExternalsManifest(serverDir: string): ServerExternalsManifest
     Array.isArray(value)
       ? value.filter((packageName): packageName is string => typeof packageName === "string")
       : [];
-  return { packages: names(manifest.packages), explicit: names(manifest.explicit) };
+  return { packages: names(manifest.packages), unresolved: names(manifest.unresolved) };
 }
 
 function resolvePackageJsonPath(packageName: string, resolver: NodeRequire): string | null {
@@ -151,7 +151,7 @@ function copyPackageAndRuntimeDeps(
   initialPackages: string[],
   alreadyCopied?: Set<string>,
   isExcluded: OutputFileTracing["isExcluded"] = () => false,
-  explicitExternals: ReadonlySet<string> = new Set(initialPackages),
+  unresolvedExternals: ReadonlySet<string> = new Set(),
 ): string[] {
   // Returns the full set of package names in `copied` after the BFS completes —
   // including any entries that were already in `alreadyCopied` before this call.
@@ -167,12 +167,12 @@ function copyPackageAndRuntimeDeps(
     resolver: rootResolver,
     // The bundler also leaves external a `require()` it can't resolve inside
     // a try/catch, such as sharp's `require("@img/sharp-libvips-dev/include")`
-    // (an unguarded one fails the build). A package the root declares as a
-    // dependency, or the config externalizes, must resolve; like Next.js's
-    // file trace, skip any other one that isn't installed.
+    // (an unguarded one fails the build). Like Next.js's file trace, skip a
+    // package whose every import is such a require when it isn't installed,
+    // unless the root declares it as a dependency.
     optional:
       rootOptional.has(packageName) ||
-      (!rootRequired.has(packageName) && !explicitExternals.has(packageName)),
+      (!rootRequired.has(packageName) && unresolvedExternals.has(packageName)),
   }));
 
   while (queue.length > 0) {
@@ -363,7 +363,7 @@ export function emitStandaloneOutput(options: StandaloneBuildOptions): Standalon
     initialPackages,
     copiedSet,
     tracing?.isExcluded,
-    new Set(externalsManifest.explicit),
+    new Set(externalsManifest.unresolved),
   );
 
   // Always embed the exact vinext runtime that produced this build.

@@ -1,0 +1,32 @@
+// Built by tests/server-externals-manifest.test.ts. None of these packages is
+// installed.
+import configExternal from "config-external-missing";
+import pluginExternal from "plugin-external-missing";
+import mixed from "mixed-missing";
+import lib from "./lib.js";
+
+export default [configExternal, pluginExternal, mixed, lib];
+
+// Guarded imports the bundler can't resolve, like sharp's
+// `require("@img/sharp-libvips-dev/include")`.
+export async function loadOptional() {
+  let guarded = null;
+  try {
+    guarded = await import("guarded-missing/include");
+  } catch {
+    // Optional.
+  }
+  let mixedOptional = null;
+  try {
+    mixedOptional = await import("mixed-missing/optional");
+  } catch {
+    // Optional, but `mixed-missing` itself is imported unguarded above.
+  }
+  let importerOptional = null;
+  try {
+    importerOptional = await import("importer-external-missing");
+  } catch {
+    // Optional here, but `lib.js` imports it unguarded.
+  }
+  return [guarded, mixedOptional, importerOptional];
+}

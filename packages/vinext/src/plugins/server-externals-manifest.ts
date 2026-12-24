@@ -17,88 +17,88 @@ import { packageNameFromSpecifier } from "../utils/package-name.js";
  * Using the bundler's own import graph (`chunk.imports` + `chunk.dynamicImports`)
  * is authoritative: no text parsing, no regex, no guessing.
  *
- * The written JSON lists the external package names, and which of them the
- * config externalizes explicitly (`resolve.external`, which carries
- * `ssr.external` and `serverExternalPackages`, or `build.rolldownOptions.external`):
+ * The written JSON lists the external package names, and the ones the bundler
+ * couldn't resolve at all:
  *   { "packages": ["react", "react-dom", "@img/sharp-libvips-dev"],
- *     "explicit": ["react", "react-dom"] }
+ *     "unresolved": ["@img/sharp-libvips-dev"] }
  *
- * The bundler also leaves external a `require()` it can't resolve inside a
- * try/catch, such as sharp's `require("@img/sharp-libvips-dev/include")`. An
- * unguarded import it can't resolve fails the build, so an external that is
- * neither explicit nor installed is one of those guarded requires.
+ * The bundler leaves external a `require()` it can't resolve inside a
+ * try/catch, such as sharp's `require("@img/sharp-libvips-dev/include")` (an
+ * unguarded one fails the build). Such an import reaches this plugin's
+ * `resolveId`, which runs last, unresolved: a plugin, Vite's `ssr.external`
+ * (which carries `serverExternalPackages`) or the `external` option externalizes
+ * an import before that. A package is `unresolved` only when every import of
+ * it in the bundle came through that way.
  *
  * `emitStandaloneOutput` reads this file and uses it as the seed list for the
  * BFS `node_modules/` copy, replacing the old regex-scan approach.
  */
 export type ServerExternalsManifest = {
   packages: string[];
-  explicit: string[];
+  unresolved: string[];
 };
 
-type ExternalOption =
-  | boolean
-  | string
-  | RegExp
-  | readonly (string | RegExp)[]
-  | ((id: string, parentId: string | undefined, isResolved: boolean) => unknown)
-  | undefined;
-
-type ExternalsConfig = {
-  resolve?: { external?: unknown };
-  build?: { rolldownOptions?: { external?: unknown }; rollupOptions?: { external?: unknown } };
-};
-
-function matchesExternalOption(option: unknown, specifier: string, packageName: string): boolean {
-  const external = option as ExternalOption;
-  if (external === true) return true;
-  if (typeof external === "string") {
-    return external === specifier || packageNameFromSpecifier(external) === packageName;
-  }
-  if (external instanceof RegExp) return external.test(specifier);
-  if (Array.isArray(external)) {
-    return external.some((entry) => matchesExternalOption(entry, specifier, packageName));
-  }
-  if (typeof external === "function") {
-    try {
-      return Boolean(external(specifier, undefined, false));
-    } catch {
-      // A user external function that throws on this call shape decides
-      // nothing about the specifier; treat it as not explicit.
-      return false;
-    }
-  }
-  return false;
+function isServerEnvironment(name: string | undefined): name is "rsc" | "ssr" {
+  return name === "rsc" || name === "ssr";
 }
 
-function isExplicitExternal(
-  config: ExternalsConfig | undefined,
-  specifier: string,
-  packageName: string,
-): boolean {
-  if (!config) return false;
-  return (
-    matchesExternalOption(config.resolve?.external, specifier, packageName) ||
-    matchesExternalOption(
-      config.build?.rolldownOptions?.external ?? config.build?.rollupOptions?.external,
-      specifier,
-      packageName,
-    )
-  );
+function importKey(importer: string, specifier: string): string {
+  return `${importer}\0${specifier}`;
 }
+
 export function createServerExternalsManifestPlugin(): Plugin {
   // Accumulate external specifiers across all server environments (rsc + ssr).
   // Both environments run writeBundle; we merge their results so Pages Router
   // builds (ssr only) and App Router builds (rsc + ssr) both produce a
   // complete manifest.
   const externals = new Set<string>();
-  const explicit = new Set<string>();
+  // Per server environment: the imports no plugin or `external` option
+  // resolved, and the packages some other import names ("all" when every
+  // import resolved).
+  const unresolvedImports = new Map<string, Set<string>>();
+  const resolvedImportPackages = new Map<string, Set<string> | "all">();
+  const unresolvedExternals = new Set<string>();
+  const resolvedExternals = new Set<string>();
   let outDir: string | null = null;
 
   return {
     name: "vinext:server-externals-manifest",
     apply: "build",
     enforce: "post",
+
+    resolveId: {
+      order: "post",
+      // Bare specifiers only: relative, absolute and virtual ids aren't packages.
+      filter: { id: /^[^./\0]/ },
+      handler(specifier, importer) {
+        const envName = this.environment?.name;
+        if (!importer || !isServerEnvironment(envName)) return null;
+        let imports = unresolvedImports.get(envName);
+        if (!imports) unresolvedImports.set(envName, (imports = new Set()));
+        imports.add(importKey(importer, specifier));
+        return null;
+      },
+    },
+
+    generateBundle() {
+      const envName = this.environment?.name;
+      if (!isServerEnvironment(envName)) return;
+      const imports = unresolvedImports.get(envName);
+      if (!imports) {
+        resolvedImportPackages.set(envName, "all");
+        return;
+      }
+      const packages = new Set<string>();
+      for (const moduleId of this.getModuleIds()) {
+        const info = this.getModuleInfo(moduleId);
+        if (!info) continue;
+        for (const imported of [...info.importedIds, ...info.dynamicallyImportedIds]) {
+          const pkg = packageNameFromSpecifier(imported);
+          if (pkg && !imports.has(importKey(moduleId, imported))) packages.add(pkg);
+        }
+      }
+      resolvedImportPackages.set(envName, packages);
+    },
 
     writeBundle: {
       sequential: true,
@@ -107,7 +107,7 @@ export function createServerExternalsManifestPlugin(): Plugin {
         const envName = this.environment?.name;
         // Only collect from server environments (rsc = App Router RSC build,
         // ssr = Pages Router SSR build or App Router SSR build).
-        if (envName !== "rsc" && envName !== "ssr") return;
+        if (!isServerEnvironment(envName)) return;
 
         const dir = options.dir;
         if (!dir) return;
@@ -146,8 +146,13 @@ export function createServerExternalsManifestPlugin(): Plugin {
             const pkg = packageNameFromSpecifier(specifier);
             if (!pkg) continue;
             externals.add(pkg);
-            const config = (this.environment as { config?: ExternalsConfig } | undefined)?.config;
-            if (isExplicitExternal(config, specifier, pkg)) explicit.add(pkg);
+            // Without the module graph, take every external as resolved.
+            const resolvedPackages = resolvedImportPackages.get(envName);
+            if (resolvedPackages instanceof Set && !resolvedPackages.has(pkg)) {
+              unresolvedExternals.add(pkg);
+            } else {
+              resolvedExternals.add(pkg);
+            }
           }
         }
 
@@ -158,7 +163,7 @@ export function createServerExternalsManifestPlugin(): Plugin {
           const manifestPath = path.join(outDir, "vinext-externals.json");
           const manifest: ServerExternalsManifest = {
             packages: [...externals],
-            explicit: [...explicit],
+            unresolved: [...unresolvedExternals].filter((pkg) => !resolvedExternals.has(pkg)),
           };
           fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n", "utf-8");
         }

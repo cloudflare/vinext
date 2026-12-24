@@ -18,10 +18,10 @@ function writeFile(root: string, relativePath: string, content: string): void {
 
 /**
  * The `vinext-externals.json` the build writes: `packages` the bundle left
- * external, and the ones the config externalizes (all, unless given).
+ * external, and the ones whose every import the bundler couldn't resolve.
  */
-function externalsManifest(packages: string[], explicit: string[] = packages): string {
-  return JSON.stringify({ packages, explicit });
+function externalsManifest(packages: string[], unresolved: string[] = []): string {
+  return JSON.stringify({ packages, unresolved });
 }
 
 function writePackage(
@@ -380,7 +380,7 @@ describe("emitStandaloneOutput", () => {
     ).toThrow('Failed to resolve required runtime dependency "missing-required"');
   });
 
-  it("skips a manifest package neither the app nor its config names when it isn't installed", () => {
+  it("skips an unresolved external the app doesn't declare when it isn't installed", () => {
     // The bundler leaves external a `require()` it can't resolve in a
     // try/catch: a bundled sharp names `@img/sharp-libvips-dev` from
     // `try { require("@img/sharp-libvips-dev/include") } catch {}`.
@@ -397,7 +397,7 @@ describe("emitStandaloneOutput", () => {
     writeFile(
       appRoot,
       "dist/server/vinext-externals.json",
-      externalsManifest(["dep-a", "@img/sharp-libvips-dev"], []),
+      externalsManifest(["dep-a", "@img/sharp-libvips-dev"], ["@img/sharp-libvips-dev"]),
     );
     writePackage(appRoot, "dep-a");
 
@@ -423,9 +423,10 @@ describe("emitStandaloneOutput", () => {
     expect(result.copiedPackages).not.toContain("@img/sharp-libvips-dev");
   });
 
-  it("fails for a package the config externalizes that isn't installed", () => {
-    // `serverExternalPackages` or `ssr.external` leave a live import of the
-    // package in the bundle, whether or not the app declares it.
+  it("fails for an external a plugin or the config decided that isn't installed", () => {
+    // `serverExternalPackages`, `ssr.external`, the `external` option or a
+    // plugin leave a live import of the package in the bundle, whether or not
+    // the app declares it.
     const appRoot = path.join(tmpDir, "app");
     fs.mkdirSync(appRoot, { recursive: true });
 
@@ -435,7 +436,7 @@ describe("emitStandaloneOutput", () => {
     writeFile(
       appRoot,
       "dist/server/vinext-externals.json",
-      externalsManifest(["missing-explicit"], ["missing-explicit"]),
+      externalsManifest(["missing-explicit"]),
     );
 
     const fakeVinextRoot = path.join(tmpDir, "fake-vinext");
