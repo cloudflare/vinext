@@ -6335,11 +6335,13 @@ describe("app page dispatch", () => {
       sourceSlots,
       targetSlots,
       whole = false,
+      renderMode,
     }: {
       intercepts: boolean;
       sourceSlots: NonNullable<TestRoute["slots"]>;
       targetSlots: NonNullable<TestRoute["slots"]>;
       whole?: boolean;
+      renderMode?: DispatchOptions["renderMode"];
     }) => {
       const buildPageElement = vi.fn(async (route: TestRoute) => route.pattern);
       const sourceRoute = createRoute({
@@ -6378,6 +6380,7 @@ describe("app page dispatch", () => {
         getSourceRoute: (sourceRouteIndex) => (sourceRouteIndex === 1 ? sourceRoute : undefined),
         isRscRequest: true,
         params: { id: "123" },
+        renderMode,
         route: createRoute({
           isDynamic: true,
           params: ["id"],
@@ -6443,6 +6446,19 @@ describe("app page dispatch", () => {
     expect(brokenTarget.status).toBe(500);
     expect(brokenTarget.body).toBe("Page has no default export");
     expect(brokenTarget.buildPageElement).not.toHaveBeenCalled();
+
+    // A loading-shell prefetch never renders a nested slot's page, so it
+    // doesn't check it, with or without an interception.
+    for (const intercepts of [false, true]) {
+      const loadingShell = await dispatchWith({
+        intercepts,
+        renderMode: APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+        sourceSlots: broken,
+        targetSlots: broken,
+      });
+      expect(loadingShell.status).toBe(200);
+      expect(loadingShell.buildPageElement).toHaveBeenCalledOnce();
+    }
   });
 
   it("renders an interception from its own matched route under the interception's config", async () => {

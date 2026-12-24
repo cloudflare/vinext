@@ -1089,6 +1089,15 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     (process.env.NODE_ENV === "development" || isPrerender) &&
     options.renderMode !== APP_RSC_RENDER_MODE_PREFETCH_EMPTY &&
     options.renderMode !== APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL;
+  // A nested slot's page renders only in a render that reaches pages: an
+  // empty prefetch renders none, and a loading-shell prefetch gives each
+  // nested slot at most its segment's loading fallback (see
+  // createNestedSlotLayoutProps), as Next.js's createComponentTree stops at
+  // the loading boundary without checking the page below it.
+  const checksNestedSlotPages =
+    !checksSegmentDefaultExports &&
+    options.renderMode !== APP_RSC_RENDER_MODE_PREFETCH_EMPTY &&
+    options.renderMode !== APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL;
   if (options.hasPageModule && !options.hasPageDefaultExport && !checksSegmentDefaultExports) {
     return respondWithoutPageDefaultExport();
   }
@@ -1740,8 +1749,8 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   >({
     async buildPageElement(interceptRoute, interceptParams, interceptOpts, interceptSearchParams) {
       if (
-        !checksSegmentDefaultExports &&
-        (rendersInterceptPageWithoutDefaultExport(interceptOpts) ||
+        (!checksSegmentDefaultExports && rendersInterceptPageWithoutDefaultExport(interceptOpts)) ||
+        (checksNestedSlotPages &&
           rendersNestedSlotPageWithoutDefaultExport(interceptRoute, interceptOpts))
       ) {
         interceptPageHasNoDefaultExport = true;
@@ -1907,8 +1916,9 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     return interceptResult.response;
   }
   if (
-    !checksSegmentDefaultExports &&
-    (rendersInterceptPageWithoutDefaultExport(interceptResult.interceptOpts) ||
+    (!checksSegmentDefaultExports &&
+      rendersInterceptPageWithoutDefaultExport(interceptResult.interceptOpts)) ||
+    (checksNestedSlotPages &&
       rendersNestedSlotPageWithoutDefaultExport(route, interceptResult.interceptOpts))
   ) {
     return respondWithoutPageDefaultExport();
