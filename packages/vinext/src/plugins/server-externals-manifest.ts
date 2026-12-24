@@ -105,7 +105,8 @@ export function createServerExternalsManifestPlugins(): [Plugin, Plugin] {
   // when every import resolved).
   const resolvedImportPackages = new Map<string, Set<string> | "all">();
   // Imports a call Rolldown made to the `external` option took.
-  const externalOptionImports = new Set<string>();
+  // Per server environment, reset for each build like the counts.
+  const externalOptionImports = new Map<string, Set<string>>();
   // Per server environment: whether the brackets enclose every hook that can
   // decide an import.
   const enclosedEnvironments = new Set<string>();
@@ -132,6 +133,7 @@ export function createServerExternalsManifestPlugins(): [Plugin, Plugin] {
         if (!isServerEnvironment(envName)) return;
         startedResolutions.delete(envName);
         unresolvedResolutions.delete(envName);
+        externalOptionImports.delete(envName);
         if (
           observersEncloseResolution(this.environment.plugins, resolveStart.name, manifest.name)
         ) {
@@ -163,13 +165,18 @@ export function createServerExternalsManifestPlugins(): [Plugin, Plugin] {
     options: {
       order: "post",
       handler(inputOptions) {
+        const envName = this.environment?.name;
         const external = inputOptions.external;
-        if (typeof external !== "function") return null;
+        if (!isServerEnvironment(envName) || typeof external !== "function") return null;
         return {
           ...inputOptions,
           external(id, importer, isResolved) {
             const result = external(id, importer, isResolved);
-            if (result && importer) externalOptionImports.add(importKey(importer, id));
+            if (result && importer) {
+              let imports = externalOptionImports.get(envName);
+              if (!imports) externalOptionImports.set(envName, (imports = new Set()));
+              imports.add(importKey(importer, id));
+            }
             return result;
           },
         };
@@ -197,9 +204,10 @@ export function createServerExternalsManifestPlugins(): [Plugin, Plugin] {
         return;
       }
       const started = startedResolutions.get(envName);
+      const externalImports = externalOptionImports.get(envName);
       const imports = new Set(
         [...unresolved]
-          .filter(([key, n]) => started?.get(key) === n && !externalOptionImports.has(key))
+          .filter(([key, n]) => started?.get(key) === n && !externalImports?.has(key))
           .map(([key]) => key),
       );
       const packages = new Set<string>();

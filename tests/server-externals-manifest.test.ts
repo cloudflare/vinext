@@ -59,14 +59,18 @@ describe("createServerExternalsManifestPlugins", () => {
   type ExternalCall = [id: string, importer: string | undefined, isResolved: boolean];
 
   async function buildUnresolvedFixture(
-    placement: { before?: Plugin; after?: Plugin; scanFirst?: boolean } = {},
+    placement: {
+      before?: Plugin;
+      after?: Plugin;
+      scanFirst?: "resolveId" | "external";
+    } = {},
   ): Promise<{ manifest: { packages: string[]; unresolved: string[] }; calls: ExternalCall[] }> {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-externals-manifest-"));
     const outDir = path.join(tmpDir, "dist", "server");
     const calls: ExternalCall[] = [];
     try {
       const [resolveStart, manifestPlugin] = createServerExternalsManifestPlugins();
-      const runBuild = (write: boolean, extra: Plugin[]) =>
+      const runBuild = (write: boolean, extra: Plugin[], scanExternal = false) =>
         build({
           root: path.resolve(import.meta.dirname, "fixtures/server-externals-unresolved"),
           configFile: false,
@@ -110,6 +114,7 @@ describe("createServerExternalsManifestPlugins", () => {
               external: (id, importer, isResolved) => {
                 calls.push([id, importer, isResolved]);
                 return (
+                  (scanExternal && id === "guarded-missing/include") ||
                   id === "config-external-missing" ||
                   id === "mixed-missing" ||
                   (id === "importer-external-missing" && importer?.endsWith("lib.js") === true) ||
@@ -120,8 +125,8 @@ describe("createServerExternalsManifestPlugins", () => {
           },
         });
       // Like the RSC pipeline's scan build, which reuses the same plugins:
-      // there a plugin externalizes the guarded import.
-      if (placement.scanFirst) {
+      // there a plugin or the `external` option externalizes the guarded import.
+      if (placement.scanFirst === "resolveId") {
         await runBuild(false, [
           {
             name: "test:scan-external",
@@ -129,6 +134,8 @@ describe("createServerExternalsManifestPlugins", () => {
               id === "guarded-missing/include" ? { id, external: true } : null,
           },
         ]);
+      } else if (placement.scanFirst === "external") {
+        await runBuild(false, [], true);
       }
       await runBuild(true, []);
       const manifest = JSON.parse(
@@ -168,10 +175,13 @@ describe("createServerExternalsManifestPlugins", () => {
     ).toEqual([false, true]);
   });
 
-  it("counts each build's resolutions on its own when the plugins are reused", async () => {
-    const { manifest } = await buildUnresolvedFixture({ scanFirst: true });
-    expect(manifest.unresolved).toEqual(["guarded-missing"]);
-  });
+  it.each(["resolveId", "external"] as const)(
+    "counts each build's resolutions on its own when the plugins are reused (scan decides by %s)",
+    async (scanFirst) => {
+      const { manifest } = await buildUnresolvedFixture({ scanFirst });
+      expect(manifest.unresolved).toEqual(["guarded-missing"]);
+    },
+  );
 
   it.each([
     {
