@@ -4324,36 +4324,39 @@ describe("app server action execution helpers", () => {
     });
   });
 
-  it("names /_not-found in cache-scope errors of a route-less action's re-render", async () => {
-    // Without a matched route the re-render is Next.js's /_not-found page,
-    // whose work store names that route.
+  it("names /_not-found in cache-scope errors of a route-less action and its re-render", async () => {
+    // Without a matched route Next.js runs the action and its re-render in its
+    // /_not-found page, whose work store names that route. The App handler
+    // records it before the action runs; the re-render records it again.
     const { getCacheScopeRoute } =
       await import("../packages/vinext/src/shims/internal/headers-state.js");
     const routes: Record<string, string | undefined> = {};
 
-    const response = await runWithRequestContext(createRequestContext(), () =>
-      handleServerActionRscRequest(
-        createRscOptions({
-          cleanPathname: "/missing",
-          createNotFoundElement(routeId) {
-            routes.rerender = getCacheScopeRoute();
-            return `not-found:${routeId}`;
-          },
-          currentRouteMatch: null,
-          currentRoutePathname: "/missing",
-          loadServerAction() {
-            return Promise.resolve(async () => {
-              routes.action = getCacheScopeRoute();
-              await Promise.resolve(revalidatePath("/missing"));
-              return "done";
-            });
-          },
-        }),
-      ),
+    const response = await runWithRequestContext(
+      createRequestContext({ routePattern: "/_not-found" }),
+      () =>
+        handleServerActionRscRequest(
+          createRscOptions({
+            cleanPathname: "/missing",
+            createNotFoundElement(routeId) {
+              routes.rerender = getCacheScopeRoute();
+              return `not-found:${routeId}`;
+            },
+            currentRouteMatch: null,
+            currentRoutePathname: "/missing",
+            loadServerAction() {
+              return Promise.resolve(async () => {
+                routes.action = getCacheScopeRoute();
+                await Promise.resolve(revalidatePath("/missing"));
+                return "done";
+              });
+            },
+          }),
+        ),
     );
 
     expect(response?.status).toBe(200);
-    expect(routes).toEqual({ action: undefined, rerender: "/_not-found" });
+    expect(routes).toEqual({ action: "/_not-found", rerender: "/_not-found" });
   });
 
   it.each([

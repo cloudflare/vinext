@@ -6065,6 +6065,34 @@ describe("createAppRscHandler", () => {
     expect(sourceConfigHeader).toBe("applied");
   });
 
+  it.each([
+    { pathname: "/about", route: "/about" },
+    // Next.js runs an action on a path with no route inside its /_not-found
+    // page, whose work store names that route.
+    { pathname: "/missing", route: "/_not-found" },
+  ])("names $route in cache-scope errors of a Server Action on $pathname", async (expected) => {
+    const { getCacheScopeRoute } =
+      await import("../packages/vinext/src/shims/internal/headers-state.js");
+    let actionCacheScopeRoute: string | undefined;
+    const handler = createHandler({
+      handleServerActionRequest: async () => {
+        actionCacheScopeRoute = getCacheScopeRoute();
+        return new Response("action");
+      },
+    });
+
+    const response = await handler(
+      new Request(`https://example.test/docs${expected.pathname}`, {
+        method: "POST",
+        headers: { "next-action": "action-id", "content-type": "text/plain" },
+      }),
+      null,
+    );
+
+    expect(await response.text()).toBe("action");
+    expect(actionCacheScopeRoute).toBe(expected.route);
+  });
+
   // Next.js stages next.config headers before middleware, whose own Set-Cookie
   // replaces a config one.
   it.each([

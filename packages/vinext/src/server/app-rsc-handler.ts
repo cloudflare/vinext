@@ -3416,7 +3416,9 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           ? pickRootParams(finalRouteMatch.params, finalRouteMatch.route.rootParamNames)
           : null,
       );
-      setRequestRoutePattern(finalRouteMatch?.route.pattern ?? null);
+      // Next.js runs an action on a path with no route inside its
+      // `/_not-found` page, so cache-scope errors in the action name it.
+      setRequestRoutePattern(finalRouteMatch?.route.pattern ?? UNDERSCORE_NOT_FOUND_ROUTE);
       if (isServerActionRequest) {
         const serverActionResponse = await handleServerAction(
           finalRouteMatch,
