@@ -348,8 +348,11 @@ export function preparePrerenderRequestApiBailout(
     workUnit.type === "prerender" ||
     (kind === "connection" &&
       (workUnit.type === "prerender-client" || workUnit.type === "prerender-runtime"));
+  // A force-static route reads an empty request instead (as in Next.js,
+  // before it looks at the work unit), and its render stays static.
   if (
     !hangs ||
+    _getState().headersContext?.forceStatic ||
     getMiddlewareRequestHeaders() !== undefined ||
     getPprFallbackShellState() !== null
   ) {
@@ -367,9 +370,25 @@ export function preparePrerenderRequestApiBailout(
   };
 }
 
-function suspendPrerenderRequestApi(kind: "cookies" | "headers"): Promise<never> | null {
+// One hanging promise per prerender and API, as Next.js caches them by
+// prerender store: React needs a stable thenable for the same read.
+const prerenderRequestApiPromises = new WeakMap<object, Map<string, unknown>>();
+
+function suspendPrerenderRequestApi<T extends object>(
+  kind: "cookies" | "headers",
+): (Promise<T> & T) | null {
   const bailout = preparePrerenderRequestApiBailout(kind);
-  return bailout ? trackPromiseUse(new Promise<never>(() => {}), bailout) : null;
+  const workUnit = workUnitAsyncStorage.getStore();
+  if (!bailout || !workUnit) return null;
+  let promises = prerenderRequestApiPromises.get(workUnit);
+  if (!promises) prerenderRequestApiPromises.set(workUnit, (promises = new Map()));
+  const cached = promises.get(kind) as (Promise<T> & T) | undefined;
+  if (cached) return cached;
+  const promise = _decorateSuspendingRequestApiPromise(
+    trackPromiseUse(new Promise<T>(() => {}), bailout),
+  );
+  promises.set(kind, promise);
+  return promise;
 }
 
 export function peekRenderRequestApiUsage(): RenderRequestApiKind[] {
@@ -1118,12 +1137,12 @@ export function headers(): Promise<Headers> & Headers {
   }
 
   markDynamicUsage();
-  const fallbackShellPromise =
-    createPprFallbackShellSuspensePromise<Headers>("`headers()`") ??
-    suspendPrerenderRequestApi("headers");
+  const fallbackShellPromise = createPprFallbackShellSuspensePromise<Headers>("`headers()`");
   if (fallbackShellPromise) {
     return _decorateSuspendingRequestApiPromise(fallbackShellPromise);
   }
+  const prerenderPromise = suspendPrerenderRequestApi<Headers>("headers");
+  if (prerenderPromise) return prerenderPromise;
 
   const readonlyHeaders = readsPrivateScope
     ? _getPrivateScopeHeaders(headersContext, privateScope!)
@@ -1164,12 +1183,12 @@ function cookiesImpl(): Promise<RequestCookies> & RequestCookies {
   }
 
   markDynamicUsage();
-  const fallbackShellPromise =
-    createPprFallbackShellSuspensePromise<RequestCookies>("`cookies()`") ??
-    suspendPrerenderRequestApi("cookies");
+  const fallbackShellPromise = createPprFallbackShellSuspensePromise<RequestCookies>("`cookies()`");
   if (fallbackShellPromise) {
     return _decorateSuspendingRequestApiPromise(fallbackShellPromise);
   }
+  const prerenderPromise = suspendPrerenderRequestApi<RequestCookies>("cookies");
+  if (prerenderPromise) return prerenderPromise;
 
   // Like Next.js, a "use cache: private" scope reads the request's cookies
   // read-only, even in a Server Action or Route Handler: development's

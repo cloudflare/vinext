@@ -49,7 +49,12 @@ async function runWithPrerenderWorkUnitOwner(
   const route = typeof options?.route === "function" ? options.route() : options?.route;
   let signalBailout!: (expression: string) => void;
   const bailout = new Promise<{ kind: "bailout" }>((resolve) => {
-    signalBailout = () => resolve({ kind: "bailout" });
+    // A task later, so an error the render already has under way (such as a
+    // sibling rejection next to the request API in a `Promise.all`) still
+    // fails the render first, as it fails Next.js's prerender.
+    signalBailout = () => {
+      setTimeout(() => resolve({ kind: "bailout" }), 0);
+    };
   });
   const render = workUnitAsyncStorage.run(
     {

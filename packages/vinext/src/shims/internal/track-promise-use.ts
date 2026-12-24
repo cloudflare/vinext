@@ -28,10 +28,18 @@ class UseTrackedPromise<T> extends Promise<T> {
   }
 }
 
+function ignoreRejection(): void {
+  // The reader of the promise handles its rejection.
+}
+
 export function trackPromiseUse<T>(promise: Promise<T>, onUse: () => void): Promise<T> {
   const tracked = new UseTrackedPromise<T>((resolve, reject) => {
     promise.then(resolve, reject);
   });
+  // As in Next.js, an unread promise that rejects (a hanging promise once its
+  // render aborts) isn't an unhandled rejection. This handler bypasses the
+  // tracking `then`.
+  void Promise.prototype.then.call(tracked, undefined, ignoreRejection);
   tracked.onUse = onUse;
   return tracked;
 }

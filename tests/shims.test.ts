@@ -5324,7 +5324,13 @@ describe("request APIs in a Cache Components prerender", () => {
   async function callInWorkUnit(
     api: RequestApi,
     type: WorkUnitType,
-    options: { probe?: object; middleware?: boolean; fallbackShell?: object; read?: boolean } = {},
+    options: {
+      probe?: object;
+      middleware?: boolean;
+      fallbackShell?: object;
+      read?: boolean;
+      forceStatic?: boolean;
+    } = {},
   ) {
     const headersShim = await import("../packages/vinext/src/shims/headers.js");
     const { connection } = await import("../packages/vinext/src/shims/server.js");
@@ -5363,9 +5369,12 @@ describe("request APIs in a Cache Components prerender", () => {
       () =>
         runWithRequestContext(
           createRequestContext({
-            headersContext: headersShim.headersContextFromRequest(
-              new Request("http://localhost/page", { headers: requestHeaders }),
-            ),
+            headersContext: {
+              ...headersShim.headersContextFromRequest(
+                new Request("http://localhost/page", { headers: requestHeaders }),
+              ),
+              ...(options.forceStatic ? { forceStatic: true } : {}),
+            },
           }),
           () =>
             workUnitAsyncStorage.run(store, async () => {
@@ -5465,6 +5474,129 @@ describe("request APIs in a Cache Components prerender", () => {
       }
     },
   );
+
+  it.each(["cookies", "headers", "connection"] as const)(
+    "a render error next to a read %s() still fails the render",
+    async (api) => {
+      const { runWithPrerenderWorkUnit } =
+        await import("../packages/vinext/src/server/prerender-work-unit-setup.js");
+      const headersShim = await import("../packages/vinext/src/shims/headers.js");
+      const { connection } = await import("../packages/vinext/src/shims/server.js");
+      const { createRequestContext, runWithRequestContext } =
+        await import("../packages/vinext/src/shims/unified-request-context.js");
+
+      const previous = process.env.VINEXT_PRERENDER;
+      process.env.VINEXT_PRERENDER = "1";
+      try {
+        const render = runWithRequestContext(
+          createRequestContext({
+            headersContext: headersShim.headersContextFromRequest(
+              new Request("http://localhost/page"),
+            ),
+          }),
+          () =>
+            runWithPrerenderWorkUnit(
+              async () => {
+                await Promise.all([
+                  api === "cookies"
+                    ? headersShim.cookies()
+                    : api === "headers"
+                      ? headersShim.headers()
+                      : connection(),
+                  Promise.reject(new Error("boom")),
+                ]);
+                return new Response("rendered");
+              },
+              { cacheComponents: true, route: "/page" },
+            ),
+        );
+        await expect(render).rejects.toThrow("boom");
+      } finally {
+        if (previous === undefined) delete process.env.VINEXT_PRERENDER;
+        else process.env.VINEXT_PRERENDER = previous;
+      }
+    },
+  );
+
+  it.each(["cookies", "headers", "connection"] as const)(
+    "%s() resolves on a force-static route",
+    async (api) => {
+      expect(await callInWorkUnit(api, "prerender", { forceStatic: true })).toEqual({
+        bailouts: [],
+        dynamicUsage: false,
+        settled: true,
+      });
+    },
+  );
+
+  it.each(["cookies", "headers"] as const)(
+    "%s() returns the same promise for every call in a prerender",
+    async (api) => {
+      const headersShim = await import("../packages/vinext/src/shims/headers.js");
+      const { workUnitAsyncStorage } =
+        await import("../packages/vinext/src/shims/internal/work-unit-async-storage.js");
+      const { createRequestContext, runWithRequestContext } =
+        await import("../packages/vinext/src/shims/unified-request-context.js");
+      const call = () => (api === "cookies" ? headersShim.cookies() : headersShim.headers());
+      const controller = new AbortController();
+      const store = () => ({
+        type: "prerender" as const,
+        renderSignal: controller.signal,
+        route: "/page",
+        signalPrerenderBailout() {},
+      });
+
+      const calls: unknown[] = [];
+      void runWithRequestContext(
+        createRequestContext({
+          headersContext: headersShim.headersContextFromRequest(
+            new Request("http://localhost/page"),
+          ),
+        }),
+        () => {
+          workUnitAsyncStorage.run(store(), () => calls.push(call(), call()));
+          workUnitAsyncStorage.run(store(), () => calls.push(call()));
+        },
+      );
+      const [first, second, other] = calls;
+      controller.abort();
+      // The suspending promise throws on property reads, so compare identity
+      // without letting the matcher inspect it.
+      expect(Object.is(first, second)).toBe(true);
+      expect(Object.is(other, first)).toBe(false);
+    },
+  );
+
+  it("an unread connection() in an aborted fallback shell isn't an unhandled rejection", async () => {
+    const { connection } = await import("../packages/vinext/src/shims/server.js");
+    const { createPprFallbackShellState, runWithPprFallbackShellState } =
+      await import("../packages/vinext/src/shims/ppr-fallback-shell.js");
+    const { workUnitAsyncStorage } =
+      await import("../packages/vinext/src/shims/internal/work-unit-async-storage.js");
+    const fallbackShell = createPprFallbackShellState({
+      fallbackParamNames: ["slug"],
+      routePattern: "/blog/:slug",
+    });
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      await workUnitAsyncStorage.run(
+        { type: "prerender", renderSignal: new AbortController().signal, route: "/blog/[slug]" },
+        () =>
+          runWithPprFallbackShellState(fallbackShell, async () => {
+            void connection();
+            await new Promise((resolve) => setTimeout(resolve, 0));
+          }),
+      );
+      fallbackShell.abortController.abort();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(fallbackShell.hasDynamicBoundary).toBe(true);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
 
   it("connection() also hangs in a runtime prerender, cookies() and headers() don't", async () => {
     expect(await callInWorkUnit("connection", "prerender-runtime")).toMatchObject({
