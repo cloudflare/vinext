@@ -192,6 +192,19 @@ export const VINEXT_PRERENDER_NOT_FOUND_HEADER = "x-vinext-prerender-not-found";
  */
 export const VINEXT_PRERENDER_SPECIAL_ERROR_HEADER = "x-vinext-prerender-special-error";
 
+/**
+ * vinext's own response markers, which only vinext's handlers set: next.config
+ * headers, middleware and an external rewrite's upstream response can't.
+ */
+export const VINEXT_INTERNAL_RESPONSE_MARKERS: ReadonlySet<string> = new Set([
+  VINEXT_SPECIAL_ERROR_STATUS_HEADER,
+  VINEXT_ROUTE_MISS_HEADER,
+  VINEXT_PRERENDER_RESUMED_ROUTE_HEADER,
+  VINEXT_PRERENDER_REWRITTEN_HEADER,
+  VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+]);
+
 /** Internal marker persisted only inside metadata-route APP_ROUTE cache values. */
 export const VINEXT_METADATA_ROUTE_CACHE_HEADER = "x-vinext-metadata-route-cache";
 

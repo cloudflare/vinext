@@ -6,7 +6,15 @@ import {
   type MiddlewareResult,
   type PagesRenderOptions,
 } from "../packages/vinext/src/server/pages-request-pipeline.js";
-import { MIDDLEWARE_SKIP_HEADER } from "../packages/vinext/src/server/headers.js";
+import {
+  MIDDLEWARE_SKIP_HEADER,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+  VINEXT_PRERENDER_RESUMED_ROUTE_HEADER,
+  VINEXT_PRERENDER_REWRITTEN_HEADER,
+  VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER,
+  VINEXT_ROUTE_MISS_HEADER,
+  VINEXT_SPECIAL_ERROR_STATUS_HEADER,
+} from "../packages/vinext/src/server/headers.js";
 import {
   DefaultCdnCacheAdapter,
   setCdnCacheAdapter,
@@ -1714,6 +1722,110 @@ describe("external proxy", () => {
       }).toEqual({ cacheControl: "public, max-age=60", ...expected });
     },
   );
+
+  // The build's Pages prerender takes x-vinext-prerender-rewritten: "0" as the
+  // page's own render for this exact URL and writes it as a static page, so a
+  // proxied upstream can't set it or vinext's other internal response markers,
+  // as next.config headers and middleware can't.
+  it.each(["beforeFiles", "afterFiles", "fallback", "middleware"] as const)(
+    "drops vinext's internal response markers from a %s external rewrite's upstream during prerender",
+    async (rewrite) => {
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      try {
+        const destination = "https://upstream.example/";
+        const configRewrite = [{ source: "/proxy-me", destination }];
+        const result = await runPagesRequest(
+          makeRequest("/proxy-me"),
+          baseDeps({
+            configRewrites: {
+              beforeFiles: rewrite === "beforeFiles" ? configRewrite : [],
+              afterFiles: rewrite === "afterFiles" ? configRewrite : [],
+              fallback: rewrite === "fallback" ? configRewrite : [],
+            },
+            matchPageRoute: () => null,
+            renderPage: makeRenderPage(404, "not found"),
+            proxyExternal: async () =>
+              new Response("upstream html", {
+                headers: {
+                  "content-type": "text/html",
+                  "x-upstream-header": "1",
+                  [VINEXT_PRERENDER_RENDER_ERROR_HEADER]: "pages-data-methods",
+                  [VINEXT_PRERENDER_REWRITTEN_HEADER]: "0",
+                  [VINEXT_PRERENDER_RESUMED_ROUTE_HEADER]: "/proxy-me",
+                  [VINEXT_SPECIAL_ERROR_STATUS_HEADER]: "404",
+                  [VINEXT_ROUTE_MISS_HEADER]: "1",
+                  [VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER]: "1",
+                },
+              }),
+            ...(rewrite === "middleware"
+              ? { runMiddleware: makeMiddleware({ rewriteUrl: destination }) }
+              : {}),
+          }),
+        );
+
+        expect(result.type).toBe("response");
+        if (result.type !== "response") return;
+        expect(await result.response.text()).toBe("upstream html");
+        expect(result.response.headers.get("x-upstream-header")).toBe("1");
+        expect(
+          [
+            VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+            VINEXT_PRERENDER_REWRITTEN_HEADER,
+            VINEXT_PRERENDER_RESUMED_ROUTE_HEADER,
+            VINEXT_SPECIAL_ERROR_STATUS_HEADER,
+            VINEXT_ROUTE_MISS_HEADER,
+            VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER,
+          ].filter((name) => result.response.headers.has(name)),
+        ).toEqual([]);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
+  it("drops vinext's internal response markers a config header stages on a middleware external rewrite during prerender", async () => {
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    try {
+      const result = await runPagesRequest(
+        makeRequest("/proxy-me"),
+        baseDeps({
+          configHeaders: [
+            {
+              source: "/proxy-me",
+              headers: [
+                { key: "x-config-header", value: "1" },
+                { key: VINEXT_PRERENDER_RENDER_ERROR_HEADER, value: "pages-data-methods" },
+                { key: VINEXT_PRERENDER_REWRITTEN_HEADER, value: "0" },
+                { key: VINEXT_PRERENDER_RESUMED_ROUTE_HEADER, value: "/proxy-me" },
+                { key: VINEXT_SPECIAL_ERROR_STATUS_HEADER, value: "404" },
+                { key: VINEXT_ROUTE_MISS_HEADER, value: "1" },
+                { key: VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER, value: "1" },
+              ],
+            },
+          ],
+          proxyExternal: async () => new Response("upstream html"),
+          runMiddleware: makeMiddleware({ rewriteUrl: "https://upstream.example/" }),
+        }),
+      );
+
+      expect(result.type).toBe("response");
+      if (result.type !== "response") return;
+      expect(await result.response.text()).toBe("upstream html");
+      expect(result.response.headers.get("x-config-header")).toBe("1");
+      expect(
+        [
+          VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+          VINEXT_PRERENDER_REWRITTEN_HEADER,
+          VINEXT_PRERENDER_RESUMED_ROUTE_HEADER,
+          VINEXT_SPECIAL_ERROR_STATUS_HEADER,
+          VINEXT_ROUTE_MISS_HEADER,
+          VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER,
+        ].filter((name) => result.response.headers.has(name)),
+      ).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 });
 
 // 9. beforeFiles rewrite with external URL → {type:"response"} from proxy
