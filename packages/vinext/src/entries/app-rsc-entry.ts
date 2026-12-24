@@ -652,6 +652,7 @@ export const __imageConfig = ${JSON.stringify({
     contentSecurityPolicy: config?.imageConfig?.contentSecurityPolicy,
     minimumCacheTTL: config?.imageConfig?.minimumCacheTTL,
     maximumResponseBody: config?.imageConfig?.maximumResponseBody,
+    maximumRedirects: config?.imageConfig?.maximumRedirects,
   })};
 export const __clientBuildFiles = __pagesClientAssets.clientBuildFiles ?? [];
 // The matcher reads recorded prerenders, and this stage can run without the
@@ -893,6 +894,7 @@ export function generateRscEntry(
     contentSecurityPolicy: config?.imageConfig?.contentSecurityPolicy,
     minimumCacheTTL: config?.imageConfig?.minimumCacheTTL,
     maximumResponseBody: config?.imageConfig?.maximumResponseBody,
+    maximumRedirects: config?.imageConfig?.maximumRedirects,
   };
   const manifestCode = buildAppRscManifestCode({
     deferEagerImports: Boolean(instrumentationPath),
@@ -937,6 +939,10 @@ async function __loadPrerenderPagesRoutes() {
 async function __loadPrerenderPagesAppComponent() {
   const __gspSsrEntry = await __ensureHybridPagesApplication();
   return __gspSsrEntry.getPagesAppComponent?.() ?? null;
+}
+async function __loadPrerenderPagesErrorPageRoute() {
+  const __gspSsrEntry = await __ensureHybridPagesApplication();
+  return __gspSsrEntry.getPagesErrorPageRoute?.() ?? null;
 }
 `
     : "export function __ensureHybridPagesApplication() {}";
@@ -2251,7 +2257,8 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
   ${
     hasPagesDir
       ? `loadPrerenderPagesRoutes: __loadPrerenderPagesRoutes,
-  loadPrerenderPagesAppComponent: __loadPrerenderPagesAppComponent,`
+  loadPrerenderPagesAppComponent: __loadPrerenderPagesAppComponent,
+  loadPrerenderPagesErrorPageRoute: __loadPrerenderPagesErrorPageRoute,`
       : ""
   }
   ${

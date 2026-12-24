@@ -1,5 +1,4 @@
 import {
-  cloneElement,
   Fragment,
   isValidElement,
   Suspense,
@@ -52,7 +51,7 @@ import {
   Slot,
 } from "vinext/shims/slot";
 import { slotSegmentElementKey } from "./app-client-reference-preloader.js";
-import { StreamedMetadata } from "vinext/shims/streamed-icons";
+import { StreamedMetadata, type StreamedMetadataTag } from "vinext/shims/streamed-icons";
 import { renderMetadataElementsToHtml } from "vinext/shims/metadata-html";
 import { RouteFontsInsertion, type AppRouteFonts } from "vinext/shims/route-fonts";
 import { fnv1a64 } from "vinext/internal/utils/hash";
@@ -920,9 +919,17 @@ function createStreamedIconKey(pathname: string, metadataHtml: string): string {
 const STREAMED_ICON_KEY_PLACEHOLDER = "vinext-pending-streamed-icon-key";
 const STREAMED_ICON_ATTRIBUTE = "data-vinext-streamed-icon";
 
-function getMetadataTags(head: ReactElement): ReactElement[] {
+// Plain data rather than elements: past 3200 bytes in a row, Flight defers each
+// further element to a lazy reference (a long description pushes the icons
+// after it there), and the client can't serialize a lazy one synchronously.
+function getMetadataTags(head: ReactElement): StreamedMetadataTag[] {
   const children: unknown = Reflect.get(head.props as object, "children");
-  return Array.isArray(children) ? children.filter((child) => isValidElement(child)) : [];
+  if (!Array.isArray(children)) return [];
+  return children.flatMap((child) =>
+    isValidElement(child) && typeof child.type === "string"
+      ? [{ type: child.type, props: { ...(child.props as Record<string, unknown>) } }]
+      : [],
+  );
 }
 
 export function createAppPageRouteBodyMetadata(
@@ -940,15 +947,19 @@ export function createAppPageRouteBodyMetadata(
     metadataKey = createStreamedIconKey(pathname, renderMetadataElementsToHtml(head));
     const markerPrefix = `${STREAMED_ICON_KEY_PLACEHOLDER}:`;
     tags = tags.map((tag) => {
-      const marker: unknown = Reflect.get(tag.props as object, STREAMED_ICON_ATTRIBUTE);
+      const marker = tag.props[STREAMED_ICON_ATTRIBUTE];
       return typeof marker === "string" && marker.startsWith(markerPrefix)
-        ? cloneElement(tag, {
-            [STREAMED_ICON_ATTRIBUTE]: `${metadataKey}:${marker.slice(markerPrefix.length)}`,
-          } as Record<string, string>)
+        ? {
+            type: tag.type,
+            props: {
+              ...tag.props,
+              [STREAMED_ICON_ATTRIBUTE]: `${metadataKey}:${marker.slice(markerPrefix.length)}`,
+            },
+          }
         : tag;
     });
   }
-  // The tags are sent as elements and serialized where they render, so the
+  // The tags are sent as data and serialized where they render, so the
   // inline Flight payload doesn't repeat their markup.
   return <StreamedMetadata tags={tags} metadataKey={metadataKey} scriptNonce={scriptNonce} />;
 }

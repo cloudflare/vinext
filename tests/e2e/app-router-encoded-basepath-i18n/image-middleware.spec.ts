@@ -5,8 +5,10 @@ const BASE_URL = process.env.VINEXT_BASEPATH_E2E_BASE_URL ?? "";
 const imagePath = (endpoint: string, source: string) =>
   `${BASE_URL}${endpoint}?url=${encodeURIComponent(source)}&w=640&q=75`;
 
-// Next.js answers a local source that yields no image with this 400.
-const INVALID_IMAGE = "The requested resource isn't a valid image.";
+// Next.js answers a local source whose internal response is outside 200-299
+// with this body and that status (fetchInternalImage in
+// packages/next/src/server/image-optimizer.ts).
+const INTERNAL_RESPONSE_INVALID = '"url" parameter is valid but internal response is invalid';
 
 test("serves the image endpoint behind basePath only for sources middleware admits", async ({
   request,
@@ -34,7 +36,7 @@ test("serves the image endpoint behind basePath only for sources middleware admi
     imagePath("/docs/_next/image", "/docs/members only/private.png"),
     { headers: { cookie: "members=1" } },
   );
-  expect(protectedImage.status()).toBe(400);
-  expect(await protectedImage.text()).toBe(INVALID_IMAGE);
+  expect(protectedImage.status()).toBe(403);
+  expect(await protectedImage.text()).toBe(INTERNAL_RESPONSE_INVALID);
   expect(Buffer.from(await protectedImage.body()).includes(privatePng)).toBe(false);
 });
