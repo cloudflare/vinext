@@ -10,6 +10,7 @@
 import type { RenderRequestApiKind } from "../../server/cache-proof.js";
 import type { HeadersContext } from "../headers.js";
 import { getOrCreateAls } from "./als-registry.js";
+import { getAfterPhaseRoute } from "./request-api-phase.js";
 import {
   ensureRenderDynamicLatch,
   getRequestContext,
@@ -336,6 +337,48 @@ export function throwIfInsideCacheScope(apiName: string): void {
       // Ignore
     }
     throw error;
+  }
+}
+
+const AFTER_DOCS = "See more info here: https://nextjs.org/docs/app/api-reference/functions/after";
+
+/**
+ * The error a request API throws in the `after()` work of a page render once
+ * its response has closed, or null where the API is allowed. Inside a cache
+ * scope the API keeps the scope's own errors, as Next.js's cache stores run in
+ * the `render` phase.
+ *
+ * Ported from Next.js: isRequestApiAllowedInCurrentPhase in
+ * packages/next/src/server/request/utils.ts, with the messages of
+ * request/headers.ts, request/cookies.ts, request/connection.ts, request/io.ts and
+ * request/cache-stages.ts.
+ */
+export function getAfterPhaseRequestApiError(
+  api: "headers" | "cookies" | "connection" | "io" | "prefetch" | "navigation",
+): Error | null {
+  const route = getAfterPhaseRoute();
+  if (route === null || isInsideAnyCacheScope()) return null;
+  const used = `Route ${route} used \`${api}()\` inside \`after()\` while rendering.`;
+  switch (api) {
+    case "headers":
+    case "cookies":
+      return new Error(
+        `${used} This is not supported. If you need this data inside an \`after()\` callback, use \`${api}()\` outside of the callback. ${AFTER_DOCS}`,
+      );
+    case "connection":
+      return new Error(
+        `${used} The \`connection()\` function is used to indicate the subsequent code must only run when there is an actual Request, but \`after()\` executes after the request, so this function is not allowed in this scope. ${AFTER_DOCS}`,
+      );
+    case "io":
+      return new Error(`${used} The \`io()\` function is not allowed in this scope. ${AFTER_DOCS}`);
+    case "prefetch":
+      return new Error(
+        `${used} The \`prefetch()\` function is used to indicate the subsequent code must not run in the app shell, but \`after()\` executes after the request, so this function is not allowed in this scope. ${AFTER_DOCS}`,
+      );
+    case "navigation":
+      return new Error(
+        `${used} The \`navigation()\` function is used to indicate the subsequent code must only run during an actual navigation, but \`after()\` executes after the request, so this function is not allowed in this scope. ${AFTER_DOCS}`,
+      );
   }
 }
 
