@@ -1594,6 +1594,47 @@ describe("Link locale handling", () => {
     }
   });
 
+  // Next.js normalizes the path before it adds the locale's domain:
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/client/get-domain-locale.ts
+  it.each([
+    { trailingSlash: true, basePath: "", href: "/about", expected: "/about/" },
+    { trailingSlash: true, basePath: "", href: "/about?a=1#b", expected: "/about/?a=1#b" },
+    { trailingSlash: true, basePath: "", href: "/logo.png", expected: "/logo.png" },
+    { trailingSlash: true, basePath: "/app", href: "/about", expected: "/app/about/" },
+    { trailingSlash: false, basePath: "", href: "/about/", expected: "/about" },
+    { trailingSlash: false, basePath: "/app", href: "/", expected: "/app" },
+  ])(
+    "normalizes the cross-domain locale link $href with trailingSlash $trailingSlash and basePath '$basePath'",
+    async ({ trailingSlash, basePath, href, expected }) => {
+      vi.stubEnv("__VINEXT_TRAILING_SLASH", String(trailingSlash));
+      vi.stubEnv("__NEXT_ROUTER_BASEPATH", basePath);
+      vi.resetModules();
+
+      try {
+        const { default: FreshLink } = await import("../packages/vinext/src/shims/link.js");
+        (globalThis as any).window = {
+          __VINEXT_DEFAULT_LOCALE__: "en",
+          __NEXT_DATA__: {
+            domainLocales: [
+              { domain: "example.com", defaultLocale: "en" },
+              { domain: "example.fr", defaultLocale: "fr", http: true },
+            ],
+          },
+          location: { hostname: "example.com" },
+        };
+
+        const html = ReactDOMServer.renderToString(
+          React.createElement(FreshLink, { href, locale: "fr" } as any, "x"),
+        );
+
+        expect(html).toContain(`href="http://example.fr${expected}"`);
+      } finally {
+        vi.unstubAllEnvs();
+        vi.resetModules();
+      }
+    },
+  );
+
   it("passes locale=false through the Pages Router Link handoff", async () => {
     const push = vi.fn(async () => true);
     const replace = vi.fn(async () => true);
