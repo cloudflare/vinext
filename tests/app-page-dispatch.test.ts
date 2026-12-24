@@ -3967,6 +3967,159 @@ describe("app page dispatch", () => {
     });
   });
 
+  // Next.js regenerates a Cache Components page at runtime through the same
+  // prerender, with a prospective render whose errors it ignores.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/app-render.tsx
+  describe("Cache Components regeneration errors", () => {
+    function createRegenerationOptions(options: {
+      failingRenders: (render: number) => boolean;
+      pprRuntime?: CreateDispatchOptionsOverrides["pprRuntime"];
+      isrGet?: CreateDispatchOptionsOverrides["isrGet"];
+    }) {
+      const state = {
+        renderedErrors: [] as Error[],
+        renders: 0,
+        reportedErrors: [] as unknown[],
+        scheduled: null as (() => Promise<void>) | null,
+      };
+      const isrSet = vi.fn<DispatchOptions["isrSet"]>(async () => {});
+      const { options: dispatchOptions } = createDispatchOptions({
+        createRscOnErrorHandler: (pathname, routePath, overrides) =>
+          createRscOnErrorHandler({
+            errorContext: {
+              routerKind: "App Router",
+              routePath,
+              routeType: "render",
+              renderSource: overrides?.renderSource,
+              revalidateReason: overrides?.revalidateReason,
+            },
+            reportRequestError(error) {
+              state.reportedErrors.push(error);
+            },
+            requestInfo: { path: pathname, method: "GET", headers: {} },
+          }),
+        isProduction: true,
+        isrGet: options.isrGet,
+        isrSet,
+        loadSsrHandler: async () => ({
+          async handleSsr(_rscStream, _navigationContext, _fontData, captureOptions) {
+            if (captureOptions?.capturedRscDataRef) {
+              captureOptions.capturedRscDataRef.value = Promise.resolve(
+                new TextEncoder().encode("fresh-flight").buffer,
+              );
+            }
+            void captureOptions?.sideStream?.cancel().catch(() => {});
+            return createStream(["<html>fresh</html>"]);
+          },
+        }),
+        pprRuntime: "pprRuntime" in options ? options.pprRuntime : appPagePprRuntime,
+        renderToReadableStream(_element, renderOptions) {
+          state.renders += 1;
+          if (options.failingRenders(state.renders)) {
+            const error = new Error(`render ${state.renders} failed`);
+            state.renderedErrors.push(error);
+            renderOptions?.onError?.(error, undefined, undefined);
+          }
+          return createStream(["fresh-flight"]);
+        },
+        revalidateSeconds: 60,
+        scheduleBackgroundRegeneration(_key, renderFn) {
+          state.scheduled = renderFn;
+        },
+      });
+      return { isrSet, options: dispatchOptions, state };
+    }
+
+    const staleEntry = () =>
+      vi.fn(async () => buildISRCacheEntry(buildCachedAppPageValue("<html>stale</html>"), true));
+
+    async function regenerateStale(options: Parameters<typeof createRegenerationOptions>[0]) {
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      const regeneration = createRegenerationOptions({ isrGet: staleEntry(), ...options });
+      try {
+        const response = await dispatchAppPage(regeneration.options);
+        await response.text();
+        expect(response.headers.get("x-vinext-cache")).toBe("STALE");
+        const scheduled = regeneration.state.scheduled;
+        if (!scheduled) throw new Error("expected the stale entry to schedule regeneration");
+        const outcome = await scheduled().then(
+          () => ({ error: null }),
+          (error: unknown) => ({ error }),
+        );
+        return {
+          ...regeneration,
+          outcome,
+          loggedErrors: consoleError.mock.calls
+            .map((call) => call[0])
+            .filter((value) => value instanceof Error),
+        };
+      } finally {
+        consoleError.mockRestore();
+      }
+    }
+
+    it("regenerates a stale page again when its first render errors, without logging that error", async () => {
+      const result = await regenerateStale({ failingRenders: (render) => render === 1 });
+
+      expect(result.state.renders).toBe(2);
+      expect(result.outcome.error).toBeNull();
+      expect(result.isrSet.mock.calls.map(([key]) => key)).toContain("html:/posts/hello");
+      expect(result.loggedErrors).toEqual([]);
+      expect(result.state.reportedErrors).toEqual([]);
+    });
+
+    it("regenerates a stale page once when its first render succeeds", async () => {
+      const result = await regenerateStale({ failingRenders: () => false });
+
+      expect(result.state.renders).toBe(1);
+      expect(result.outcome.error).toBeNull();
+    });
+
+    it("fails a stale regeneration with only the kept render's error when every render errors", async () => {
+      const result = await regenerateStale({ failingRenders: () => true });
+
+      expect(result.state.renders).toBe(2);
+      expect(result.outcome.error).toBe(result.state.renderedErrors[1]);
+      expect(result.isrSet).not.toHaveBeenCalled();
+      expect(result.state.reportedErrors).toEqual([result.state.renderedErrors[1]]);
+    });
+
+    it("regenerates a stale page once without Cache Components", async () => {
+      const result = await regenerateStale({
+        failingRenders: (render) => render === 1,
+        pprRuntime: undefined,
+      });
+
+      expect(result.state.renders).toBe(1);
+      expect(result.outcome.error).toBe(result.state.renderedErrors[0]);
+    });
+
+    it("renders an on-demand revalidation again when its first render errors", async () => {
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const { isrSet, options, state } = createRegenerationOptions({
+          failingRenders: (render) => render === 1,
+          isrGet: vi.fn(async () => null),
+        });
+        const response = await runWithRequestContext(
+          createRequestContext({ isOnDemandRevalidate: true }),
+          () => dispatchAppPage(options),
+        );
+        await response.text();
+
+        expect(state.renders).toBe(2);
+        expect(response.status).toBe(200);
+        expect(isrSet.mock.calls.map(([key]) => key)).toContain("html:/posts/hello");
+        expect(
+          consoleError.mock.calls.map((call) => call[0]).filter((v) => v instanceof Error),
+        ).toEqual([]);
+        expect(state.reportedErrors).toEqual([]);
+      } finally {
+        consoleError.mockRestore();
+      }
+    });
+  });
+
   it("renders not-found HTML when a progressive action calls notFound()", async () => {
     // Next.js answers it with a not-found tree in place of the page
     // (createNotFoundLoaderTree), so the page's head never applies.

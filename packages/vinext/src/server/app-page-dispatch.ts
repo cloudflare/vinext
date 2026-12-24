@@ -1196,6 +1196,26 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       revalidationTarget.navigationParams = mergedNavigationParams;
       return revalidationTarget;
     };
+    // Next.js regenerates a Cache Components page through the same prerender
+    // as the build, after a prospective render whose errors it ignores. Each
+    // attempt renders in a request context of its own.
+    const withRegenerationRetry = <TArgs, TResult>(
+      render: (args: TArgs) => Promise<TResult>,
+    ): ((args: TArgs) => Promise<TResult>) =>
+      options.pprRuntime === undefined
+        ? render
+        : async (args) => {
+            const { renderAppPageRegenerationWithRetry } =
+              await import("./app-page-prerender-retry.js");
+            return renderAppPageRegenerationWithRetry({
+              render: () => render(args),
+              resetRenderState() {
+                // The discarded attempt's reports were never made.
+                reportedRevalidationErrors.clear();
+              },
+              routePattern: route.pattern,
+            });
+          };
     const cachedPageResponse = await readAppPageCacheResponse({
       cleanPathname: options.cleanPathname,
       clearRequestContext: options.clearRequestContext,
@@ -1231,7 +1251,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
         options.isRscRequest &&
         options.request.headers.get(NEXT_ROUTER_PREFETCH_HEADER) !== "1" &&
         options.renderedConcreteUrlPaths?.has(options.cleanPathname) !== true,
-      renderFreshPageForCache: async ({ renderDocument }) => {
+      renderFreshPageForCache: withRegenerationRetry(async ({ renderDocument }) => {
         const revalidationTarget = await resolveCacheRenderTarget();
         // An interception regenerates as its own route, under its own config.
         const revalidationInterceptConfig = revalidationTarget.interceptOpts
@@ -1475,7 +1495,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
             };
           },
         );
-      },
+      }),
       scheduleBackgroundRegeneration(key, renderFn) {
         options.scheduleBackgroundRegeneration(key, renderFn, {
           routerKind: "App Router",
@@ -2039,6 +2059,32 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     if (onDemandCacheWrites) await Promise.all(onDemandCacheWrites);
     return response;
   };
+  // Next.js prerenders a Cache Components page after a prospective render
+  // whose errors it ignores, both at build and when revalidating it. A
+  // fallback shell has had its warm-up render.
+  const rendersCacheComponentsPrerender =
+    options.pprRuntime !== undefined &&
+    activeFallbackShellState === null &&
+    (isOnDemandRevalidate || (isPrerender && !options.isRscRequest));
+  const headersContext = rendersCacheComponentsPrerender ? getHeadersContext() : null;
+  const renderResponseWithRetry = async () => {
+    const { renderAppPagePrerenderWithRetry } = await import("./app-page-prerender-retry.js");
+    return renderAppPagePrerenderWithRetry({
+      render: renderResponse,
+      resetRenderState() {
+        discardAppPageRenderState();
+        // The page's tags and fetch revalidate are the kept render's alone.
+        discardCollectedFetchTags();
+        setCurrentFetchRevalidate(currentRevalidateSeconds);
+        // The discarded attempt may have cleared the request's context once
+        // its document was read. Setting it again also resets the render's
+        // dynamic usage.
+        if (headersContext) setHeadersContext(headersContext);
+        setRootParams(renderRootParams ?? null);
+      },
+      routePattern: route.pattern,
+    });
+  };
   // Concurrent on-demand revalidations of one stored entry share a single
   // render, as Next.js batches ResponseCache work by its key and
   // isOnDemandRevalidate. A mounted-slots RSC variant is never stored.
@@ -2060,34 +2106,11 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     return coalesceOnDemandResponse(
       `${options.request.method}:${cacheKey}`,
       options.request.method,
-      renderResponse,
+      rendersCacheComponentsPrerender ? renderResponseWithRetry : renderResponse,
     );
   }
-  // Next.js prerenders a Cache Components page after a prospective render
-  // whose errors it ignores. A fallback shell has had its warm-up render.
-  if (
-    options.pprRuntime !== undefined &&
-    isPrerender &&
-    !options.isRscRequest &&
-    activeFallbackShellState === null
-  ) {
-    const headersContext = getHeadersContext();
-    const { renderAppPagePrerenderWithRetry } = await import("./app-page-prerender-retry.js");
-    return renderAppPagePrerenderWithRetry({
-      render: renderResponse,
-      resetRenderState() {
-        discardAppPageRenderState();
-        // The page's tags and fetch revalidate are the kept render's alone.
-        discardCollectedFetchTags();
-        setCurrentFetchRevalidate(currentRevalidateSeconds);
-        // The discarded attempt may have cleared the request's context once
-        // its document was read. Setting it again also resets the render's
-        // dynamic usage.
-        if (headersContext) setHeadersContext(headersContext);
-        setRootParams(renderRootParams ?? null);
-      },
-      routePattern: route.pattern,
-    });
+  if (rendersCacheComponentsPrerender && isPrerender && !options.isRscRequest) {
+    return renderResponseWithRetry();
   }
   return renderResponse();
 }

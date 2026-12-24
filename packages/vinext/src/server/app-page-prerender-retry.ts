@@ -92,24 +92,50 @@ function rebuildResponse(result: Extract<PrerenderAttemptResult, { kind: "respon
   return preserveFullyBufferedBodyMetadata(response, rebuilt);
 }
 
+function createAttempt(): PrerenderAttemptErrors {
+  return { deferredLogs: [], hasRenderError: false, keptEffects: [] };
+}
+
+/** Prints an attempt's held-back logs and runs what it does once kept. */
+function keepAttempt(attempt: PrerenderAttemptErrors): void {
+  for (const effect of attempt.keptEffects) effect();
+  for (const entry of attempt.deferredLogs) entry.log();
+}
+
 /**
- * Prerenders a Cache Components page, rendering it again when its first RSC
+ * Drops an attempt's held-back logs and effects, forgetting its errors so the
+ * next attempt logs them again.
+ */
+function discardAttempt(attempt: PrerenderAttemptErrors, routePattern: string): void {
+  const printsDiscardedErrors = isBuildDebugLoggingEnabled();
+  for (const entry of attempt.deferredLogs) {
+    entry.release?.();
+    // Like Next.js's prospective render, React's large-document warning is
+    // printed in any build.
+    if (isReactLargeShellError(entry.error)) {
+      console.error(entry.error);
+    } else if (printsDiscardedErrors) {
+      printDebugThrownValueForProspectiveRender(entry.error, routePattern);
+    }
+  }
+}
+
+/**
+ * Prerenders a Cache Components page, rendering it again when its first
  * render reports an error. Next.js prerenders such a page after a prospective
  * render whose errors it ignores, so an error only the first render throws
  * never reaches the build's output or log. The first attempt is read whole,
  * as the build reads the whole document anyway, and its error logs are held
- * back until it is known whether the attempt is kept.
+ * back until it is known whether the attempt is kept. An on-demand
+ * revalidation, which Next.js prerenders the same way, renders through here
+ * too.
  *
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/app-render.tsx
  */
 export async function renderAppPagePrerenderWithRetry(
   options: RenderAppPagePrerenderWithRetryOptions,
 ): Promise<Response> {
-  const attempt: PrerenderAttemptErrors = {
-    deferredLogs: [],
-    hasRenderError: false,
-    keptEffects: [],
-  };
+  const attempt = createAttempt();
   const restoreMarker = deferPrerenderSpecialErrorMarker(attempt);
   let result: PrerenderAttemptResult;
   try {
@@ -119,23 +145,43 @@ export async function renderAppPagePrerenderWithRetry(
   }
 
   if (!attempt.hasRenderError) {
-    for (const effect of attempt.keptEffects) effect();
-    for (const entry of attempt.deferredLogs) entry.log();
+    keepAttempt(attempt);
     if (result.kind === "error") throw result.error;
     return rebuildResponse(result);
   }
 
-  const printsDiscardedErrors = isBuildDebugLoggingEnabled();
-  for (const entry of attempt.deferredLogs) {
-    entry.release?.();
-    // Like Next.js's prospective render, React's large-document warning is
-    // printed in any build.
-    if (isReactLargeShellError(entry.error)) {
-      console.error(entry.error);
-    } else if (printsDiscardedErrors) {
-      printDebugThrownValueForProspectiveRender(entry.error, options.routePattern);
-    }
+  discardAttempt(attempt, options.routePattern);
+  options.resetRenderState();
+  return options.render();
+}
+
+/**
+ * Regenerates a Cache Components page's stored entry in the background,
+ * rendering it again when its first render reports an error, as Next.js
+ * regenerates it through the same prerender as the build. `render` runs each
+ * attempt in a request context of its own and returns the whole document.
+ */
+export async function renderAppPageRegenerationWithRetry<T>(options: {
+  render: () => Promise<T>;
+  /** Forgets what a discarded attempt recorded outside its request context. */
+  resetRenderState: () => void;
+  routePattern: string;
+}): Promise<T> {
+  const attempt = createAttempt();
+  let result: { value: T } | { error: unknown };
+  try {
+    result = { value: await runWithPrerenderAttemptErrors(attempt, options.render) };
+  } catch (error) {
+    result = { error };
   }
+
+  if (!attempt.hasRenderError) {
+    keepAttempt(attempt);
+    if ("error" in result) throw result.error;
+    return result.value;
+  }
+
+  discardAttempt(attempt, options.routePattern);
   options.resetRenderState();
   return options.render();
 }
