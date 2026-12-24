@@ -34,7 +34,7 @@ type StaticPrerender = typeof reactPrerender;
 
 const DOCUMENT_CLOSE_SUFFIX_BYTES = new TextEncoder().encode("</body></html>");
 
-// Written by shims/dynamic.ts; keep the key in sync.
+// Written by shims/internal/track-dynamic-import.ts; keep the key in sync.
 const PENDING_SERVER_LOADS_KEY = Symbol.for("vinext.pendingServerDynamicLoads");
 
 function nextTask(): Promise<void> {

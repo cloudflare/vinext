@@ -92,6 +92,16 @@ it("leaves a Client Component that reads the time or waits on io() out of the pr
     expect(slowDynamicHtml).toContain('<div id="slow-lazy">slow lazy content</div>');
     expect(slowDynamicHtml).toContain('<div id="slow-inner">slow inner content</div>');
     expect(slowDynamicHtml).not.toContain('"BAILOUT_TO_CLIENT_SIDE_RENDERING"');
+
+    // A next/dynamic() loader that waits on io() before its import never
+    // loads: only the import is waited for, so the prerender still ends and
+    // the browser renders it.
+    const ioDynamicHtml = readPrerenderedHtml(root, files, "io-dynamic-import");
+    expect(ioDynamicHtml).toContain("</body></html>");
+    expect(ioDynamicHtml).toContain('<div id="page">static page</div>');
+    expect(ioDynamicHtml).toContain('<span id="lazy-io-loading">Loading...</span>');
+    expect(ioDynamicHtml).not.toContain('id="lazy-after-io"');
+    expect(ioDynamicHtml).toContain('"BAILOUT_TO_CLIENT_SIDE_RENDERING"');
   } finally {
     removeIsolatedFixtureSync(root);
   }

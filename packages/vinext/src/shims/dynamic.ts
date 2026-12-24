@@ -129,30 +129,8 @@ const shareServerLoad: ShareLoad = (load) => {
   const share = (globalThis as { [SHARE_ISOLATE_PROMISE_KEY]?: ShareLoad })[
     SHARE_ISOLATE_PROMISE_KEY
   ];
-  // Tracks the shared promise, which every request may await, never the raw
-  // load (see server/isolate-shared-promise.ts).
-  const shared = share ? share(load) : load;
-  trackPendingServerLoad(shared);
-  return shared;
+  return share ? share(load) : load;
 };
-
-// Read by server/app-ssr-client-prerender.ts; keep the key in sync.
-const PENDING_SERVER_LOADS_KEY = Symbol.for("vinext.pendingServerDynamicLoads");
-
-/**
- * Records a server load until it settles, so a Cache Components client
- * prerender waits for it before it aborts what is still pending, as Next.js
- * waits for a prerender's pending module loads (`trackPendingModules`).
- */
-function trackPendingServerLoad(load: Promise<unknown>): void {
-  const slots = globalThis as { [PENDING_SERVER_LOADS_KEY]?: Set<Promise<unknown>> };
-  const pending = (slots[PENDING_SERVER_LOADS_KEY] ??= new Set());
-  pending.add(load);
-  const settle = (): void => {
-    pending.delete(load);
-  };
-  load.then(settle, settle);
-}
 
 function useRetryableLazyComponent<P>(
   loader: LoaderFn<P>,
