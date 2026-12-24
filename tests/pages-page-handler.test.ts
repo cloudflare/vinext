@@ -917,14 +917,34 @@ describe("createPagesPageHandler — prerender render errors", () => {
 
   // The Node prod server buffers a body it isn't told is streamed before it
   // sends the headers, so the mark has to come with the streamed flag.
+  const notFoundSourceModule = () =>
+    makePageModule({ getStaticProps: async () => ({ notFound: true, revalidate: 60 }) });
+  // An `_app` that frames the custom /500's response, which the 404 path strips.
+  const framingApp = Object.assign(() => null, {
+    getInitialProps: async ({
+      ctx,
+    }: {
+      ctx: { pathname: string; res: { setHeader(name: string, value: string): void } };
+    }) => {
+      if (ctx.pathname === "/500") ctx.res.setHeader("Transfer-Encoding", "chunked");
+      return { pageProps: {} };
+    },
+  });
   it.each([
-    ["the custom /500 page", "/throws", makePageModule()],
+    ["the custom /500 page", "/throws", makePageModule(), null],
     [
       "the custom /500 page, for a getStaticProps notFound's custom /404,",
       "/not-found",
-      makePageModule({ getStaticProps: async () => ({ notFound: true, revalidate: 60 }) }),
+      notFoundSourceModule(),
+      null,
     ],
-  ])("keeps %s streamed when it answers a thrown render", async (_kind, pattern, module) => {
+    [
+      "a framed custom /500 page, for a getStaticProps notFound's custom /404,",
+      "/not-found",
+      notFoundSourceModule(),
+      framingApp,
+    ],
+  ])("keeps %s streamed when it answers a thrown render", async (_kind, pattern, module, app) => {
     vi.stubEnv("VINEXT_PRERENDER", "1");
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
     const defaults = makeOpts();
@@ -932,6 +952,7 @@ describe("createPagesPageHandler — prerender render errors", () => {
     try {
       const handler = createPagesPageHandler(
         makeOpts({
+          AppComponent: app,
           pageRoutes: [makeRoute(pattern, module), makeRoute("/404"), makeRoute("/500")],
           // The page (or its custom 404) throws; the custom /500 renders.
           renderToReadableStream: async (element) => {
@@ -946,6 +967,7 @@ describe("createPagesPageHandler — prerender render errors", () => {
       expect(renders).toBe(2);
       expect(res.status).toBe(500);
       expect(res.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("page-render");
+      expect(res.headers.has("Transfer-Encoding")).toBe(false);
       expect(
         (res as Response & { __vinextStreamedHtmlResponse?: boolean }).__vinextStreamedHtmlResponse,
       ).toBe(true);

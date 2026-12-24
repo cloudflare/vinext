@@ -227,11 +227,14 @@ function stripPagesNotFoundFramingHeaders(response: Response): Response {
   const headers = new Headers(response.headers);
   headers.delete("Content-Length");
   headers.delete("Transfer-Encoding");
-  return new Response(response.body, {
-    headers,
-    status: response.status,
-    statusText: response.statusText,
-  });
+  return preservePagesBodyMetadata(
+    response,
+    new Response(response.body, {
+      headers,
+      status: response.status,
+      statusText: response.statusText,
+    }),
+  );
 }
 
 type PagesNotFoundResHeaders = Record<string, string | number | boolean | string[]>;
