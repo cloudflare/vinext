@@ -71,7 +71,10 @@ import {
   resolvePagesI18nRequest,
 } from "./pages-i18n.js";
 import { buildDefaultPagesNotFoundResponse } from "./pages-default-404.js";
-import { isNonHtmlSubresourceRequest } from "./http-error-responses.js";
+import {
+  isNonHtmlSubresourceRequest,
+  isPages404SubresourceRequest,
+} from "./http-error-responses.js";
 import { buildPagesReadinessNextData } from "./pages-readiness.js";
 import { resolvePagesPageMethodResponse } from "./pages-page-method.js";
 import {
@@ -897,7 +900,7 @@ export function createSSRHandler(
      */
     isDataReq: boolean = false,
     originalUrl: string = url,
-    noFallback?: {
+    renderOptions?: {
       /** Patterns of `fallback: false` routes that rejected this path; matching skips them. */
       excludedPatterns?: readonly string[];
       /**
@@ -905,10 +908,15 @@ export function createSSRHandler(
        * is written. Resolves true once routing went on to answer the request.
        */
       resume?: (pattern: string) => Promise<boolean>;
+      /**
+       * Whether the request had `RSC: 1` before middleware, when
+       * middleware's request-header override removed it.
+       */
+      isRscRequest?: boolean;
     },
   ): Promise<void> => {
-    const noFallbackRoutes = noFallback?.excludedPatterns?.length
-      ? new Set(noFallback.excludedPatterns)
+    const noFallbackRoutes = renderOptions?.excludedPatterns?.length
+      ? new Set(renderOptions.excludedPatterns)
       : null;
     const _reqStart = now();
     let _compileEnd: number | undefined;
@@ -1069,8 +1077,9 @@ export function createSSRHandler(
       );
     }
     // Like Next.js base-server.ts, a direct /404 or /500 page request answers
-    // with that status. Next exempts only /404 data requests. As in the prod
-    // handler, a middleware rewrite status wins.
+    // with that status. Next exempts only /404 data requests, and only for a
+    // page with data methods (decided once the page module loads, below). As
+    // in the prod handler, a middleware rewrite status wins.
     if (statusCode === undefined) {
       if (route.pattern === "/404" && !isDataReq) res.statusCode = 404;
       else if (route.pattern === "/500") res.statusCode = 500;
@@ -1162,7 +1171,35 @@ export function createSSRHandler(
               DocumentComponent: (docModule?.default ?? null) as any,
             };
           });
+        // As in the prod handler and Next.js base-server.ts, a /404 render for
+        // a subresource (an image, a font...) gets the plain-text 404. Next.js
+        // loads the page first (findPageComponents) and skips only its render.
+        if (
+          route.pattern === "/404" &&
+          isPages404SubresourceRequest(
+            req.method,
+            req.headers["sec-fetch-dest"],
+            renderOptions?.isRscRequest ?? req.headers.rsc === "1",
+            isDataReq &&
+              (typeof pageModule.getStaticProps === "function" ||
+                typeof pageModule.getServerSideProps === "function"),
+          )
+        ) {
+          sendSubresourceNotFound(res);
+          return;
+        }
         isEdgeRuntimeRender = isEdgeRuntimePage(pageModule);
+        // Next.js's `isNextDataRequest` needs getStaticProps or
+        // getServerSideProps (base-server.ts), so a data request for a /404
+        // page without them still gets the direct /404 render's status.
+        // The status is chosen when the data response is written, after
+        // getServerSideProps may have set one. An RSC request is exempt
+        // (base-server.ts `!isRSCRequest`).
+        const isPages404DataRender =
+          route.pattern === "/404" &&
+          typeof pageModule.getStaticProps !== "function" &&
+          typeof pageModule.getServerSideProps !== "function" &&
+          !(renderOptions?.isRscRequest ?? req.headers.rsc === "1");
         isStaticPropsRender =
           typeof pageModule.getStaticProps === "function" &&
           typeof pageModule.getServerSideProps !== "function";
@@ -1343,7 +1380,7 @@ export function createSSRHandler(
             // Next.js throws `NoFallbackError` here and routes the request on
             // to the next matching route (router-server.ts). This page's 404
             // answers only when the request pipeline finds none.
-            if (await noFallback?.resume?.(route.pattern)) return;
+            if (await renderOptions?.resume?.(route.pattern)) return;
             // Nothing else answers, so Next.js reaches router-server.ts's 404
             // case, where a subresource gets the plain-text 404.
             if (isNonHtmlSubresourceRequest(req.method, req.headers["sec-fetch-dest"])) {
@@ -1603,6 +1640,16 @@ export function createSSRHandler(
                 ...errorPageContext,
                 notFoundSrcPage: patternToNextFormat(route.pattern),
                 cacheControl: devPagesNotFoundCacheControl(requestPreview),
+                // Next.js answers notFound with render404(), which loads the
+                // 404 page and then reaches the base-server.ts `is404Page`
+                // check a direct /404 request does, so a subresource gets the
+                // plain-text 404 over the headers already set.
+                subresourceNotFound: isPages404SubresourceRequest(
+                  req.method,
+                  req.headers["sec-fetch-dest"],
+                  renderOptions?.isRscRequest ?? req.headers.rsc === "1",
+                  false,
+                ),
               },
             );
             return;
@@ -1774,6 +1821,16 @@ export function createSSRHandler(
                 ...errorPageContext,
                 notFoundSrcPage: patternToNextFormat(route.pattern),
                 cacheControl: devPagesNotFoundCacheControl(requestPreview),
+                // Next.js answers notFound with render404(), which loads the
+                // 404 page and then reaches the base-server.ts `is404Page`
+                // check a direct /404 request does, so a subresource gets the
+                // plain-text 404 over the headers already set.
+                subresourceNotFound: isPages404SubresourceRequest(
+                  req.method,
+                  req.headers["sec-fetch-dest"],
+                  renderOptions?.isRscRequest ?? req.headers.rsc === "1",
+                  false,
+                ),
               },
             );
             return;
@@ -1857,7 +1914,12 @@ export function createSSRHandler(
           // Serialize first, so props JSON can't serialize still fail the
           // request.
           const dataJson = JSON.stringify(renderProps);
-          endDevPagesDataResponse(res, statusCode ?? 200, dataHeaders, dataJson);
+          endDevPagesDataResponse(
+            res,
+            statusCode ?? (isPages404DataRender ? 404 : 200),
+            dataHeaders,
+            dataJson,
+          );
           _renderEnd = now();
           return;
         }
@@ -2253,6 +2315,13 @@ async function renderErrorPage(
      */
     cacheControl?: string;
     /**
+     * Answer with the plain-text 404 once the 404 page's modules load, as
+     * Next.js's `is404Page` check does after `findPageComponents()`, for a
+     * subresource request that reached a getStaticProps or
+     * getServerSideProps `notFound`.
+     */
+    subresourceNotFound?: boolean;
+    /**
      * Whether the page that threw runs on the edge runtime. Next.js renders
      * its error page from the page's edge entry, so it keeps that runtime.
      */
@@ -2296,6 +2365,11 @@ async function renderErrorPage(
         });
       const errorIsEdgeRuntime = context.isEdgeRuntime ?? isEdgeRuntimePage(errorModule);
       candidateLoaded = true;
+      // Next.js counts /_error rendered with a 404 as the 404 page too.
+      if (context.subresourceNotFound && statusCode === 404) {
+        sendSubresourceNotFound(res);
+        return;
+      }
       const ErrorComponent = errorModule.default;
       if (!ErrorComponent) continue;
 

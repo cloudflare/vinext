@@ -15,7 +15,7 @@ import { LinkButton } from "@cloudflare/kumo/components/button";
 import { Text } from "@cloudflare/kumo/components/text";
 import { ArrowSquareOutIcon } from "@phosphor-icons/react/dist/ssr";
 import { and, desc, eq, sql } from "drizzle-orm";
-import { PUBLIC_NEXT_REF } from "@/app/lib/compat-version";
+import { PUBLIC_NEXT_REF, PUBLIC_NEXT_REFS } from "@/app/lib/compat-version";
 import { getDb } from "@/app/lib/db/client";
 import {
   compatRuns,
@@ -25,7 +25,12 @@ import {
 } from "@/app/lib/db/schema";
 import { CompatibilityViews } from "./compatibility-views";
 import type { GridCell } from "./contribution-grid";
-import type { TrendPoint } from "./compatibility-line-chart";
+import type { TrendPoint, TrendSeries } from "./compatibility-line-chart";
+import {
+  CompatibilityVersionPanel,
+  CompatibilityVersionProvider,
+  CompatibilityVersionTabs,
+} from "./compatibility-version";
 import { bucketByRouter, bucketPassRate, bucketSupportedPassRate } from "./router-buckets";
 import { getSuiteSupport, NON_SUPPORTED_SUITES } from "./suite-support";
 
@@ -330,12 +335,18 @@ async function runQueries(
   return { latestRun, latestFiles, trend };
 }
 
-/**
- * The /compatibility dashboard for one Next.js version's series of runs.
- * /compatibility renders the public version; `?version=` renders another.
- */
-export async function CompatibilityDashboard({ nextRef }: { nextRef: string }) {
-  const { latestRun, latestFiles, trend, error } = await loadData(KIND, nextRef);
+/** The stats, grid and trend for one Next.js version. */
+function VersionResults({
+  nextRef,
+  latestRun,
+  latestFiles,
+  trend,
+  trends,
+  error,
+}: Awaited<ReturnType<typeof loadData>> & {
+  nextRef: string;
+  trends: TrendSeries[];
+}) {
   const byRouter = bucketByRouter(latestFiles);
   const supportedPassRate = bucketSupportedPassRate(byRouter.all);
   const overallPassRate = bucketPassRate(byRouter.all);
@@ -348,17 +359,9 @@ export async function CompatibilityDashboard({ nextRef }: { nextRef: string }) {
 
   return (
     <>
-      <section className="mx-auto w-full max-w-6xl px-6 pt-16 pb-10">
-        <h1 className="text-4xl font-semibold tracking-tight text-kumo-default sm:text-5xl">
-          Next.js compatibility
-        </h1>
-        <p className="mt-4 max-w-2xl text-kumo-subtle">
-          Results from the Next.js deploy test suite, run against vinext. Each dot below is one test
-          file. Hover for details. The line chart tracks supported and overall pass rates across
-          runs.
-        </p>
+      <section className="mx-auto w-full max-w-6xl px-6 pb-10">
         {latestRun ? (
-          <p className="mt-3 text-sm text-kumo-subtle">
+          <p className="text-sm text-kumo-subtle">
             Latest run:{" "}
             <span className="text-kumo-default">
               {FULL_DATETIME.format(new Date(latestRun.createdAt))}
@@ -377,12 +380,12 @@ export async function CompatibilityDashboard({ nextRef }: { nextRef: string }) {
             ) : null}
           </p>
         ) : !error ? (
-          <p className="mt-3 text-sm text-kumo-subtle">
+          <p className="text-sm text-kumo-subtle">
             No runs recorded for Next.js{" "}
             <code className="font-mono text-kumo-default">{nextRef}</code>.
           </p>
         ) : null}
-        {nextRef !== PUBLIC_NEXT_REF ? (
+        {!PUBLIC_NEXT_REFS.includes(nextRef) ? (
           <p className="mt-3 text-sm text-kumo-subtle">
             Showing Next.js <code className="font-mono text-kumo-default">{nextRef}</code> instead
             of the public <code className="font-mono text-kumo-default">{PUBLIC_NEXT_REF}</code>{" "}
@@ -473,9 +476,54 @@ export async function CompatibilityDashboard({ nextRef }: { nextRef: string }) {
           </span>
         </div>
         <div className={CARD}>
-          <CompatibilityViews cells={latestFiles} trend={trend} />
+          <CompatibilityViews cells={latestFiles} trends={trends} nextRef={nextRef} />
         </div>
       </section>
+    </>
+  );
+}
+
+/**
+ * The /compatibility dashboard. `nextRefs` are the Next.js versions the toggle
+ * switches between (one version hides the toggle); `selected` is shown first.
+ * Every version is loaded and rendered on the server, so the toggle switches
+ * instantly, and the trend chart draws the other versions faded.
+ */
+export async function CompatibilityDashboard({
+  nextRefs,
+  selected,
+}: {
+  nextRefs: readonly string[];
+  selected: string;
+}) {
+  const versions = await Promise.all(
+    nextRefs.map(async (nextRef) => ({ nextRef, ...(await loadData(KIND, nextRef)) })),
+  );
+  const trends = versions.map(({ nextRef, trend }) => ({ nextRef, points: trend }));
+
+  return (
+    <CompatibilityVersionProvider initial={selected}>
+      <section className="mx-auto w-full max-w-6xl px-6 pt-16 pb-6">
+        <h1 className="text-4xl font-semibold tracking-tight text-kumo-default sm:text-5xl">
+          Next.js compatibility
+        </h1>
+        <p className="mt-4 max-w-2xl text-kumo-subtle">
+          Results from the Next.js deploy test suite, run against vinext. Each dot below is one test
+          file. Hover for details. The line chart tracks supported and overall pass rates across
+          runs.
+        </p>
+        {nextRefs.length > 1 ? (
+          <div className="mt-6 flex">
+            <CompatibilityVersionTabs nextRefs={nextRefs} />
+          </div>
+        ) : null}
+      </section>
+
+      {versions.map((version) => (
+        <CompatibilityVersionPanel key={version.nextRef} nextRef={version.nextRef}>
+          <VersionResults {...version} trends={trends} />
+        </CompatibilityVersionPanel>
+      ))}
 
       <section className="mx-auto w-full max-w-4xl px-6 pb-24">
         <div className="flex flex-col items-start gap-3 rounded-lg bg-kumo-base p-6 ring ring-kumo-hairline">
@@ -516,6 +564,6 @@ export async function CompatibilityDashboard({ nextRef }: { nextRef: string }) {
           </LinkButton>
         </div>
       </section>
-    </>
+    </CompatibilityVersionProvider>
   );
 }

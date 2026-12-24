@@ -2,11 +2,12 @@
  * Next.js versions on /compatibility.
  *
  * The deploy suite publishes one series of runs per Next.js version
- * (compat_runs.next_ref). The page and the failures API show the public
- * version below; any other stored version is only shown when `?version=`
- * names it.
+ * (compat_runs.next_ref). The page shows the public versions below behind a
+ * toggle, selecting PUBLIC_NEXT_REF first; the failures API defaults to it.
+ * Any other stored version is only shown when `?version=` names it.
  */
 export const PUBLIC_NEXT_REF = "v16.2.6";
+export const PUBLIC_NEXT_REFS: readonly string[] = [PUBLIC_NEXT_REF, "v16.4.6"];
 
 /**
  * Next.js refs accepted on the wire and by `?version=`. The /compatibility
