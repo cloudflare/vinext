@@ -4,7 +4,8 @@
  * Supported-surface and overall pass rates over time. One point per recorded
  * run, oldest left to newest right. Pure SVG — no ECharts dependency.
  *
- * The chart respects a router filter, owned by the parent (CompatibilityViews).
+ * The chart respects a router filter, owned by CompatibilityVersionProvider
+ * and passed down by CompatibilityViews.
  * Each TrendPoint carries per-router rollups (`all` / `app` / `pages` / `both`
  * / `unknown`); the active filter picks which slice to plot. That keeps the
  * query work on the server (one round-trip producing all five series) and the
@@ -13,6 +14,10 @@
  *
  * "app" and "pages" series include parity ("both") tests, mirroring how the
  * grid's filters work. See compatibility-views.tsx for the rationale.
+ *
+ * Every Next.js version's runs share one time axis. The selected version is
+ * drawn on top at full strength with hoverable points; the other versions stay
+ * visible but faded for comparison.
  */
 import { useMemo, useState } from "react";
 import type { RouterFilter } from "./router-buckets";
@@ -37,10 +42,20 @@ export type TrendPoint = {
   byRouter: Record<RouterFilter, SeriesCounts>;
 };
 
+/** One Next.js version's runs. */
+export type TrendSeries = {
+  nextRef: string;
+  points: TrendPoint[];
+};
+
 const W = 800;
 const H = 280;
 const PADDING = { top: 16, right: 16, bottom: 28, left: 40 };
 const MIN_RATE = 0.5;
+const SUPPORTED_COLOR = "#2da44e";
+const OVERALL_COLOR = "#0969da";
+/** Opacity of the versions that aren't selected. */
+const FADED_OPACITY = 0.25;
 
 function yForRate(rate: number, plotH: number): number {
   return PADDING.top + ((1 - Math.max(rate, MIN_RATE)) / (1 - MIN_RATE)) * plotH;
@@ -82,10 +97,13 @@ function computePassRateRatio(passed: number, failed: number): number {
 }
 
 export function CompatibilityLineChart({
-  points,
+  series,
+  selected,
   filter = "all",
 }: {
-  points: TrendPoint[];
+  series: readonly TrendSeries[];
+  /** The version drawn at full strength; the others are faded. */
+  selected: string;
   /**
    * Which router series to plot. Defaults to "all" (run-level totals) so the
    * component still works standalone.
@@ -96,42 +114,48 @@ export function CompatibilityLineChart({
 
   // Reduce TrendPoint to both pass-rate definitions for the selected router.
   // Recomputed when filter changes, but that's a cheap O(n) over the recorded runs.
-  const series = useMemo(
+  const rated = useMemo(
     () =>
-      points.map((p) => {
-        const counts = p.byRouter[filter];
-        return {
-          createdAt: p.createdAt,
-          reconstructed: p.reconstructed,
-          counts,
-          overallPassRate: computePassRateRatio(counts.passed, counts.failed),
-          supportedPassRate: computePassRateRatio(counts.supportedPassed, counts.supportedFailed),
-        };
-      }),
-    [points, filter],
+      series.map(({ nextRef, points }) => ({
+        nextRef,
+        points: points.map((p) => {
+          const counts = p.byRouter[filter];
+          return {
+            createdAt: p.createdAt,
+            reconstructed: p.reconstructed,
+            counts,
+            overallPassRate: computePassRateRatio(counts.passed, counts.failed),
+            supportedPassRate: computePassRateRatio(counts.supportedPassed, counts.supportedFailed),
+          };
+        }),
+      })),
+    [series, filter],
   );
 
   const view = useMemo(() => {
-    if (series.length === 0) return null;
-    const xs = series.map((p) => p.createdAt);
+    const xs = rated.flatMap((s) => s.points.map((p) => p.createdAt));
+    if (xs.length === 0) return null;
     const minX = Math.min(...xs);
     const maxX = Math.max(...xs);
     const xRange = maxX - minX || 1;
     const plotW = W - PADDING.left - PADDING.right;
     const plotH = H - PADDING.top - PADDING.bottom;
-    const xy = series.map((p, i) => {
-      const x =
-        series.length === 1
-          ? PADDING.left + plotW / 2
-          : PADDING.left + ((p.createdAt - minX) / xRange) * plotW;
-      const overallY = yForRate(p.overallPassRate, plotH);
-      const supportedY = yForRate(p.supportedPassRate, plotH);
-      return { x, overallY, supportedY, index: i };
-    });
-    return { xy, minX, maxX, plotW, plotH };
-  }, [series]);
+    const xFor = (createdAt: number) =>
+      minX === maxX
+        ? PADDING.left + plotW / 2
+        : PADDING.left + ((createdAt - minX) / xRange) * plotW;
+    const lines = rated.map((s) => ({
+      nextRef: s.nextRef,
+      xy: s.points.map((p) => ({
+        x: xFor(p.createdAt),
+        overallY: yForRate(p.overallPassRate, plotH),
+        supportedY: yForRate(p.supportedPassRate, plotH),
+      })),
+    }));
+    return { lines, minX, maxX, plotH };
+  }, [rated]);
 
-  if (!view || series.length === 0) {
+  if (!view) {
     return (
       <div className="text-sm text-kumo-subtle">
         No historical data yet. Once multiple runs are recorded, a trend line will appear here.
@@ -139,21 +163,25 @@ export function CompatibilityLineChart({
     );
   }
 
-  const supportedPath = view.xy
-    .map((p, i) => `${i === 0 ? "M" : "L"} ${p.x} ${p.supportedY}`)
-    .join(" ");
-  const overallPath = view.xy
-    .map((p, i) => `${i === 0 ? "M" : "L"} ${p.x} ${p.overallY}`)
-    .join(" ");
+  const selectedPoints = rated.find((s) => s.nextRef === selected)?.points ?? [];
+  const selectedLine = view.lines.find((l) => l.nextRef === selected);
+  // Faded versions first so the selected one is drawn on top.
+  const orderedLines = [
+    ...view.lines.filter((l) => l.nextRef !== selected),
+    ...(selectedLine ? [selectedLine] : []),
+  ];
+  const pathFor = (xy: { x: number; y: number }[]) =>
+    xy.map((p, i) => `${i === 0 ? "M" : "L"} ${p.x} ${p.y}`).join(" ");
 
   const yTicks = [MIN_RATE, 0.6, 0.7, 0.8, 0.9, 1];
   const plotH = view.plotH;
+  const xLabels = [...new Set([view.minX, (view.minX + view.maxX) / 2, view.maxX])];
 
   return (
     <div className="relative">
       <svg
         role="img"
-        aria-label="Supported and overall compatibility pass rates over time, from 50% to 100%"
+        aria-label={`Supported and overall compatibility pass rates over time for Next.js ${selected}, from 50% to 100%`}
         viewBox={`0 0 ${W} ${H}`}
         width="100%"
         style={{ maxWidth: "100%", display: "block" }}
@@ -187,45 +215,76 @@ export function CompatibilityLineChart({
         })}
 
         {/* X-axis date labels (first, middle, last) */}
-        {[0, Math.floor(view.xy.length / 2), view.xy.length - 1]
-          .filter((idx, i, arr) => arr.indexOf(idx) === i)
-          .map((idx) => {
-            const p = view.xy[idx];
-            return (
-              <text
-                key={idx}
-                x={p.x}
-                y={H - 8}
-                fontSize={10}
-                textAnchor="middle"
-                fill="currentColor"
-                fillOpacity={0.55}
-              >
-                {formatDate(series[idx].createdAt)}
-              </text>
-            );
-          })}
+        {xLabels.map((ms) => (
+          <text
+            key={ms}
+            x={
+              view.minX === view.maxX
+                ? PADDING.left + (W - PADDING.left - PADDING.right) / 2
+                : PADDING.left +
+                  ((ms - view.minX) / (view.maxX - view.minX)) * (W - PADDING.left - PADDING.right)
+            }
+            y={H - 8}
+            fontSize={10}
+            textAnchor="middle"
+            fill="currentColor"
+            fillOpacity={0.55}
+          >
+            {formatDate(ms)}
+          </text>
+        ))}
 
-        {/* Overall raw rate, including deferred and out-of-scope files. */}
-        <path d={overallPath} fill="none" stroke="#0969da" strokeWidth={2} strokeLinejoin="round" />
+        {orderedLines.map((line) => {
+          const opacity = line.nextRef === selected ? 1 : FADED_OPACITY;
+          return (
+            <g key={line.nextRef} strokeOpacity={opacity}>
+              {/* Overall raw rate, including deferred and out-of-scope files. */}
+              <path
+                d={pathFor(line.xy.map((p) => ({ x: p.x, y: p.overallY })))}
+                fill="none"
+                stroke={OVERALL_COLOR}
+                strokeWidth={2}
+                strokeLinejoin="round"
+              />
+              {/* Supported-surface rate. */}
+              <path
+                d={pathFor(line.xy.map((p) => ({ x: p.x, y: p.supportedY })))}
+                fill="none"
+                stroke={SUPPORTED_COLOR}
+                strokeWidth={2}
+                strokeLinejoin="round"
+              />
+              {/* A one-run version draws no line, so mark its run with dots. */}
+              {line.nextRef !== selected && line.xy.length === 1 ? (
+                <>
+                  <circle
+                    cx={line.xy[0].x}
+                    cy={line.xy[0].overallY}
+                    r={3}
+                    fill={OVERALL_COLOR}
+                    fillOpacity={opacity}
+                  />
+                  <circle
+                    cx={line.xy[0].x}
+                    cy={line.xy[0].supportedY}
+                    r={3}
+                    fill={SUPPORTED_COLOR}
+                    fillOpacity={opacity}
+                  />
+                </>
+              ) : null}
+            </g>
+          );
+        })}
 
-        {/* Supported-surface rate. */}
-        <path
-          d={supportedPath}
-          fill="none"
-          stroke="#2da44e"
-          strokeWidth={2}
-          strokeLinejoin="round"
-        />
-
-        {/* Points */}
-        {view.xy.map((p, i) => (
+        {/* Points for the selected version only. */}
+        {selectedLine?.xy.map((p, i) => (
           <circle
-            key={series[i].createdAt}
+            key={selectedPoints[i].createdAt}
             cx={p.x}
             cy={p.supportedY}
             r={4}
-            fill="#2da44e"
+            fill={SUPPORTED_COLOR}
             stroke="var(--color-kumo-base, #fff)"
             strokeWidth={1.5}
             onMouseEnter={() => setHover({ index: i, x: p.x, y: p.supportedY })}
@@ -235,7 +294,7 @@ export function CompatibilityLineChart({
         ))}
       </svg>
 
-      {hover ? (
+      {hover && selectedPoints[hover.index] ? (
         <div
           className="pointer-events-none absolute z-10 rounded-md bg-kumo-elevated px-3 py-2 text-xs text-kumo-default shadow-lg ring ring-kumo-hairline"
           style={{
@@ -245,7 +304,7 @@ export function CompatibilityLineChart({
           }}
         >
           {(() => {
-            const p = series[hover.index];
+            const p = selectedPoints[hover.index];
             const supportedDenom = p.counts.supportedPassed + p.counts.supportedFailed;
             const overallDenom = p.counts.passed + p.counts.failed;
             return (
@@ -263,7 +322,9 @@ export function CompatibilityLineChart({
                   {p.counts.passed}/{overallDenom} tests passed
                   {p.counts.skipped > 0 ? `, ${p.counts.skipped} skipped` : ""}
                 </div>
-                <div className="mt-1 text-kumo-subtle">{formatDateTime(p.createdAt)}</div>
+                <div className="mt-1 text-kumo-subtle">
+                  Next.js {selected} · {formatDateTime(p.createdAt)}
+                </div>
                 {p.reconstructed ? (
                   <div className="text-kumo-subtle">Reconstructed from a historical commit</div>
                 ) : null}
@@ -279,6 +340,18 @@ export function CompatibilityLineChart({
         <span className="flex items-center gap-2">
           <span className="h-0.5 w-5 bg-[#0969da]" aria-hidden="true" /> Overall
         </span>
+        {series.length > 1
+          ? series.map(({ nextRef }) => (
+              <span
+                key={nextRef}
+                className="flex items-center gap-2"
+                style={{ opacity: nextRef === selected ? 1 : FADED_OPACITY + 0.25 }}
+              >
+                <span className="h-0.5 w-5 bg-current" aria-hidden="true" /> Next.js {nextRef}
+                {nextRef === selected ? "" : " (faded)"}
+              </span>
+            ))
+          : null}
       </div>
     </div>
   );
