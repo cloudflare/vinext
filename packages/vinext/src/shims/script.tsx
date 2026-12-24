@@ -312,8 +312,8 @@ function setScriptAttributes(el: HTMLScriptElement, rest: Record<string, unknown
     if (setBooleanScriptAttribute(el, attr, value)) continue;
     if (attr === "className" && typeof value === "string") {
       el.setAttribute("class", value);
-    } else if (typeof value === "string") {
-      el.setAttribute(attr, value);
+    } else if (typeof value === "string" || typeof value === "number") {
+      el.setAttribute(attr, String(value));
     } else if (typeof value === "boolean" && value) {
       el.setAttribute(attr, "");
     }
