@@ -1,0 +1,3 @@
+// A module whose file name has no extension is JavaScript, in Vite and
+// Turbopack, and its imports with a type attribute are handled too.
+export { default } from "../data.txt" with { type: "text" };

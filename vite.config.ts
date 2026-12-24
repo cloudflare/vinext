@@ -45,6 +45,8 @@ export default defineConfig({
       // Keep escaped identifiers that formatting would rewrite.
       "tests/fixtures/app-cache-components-segment-config/app/escaped-identifier/**",
       "tests/fixtures/app-prefetch-segment-config-invalid/app/escaped-identifier/**",
+      // Imported as text and bytes: the test compares these exact bytes.
+      "tests/fixtures/app-import-with-type/app/api/some.js",
     ],
   },
   lint: {
@@ -240,6 +242,7 @@ export default defineConfig({
             "tests/client-reference-dedup-internals.test.ts",
             "tests/app-cjs-package-scope.test.ts",
             "tests/app-layout-not-found-route-group.test.ts",
+            "tests/import-with-type.test.ts",
             "tests/app-multiple-root-layouts-not-found.test.ts",
             "tests/app-prefetch-segment-config.test.ts",
             "tests/app-public-file-rewrite.test.ts",
@@ -393,6 +396,7 @@ export default defineConfig({
             "tests/client-reference-dedup-internals.test.ts",
             "tests/app-cjs-package-scope.test.ts",
             "tests/app-layout-not-found-route-group.test.ts",
+            "tests/import-with-type.test.ts",
             "tests/app-multiple-root-layouts-not-found.test.ts",
             "tests/app-prefetch-segment-config.test.ts",
             "tests/app-public-file-rewrite.test.ts",

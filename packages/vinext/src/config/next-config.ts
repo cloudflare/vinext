@@ -523,6 +523,11 @@ export type NextConfig = {
      */
     gestureTransition?: boolean;
     /**
+     * Lets `import x from "./file" with { type: "bytes" }` give the file as a
+     * `Uint8Array`, as Turbopack's `experimental.turbopackImportTypeBytes` does.
+     */
+    turbopackImportTypeBytes?: boolean;
+    /**
      * Enables App Router Segment Cache prefetch inlining. When provided as an
      * object, thresholds are resolved with Next.js defaults and non-finite
      * values are clamped to Number.MAX_SAFE_INTEGER.
@@ -654,6 +659,11 @@ export type ResolvedNextConfig = {
    * `useRouter().experimental_gesturePush()`.
    */
   gestureTransition: boolean;
+  /**
+   * `experimental.turbopackImportTypeBytes`: whether imports `with { type:
+   * "bytes" }` give the file as a `Uint8Array`.
+   */
+  turbopackImportTypeBytes: boolean;
   /**
    * Resolved `experimental.prefetchInlining` config. Next.js normalizes `true`
    * and partial object config into concrete thresholds.
@@ -2354,6 +2364,7 @@ export async function resolveNextConfig(
       useCache: false,
       appNavFailHandling: false,
       gestureTransition: false,
+      turbopackImportTypeBytes: false,
       prefetchInlining: false,
       redirects: [],
       rewrites: { beforeFiles: [], afterFiles: [], fallback: [] },
@@ -2830,6 +2841,7 @@ export async function resolveNextConfig(
     useCache,
     appNavFailHandling: experimental?.appNavFailHandling === true,
     gestureTransition: experimental?.gestureTransition === true,
+    turbopackImportTypeBytes: experimental?.turbopackImportTypeBytes === true,
     prefetchInlining,
     redirects,
     rewrites,

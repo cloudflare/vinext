@@ -1361,13 +1361,20 @@ describe("optimizeDeps.exclude for vinext", () => {
       const pluginNames = custom.optimizeDeps.rolldownOptions.plugins.map((p: any) => p.name);
       expect(pluginNames).toContain("user-optimizer-plugin");
       expect(pluginNames).toContain("builtin:esm-external-require");
-      // The browser optimizer already turns require() of excluded ids into imports.
-      expect(client.optimizeDeps.rolldownOptions).toBeUndefined();
+      expect(pluginNames).toContain("vinext:import-type-attributes:optimize-deps");
+      // The browser optimizer already turns require() of excluded ids into
+      // imports. It only gets the import attribute plugin, which every
+      // optimizer runs for dependencies' `with { type }` imports.
+      const optimizerPluginNames = (environment: any) =>
+        environment.optimizeDeps.rolldownOptions.plugins.map((p: any) => p.name);
+      expect(optimizerPluginNames(client)).toEqual(["vinext:import-type-attributes:optimize-deps"]);
       // App Router client environments load the shims raw, like the runtime.
       expect(browser.optimizeDeps.exclude).toEqual(
         expect.arrayContaining(["vinext", "next/link", "next/navigation"]),
       );
-      expect(browser.optimizeDeps.rolldownOptions).toBeUndefined();
+      expect(optimizerPluginNames(browser)).toEqual([
+        "vinext:import-type-attributes:optimize-deps",
+      ]);
     } finally {
       await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }

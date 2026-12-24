@@ -1,0 +1,3 @@
+// A dotfile has no extension either, so it is JavaScript too, and its imports
+// with a type attribute are handled.
+export { default } from "../data.txt" with { type: "text" };
