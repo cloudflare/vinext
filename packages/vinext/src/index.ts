@@ -9006,7 +9006,11 @@ export const loadServerActionClient = ${
                 // runs the same (cached) check before any of its code and
                 // answers with the error through the dev error path, after
                 // flushing middleware's and next.config's response headers.
+                // With middleware, `next dev` answers a `_next/data` request
+                // for /404 before it loads the page (router-server.ts
+                // `invokeRender`), so /404 keeps its skip response unchecked.
                 middlewarePrefetchSkipNeedsRender: async (routePattern) => {
+                  if (routePattern === "/404") return false;
                   const route = devPageRoutes.find((r) => r.pattern === routePattern);
                   if (!route) return false;
                   try {

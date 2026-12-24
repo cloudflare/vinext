@@ -426,8 +426,10 @@ describe("Invalid Global CSS in the custom 404 page (vinext dev)", () => {
 
   // With skipProxyUrlNormalize, vinext routes a stale data URL like Next.js
   // before its 404: a config redirect matching it answers before /404
-  // renders, so the 404 page isn't compiled.
-  it("answers a stale data URL's redirect before checking the 404 page", async () => {
+  // renders, so the 404 page isn't compiled. Next.js applies a matching config
+  // rewrite before /404 too; vinext sends its JSON 404 before rewrites run,
+  // so it keeps that response without the check.
+  it("answers a stale data URL's redirect or rewrite before checking the 404 page", async () => {
     await withIsolatedDevServer(
       "pages-invalid-global-css-404",
       async (_server, baseUrl) => {
@@ -438,6 +440,12 @@ describe("Invalid Global CSS in the custom 404 page (vinext dev)", () => {
         expect(await redirected.text()).not.toContain("Global CSS cannot be imported");
         expect(redirected.status).toBe(307);
         expect(redirected.headers.get("location")).toMatch(/\/$/);
+
+        const rewritten = await fetch(`${baseUrl}/_next/data/stale-build-id/rewritten.json`, {
+          headers: { "x-nextjs-data": "1" },
+        });
+        expect(await rewritten.text()).not.toContain("Global CSS cannot be imported");
+        expect(rewritten.status).toBe(404);
 
         const data = await fetch(`${baseUrl}/_next/data/stale-build-id/missing.json`, {
           headers: { "x-nextjs-data": "1" },
@@ -456,6 +464,9 @@ describe("Invalid Global CSS in the custom 404 page (vinext dev)", () => {
             destination: "/",
             permanent: false,
           },
+        ],
+        rewrites: async () => [
+          { source: "/_next/data/stale-build-id/rewritten.json", destination: "/" },
         ],
       },
     );
@@ -477,6 +488,27 @@ describe("Invalid Global CSS in an app with middleware and instrumentation (vine
       const body = await data.text();
       expect(body).not.toContain("Global CSS cannot be imported");
       expect(data.status).not.toBe(500);
+
+      // Nor for a middleware prefetch of it: /404 has getServerSideProps here,
+      // and keeps vinext's skip response.
+      const prefetch = await fetch(`${baseUrl}/_next/data/test-build-id/404.json`, {
+        headers: { "x-nextjs-data": "1", "x-middleware-prefetch": "1" },
+      });
+      expect(await prefetch.text()).not.toContain("Global CSS cannot be imported");
+      expect(prefetch.headers.get("x-middleware-skip")).toBe("1");
+    });
+  }, 60_000);
+
+  // Vite, like Next.js, treats only lowercase stylesheet extensions as
+  // stylesheets: `lib/theme.CSS` is a JavaScript module, whose global CSS
+  // import the check reaches.
+  it("checks the imports of a JavaScript module with an uppercase stylesheet extension", async () => {
+    await withIsolatedDevServer("pages-invalid-global-css-middleware", async (_server, baseUrl) => {
+      const { status, html } = await fetchPage(baseUrl, "/uppercase");
+      const message = reportedError(html);
+      expect(status).toBe(500);
+      expect(message).toContain(CSS_GLOBAL_TEXT);
+      expect(message).toContain("Location: lib/theme.CSS");
     });
   }, 60_000);
 

@@ -390,7 +390,9 @@ export type PagesPipelineDeps = {
   /**
    * Runs once routing has settled on `dataNotFoundResponse`'s JSON 404, before
    * it is sent: the dev server checks the 404 page's client graph there, as
-   * Next.js renders /404 for that request. A throw answers the request.
+   * Next.js renders /404 for that request. A throw answers the request. It
+   * doesn't run when a config rewrite's source matches the request, which
+   * Next.js would apply before rendering /404.
    */
   beforeDataNotFoundResponse?: (() => Promise<void>) | null;
   /**
@@ -881,7 +883,31 @@ export async function runPagesRequest(
         response: notFoundStaticAssetResponse(headersFromRecord(middlewareHeaders), request.method),
       };
     }
-    await deps.beforeDataNotFoundResponse?.();
+    // Next.js applies config rewrites before rendering /404, so a rewrite that
+    // matches the URL answers it without compiling the 404 page. vinext sends
+    // this 404 before its rewrites run, so it keeps that response and skips
+    // the hook when any rewrite's source matches: the first rewrite that
+    // applies always matches the request's own pathname.
+    if (deps.beforeDataNotFoundResponse) {
+      const rewriteContext: RequestContext = {
+        ...postMwReqCtx,
+        query: new URL(resolvedUrl, url).searchParams,
+      };
+      const matchesConfigRewrite = [
+        ...(configRewrites.beforeFiles ?? []),
+        ...(configRewrites.afterFiles ?? []),
+        ...(configRewrites.fallback ?? []),
+      ].some(
+        (rewrite) =>
+          matchRewrite(
+            requestConfigMatchPathname,
+            [rewrite],
+            rewriteContext,
+            currentBasePathState(),
+          ) !== null,
+      );
+      if (!matchesConfigRewrite) await deps.beforeDataNotFoundResponse();
+    }
     return {
       type: "response",
       response: mergeHeaders(buildNextDataNotFoundResponse(), middlewareHeaders),

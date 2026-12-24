@@ -17,7 +17,9 @@ import { getManifestFilesForModule } from "./pages-asset-tags.js";
 import { createPagesDevAssetUrl, createPagesDevModuleUrl } from "./pages-dev-module-url.js";
 
 const DEV_STYLESHEET_ASSET_RE = /\.(?:css|scss|sass)$/i;
-const DEV_STYLESHEET_MODULE_RE = /\.(?:css|scss|sass)(?:$|[?#])/i;
+// Case-sensitive, like Vite's CSS_LANGS_RE: Vite serves `theme.CSS` as
+// JavaScript, so the walk follows its imports.
+const DEV_STYLESHEET_MODULE_RE = /\.(?:css|scss|sass)(?:$|[?#])/;
 // These Vite query modes replace the imported module instead of executing it
 // in the current document. `inline` and `direct` only have that meaning for
 // stylesheets; plain JavaScript carrying those queries still executes. Vite's
