@@ -3,8 +3,10 @@ import { expect, test, type APIRequestContext } from "@playwright/test";
 const imagePath = (endpoint: string, source: string) =>
   `${endpoint}?url=${encodeURIComponent(source)}&w=640&q=75`;
 
-// Next.js answers a local source that yields no image with this 400.
-const INVALID_IMAGE = "The requested resource isn't a valid image.";
+// Next.js answers a local source whose internal response is outside 200-299
+// with this body and that status, 500 below 400 (fetchInternalImage in
+// packages/next/src/server/image-optimizer.ts).
+const INTERNAL_RESPONSE_INVALID = '"url" parameter is valid but internal response is invalid';
 
 // The protected image's bytes, read through the cookie middleware admits.
 async function readPrivatePng(request: APIRequestContext): Promise<Buffer> {
@@ -41,8 +43,8 @@ test.describe("image optimization endpoint behind middleware", () => {
       expect(direct.status()).toBe(403);
 
       const image = await request.get(imagePath(endpoint, "/members only/private.png"));
-      expect(image.status()).toBe(400);
-      expect(await image.text()).toBe(INVALID_IMAGE);
+      expect(image.status()).toBe(403);
+      expect(await image.text()).toBe(INTERNAL_RESPONSE_INVALID);
       expect(image.headers()["content-type"] ?? "").not.toContain("image/");
       expect(Buffer.from(await image.body()).includes(privatePng)).toBe(false);
     });
@@ -81,8 +83,8 @@ test.describe("image optimization endpoint behind middleware", () => {
     const image = await request.get(imagePath("/_next/image", "/members only/private.png"), {
       headers: { cookie: "members=1" },
     });
-    expect(image.status()).toBe(400);
-    expect(await image.text()).toBe(INVALID_IMAGE);
+    expect(image.status()).toBe(403);
+    expect(await image.text()).toBe(INTERNAL_RESPONSE_INVALID);
     expect(Buffer.from(await image.body()).includes(privatePng)).toBe(false);
   });
 
@@ -104,13 +106,13 @@ test.describe("image optimization endpoint behind middleware", () => {
   });
 
   // Verified against Next.js 16.2.7 `next start`: next.config headers() go on
-  // the image and on the 400 for a source it cannot serve, below middleware's
+  // the image and on the error for a source it cannot serve, below middleware's
   // headers and, on the image, below its own Content-Security-Policy and
   // Content-Type.
   test("sends next.config headers with the image", async ({ request }) => {
     for (const [source, status, csp, contentType] of [
       ["/heart.png", 200, "script-src 'none'; frame-src 'none'; sandbox;", "image/png"],
-      ["/missing.png", 400, "config-csp", "text/x-config-image"],
+      ["/missing.png", 404, "config-csp", "text/x-config-image"],
     ] as const) {
       const image = await request.get(imagePath("/_next/image", source));
       expect(image.status(), source).toBe(status);
@@ -138,11 +140,12 @@ test.describe("image optimization endpoint behind middleware", () => {
   });
 
   test("keeps rejecting missing and SVG sources", async ({ request }) => {
-    // Ported from Next.js: test/integration/image-optimizer/test/util.ts
-    // https://github.com/vercel/next.js/blob/canary/test/integration/image-optimizer/test/util.ts
+    // Ported from Next.js: test/e2e/image-optimizer/util.ts
+    // ("should error if the image file does not exist")
+    // https://github.com/vercel/next.js/blob/canary/test/e2e/image-optimizer/util.ts
     const missing = await request.get(imagePath("/_next/image", "/missing.png"));
-    expect(missing.status()).toBe(400);
-    expect(await missing.text()).toBe(INVALID_IMAGE);
+    expect(missing.status()).toBe(404);
+    expect(await missing.text()).toBe(INTERNAL_RESPONSE_INVALID);
 
     // The type comes from the file served, so an image extension in the
     // source's query or hash does not admit an SVG.

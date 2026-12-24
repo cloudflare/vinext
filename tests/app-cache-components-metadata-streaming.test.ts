@@ -66,4 +66,15 @@ describe("cacheComponents streamed dynamic metadata", () => {
     expect(body).toContain("<title>dynamic-metadata - partial</title>");
     expect(countSubstring(html, "<title>")).toBe(1);
   });
+
+  // Ported from Next.js: test/e2e/app-dir/metadata-icons/metadata-icons.test.ts
+  // ("should re-insert the icons into head when icons are inserted in body during initial chunk")
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/metadata-icons/metadata-icons.test.ts
+  it("streams the icons after a long description into body", async () => {
+    const { body } = await render("/metadata-streaming/delay-icons");
+    expect(body).toMatch(/<link data-vinext-streamed-icon="[^"]+" rel="icon" href="\/heart\.png">/);
+    expect(body).toContain(
+      `document.querySelectorAll('body link[rel="icon"], body link[rel="apple-touch-icon"]').forEach(el => document.head.appendChild(el))`,
+    );
+  });
 });

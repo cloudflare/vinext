@@ -1,5 +1,4 @@
 import {
-  cloneElement,
   Fragment,
   isValidElement,
   Suspense,
@@ -52,7 +51,7 @@ import {
   Slot,
 } from "vinext/shims/slot";
 import { slotSegmentElementKey } from "./app-client-reference-preloader.js";
-import { StreamedMetadata } from "vinext/shims/streamed-icons";
+import { StreamedMetadata, type StreamedMetadataTag } from "vinext/shims/streamed-icons";
 import { renderMetadataElementsToHtml } from "vinext/shims/metadata-html";
 import { RouteFontsInsertion, type AppRouteFonts } from "vinext/shims/route-fonts";
 import { fnv1a64 } from "vinext/internal/utils/hash";
@@ -920,9 +919,17 @@ function createStreamedIconKey(pathname: string, metadataHtml: string): string {
 const STREAMED_ICON_KEY_PLACEHOLDER = "vinext-pending-streamed-icon-key";
 const STREAMED_ICON_ATTRIBUTE = "data-vinext-streamed-icon";
 
-function getMetadataTags(head: ReactElement): ReactElement[] {
+// Plain data rather than elements: past 3200 bytes in a row, Flight defers each
+// further element to a lazy reference (a long description pushes the icons
+// after it there), and the client can't serialize a lazy one synchronously.
+function getMetadataTags(head: ReactElement): StreamedMetadataTag[] {
   const children: unknown = Reflect.get(head.props as object, "children");
-  return Array.isArray(children) ? children.filter((child) => isValidElement(child)) : [];
+  if (!Array.isArray(children)) return [];
+  return children.flatMap((child) =>
+    isValidElement(child) && typeof child.type === "string"
+      ? [{ type: child.type, props: { ...(child.props as Record<string, unknown>) } }]
+      : [],
+  );
 }
 
 export function createAppPageRouteBodyMetadata(
@@ -940,15 +947,19 @@ export function createAppPageRouteBodyMetadata(
     metadataKey = createStreamedIconKey(pathname, renderMetadataElementsToHtml(head));
     const markerPrefix = `${STREAMED_ICON_KEY_PLACEHOLDER}:`;
     tags = tags.map((tag) => {
-      const marker: unknown = Reflect.get(tag.props as object, STREAMED_ICON_ATTRIBUTE);
+      const marker = tag.props[STREAMED_ICON_ATTRIBUTE];
       return typeof marker === "string" && marker.startsWith(markerPrefix)
-        ? cloneElement(tag, {
-            [STREAMED_ICON_ATTRIBUTE]: `${metadataKey}:${marker.slice(markerPrefix.length)}`,
-          } as Record<string, string>)
+        ? {
+            type: tag.type,
+            props: {
+              ...tag.props,
+              [STREAMED_ICON_ATTRIBUTE]: `${metadataKey}:${marker.slice(markerPrefix.length)}`,
+            },
+          }
         : tag;
     });
   }
-  // The tags are sent as elements and serialized where they render, so the
+  // The tags are sent as data and serialized where they render, so the
   // inline Flight payload doesn't repeat their markup.
   return <StreamedMetadata tags={tags} metadataKey={metadataKey} scriptNonce={scriptNonce} />;
 }
@@ -1448,21 +1459,41 @@ export function buildAppPageElements<
   }
   // A loading-shell prefetch with no loading boundary is the counterpart of
   // Next.js's pre-PPR no-loading prefetch, which sends only the router state
-  // and a [null, null] head (walkTreeWithFlightRouterState() in
+  // (walkTreeWithFlightRouterState() in
   // server/app-render/walk-tree-with-flight-router-state.tsx). The client only
-  // learns the route from it, so no layout, template, slot or head renders.
+  // learns the route from it, so no layout, template, slot or page renders.
   // A static route's shell does the same, as it's learning-only too, where
   // Next.js serves the route's prerendered payload. With PPR, Next.js renders
   // the layouts.
+  //
+  // The head comes in the same request: Next.js's scheduler adds the head to
+  // the request tree of the loading-boundary prefetch whenever it's pending
+  // (scheduler.ts), so its streamed tags arrive beside the route. A
+  // navigation shows them until its own metadata streams in.
   if (
     isPrefetchLoadingShell &&
     !shouldRenderPrefetchLoadingShell &&
     options.routeTreeOnlyPrefetchShell === true
   ) {
+    const headBodyId =
+      headRef && metadataPlacement === "body"
+        ? `${APP_STREAMING_METADATA_BODY_ID_PREFIX}${routeId}`
+        : null;
     return {
       ...metadataEntries,
       ...(options.route.staticSiblings && options.route.staticSiblings.length > 0
         ? { [APP_STATIC_SIBLINGS_KEY]: options.route.staticSiblings }
+        : {}),
+      ...(headRef && headBodyId
+        ? {
+            [headBodyId]: (
+              <AppPageStreamingMetadata
+                head={headRef}
+                pathname={options.resolvedMetadataPathname ?? options.routePath}
+                scriptNonce={options.scriptNonce}
+              />
+            ),
+          }
         : {}),
       [pageElementId]: null,
       [routeId]: null,
