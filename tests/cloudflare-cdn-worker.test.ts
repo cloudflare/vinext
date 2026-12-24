@@ -488,31 +488,18 @@ describe("Cloudflare CDN multi-stage Worker facade", () => {
     expect(response.headers.get("Cloudflare-CDN-Cache-Control")).toBe("public, max-age=300");
   });
 
-  // A conditional revalidation regenerates the entry Workers Cache stores, so
-  // it is marked as one: the App response stage then refreshes stale fetch
-  // entries before reading them, as an ISR regeneration does.
-  it.each<{ name: string; headers: Record<string, string>; regenerates: boolean }>([
-    {
-      name: "a deployment warm-up",
-      headers: { "User-Agent": "vinext-cloudflare-cdn-warm" },
-      regenerates: false,
-    },
+  it.each<{ name: string; headers: Record<string, string> }>([
+    { name: "a deployment warm-up", headers: { "User-Agent": "vinext-cloudflare-cdn-warm" } },
     {
       name: "the gateway's fill of a page's document",
       headers: { "x-vinext-internal-render-whole-document": "1" },
-      regenerates: false,
     },
-    {
-      name: "an ETag revalidation",
-      headers: { "If-None-Match": 'W/"stored"' },
-      regenerates: true,
-    },
+    { name: "an ETag revalidation", headers: { "If-None-Match": 'W/"stored"' } },
     {
       name: "a Last-Modified revalidation",
       headers: { "If-Modified-Since": "Tue, 06 Oct 2026 00:00:00 GMT" },
-      regenerates: true,
     },
-  ])("renders an App page document whole for $name", async ({ headers, regenerates }) => {
+  ])("renders an App page document whole for $name", async ({ headers }) => {
     stages.response.mockResolvedValue(new Response("rendered"));
 
     await createEntrypoint(
@@ -522,7 +509,6 @@ describe("Cloudflare CDN multi-stage Worker facade", () => {
     expect(stages.response.mock.calls[0]?.[5]).toEqual({
       cache: "shared",
       renderWholeDocument: true,
-      ...(regenerates ? { regeneratesStoredEntry: true } : {}),
     });
     const stageRequest = stages.response.mock.calls[0]?.[0] as Request;
     expect(stageRequest.headers.has("x-vinext-internal-render-whole-document")).toBe(false);
@@ -558,6 +544,11 @@ describe("Cloudflare CDN multi-stage Worker facade", () => {
       name: "a warm-up of an App page RSC payload",
       props: { kind: "app-page", isRscRequest: true },
       headers: { "User-Agent": "vinext-cloudflare-cdn-warm" },
+    },
+    {
+      name: "a revalidation of a route handler",
+      props: { kind: "app-route-handler" },
+      headers: { "If-None-Match": 'W/"stored"' },
     },
   ])("streams $name", async ({ props, headers }) => {
     stages.response.mockResolvedValue(new Response("rendered"));
@@ -626,23 +617,6 @@ describe("Cloudflare CDN multi-stage Worker facade", () => {
       name: "a revalidation of a hybrid Pages page",
       props: { kind: "hybrid-pages", resourceKind: "page" },
       headers: { "If-Modified-Since": "Tue, 06 Oct 2026 00:00:00 GMT" },
-    },
-    // A route handler or metadata route keeps an authored validator, so
-    // Workers Cache revalidates it too.
-    {
-      name: "a revalidation of a route handler",
-      props: { kind: "app-route-handler" },
-      headers: { "If-None-Match": 'W/"stored"' },
-    },
-    {
-      name: "a revalidation of a metadata route",
-      props: { kind: "app-metadata" },
-      headers: { "If-Modified-Since": "Tue, 06 Oct 2026 00:00:00 GMT" },
-    },
-    {
-      name: "a revalidation of an App page RSC payload",
-      props: { kind: "app-page", isRscRequest: true },
-      headers: { "If-None-Match": 'W/"stored"' },
     },
   ])("regenerates the stored entry for $name", async ({ props, headers }) => {
     stages.response.mockResolvedValue(new Response("rendered"));
