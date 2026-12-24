@@ -102,6 +102,7 @@ it("leaves a Client Component that reads the time or waits on io() out of the pr
     const unusedImportHtml = readPrerenderedHtml(root, files, "unused-async-import");
     expect(unusedImportHtml).toContain('<div id="page">static page</div>');
     expect(unusedImportHtml).not.toContain('id="importer"');
+    expect(unusedImportHtml).toContain('<div id="late">late label</div>');
 
     // A module loaded through an import.meta.glob() loader is waited for.
     const globHtml = readPrerenderedHtml(root, files, "glob-lazy");
