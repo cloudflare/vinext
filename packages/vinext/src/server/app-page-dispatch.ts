@@ -462,6 +462,11 @@ export type DispatchAppPageOptions<TRoute extends AppPageDispatchRoute> = {
   hasAnyGenerateStaticParams: boolean;
   hasPageDefaultExport: boolean;
   hasPageModule: boolean;
+  /**
+   * Whether one of the route's nested slots matches a page module without a
+   * default export, which answers as the route's own page without one.
+   */
+  hasNestedSlotPageWithoutDefaultExport?: boolean;
   handlerStart: number;
   htmlLimitedBots?: string;
   interceptionContext: string | null;
@@ -1046,7 +1051,10 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       },
     );
   };
-  if (options.hasPageModule && !options.hasPageDefaultExport) {
+  if (
+    (options.hasPageModule && !options.hasPageDefaultExport) ||
+    options.hasNestedSlotPageWithoutDefaultExport === true
+  ) {
     return respondWithoutPageDefaultExport();
   }
 

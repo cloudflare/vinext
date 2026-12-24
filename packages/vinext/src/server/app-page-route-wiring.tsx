@@ -247,6 +247,33 @@ type NestedSlotLayoutProps = {
 };
 
 /**
+ * Whether a route's slots match, in a nested slot, a page module without a
+ * default export. Next.js's createComponentTree reports such a page as an
+ * error rather than rendering the slot's default, so the route answers as a
+ * page without one does.
+ */
+export function hasNestedSlotPageWithoutDefaultExport(
+  slots:
+    | Readonly<
+        Record<
+          string,
+          { nestedSlots?: readonly AppPageRouteWiringNestedSlot[] | null } | null | undefined
+        >
+      >
+    | null
+    | undefined,
+): boolean {
+  const visit = (
+    nestedSlots: readonly AppPageRouteWiringNestedSlot[] | null | undefined,
+  ): boolean =>
+    (nestedSlots ?? []).some(
+      (nestedSlot) =>
+        (!!nestedSlot.page && !getDefaultExport(nestedSlot.page)) || visit(nestedSlot.nestedSlots),
+    );
+  return Object.values(slots ?? {}).some((slot) => visit(slot?.nestedSlots));
+}
+
+/**
  * The props an owning layout inside a slot gets from its own nested slots:
  * each slot's page inside its layouts, or its default, as Next.js's
  * `createComponentTree` renders every parallel route of a segment into that
@@ -294,8 +321,10 @@ export function createNestedSlotLayoutProps<TModule extends AppPageModule>(input
   };
   for (const nestedSlot of input.nestedSlots ?? []) {
     if (nestedSlot.ownerTreePosition !== input.ownerTreePosition) continue;
+    // The default renders only when no page matched: a matched page without a
+    // default export answers as one (see hasNestedSlotPageWithoutDefaultExport).
     const pageComponent = getDefaultExport(nestedSlot.page);
-    const component = pageComponent ?? getDefaultExport(nestedSlot.default);
+    const component = nestedSlot.page ? pageComponent : getDefaultExport(nestedSlot.default);
     if (!component) continue;
     const nestedSegments = pageComponent ? (nestedSlot.routeSegments ?? []) : [];
     const params = pageComponent

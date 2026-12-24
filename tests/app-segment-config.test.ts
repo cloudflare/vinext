@@ -586,6 +586,78 @@ describe("resolveAppPageSegmentConfig", () => {
     ).toBe("force-dynamic");
   });
 
+  it("lets a nested slot's page override its layouts' fetchCache", () => {
+    // Next.js's reduceAppConfig overwrites `fetchCache` as it visits deeper
+    // segments, so a nested page's `auto` wins over its layout's
+    // `default-cache`. A slot without nested slots keeps the first value.
+    const withNestedSlot = (layout: { fetchCache?: string }, page: { fetchCache?: string }) => ({
+      page: {},
+      parallelBranches: [
+        {
+          layout: {},
+          name: "outer",
+          nestedSlots: [
+            {
+              layouts: [layout],
+              layoutTreePositions: [1],
+              name: "inner",
+              ownerTreePosition: 0,
+              page,
+              routeSegments: ["leaf"],
+            },
+          ],
+          page: {},
+          routeSegments: ["leaf"],
+        },
+      ],
+    });
+
+    expect(
+      resolveAppPageSegmentConfig(
+        withNestedSlot({ fetchCache: "default-cache" }, { fetchCache: "auto" }),
+      ).fetchCache,
+    ).toBe("auto");
+    // The owning slot layout sits above the nested page, so the page wins too.
+    expect(
+      resolveAppPageSegmentConfig({
+        page: {},
+        parallelBranches: [
+          {
+            layout: { fetchCache: "default-cache" },
+            name: "outer",
+            nestedSlots: [
+              {
+                name: "inner",
+                ownerTreePosition: 0,
+                page: { fetchCache: "auto" },
+                routeSegments: ["leaf"],
+              },
+            ],
+            page: {},
+            routeSegments: ["leaf"],
+          },
+        ],
+      }).fetchCache,
+    ).toBe("auto");
+    // A layout's value applies when its page sets none.
+    expect(
+      resolveAppPageSegmentConfig(withNestedSlot({ fetchCache: "default-cache" }, {})).fetchCache,
+    ).toBe("default-cache");
+    // Force and only modes still take route-level precedence.
+    expect(
+      resolveAppPageSegmentConfig(
+        withNestedSlot({ fetchCache: "force-no-store" }, { fetchCache: "default-cache" }),
+      ).fetchCache,
+    ).toBe("force-no-store");
+    // The main chain's value stays authoritative over a slot's.
+    expect(
+      resolveAppPageSegmentConfig({
+        ...withNestedSlot({ fetchCache: "default-cache" }, { fetchCache: "auto" }),
+        page: { fetchCache: "default-cache" },
+      }).fetchCache,
+    ).toBe("default-cache");
+  });
+
   it("lets a slot inside a nested slot's layout override that layout's dynamic and runtime", () => {
     // `@outer/@inner/layout` is force-static on the edge and `@inner/default`
     // sets nothing, while `@inner/@leaf/page` sets auto on Node.js. The leaf

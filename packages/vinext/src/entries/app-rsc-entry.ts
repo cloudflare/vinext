@@ -1129,6 +1129,7 @@ import {
   AppElementsWire as __AppElementsWire,
 } from ${JSON.stringify(appElementsPath)};
 import {
+  hasNestedSlotPageWithoutDefaultExport as __hasNestedSlotPageWithoutDefaultExport,
   probeAppPageLayout as __probeAppPageLayout,
   resolveAppPageChildSegments as __resolveAppPageChildSegments,
 } from ${JSON.stringify(appPageRouteWiringPath)};
@@ -1820,6 +1821,7 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       hasGenerateStaticParams: __staticGeneration.hasGenerateStaticParams,
       hasPageDefaultExport: !!PageComponent,
       hasPageModule: !!route.page,
+      hasNestedSlotPageWithoutDefaultExport: __hasNestedSlotPageWithoutDefaultExport(route.slots),
       handlerStart,
       htmlLimitedBots: __htmlLimitedBots,
       interceptionContext,
