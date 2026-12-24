@@ -17,6 +17,7 @@ import {
   isRouteCacheabilityProbe,
   PROBE_BODY_DEADLINE_FAILURE,
 } from "vinext/shims/cacheability-classification";
+import { copyLinkHeaderProvenance } from "./app-response-header-provenance.js";
 import { NO_STORE_CACHE_CONTROL } from "./cache-control.js";
 import { applyPrerenderCacheLifeHeader } from "./prerender-cache-life-header.js";
 import { VINEXT_PRERENDER_RENDER_ERROR_HEADER } from "./headers.js";
@@ -42,6 +43,44 @@ function waitForImmediateThenTimer(): Promise<void> {
     if (typeof setImmediate === "function") setImmediate(scheduleTimer);
     else scheduleTimer();
   });
+}
+
+/** Reads the rest of `response`'s body into a whole response. */
+function readRestOfBody(
+  response: Response,
+  body: ReadableStream<Uint8Array>,
+): {
+  response: Promise<{ kind: "response"; response: Response }>;
+  cancel: () => void;
+} {
+  const init = {
+    headers: response.headers,
+    status: response.status,
+    statusText: response.statusText,
+  };
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  const rebuild = (body: BodyInit) => {
+    const whole = new Response(body, init);
+    copyLinkHeaderProvenance(response.headers, whole.headers);
+    return whole;
+  };
+  const read = async (): Promise<Response> => {
+    try {
+      while (true) {
+        const result = await reader.read();
+        if (result.done) return rebuild(new Blob(chunks as BlobPart[]));
+        chunks.push(result.value);
+      }
+    } catch (error) {
+      // The body's error stays the response's, for the build to report.
+      return rebuild(new ReadableStream<Uint8Array>({ start: (c) => c.error(error) }));
+    }
+  };
+  return {
+    response: read().then((whole) => ({ kind: "response" as const, response: whole })),
+    cancel: () => void reader.cancel().catch(() => {}),
+  };
 }
 
 function nextTick(callback: () => void): void {
@@ -136,6 +175,12 @@ async function runWithPrerenderWorkUnitOwner(
   const waitForBailoutHolds = async () => {
     while (bailoutHolds.size > 0) await Promise.all(bailoutHolds);
   };
+  // Ends a build prerender whose Route Handler body a request API read left
+  // unfinished. It is apart from `bailout`, which a render can hold.
+  let endUnfinishedBody!: (result: { kind: "bailout" }) => void;
+  const unfinishedBody = new Promise<{ kind: "bailout" }>((resolve) => {
+    endUnfinishedBody = resolve;
+  });
   const bailout = new Promise<{ kind: "bailout" }>((resolve) => {
     // A task later, so an error the render already has under way (such as a
     // sibling rejection next to the request API in a `Promise.all`) still
@@ -154,9 +199,7 @@ async function runWithPrerenderWorkUnitOwner(
         // under way drains makes the route dynamic.
         if (!lateReadsRecordDynamic && readingBodies > 0 && !isRouteCacheabilityProbe()) {
           void waitForImmediateThenTimer().then(() => {
-            if (readingBodies === 0 || bailoutSignaled) return;
-            bailoutSignaled = true;
-            resolve({ kind: "bailout" });
+            if (readingBodies > 0) endUnfinishedBody({ kind: "bailout" });
           });
         }
         return;
@@ -211,22 +254,20 @@ async function runWithPrerenderWorkUnitOwner(
       inputReadyListeners.push(resolve);
       if (pendingLookups === 0) checkInputReady();
     });
-  const render = workUnitAsyncStorage.run(
-    {
-      type: "prerender",
-      renderSignal: controller.signal,
-      route,
-      signalPrerenderBailout: signalBailout,
-      signalPrerenderError: signalError,
-      holdPrerenderBailout,
-      trackPrerenderBodyRead,
-      markPrerenderAnswer,
-      trackPrerenderCacheRead,
-      trackPrerenderCacheLookup,
-      prerenderCacheInputReady,
-    },
-    fn,
-  );
+  const store = {
+    type: "prerender" as const,
+    renderSignal: controller.signal,
+    route,
+    signalPrerenderBailout: signalBailout,
+    signalPrerenderError: signalError,
+    holdPrerenderBailout,
+    trackPrerenderBodyRead,
+    markPrerenderAnswer,
+    trackPrerenderCacheRead,
+    trackPrerenderCacheLookup,
+    prerenderCacheInputReady,
+  };
+  const render = workUnitAsyncStorage.run(store, fn);
   // A probe waits for the whole render (see app-page-render.ts), so it stops
   // at its capture deadline: a Suspense child that never settles must not
   // hold it open.
@@ -256,6 +297,7 @@ async function runWithPrerenderWorkUnitOwner(
     let result = await Promise.race([
       renderResponse,
       bailout,
+      unfinishedBody,
       failure,
       ...(deadline ? [deadline] : []),
     ]);
@@ -276,15 +318,20 @@ async function runWithPrerenderWorkUnitOwner(
       result.kind === "response" &&
       probeDeadlineAt === undefined &&
       readingBodies > 0 &&
-      result.response.ok
+      result.response.ok &&
+      result.response.body
     ) {
       // A build has no deadline, and the route hands back a Route Handler
-      // body it couldn't finish reading as a stream the build would drain,
-      // even one a later request API read leaves hanging. Next.js fails a
-      // Route Handler prerender whose body isn't complete within it, which
-      // leaves the route dynamic.
-      void result.response.body?.cancel().catch(() => {});
-      result = { kind: "bailout" };
+      // body it couldn't finish reading as a stream. Read the rest here, as
+      // Next.js reads a Route Handler's whole body in its prerender: a body
+      // that ends keeps its answer, and one a request API read leaves
+      // unfinished makes the route dynamic instead of hanging the build.
+      // In the prerender's store, so the body's request API reads suspend.
+      const { response } = result;
+      const body = result.response.body;
+      const rest = workUnitAsyncStorage.run(store, () => readRestOfBody(response, body));
+      result = await Promise.race([rest.response, unfinishedBody, failure]);
+      if (result.kind !== "response") rest.cancel();
     }
     if (result.kind === "response") {
       // Like Next.js, which awaits `cacheSignal.cacheReady()` before it

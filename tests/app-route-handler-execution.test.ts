@@ -1139,6 +1139,33 @@ describe("app route handler execution helpers", () => {
     expect(await response.text()).toBe("");
   }, 5_000);
 
+  it("keeps a build prerender's whole handler body that runs past its bounded capture without reading request data", async () => {
+    let pulls = 0;
+    const { response } = await runRouteInOwner(
+      async () =>
+        new Response(
+          new ReadableStream<Uint8Array>(
+            {
+              pull(controller) {
+                pulls += 1;
+                if (pulls > 1) {
+                  controller.close();
+                  return;
+                }
+                // Over the capture limit, so the route streams the rest.
+                controller.enqueue(new Uint8Array(17 * 1024 * 1024).fill(97));
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+          { headers: { "Cache-Control": "public, max-age=60" } },
+        ),
+      () => {},
+    );
+    expect(response.headers.get("cache-control")).toBe("public, max-age=60");
+    expect((await response.arrayBuffer()).byteLength).toBe(17 * 1024 * 1024);
+  }, 5_000);
+
   it("fails a probe whose body yields more past its deadline after a late headers() read", async () => {
     const ctx = {
       [CACHEABILITY_REQUEST_STATE]: {
