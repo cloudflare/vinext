@@ -2,10 +2,11 @@
 // installed.
 import configExternal from "config-external-missing";
 import pluginExternal from "plugin-external-missing";
+import probedExternal from "probed-external-missing";
 import mixed from "mixed-missing";
 import lib from "./lib.js";
 
-export default [configExternal, pluginExternal, mixed, lib];
+export default [configExternal, pluginExternal, probedExternal, mixed, lib];
 
 // Guarded imports the bundler can't resolve, like sharp's
 // `require("@img/sharp-libvips-dev/include")`.
@@ -34,5 +35,11 @@ export async function loadOptional() {
   } catch {
     // The `external` option takes it only once Rolldown can't resolve it.
   }
-  return [guarded, mixedOptional, importerOptional, resolvedOnly];
+  let probedOptional = null;
+  try {
+    probedOptional = await import("probed-dynamic-external-missing");
+  } catch {
+    // A plugin resolves it first, then externalizes it anyway.
+  }
+  return [guarded, mixedOptional, importerOptional, resolvedOnly, probedOptional];
 }

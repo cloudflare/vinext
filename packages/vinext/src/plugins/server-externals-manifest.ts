@@ -24,12 +24,17 @@ import { packageNameFromSpecifier } from "../utils/package-name.js";
  *
  * The bundler leaves external a `require()` it can't resolve inside a
  * try/catch, such as sharp's `require("@img/sharp-libvips-dev/include")` (an
- * unguarded one fails the build). Such an import reaches this plugin's
- * `resolveId`, which runs last, unresolved: a plugin, Vite's `ssr.external`
- * (which carries `serverExternalPackages`) or the `external` option externalizes
- * an import before that, or, for a function `external`, once Rolldown can't
- * resolve it. A package is `unresolved` only when every import of it in the
- * bundle came through that way.
+ * unguarded one fails the build). Rolldown doesn't say which externals it
+ * decided that way, so two `resolveId` observers bracket each resolution: one
+ * runs first, one last. A plugin, Vite's `ssr.external` (which carries
+ * `serverExternalPackages`) or the `external` option externalizes an import
+ * before the last one, or, for a function `external`, once Rolldown can't
+ * resolve it. A plugin can resolve an import itself first with
+ * `this.resolve(..., { skipSelf: true })`, which reaches both observers, then
+ * still return `{ external: true }`: its own resolution then reaches the first
+ * observer but not the last. An import is unresolved only when every
+ * resolution of it that started also reached the end unresolved, and a package
+ * is `unresolved` only when every import of it in the bundle is.
  *
  * `emitStandaloneOutput` reads this file and uses it as the seed list for the
  * BFS `node_modules/` copy, replacing the old regex-scan approach.
@@ -72,38 +77,65 @@ function importKey(importer: string, specifier: string): string {
   return `${importer}\0${specifier}`;
 }
 
-export function createServerExternalsManifestPlugin(): Plugin {
+/**
+ * `[resolveStart, manifest]`: `resolveStart` has to come before any plugin
+ * that resolves bare imports; `manifest` writes the file.
+ */
+export function createServerExternalsManifestPlugins(): [Plugin, Plugin] {
   // Accumulate external specifiers across all server environments (rsc + ssr).
   // Both environments run writeBundle; we merge their results so Pages Router
   // builds (ssr only) and App Router builds (rsc + ssr) both produce a
   // complete manifest.
   const externals = new Set<string>();
-  // Per server environment: the imports no plugin or `external` option
-  // resolved, and the packages some other import names ("all" when every
-  // import resolved).
-  const unresolvedImports = new Map<string, Set<string>>();
+  // Per server environment and import: how many resolutions started, and how
+  // many reached the end unresolved.
+  const startedResolutions = new Map<string, Map<string, number>>();
+  const unresolvedResolutions = new Map<string, Map<string, number>>();
+  // Per server environment: the packages some resolved import names ("all"
+  // when every import resolved).
   const resolvedImportPackages = new Map<string, Set<string> | "all">();
   const unresolvedExternals = new Set<string>();
   const resolvedExternals = new Set<string>();
   let outDir: string | null = null;
 
-  return {
+  const count = (counts: Map<string, Map<string, number>>, envName: string, key: string) => {
+    let envCounts = counts.get(envName);
+    if (!envCounts) counts.set(envName, (envCounts = new Map()));
+    envCounts.set(key, (envCounts.get(key) ?? 0) + 1);
+  };
+
+  const resolveStart: Plugin = {
+    name: "vinext:server-externals-manifest:resolve-start",
+    apply: "build",
+    enforce: "pre",
+    resolveId: {
+      order: "pre",
+      // Bare specifiers only: relative, absolute and virtual ids aren't packages.
+      filter: { id: /^[^./\0]/ },
+      handler(specifier, importer) {
+        const envName = this.environment?.name;
+        if (importer && isServerEnvironment(envName)) {
+          count(startedResolutions, envName, importKey(importer, specifier));
+        }
+        return null;
+      },
+    },
+  };
+
+  const manifest: Plugin = {
     name: "vinext:server-externals-manifest",
     apply: "build",
     enforce: "post",
 
     resolveId: {
       order: "post",
-      // Bare specifiers only: relative, absolute and virtual ids aren't packages.
       filter: { id: /^[^./\0]/ },
       handler(specifier, importer) {
         const envName = this.environment?.name;
         if (!importer || !isServerEnvironment(envName)) return null;
         const config = (this.environment as { config?: ExternalsConfig }).config;
         if (externalizesUnresolvedImport(config, specifier, importer)) return null;
-        let imports = unresolvedImports.get(envName);
-        if (!imports) unresolvedImports.set(envName, (imports = new Set()));
-        imports.add(importKey(importer, specifier));
+        count(unresolvedResolutions, envName, importKey(importer, specifier));
         return null;
       },
     },
@@ -111,11 +143,15 @@ export function createServerExternalsManifestPlugin(): Plugin {
     generateBundle() {
       const envName = this.environment?.name;
       if (!isServerEnvironment(envName)) return;
-      const imports = unresolvedImports.get(envName);
-      if (!imports) {
+      const unresolved = unresolvedResolutions.get(envName);
+      if (!unresolved) {
         resolvedImportPackages.set(envName, "all");
         return;
       }
+      const started = startedResolutions.get(envName);
+      const imports = new Set(
+        [...unresolved].filter(([key, n]) => started?.get(key) === n).map(([key]) => key),
+      );
       const packages = new Set<string>();
       for (const moduleId of this.getModuleIds()) {
         const info = this.getModuleInfo(moduleId);
@@ -189,13 +225,15 @@ export function createServerExternalsManifestPlugin(): Plugin {
         // environments will fire — overwriting with the accumulated set is safe.
         if (outDir && fs.existsSync(outDir)) {
           const manifestPath = path.join(outDir, "vinext-externals.json");
-          const manifest: ServerExternalsManifest = {
+          const contents: ServerExternalsManifest = {
             packages: [...externals],
             unresolved: [...unresolvedExternals].filter((pkg) => !resolvedExternals.has(pkg)),
           };
-          fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n", "utf-8");
+          fs.writeFileSync(manifestPath, JSON.stringify(contents, null, 2) + "\n", "utf-8");
         }
       },
     },
   };
+
+  return [resolveStart, manifest];
 }

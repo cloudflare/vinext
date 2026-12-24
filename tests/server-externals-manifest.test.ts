@@ -3,16 +3,16 @@ import { build } from "vite";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createServerExternalsManifestPlugin } from "../packages/vinext/src/plugins/server-externals-manifest.js";
+import { createServerExternalsManifestPlugins } from "../packages/vinext/src/plugins/server-externals-manifest.js";
 
-describe("createServerExternalsManifestPlugin", () => {
+describe("createServerExternalsManifestPlugins", () => {
   it("ignores bundle files, virtual modules, and node builtins when writing the manifest", () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-externals-manifest-"));
     const outDir = path.join(tmpDir, "dist", "server");
     fs.mkdirSync(outDir, { recursive: true });
 
     try {
-      const plugin = createServerExternalsManifestPlugin();
+      const [, plugin] = createServerExternalsManifestPlugins();
       const writeBundle = (plugin.writeBundle as { handler: Function }).handler;
 
       writeBundle.call(
@@ -61,18 +61,26 @@ describe("createServerExternalsManifestPlugin", () => {
     const outDir = path.join(tmpDir, "dist", "server");
 
     try {
+      const [resolveStart, manifestPlugin] = createServerExternalsManifestPlugins();
       await build({
         root: path.resolve(import.meta.dirname, "fixtures/server-externals-unresolved"),
         configFile: false,
         logLevel: "silent",
         plugins: [
+          resolveStart,
           {
             name: "test:plugin-external",
-            resolveId(id) {
-              return id === "plugin-external-missing" ? { id, external: true } : null;
+            async resolveId(id, importer) {
+              if (id === "plugin-external-missing") return { id, external: true };
+              // Resolves the import itself first, then externalizes it anyway.
+              if (id === "probed-external-missing" || id === "probed-dynamic-external-missing") {
+                await this.resolve(id, importer, { skipSelf: true });
+                return { id, external: true };
+              }
+              return null;
             },
           },
-          createServerExternalsManifestPlugin(),
+          manifestPlugin,
         ],
         build: {
           ssr: "entry.js",
@@ -99,6 +107,8 @@ describe("createServerExternalsManifestPlugin", () => {
           "importer-external-missing",
           "mixed-missing",
           "plugin-external-missing",
+          "probed-dynamic-external-missing",
+          "probed-external-missing",
           "resolved-only-external-missing",
         ].sort(),
       );

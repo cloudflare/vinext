@@ -348,7 +348,7 @@ import {
   SSR_EXTERNAL_REACT_ENTRIES,
   VINEXT_OPTIMIZE_DEPS_EXCLUDE,
 } from "./plugins/rsc-client-shim-excludes.js";
-import { createServerExternalsManifestPlugin } from "./plugins/server-externals-manifest.js";
+import { createServerExternalsManifestPlugins } from "./plugins/server-externals-manifest.js";
 import { createTransitiveExternalsPlugin } from "./plugins/transitive-externals.js";
 // Keep this source-relative: resolving through vinext's package export can read
 // a stale built copy while developing or testing the source tree.
@@ -3457,7 +3457,12 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // shows Vite would load that config.
   let postcssConfigFailure: { error: unknown; searchPath: string | undefined } | undefined;
 
+  const [serverExternalsResolveStart, serverExternalsManifest] =
+    createServerExternalsManifestPlugins();
   const plugins: PluginOption[] = [
+    // Sees each server bare-import resolution start, before any plugin that
+    // resolves or externalizes it (see serverExternalsManifest below).
+    serverExternalsResolveStart,
     buildLifecyclePlugins[0],
     {
       // Resolve PostCSS string plugin names that Vite can't handle.
@@ -10182,7 +10187,7 @@ export const loadServerActionClient = ${
     // Used by emitStandaloneOutput to determine which packages to copy into
     // standalone/node_modules/ — uses the bundler's own import graph instead of
     // fragile regex scanning of emitted files.
-    createServerExternalsManifestPlugin(),
+    serverExternalsManifest,
     // Preserve importer-relative package identity for nested copies of
     // serverExternalPackages. Next.js refuses to externalize these requests
     // when their importer and project-root resolutions differ.
