@@ -670,6 +670,28 @@ describe("App Router prefetch segment config", () => {
     },
   );
 
+  // An intercepting route is its own route: a default its layout's slot
+  // selects is checked in dev when that route is dynamic, though the route
+  // owning the interception is static, and the error names it.
+  it("rejects an invalid prefetch value in a dynamic intercepting route's nested slot default in dev", async () => {
+    const started = await startFixtureServer(INVALID_FIXTURE_DIR, {
+      nextConfig: { cacheComponents: true },
+    });
+    server = started.server;
+
+    const response = await fetch(`${started.baseUrl}/intercept-dynamic-default/pic/1`, {
+      headers: { RSC: "1", "X-Vinext-Interception-Context": "/intercept-dynamic-default" },
+    });
+    expect(response.status).toBe(500);
+    const body = await response.text();
+    expect(body).toContain(
+      escaped(
+        'Invalid prefetch value "allow-runtime" on "/intercept-dynamic-default/(.)pic/[id]", must be "auto", "partial", or "force-disabled". at "prefetch"',
+      ),
+    );
+    expect(body).toContain(PLUGIN_MARKER);
+  });
+
   // A transform runs once, whatever route loaded the module, so a default
   // that a static route also renders isn't checked in dev, where Next checks
   // it only while handling the dynamic route.

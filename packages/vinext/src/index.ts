@@ -143,6 +143,7 @@ import {
   createRscFizzResolvePlugin,
 } from "./plugins/rsc-react-dom-server.js";
 import {
+  isInvisibleSegment,
   normalizePathnameForRouteMatch,
   normalizePathnameForRouteMatchStrict,
 } from "./routing/utils.js";
@@ -2802,7 +2803,19 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         ...route.siblingIntercepts,
         ...route.parallelSlots.flatMap((slot) => slot.interceptingRoutes),
       ]) {
-        addNestedSlotDefaults(intercept.branchSlots?.nestedSlots, pathname, valueOnly);
+        // An interception is its own route, named by normalizeAppPath from
+        // its page's folders (`app/feed/@modal/(.)photos/[id]` is
+        // `/feed/(.)photos/[id]`), and dynamic by its own segments.
+        const interceptPathname = intercept.sourcePageSegments
+          ? `/${intercept.sourcePageSegments.filter((segment) => !isInvisibleSegment(segment)).join("/")}`.replace(
+              /%5F/g,
+              "_",
+            )
+          : pathname;
+        addNestedSlotDefaults(intercept.branchSlots?.nestedSlots, interceptPathname, {
+          dynamic: isDynamicPage(interceptPathname),
+          valueOnly: true,
+        });
       }
     }
     appSegmentConfigFilesCache = { metadataRoutes, routes, files };
