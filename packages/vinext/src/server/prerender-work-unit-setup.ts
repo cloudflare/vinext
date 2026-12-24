@@ -272,6 +272,20 @@ async function runWithPrerenderWorkUnitOwner(
     } else if (result.kind === "deadline" && failedWith) {
       result = failedWith;
     }
+    if (
+      result.kind === "response" &&
+      probeDeadlineAt === undefined &&
+      readingBodies > 0 &&
+      result.response.ok
+    ) {
+      // A build has no deadline, and the route hands back a Route Handler
+      // body it couldn't finish reading as a stream the build would drain,
+      // even one a later request API read leaves hanging. Next.js fails a
+      // Route Handler prerender whose body isn't complete within it, which
+      // leaves the route dynamic.
+      void result.response.body?.cancel().catch(() => {});
+      result = { kind: "bailout" };
+    }
     if (result.kind === "response") {
       // Like Next.js, which awaits `cacheSignal.cacheReady()` before it
       // accepts a prerender, wait for the cache calls still running, such as
