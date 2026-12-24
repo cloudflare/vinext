@@ -223,7 +223,22 @@ function collectLiteralRequires(code: string, id: string): LiteralRequire[] {
  * not preserve a synthetic `kind: "require-call"` passed through `this.resolve`.
  */
 type IdResolverFactory = typeof createIdResolver;
-type CommonJsTransformFilter = (id: string, environment: Environment) => boolean | undefined;
+// Receives the module's current source and environment too: a CommonJS
+// "use client" dependency module is converted only in some environments, and
+// only its source shows that it is one.
+type CommonJsTransformFilter = (
+  id: string,
+  code: string,
+  environment: Environment,
+) => boolean | undefined;
+// Told when the transform rewrites a module's require specifiers, with the
+// code the filter saw and the rewritten code the following plugins see.
+type RequireConditionRewriteListener = (
+  id: string,
+  environment: Environment,
+  code: string,
+  rewritten: string,
+) => void;
 
 export function createRequireConditionResolutionPlugin(
   createResolver: IdResolverFactory = createIdResolver,
@@ -235,6 +250,7 @@ export function createRequireConditionResolutionPlugin(
   // call runs (see `failedRequires`). In any other module a resolution error
   // fails the transform.
   defersResolutionErrors: (id: string, environment: Environment) => boolean = () => false,
+  onRewrite?: RequireConditionRewriteListener,
 ): Plugin {
   // A `require()` that Node would reject (an exports map without a `require`
   // condition) points at a module that throws the resolution error when it is
@@ -294,13 +310,14 @@ export function createRequireConditionResolutionPlugin(
       filter: { id: SCRIPT_MODULE_ID_RE, code: LITERAL_REQUIRE_RE },
       async handler(code, id) {
         const cleanId = stripViteModuleQuery(id);
-        const commonjsDisposition = commonjsTransformFilter?.(cleanId, this.environment);
+        const commonjsDisposition = commonjsTransformFilter?.(cleanId, code, this.environment);
         // Only pre-resolve calls that the following CommonJS transforms
         // (vite-plugin-commonjs, vinext:commonjs-module-runner) will turn into
         // imports. Ordinary dependencies and project
         // .cjs/.cts files are left to Vite/Rolldown, which already preserves
-        // require conditions. Synthetic targets return true from the shared
-        // filter so their nested conditional requires still recurse.
+        // require conditions. Synthetic targets and CommonJS client modules
+        // from dependencies return true from the shared filter, so their
+        // conditional requires keep the require branch.
         if (
           commonjsDisposition === false ||
           (commonjsDisposition !== true && cleanId.includes("node_modules"))
@@ -367,7 +384,9 @@ export function createRequireConditionResolutionPlugin(
           changed = true;
         }
         if (!changed) return null;
-        return magicStringTransformResult(output, { hires: "boundary", source: id });
+        const result = magicStringTransformResult(output, { hires: "boundary", source: id });
+        onRewrite?.(cleanId, this.environment, code, result.code);
+        return result;
       },
     },
   };
