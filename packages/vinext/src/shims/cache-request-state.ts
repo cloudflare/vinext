@@ -46,7 +46,11 @@ export type CacheState = {
    */
   isOnDemandRevalidate: boolean;
   pendingCdnTagInvalidations: PendingCdnTagInvalidation[];
-  pendingRevalidatedTags: Set<string>;
+  /**
+   * Tags revalidated in this request, each mapped to the place of its latest
+   * revalidation on the revalidation clock (`_getRevalidationOrder`).
+   */
+  pendingRevalidatedTags: Map<string, number>;
   pendingRevalidations: Set<Promise<void>>;
   requestScopedCacheLife: CacheLifeConfig | null;
   unstableCacheRevalidation: UnstableCacheRevalidationMode;
@@ -60,11 +64,23 @@ const ACTION_DID_NOT_REVALIDATE = 0 satisfies ActionRevalidationKind;
 export const ACTION_DID_REVALIDATE_STATIC_AND_DYNAMIC = 1 satisfies ActionRevalidationKind;
 export const ACTION_DID_REVALIDATE_DYNAMIC_ONLY = 2 satisfies ActionRevalidationKind;
 
+/**
+ * Orders revalidations and the entries a request keeps without the clock, which
+ * Workers keeps fixed between I/O. Like the clock Next.js dates both with, it is
+ * shared by every request in the isolate, so an entry another request's fill
+ * started can be ordered against this request's revalidations. It holds no
+ * cache state: on its own, a value says nothing about any entry.
+ */
+const REVALIDATION_CLOCK_KEY = Symbol.for("vinext.cache.revalidationClock");
+const revalidationClock = (globalState[REVALIDATION_CLOCK_KEY] ??= { seq: 0 }) as {
+  seq: number;
+};
+
 const fallbackState = (globalState[FALLBACK_KEY] ??= {
   actionRevalidationKind: ACTION_DID_NOT_REVALIDATE,
   isOnDemandRevalidate: false,
   pendingCdnTagInvalidations: [],
-  pendingRevalidatedTags: new Set<string>(),
+  pendingRevalidatedTags: new Map(),
   pendingRevalidations: new Set<Promise<void>>(),
   requestScopedCacheLife: null,
   unstableCacheRevalidation: "foreground",
@@ -91,7 +107,7 @@ export function _runWithCacheState<T>(fn: () => T | Promise<T>): T | Promise<T> 
     actionRevalidationKind: ACTION_DID_NOT_REVALIDATE,
     isOnDemandRevalidate: false,
     pendingCdnTagInvalidations: [],
-    pendingRevalidatedTags: new Set<string>(),
+    pendingRevalidatedTags: new Map(),
     pendingRevalidations: new Set<Promise<void>>(),
     requestScopedCacheLife: null,
     unstableCacheRevalidation: "foreground",
@@ -140,10 +156,17 @@ function hasRequestScopedCacheState(): boolean {
   return phase === "action" || phase === "route-handler";
 }
 
-/** @internal */
+/**
+ * Record that `tag` was revalidated now. Revalidating it again moves it later
+ * in the request's order: the latest revalidation decides which kept entries
+ * are stale, as in Next.js's `revalidate()` (web/spec-extension/revalidate.ts).
+ *
+ * @internal
+ */
 export function _markPendingRevalidatedTag(tag: string): void {
   if (!hasRequestScopedCacheState()) return;
-  getCacheState().pendingRevalidatedTags.add(tag);
+  revalidationClock.seq += 1;
+  getCacheState().pendingRevalidatedTags.set(tag, revalidationClock.seq);
 }
 
 /** @internal */
@@ -151,6 +174,33 @@ export function _hasPendingRevalidatedTag(tags: readonly string[]): boolean {
   if (!hasRequestScopedCacheState()) return false;
   const pendingTags = getCacheState().pendingRevalidatedTags;
   return tags.some((tag) => pendingTags.has(tag));
+}
+
+/**
+ * The current place on the revalidation clock. An entry is dated with it when
+ * its read or generation starts, and `_isRevalidatedSince` compares a later
+ * revalidation in the request with it. Shared by the isolate's requests, so a
+ * request that joins another's fill keeps the fill's date.
+ *
+ * @internal
+ */
+export function _getRevalidationOrder(): number {
+  return revalidationClock.seq;
+}
+
+/**
+ * Whether any of `tags` was revalidated in this request after an entry dated
+ * `order` by `_getRevalidationOrder()`, which makes that entry stale. An entry
+ * produced after the revalidation already reflects it and stays usable. Like
+ * Next.js's `isRevalidatedAfter` (use-cache-wrapper.ts), by the revalidation
+ * clock instead of the time.
+ *
+ * @internal
+ */
+export function _isRevalidatedSince(tags: readonly string[], order: number): boolean {
+  if (!hasRequestScopedCacheState()) return false;
+  const pendingTags = getCacheState().pendingRevalidatedTags;
+  return tags.some((tag) => (pendingTags.get(tag) ?? 0) > order);
 }
 
 /**

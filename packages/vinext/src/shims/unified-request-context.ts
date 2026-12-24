@@ -32,6 +32,7 @@ import type {
   VinextHeadersShimState,
 } from "./request-state-types.js";
 import type { FetchDedupeEntry } from "./fetch-cache-state.js";
+import type { CacheHandlerValue } from "./cache-handler.js";
 
 export { markFullyBufferedBody, preserveFullyBufferedBodyMetadata };
 
@@ -55,6 +56,19 @@ export type UnifiedRequestContext = {
    * clone follows it. Null for requests vinext creates itself (regeneration).
    */
   requestSignal: AbortSignal | null;
+
+  // ── cache-runtime.ts ──────────────────────────────────────────────
+  /**
+   * Shared "use cache" entries this request already read or produced, by
+   * coarse cache key, for kinds backed by a data cache adapter. A later call in
+   * the request reuses one instead of reading the adapter again. Shared with
+   * child scopes, so every scope of the request sees the same entries, except a
+   * route handler's generateStaticParams and a page's dynamicParams check, which
+   * run in a work store of their own, and a layout probe, which Next.js doesn't
+   * have. Each entry is dated with the revalidation clock when its read or
+   * generation started (`_getRevalidationOrder`).
+   */
+  completedCacheInvocations: Map<string, { entry: CacheHandlerValue; revalidationOrder: number }>;
 
   // ── cache-for-request.ts ──────────────────────────────────────────
   /** Per-request cache for cacheForRequest(). Keyed by factory function reference. */
@@ -140,7 +154,7 @@ export function createRequestContext(opts?: Partial<UnifiedRequestContext>): Uni
     actionRevalidationKind: 0,
     isOnDemandRevalidate: false,
     pendingCdnTagInvalidations: [],
-    pendingRevalidatedTags: new Set<string>(),
+    pendingRevalidatedTags: new Map(),
     pendingRevalidations: new Set<Promise<void>>(),
     dynamicUsageDetected: false,
     // Seed from a pre-populated dynamicUsageDetected, since `...opts` below only
@@ -158,6 +172,7 @@ export function createRequestContext(opts?: Partial<UnifiedRequestContext>): Uni
     requestScopedCacheLife: null,
     unstableCacheRevalidation: "foreground",
     _privateCache: null,
+    completedCacheInvocations: new Map(),
     currentRequestTags: [],
     currentFetchSoftTags: [],
     currentFetchCacheMode: null,
@@ -445,10 +460,10 @@ export function runWithUnifiedStateMutation<T>(
   // NOTE: This is a shallow clone. Object/array fields (afterContext, pendingSetCookies,
   // serverInsertedHTMLCallbacks, currentRequestTags, ssrHeadChildren,
   // pendingCdnTagInvalidations), Set
-  // fields (renderRequestApiUsage, pendingRevalidatedTags, pendingRevalidations,
+  // fields (renderRequestApiUsage, pendingRevalidations,
   // dynamicFetchUrls, uncachedFetchUrls),
-  // Map fields (_privateCache, appPageRouteHeads),
-  // requestCache WeakMap, and object fields (headersContext,
+  // Map fields (pendingRevalidatedTags, _privateCache, completedCacheInvocations,
+  // appPageRouteHeads), requestCache WeakMap, and object fields (headersContext,
   // i18nContext, serverContext, ssrContext, executionContext,
   // requestScopedCacheLife, renderDynamicLatch) still share references with
   // the parent until replaced. requestCache is intentionally shared — nested

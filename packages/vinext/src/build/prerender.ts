@@ -36,7 +36,11 @@ import {
   RSC_EMBEDDED_BINARY_CHUNK,
   type RscEmbeddedChunk,
 } from "../server/app-rsc-embedded-chunks.js";
-import { NoOpCacheHandler, setCacheHandler, getCacheHandler } from "vinext/shims/cache-handler";
+import {
+  createFrameworkNoOpCacheHandler,
+  setCacheHandler,
+  getCacheHandler,
+} from "vinext/shims/cache-handler";
 import { _consumeRequestScopedCacheLife } from "vinext/shims/cache-request-state";
 import { runWithHeadersContext, headersContextFromRequest } from "vinext/shims/headers";
 import { createValidFileMatcher, findRouteFileWithExts } from "../routing/file-matcher.js";
@@ -947,7 +951,7 @@ export async function prerenderPages({
   }
 
   const previousHandler = getCacheHandler();
-  setCacheHandler(new NoOpCacheHandler());
+  setCacheHandler(createFrameworkNoOpCacheHandler());
   const restorePrerenderPhase = enterPrerenderPhase();
   // ownedProdServerHandle: a prod server we started ourselves and must close in finally.
   // When the caller passes options._prodServer we use that and do NOT close it.
@@ -1685,7 +1689,7 @@ export async function prerenderApp({
   fs.mkdirSync(outDir, { recursive: true });
 
   const previousHandler = getCacheHandler();
-  setCacheHandler(new NoOpCacheHandler());
+  setCacheHandler(createFrameworkNoOpCacheHandler());
   // VINEXT_PRERENDER=1 tells the prod server to skip instrumentation.register()
   // and enable prerender-only endpoints (/__vinext/prerender/*), while
   // NEXT_PHASE matches Next's static-worker contract for application code.

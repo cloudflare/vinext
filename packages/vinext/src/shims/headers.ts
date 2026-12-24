@@ -181,6 +181,9 @@ export async function runWithDetachedDynamicUsage<T>(fn: () => T | Promise<T>): 
       // cacheForRequest() values would hand the probe's result to the render
       // without the dynamic API calls that produced it.
       context.requestCache = new WeakMap();
+      // Completed "use cache" invocations stay the probe's too, as Next.js has
+      // no probe: the render reads its handler itself.
+      context.completedCacheInvocations = new Map();
       // The render records its own fetches, tags and cacheLife.
       context.currentRequestTags = [];
       context.dynamicFetchUrls = new Set();
@@ -200,7 +203,8 @@ export async function runWithDetachedDynamicUsage<T>(fn: () => T | Promise<T>): 
 
 /**
  * Run a `dynamicParams` check's `generateStaticParams` apart from the request,
- * as Next.js runs it in a work store of its own. Unlike a layout probe, it
+ * as Next.js runs it in a work store of its own, so it keeps its own completed
+ * "use cache" invocations, as a layout probe does. Unlike a layout probe, it
  * also memoizes its own fetches, so the render that follows fetches anew, and
  * reads cached data even during an on-demand revalidation.
  */
