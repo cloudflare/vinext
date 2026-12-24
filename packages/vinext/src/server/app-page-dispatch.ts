@@ -157,6 +157,7 @@ import { toWholeInterceptingRouteRender } from "./app-page-whole-intercepting-ro
 import {
   hasNestedSlotPageWithoutDefaultExport,
   type AppPageInterceptBranchSlots,
+  type AppPageRouteWiringNestedSlot,
 } from "./app-page-route-wiring.js";
 
 type AppPageParams = Record<string, string | string[]>;
@@ -465,11 +466,6 @@ export type DispatchAppPageOptions<TRoute extends AppPageDispatchRoute> = {
   hasAnyGenerateStaticParams: boolean;
   hasPageDefaultExport: boolean;
   hasPageModule: boolean;
-  /**
-   * Whether one of the route's nested slots matches a page module without a
-   * default export, which answers as the route's own page without one.
-   */
-  hasNestedSlotPageWithoutDefaultExport?: boolean;
   handlerStart: number;
   htmlLimitedBots?: string;
   interceptionContext: string | null;
@@ -777,6 +773,37 @@ function rendersInterceptPageWithoutDefaultExport(interceptOpts: unknown): boole
 }
 
 /**
+ * Whether the tree a render shows has a nested slot whose matched page module
+ * has no default export. Next.js's createComponentTree reports such a page as
+ * an error, never as the slot's default, so the route answers as a page
+ * without one. It reads the route the render shows, once interception is
+ * resolved: an interception's source route rather than the matched target,
+ * with a whole intercepting route's slots at their defaults, and without the
+ * slot an intercepting page replaces, whose nested slots don't render.
+ */
+function rendersNestedSlotPageWithoutDefaultExport(
+  route: AppPageDispatchRoute,
+  interceptOpts: unknown,
+): boolean {
+  const renderedRoute = resolveRenderedRoute(route, interceptOpts);
+  const replacedSlotKey =
+    isUnknownRecord(interceptOpts) &&
+    interceptOpts.interceptPage &&
+    interceptOpts.interceptSlotKey !== SIBLING_PAGE_INTERCEPT_SLOT_KEY
+      ? interceptOpts.interceptSlotKey
+      : null;
+  return hasNestedSlotPageWithoutDefaultExport(
+    Object.fromEntries(
+      Object.entries(renderedRoute.slots ?? {}).flatMap(([slotKey, slot]) =>
+        slotKey === replacedSlotKey
+          ? []
+          : [[slotKey, slot as { nestedSlots?: readonly AppPageRouteWiringNestedSlot[] | null }]],
+      ),
+    ),
+  );
+}
+
+/**
  * Workers Cache never admits a path its deploy manifest gives no state: a
  * listed path that used a dynamic API, or an unlisted path of a route without
  * on-demand ISR. Next.js serves those per request, so they render normally,
@@ -1059,10 +1086,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       },
     );
   };
-  if (
-    (options.hasPageModule && !options.hasPageDefaultExport) ||
-    options.hasNestedSlotPageWithoutDefaultExport === true
-  ) {
+  if (options.hasPageModule && !options.hasPageDefaultExport) {
     return respondWithoutPageDefaultExport();
   }
 
@@ -1666,7 +1690,10 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     AppPageElement
   >({
     async buildPageElement(interceptRoute, interceptParams, interceptOpts, interceptSearchParams) {
-      if (rendersInterceptPageWithoutDefaultExport(interceptOpts)) {
+      if (
+        rendersInterceptPageWithoutDefaultExport(interceptOpts) ||
+        rendersNestedSlotPageWithoutDefaultExport(interceptRoute, interceptOpts)
+      ) {
         interceptPageHasNoDefaultExport = true;
         return null;
       }
@@ -1803,7 +1830,10 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   if (interceptResult.response) {
     return interceptResult.response;
   }
-  if (rendersInterceptPageWithoutDefaultExport(interceptResult.interceptOpts)) {
+  if (
+    rendersInterceptPageWithoutDefaultExport(interceptResult.interceptOpts) ||
+    rendersNestedSlotPageWithoutDefaultExport(route, interceptResult.interceptOpts)
+  ) {
     return respondWithoutPageDefaultExport();
   }
 

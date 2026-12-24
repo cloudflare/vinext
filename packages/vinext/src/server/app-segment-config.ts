@@ -431,6 +431,10 @@ export function resolveAppPageSegmentConfig(
   let hasForceNoStore = false;
   let hasOnlyCache = false;
   let hasOnlyNoStore = false;
+  // The value that first put `only-cache` and `only-no-store` in the route.
+  // A `force-*` mode anywhere in the route suppresses that conflict, so it is
+  // checked once every segment has been read.
+  let onlyModeConflict: FetchCacheMode | undefined;
   let hasParentDefaultNoStore = false;
 
   const primaryRuntime = resolveAppPageStaticGenerationRuntime(
@@ -461,11 +465,9 @@ export function resolveAppPageSegmentConfig(
       if (fetchCache === "force-no-store") hasForceNoStore = true;
       if (fetchCache === "only-cache") hasOnlyCache = true;
       if (fetchCache === "only-no-store") hasOnlyNoStore = true;
+      onlyModeConflict ??= hasOnlyCache && hasOnlyNoStore ? fetchCache : undefined;
 
-      const hasConflictingForces = hasForceCache && hasForceNoStore;
-      const hasConflictingOnlyModes =
-        !hasForceCache && !hasForceNoStore && hasOnlyCache && hasOnlyNoStore;
-      if (hasConflictingForces || hasConflictingOnlyModes) {
+      if (hasForceCache && hasForceNoStore) {
         throw new Error(describeFetchCacheConflict(fetchCache));
       }
 
@@ -511,10 +513,8 @@ export function resolveAppPageSegmentConfig(
         if (fetchCache === "force-no-store") hasForceNoStore = true;
         if (fetchCache === "only-cache") hasOnlyCache = true;
         if (fetchCache === "only-no-store") hasOnlyNoStore = true;
-        const hasConflictingForces = hasForceCache && hasForceNoStore;
-        const hasConflictingOnlyModes =
-          !hasForceCache && !hasForceNoStore && hasOnlyCache && hasOnlyNoStore;
-        if (hasConflictingForces || hasConflictingOnlyModes) {
+        onlyModeConflict ??= hasOnlyCache && hasOnlyNoStore ? fetchCache : undefined;
+        if (hasForceCache && hasForceNoStore) {
           throw new Error(describeFetchCacheConflict(fetchCache));
         }
         if (fetchCache === "default-no-store") {
@@ -541,6 +541,10 @@ export function resolveAppPageSegmentConfig(
         segment.revalidate,
       );
     }
+  }
+
+  if (onlyModeConflict !== undefined && !hasForceCache && !hasForceNoStore) {
+    throw new Error(describeFetchCacheConflict(onlyModeConflict));
   }
 
   for (const segment of [options.page, ...(options.parallelPages ?? [])]) {

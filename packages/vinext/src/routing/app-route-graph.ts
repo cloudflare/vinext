@@ -2032,7 +2032,9 @@ function findNestedSlotPage(
     const rootPage = findSlotRootPage(nestedSlotDir, matcher);
     return rootPage ? { pagePath: rootPage, patternParts: null, ownerUrlParts } : null;
   }
-  const literalPage = findFile(path.join(nestedSlotDir, ...segmentsBelow), "page", matcher);
+  // The same folders' page, in findSlotSubPages's order: an `@children`
+  // subtree replaces the folder's own page.
+  const literalPage = findSlotRootPage(path.join(nestedSlotDir, ...segmentsBelow), matcher);
   if (literalPage) return { pagePath: literalPage, patternParts: null, ownerUrlParts };
   let best: { pagePath: string; patternParts: string[] } | null = null;
   for (const entry of findSlotSubPages(nestedSlotDir, matcher)) {
