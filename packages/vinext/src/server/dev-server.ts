@@ -90,7 +90,11 @@ import {
   type PagesStaticPathsEntry,
 } from "./pages-page-data.js";
 import { sanitizeDestination } from "../config/config-matchers.js";
-import { collectPagesDevInitialStylesheetHeadHTML } from "./pages-dev-stylesheets.js";
+import {
+  assertPagesDevGlobalCssImports,
+  collectPagesDevInitialStylesheetHeadHTML,
+  PagesDevGlobalCssImportError,
+} from "./pages-dev-stylesheets.js";
 import {
   assertPagesStaticPathsUsage,
   callPagesStaticPaths,
@@ -131,6 +135,7 @@ import {
 } from "./pages-execution-tracing.js";
 import { logRequestError } from "./request-error-log.js";
 import type { FontOwners } from "vinext/shims/font-utils";
+import type { PagesDevGlobalCssImportCheck } from "../plugins/pages-global-css-imports.js";
 import {
   createPagesStyleRegistry,
   isEdgeRuntimePage,
@@ -778,6 +783,54 @@ function sendSubresourceNotFound(res: ServerResponse): void {
 }
 
 /**
+ * Check the client graph of the page that answers a 404 (`404`, else
+ * `_error`), for a `_next/data` miss that answers without rendering it: no
+ * page matches, or the build ID is stale. Next.js answers such a miss without
+ * middleware by rendering /404 (router-server.ts `invokeRender`, base-server.ts
+ * `handleNextDataRequest()`), which `next dev` compiles first, so its
+ * css-global error answers the request, as renderErrorPage() checks for a page
+ * miss. With middleware, Next.js answers `{}` before rendering /404.
+ */
+export async function assertPagesDevNotFoundPageGlobalCssImports(
+  server: ViteDevServer,
+  pagesDir: string,
+  matcher: ValidFileMatcher,
+  hasMiddleware: boolean,
+  checkGlobalCssImport: PagesDevGlobalCssImportCheck | undefined,
+): Promise<void> {
+  if (!checkGlobalCssImport || hasMiddleware) return;
+  await assertPagesDevGlobalCssImports(
+    server,
+    [
+      findRouteFileWithExts(pagesDir, "_app", matcher),
+      findRouteFileWithExts(pagesDir, "404", matcher) ??
+        findRouteFileWithExts(pagesDir, "_error", matcher),
+    ],
+    checkGlobalCssImport,
+  );
+}
+
+/**
+ * Check the client graph of `_app` and the page at `pageFilePath`. `next dev`
+ * fails the page's compilation on a css-global error, so none of its code
+ * runs and no response of its own answers it.
+ */
+export async function assertPagesDevPageGlobalCssImports(
+  server: ViteDevServer,
+  pagesDir: string,
+  matcher: ValidFileMatcher,
+  pageFilePath: string,
+  checkGlobalCssImport: PagesDevGlobalCssImportCheck | undefined,
+): Promise<void> {
+  if (!checkGlobalCssImport) return;
+  await assertPagesDevGlobalCssImports(
+    server,
+    [findRouteFileWithExts(pagesDir, "_app", matcher), pageFilePath],
+    checkGlobalCssImport,
+  );
+}
+
+/**
  * Create an SSR request handler for the Pages Router.
  *
  * For each request:
@@ -826,6 +879,12 @@ export function createSSRHandler(
    * `_app` and the page reach. null carries every font.
    */
   getFontOwners?: (files: readonly (string | null)[]) => Promise<FontOwners>,
+  /**
+   * The css-global check, applied to the client graph of `_app`, the page and
+   * the client runtime modules before the page's code runs, like `next dev`
+   * checks the page it compiles.
+   */
+  checkGlobalCssImport?: PagesDevGlobalCssImportCheck,
 ) {
   const matcher = fileMatcher ?? createValidFileMatcher();
 
@@ -895,6 +954,7 @@ export function createSSRHandler(
     const noFallbackRoutes = renderOptions?.excludedPatterns?.length
       ? new Set(renderOptions.excludedPatterns)
       : null;
+    const isFaviconRequest = new URL(url, "http://vinext.local").pathname === "/favicon.ico";
     const _reqStart = now();
     let _compileEnd: number | undefined;
     let _renderEnd: number | undefined;
@@ -961,6 +1021,25 @@ export function createSSRHandler(
       crossOrigin,
       trailingSlash,
       requestPathname: new URL(originalUrl, "http://vinext.local").pathname,
+      checkGlobalCssImport,
+    };
+    // `next dev` answers an unmatched /favicon.ico, which browsers request on
+    // every page load, with an empty 404 instead of building the 404 page
+    // (router-server.ts), also once a `fallback: false` page rejected it and
+    // routing found nothing else. Returns the context to render the 404 page
+    // with, or null once that 404 is sent. Next.js reads its final pathname,
+    // which keeps the basePath and the locale prefix of the request but not
+    // those of a middleware rewrite to a bare /favicon.ico. vinext's resolved
+    // URL doesn't tell them apart, so with a basePath or i18n it renders the
+    // 404 page for /favicon.ico as it did before the css-global check, without
+    // that check.
+    const prepareNotFoundPage = (): typeof errorPageContext | null => {
+      if (!isFaviconRequest) return errorPageContext;
+      if (basePath || i18nConfig) return { ...errorPageContext, checkGlobalCssImport: undefined };
+      res.setHeader("Cache-Control", ISR_NEVER_CACHE_CONTROL);
+      res.statusCode = 404;
+      res.end("");
+      return null;
     };
 
     const match = noFallbackRoutes
@@ -977,6 +1056,13 @@ export function createSSRHandler(
         return;
       }
       if (isDataReq) {
+        await assertPagesDevNotFoundPageGlobalCssImports(
+          server,
+          pagesDir,
+          matcher,
+          hasMiddleware,
+          checkGlobalCssImport,
+        );
         // Middleware data misses use Next.js's soft-miss protocol so the
         // client router can distinguish them from stale-build deployment skew.
         // Without middleware, preserve the JSON 404 hard-navigation response.
@@ -993,6 +1079,8 @@ export function createSSRHandler(
         res.end("{}");
         return;
       }
+      const notFoundPageContext = prepareNotFoundPage();
+      if (!notFoundPageContext) return;
       // No route matched — try to render custom 404 page
       const requestContext = createRequestContext({
         isOnDemandRevalidate: isOnDemandRevalidateRequest(req.headers[PRERENDER_REVALIDATE_HEADER]),
@@ -1014,7 +1102,7 @@ export function createSSRHandler(
           matcher,
           undefined,
           reactStrictMode,
-          errorPageContext,
+          notFoundPageContext,
         );
       });
       return;
@@ -1082,6 +1170,21 @@ export function createSSRHandler(
       ensureFetchPatch();
       try {
         await _alsRegistration;
+
+        // `next dev` fails the page's compilation on a css-global error, so
+        // none of its code runs and no data request, redirect or notFound
+        // answers it: check the page's client graph before loading it. With
+        // middleware, a `_next/data` request for /404 gets `{}` before
+        // `next dev` compiles /404 (router-server.ts `invokeRender`).
+        if (!(isDataReq && hasMiddleware && route.pattern === "/404")) {
+          await assertPagesDevPageGlobalCssImports(
+            server,
+            pagesDir,
+            matcher,
+            route.filePath,
+            checkGlobalCssImport,
+          );
+        }
 
         // Resolve the Pages Router shim now; the SSR navigation context is
         // published below (after the page/_app modules load) in a single call
@@ -1346,6 +1449,13 @@ export function createSSRHandler(
               return;
             }
             if (isDataReq) {
+              await assertPagesDevNotFoundPageGlobalCssImports(
+                server,
+                pagesDir,
+                matcher,
+                hasMiddleware,
+                checkGlobalCssImport,
+              );
               // Data requests get Next.js's canonical notFound JSON so the
               // client router can render the 404 route without parsing HTML.
               // Mirror Next.js pages-handler.ts: set x-nextjs-deployment-id on
@@ -1360,6 +1470,8 @@ export function createSSRHandler(
               res.end('{"notFound":true}');
               return;
             }
+            const notFoundPageContext = prepareNotFoundPage();
+            if (!notFoundPageContext) return;
             await renderErrorPage(
               server,
               runner,
@@ -1372,7 +1484,7 @@ export function createSSRHandler(
               matcher,
               undefined,
               reactStrictMode,
-              errorPageContext,
+              notFoundPageContext,
             );
             return;
           }
@@ -1928,6 +2040,7 @@ export function createSSRHandler(
           runner,
           [appAssetPath, route.filePath],
           nonceAttr,
+          checkGlobalCssImport,
         );
         const allFontStyles: string[] = [];
         const allFontPreloads: Array<{ href: string; type: string }> = [];
@@ -2154,34 +2267,37 @@ export function createSSRHandler(
         // ssrFixStacktrace() is specific to ssrLoadModule and is not applicable
         // when using ModuleRunner — no stack trace fixup is needed here.
         logRequestError(e);
-        // Report error via instrumentation hook if registered
-        await reportRequestError(
-          e,
-          {
-            path: url,
-            method: req.method ?? "GET",
-            headers: Object.fromEntries(
-              Object.entries(req.headers)
-                // Exclude HTTP/2 pseudo-headers (RFC 7540 §8.1.2.1) — they are
-                // not real request headers. See: cloudflare/vinext#2013
-                .filter(([k]) => !k.startsWith(":")),
-            ),
-          },
-          {
-            routerKind: "Pages Router",
-            routePath: route.pattern,
-            routeType: "render",
-            revalidateReason: isOnDemandRevalidateRequest(
-              Array.isArray(req.headers[PRERENDER_REVALIDATE_HEADER])
-                ? req.headers[PRERENDER_REVALIDATE_HEADER]?.[0]
-                : req.headers[PRERENDER_REVALIDATE_HEADER],
-            )
-              ? "on-demand"
-              : isStaticPropsRender
-                ? "stale"
-                : undefined,
-          },
-        );
+        // Report error via instrumentation hook if registered. A css-global
+        // error is a compilation error, which `next dev` reports without the
+        // hook (next-dev-server.ts `WrappedBuildError`).
+        if (!(e instanceof PagesDevGlobalCssImportError))
+          await reportRequestError(
+            e,
+            {
+              path: url,
+              method: req.method ?? "GET",
+              headers: Object.fromEntries(
+                Object.entries(req.headers)
+                  // Exclude HTTP/2 pseudo-headers (RFC 7540 §8.1.2.1) — they are
+                  // not real request headers. See: cloudflare/vinext#2013
+                  .filter(([k]) => !k.startsWith(":")),
+              ),
+            },
+            {
+              routerKind: "Pages Router",
+              routePath: route.pattern,
+              routeType: "render",
+              revalidateReason: isOnDemandRevalidateRequest(
+                Array.isArray(req.headers[PRERENDER_REVALIDATE_HEADER])
+                  ? req.headers[PRERENDER_REVALIDATE_HEADER]?.[0]
+                  : req.headers[PRERENDER_REVALIDATE_HEADER],
+              )
+                ? "on-demand"
+                : isStaticPropsRender
+                  ? "stale"
+                  : undefined,
+            },
+          );
         // Try to render custom 500 error page
         try {
           await renderErrorPage(
@@ -2277,6 +2393,8 @@ async function renderErrorPage(
      * its error page from the page's edge entry, so it keeps that runtime.
      */
     isEdgeRuntime?: boolean;
+    /** The css-global check, applied to the error page's client graph. */
+    checkGlobalCssImport?: PagesDevGlobalCssImportCheck;
   } = { basePath: "" },
 ): Promise<void> {
   attachPagesRequestCookies(req);
@@ -2292,6 +2410,19 @@ async function renderErrorPage(
     try {
       errorAssetPath = findRouteFileWithExts(pagesDir, candidate, matcher);
       if (!errorAssetPath && candidate !== "_error") continue;
+
+      // As for a page, check the error page's client graph before its code
+      // runs. Its css-global error surfaces rather than falling back to the
+      // next candidate.
+      if (context.checkGlobalCssImport) {
+        candidateLoaded = true;
+        await assertPagesDevGlobalCssImports(
+          server,
+          [findRouteFileWithExts(pagesDir, "_app", matcher), errorAssetPath],
+          context.checkGlobalCssImport,
+        );
+        candidateLoaded = false;
+      }
 
       const errorPage = candidate === "_error" ? "/_error" : `/${candidate}`;
       const { errorModule, AppComponent, appAssetPath, DocumentComponent } =
@@ -2467,6 +2598,7 @@ async function renderErrorPage(
         runner,
         [appAssetPath, errorAssetPath],
         nonceAttr,
+        context.checkGlobalCssImport,
       );
       const errorModuleUrl = errorAssetPath
         ? createPagesDevModuleUrl(server.config.root, errorAssetPath, server.config.base)

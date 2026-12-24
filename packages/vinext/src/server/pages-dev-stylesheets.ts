@@ -1,11 +1,25 @@
-import type { EnvironmentModuleGraph, EnvironmentModuleNode, ViteDevServer } from "vite";
+import type {
+  DevEnvironment,
+  EnvironmentModuleGraph,
+  EnvironmentModuleNode,
+  TransformResult,
+  ViteDevServer,
+} from "vite";
+import {
+  parseModuleRecord,
+  quotedStringAt,
+  runtimeStaticDependencySpecifiers,
+} from "../plugins/ast-utils.js";
+import type { PagesDevGlobalCssImportCheck } from "../plugins/pages-global-css-imports.js";
 import type { ModuleImporter } from "./instrumentation.js";
 import { escapeHtmlAttr } from "./html.js";
 import { getManifestFilesForModule } from "./pages-asset-tags.js";
 import { createPagesDevAssetUrl, createPagesDevModuleUrl } from "./pages-dev-module-url.js";
 
 const DEV_STYLESHEET_ASSET_RE = /\.(?:css|scss|sass)$/i;
-const DEV_STYLESHEET_MODULE_RE = /\.(?:css|scss|sass)(?:$|[?#])/i;
+// Case-sensitive, like Vite's CSS_LANGS_RE: Vite serves `theme.CSS` as
+// JavaScript, so the walk follows its imports.
+const DEV_STYLESHEET_MODULE_RE = /\.(?:css|scss|sass)(?:$|[?#])/;
 // These Vite query modes replace the imported module instead of executing it
 // in the current document. `inline` and `direct` only have that meaning for
 // stylesheets; plain JavaScript carrying those queries still executes. Vite's
@@ -45,9 +59,20 @@ export function isViteInjectedStylesheetModule(
   );
 }
 
+type TransformedStylesheetAssets = {
+  assets: readonly PagesDevStylesheetAsset[];
+  /**
+   * The css-global error for the walked graph, or null when it has none. It
+   * applies only while the check is enabled, which the caller reads.
+   */
+  globalCssImportError: string | null;
+  /** Each module the walk read, with the transform result it read. */
+  visited: readonly (readonly [EnvironmentModuleNode, TransformResult | null])[];
+};
+
 const transformedStylesheetAssetsCache = new WeakMap<
   ViteDevServer,
-  Map<string, readonly PagesDevStylesheetAsset[]>
+  Map<string, TransformedStylesheetAssets>
 >();
 const transformedStylesheetAssetsWatchers = new WeakSet<ViteDevServer>();
 
@@ -114,15 +139,60 @@ async function collectManifestStylesheetAssets(
   return assets;
 }
 
+/**
+ * Whether the transformed code of `importer` imports `dependency`, statically
+ * or with `import()`. Vite also records the files a plugin adds with
+ * `addWatchFile()` as imported modules, such as the asset of a
+ * `new URL("./global.css", import.meta.url)` reference, which the page never
+ * loads as a module.
+ */
+async function importsModule(
+  environment: DevEnvironment,
+  importer: EnvironmentModuleNode,
+  dependency: EnvironmentModuleNode,
+): Promise<boolean> {
+  const code = importer.transformResult?.code;
+  if (code === undefined) return false;
+  const record = parseModuleRecord(code, "js");
+  if (!record) return false;
+  const specifiers = [
+    ...runtimeStaticDependencySpecifiers(code, record, "js"),
+    ...record.dynamicImports.flatMap(
+      (dynamicImport) => quotedStringAt(code, dynamicImport.moduleRequest) ?? [],
+    ),
+  ];
+  // Vite's import analysis prefixes the browser URLs it writes with `base`.
+  const base = environment.config.base;
+  for (const specifier of specifiers) {
+    let url =
+      base !== "/" && specifier.startsWith(base) ? specifier.slice(base.length - 1) : specifier;
+    if (!url.startsWith("/")) continue;
+    // Vite's unwrapId(), as its transform middleware applies it.
+    if (url.startsWith("/@id/")) url = url.slice("/@id/".length).replace("__x00__", "\0");
+    if ((await environment.moduleGraph.getModuleByUrl(url)) === dependency) return true;
+  }
+  return false;
+}
+
+function isCurrent(walk: TransformedStylesheetAssets): boolean {
+  // Vite clears a module's transform result when it invalidates the module,
+  // which can happen after this module's watcher cleared the cache: a walk
+  // whose modules have since been invalidated or transformed again is stale.
+  return walk.visited.every(
+    ([moduleNode, transformResult]) => moduleNode.transformResult === transformResult,
+  );
+}
+
 async function collectTransformedStylesheetAssets(
   server: ViteDevServer,
   moduleIds: (string | null | undefined)[],
-): Promise<readonly PagesDevStylesheetAsset[]> {
+  globalCssCheck?: PagesDevGlobalCssImportCheck,
+): Promise<TransformedStylesheetAssets> {
   const clientEnvironment = server.environments.client;
-  if (!clientEnvironment) return [];
+  if (!clientEnvironment) return { assets: [], globalCssImportError: null, visited: [] };
 
   const cachedServerAssets = transformedStylesheetAssetsCache.get(server);
-  const cache = cachedServerAssets ?? new Map<string, readonly PagesDevStylesheetAsset[]>();
+  const cache = cachedServerAssets ?? new Map<string, TransformedStylesheetAssets>();
   if (!cachedServerAssets) transformedStylesheetAssetsCache.set(server, cache);
   if (!transformedStylesheetAssetsWatchers.has(server)) {
     transformedStylesheetAssetsWatchers.add(server);
@@ -132,13 +202,32 @@ async function collectTransformedStylesheetAssets(
     server.watcher.on("unlink", clearCache);
   }
 
-  const cacheKey = moduleIds.filter((moduleId): moduleId is string => Boolean(moduleId)).join("\0");
+  const rootIds = moduleIds.filter((moduleId): moduleId is string => Boolean(moduleId));
+  // Modules the walk only checks: their stylesheets are not the page's.
+  const checkedIds = globalCssCheck?.runtimeModules() ?? [];
+  const cacheKey = globalCssCheck
+    ? `${rootIds.join("\0")}\0\0${checkedIds.join("\0")}`
+    : rootIds.join("\0");
   const cachedAssets = cache.get(cacheKey);
-  if (cachedAssets) return cachedAssets;
+  if (cachedAssets && isCurrent(cachedAssets)) return cachedAssets;
 
   const assets: PagesDevStylesheetAsset[] = [];
   const assetKeyIndexes = new Map<string, number>();
   const seenModules = new Set<string>();
+  const visited: [EnvironmentModuleNode, TransformResult | null][] = [];
+  // A module that failed to transform, or whose result Vite didn't install,
+  // has no result to compare in isCurrent().
+  let incomplete = false;
+  // Each edge to a stylesheet that fails the check, and each JavaScript edge
+  // the walk followed, to confirm a failing edge's path against the
+  // importers' code: only for a failing edge, after the walk.
+  const failingEdges: {
+    importer: EnvironmentModuleNode;
+    stylesheet: EnvironmentModuleNode;
+    error: string;
+  }[] = [];
+  const roots = new Set<EnvironmentModuleNode>();
+  const importersOf = new Map<EnvironmentModuleNode, Set<EnvironmentModuleNode>>();
   async function addStylesheet(moduleNode: EnvironmentModuleNode): Promise<void> {
     const href = createViteStylesheetHref(moduleNode.url);
     const viteDevId = await resolvePagesDevStylesheetId(
@@ -151,38 +240,148 @@ async function collectTransformedStylesheetAssets(
       viteDevId,
     });
   }
-  async function visitModule(moduleUrl: string): Promise<void> {
-    if (seenModules.has(moduleUrl)) return;
+  async function visitModule(moduleUrl: string, collect: boolean, isRoot: boolean): Promise<void> {
+    if (seenModules.has(moduleUrl)) {
+      // An earlier root's walk can reach a root through an edge that isn't a
+      // real import (a watched file): it is still a root.
+      if (isRoot) {
+        const moduleNode = await clientEnvironment.moduleGraph.getModuleByUrl(moduleUrl);
+        if (moduleNode) roots.add(moduleNode);
+      }
+      return;
+    }
     seenModules.add(moduleUrl);
     try {
-      await clientEnvironment.transformRequest(moduleUrl);
+      const transformResult = await clientEnvironment.transformRequest(moduleUrl);
       const moduleNode = await clientEnvironment.moduleGraph.getModuleByUrl(moduleUrl);
       if (!moduleNode) return;
+      if (isRoot) roots.add(moduleNode);
+      // Vite doesn't install a result it computed while the module was
+      // invalidated: the module keeps no result to compare in isCurrent().
+      if (transformResult === null || moduleNode.transformResult !== transformResult) {
+        incomplete = true;
+      }
+      visited.push([moduleNode, moduleNode.transformResult]);
       for (const importedModule of moduleNode.importedModules) {
+        // Like `next dev`, check each edge of the page's client graph to a
+        // stylesheet, including the edges this walk doesn't follow: the
+        // check itself skips the queries that add no global CSS.
+        if (
+          globalCssCheck &&
+          moduleNode.id &&
+          importedModule.id &&
+          DEV_STYLESHEET_MODULE_RE.test(importedModule.url)
+        ) {
+          const error = globalCssCheck.check(server.config.root, moduleNode.id, importedModule.id);
+          if (error !== null) {
+            failingEdges.push({ importer: moduleNode, stylesheet: importedModule, error });
+          }
+        }
         // Vite can retain the underlying CSS file as a graph dependency of a
         // special-query wrapper (for example, `style.css?raw` points at
         // `style.css`). The browser does not execute that file as a stylesheet,
         // so the wrapper is also a traversal boundary.
         if (isViteStylesheetGraphTraversalBoundary(importedModule)) continue;
         if (isViteInjectedStylesheetModule(importedModule)) {
-          if (!importedModule.url.startsWith("//")) await addStylesheet(importedModule);
+          if (collect && !importedModule.url.startsWith("//")) await addStylesheet(importedModule);
         } else if (importedModule.type === "js") {
-          await visitModule(importedModule.url);
+          if (globalCssCheck) {
+            let importers = importersOf.get(importedModule);
+            if (!importers) importersOf.set(importedModule, (importers = new Set()));
+            importers.add(moduleNode);
+          }
+          await visitModule(importedModule.url, collect, false);
         }
       }
     } catch {
       // Preserve the source-manifest fallback when a third-party client
       // transform fails while the server render itself remains valid.
+      incomplete = true;
     }
   }
 
-  for (const moduleId of moduleIds) {
-    if (!moduleId) continue;
-    await visitModule(createPagesDevModuleUrl(server.config.root, moduleId, "/"));
+  // The page's own graph first, so a module it shares with a checked-only
+  // root still contributes its stylesheets.
+  for (const moduleId of rootIds) {
+    await visitModule(createPagesDevModuleUrl(server.config.root, moduleId, "/"), true, true);
   }
-  const result = assets;
-  cache.set(cacheKey, result);
+  for (const moduleId of checkedIds) {
+    // Vite's module graph keeps a virtual module under its id, the URL its
+    // transform middleware gets once it unwraps `/@id/__x00__`.
+    const moduleUrl = moduleId.startsWith("\0")
+      ? moduleId
+      : createPagesDevModuleUrl(server.config.root, moduleId, "/");
+    await visitModule(moduleUrl, false, true);
+  }
+
+  // A failing edge counts only when the importer's code imports the
+  // stylesheet, and a chain of real imports leads to the importer from a root.
+  const confirmedEdges = new Map<string, boolean>();
+  async function importsConfirmed(
+    importer: EnvironmentModuleNode,
+    dependency: EnvironmentModuleNode,
+  ): Promise<boolean> {
+    const key = `${importer.url}\0${dependency.url}`;
+    let confirmed = confirmedEdges.get(key);
+    if (confirmed === undefined) {
+      confirmed = await importsModule(clientEnvironment, importer, dependency);
+      confirmedEdges.set(key, confirmed);
+    }
+    return confirmed;
+  }
+  async function isImportedFromRoot(moduleNode: EnvironmentModuleNode): Promise<boolean> {
+    const reached = new Set([moduleNode]);
+    const pending = [moduleNode];
+    for (let current = pending.pop(); current; current = pending.pop()) {
+      if (roots.has(current)) return true;
+      for (const importer of importersOf.get(current) ?? []) {
+        if (reached.has(importer) || !(await importsConfirmed(importer, current))) continue;
+        reached.add(importer);
+        pending.push(importer);
+      }
+    }
+    return false;
+  }
+  let globalCssImportError: string | null = null;
+  for (const { importer, stylesheet, error } of failingEdges) {
+    if ((await importsConfirmed(importer, stylesheet)) && (await isImportedFromRoot(importer))) {
+      globalCssImportError = error;
+      break;
+    }
+  }
+  const result = { assets, globalCssImportError, visited };
+  // Vite can invalidate such a module after this walk, with nothing left in
+  // `visited` to show it: walk again on the next request.
+  if (!incomplete) cache.set(cacheKey, result);
   return result;
+}
+
+/**
+ * A css-global error: a compilation error of the page, which `next dev`
+ * reports without calling `instrumentation.onRequestError`.
+ */
+export class PagesDevGlobalCssImportError extends Error {}
+
+/**
+ * Throws the css-global error for the client graph of `_app`, the page (or
+ * error page) and the client runtime modules, as `next dev` fails the page's
+ * compilation before any of its code runs.
+ */
+export async function assertPagesDevGlobalCssImports(
+  server: ViteDevServer,
+  moduleIds: (string | null | undefined)[],
+  globalCssCheck: PagesDevGlobalCssImportCheck,
+): Promise<void> {
+  const { globalCssImportError } = await collectTransformedStylesheetAssets(
+    server,
+    moduleIds,
+    globalCssCheck,
+  );
+  // Read the project layout only when the graph has an error, and on every
+  // request: the cached walk stays valid when `app/` comes or goes.
+  if (globalCssImportError !== null && globalCssCheck.isEnabled()) {
+    throw new PagesDevGlobalCssImportError(globalCssImportError);
+  }
 }
 
 function createViteStylesheetHref(moduleUrl: string): string {
@@ -241,9 +440,15 @@ export async function collectPagesDevInitialStylesheetHeadHTML(
   runner: ModuleImporter,
   moduleIds: (string | null | undefined)[],
   nonceAttr: string,
+  /** The same check {@link assertPagesDevGlobalCssImports} ran, to share its walk. */
+  globalCssCheck?: PagesDevGlobalCssImportCheck,
 ): Promise<string> {
   const manifestAssets = await collectManifestStylesheetAssets(server, runner, moduleIds);
-  const transformedAssets = await collectTransformedStylesheetAssets(server, moduleIds);
+  const { assets: transformedAssets } = await collectTransformedStylesheetAssets(
+    server,
+    moduleIds,
+    globalCssCheck,
+  );
   const assets: PagesDevStylesheetAsset[] = [];
   const assetKeyIndexes = new Map<string, number>();
   for (const asset of [...manifestAssets, ...transformedAssets]) {

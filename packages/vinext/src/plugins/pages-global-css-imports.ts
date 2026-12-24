@@ -24,7 +24,7 @@ const NODE_MODULES_RE = /(?:^|\/)node_modules\//;
 // Webpack's `/node_modules/` rule condition: anywhere in the path.
 const WEBPACK_NODE_MODULES_RE = /node_modules/;
 
-type PagesGlobalCssImportsOptions = {
+export type PagesGlobalCssImportsOptions = {
   /**
    * Whether the check applies: a Pages Router project with no `app/`
    * directory. Turbopack only validates Pages CSS imports when the project
@@ -149,8 +149,9 @@ function checkGlobalCssImport(
  * complete, leaving out the entry's runtime imports (the instrumentation-client
  * file), as a Turbopack production build does.
  *
- * The dev server doesn't check: checking each import as Vite resolves it costs
- * dev cold start on large apps.
+ * The dev server checks each page's graph as it renders the page instead (see
+ * {@link createPagesDevGlobalCssImportCheck}): checking each import as Vite
+ * resolves it costs dev cold start on large apps.
  */
 export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImportsOptions): Plugin {
   return {
@@ -188,6 +189,60 @@ export function createPagesGlobalCssImportsPlugin(options: PagesGlobalCssImports
           }
         }
       }
+    },
+  };
+}
+
+/**
+ * The css-global check for vinext dev, which `next dev` runs on the client
+ * graph of the page it compiles with both bundlers (Turbopack:
+ * `validate_pages_css_imports_individual` over the page's chunk group, in
+ * crates/next-api/src/module_graph.rs; webpack: the css rule's issuer
+ * condition). The dev Pages server applies it to the edges of the client graph
+ * it walks from `_app`, the page and {@link runtimeModules} (server/
+ * pages-dev-stylesheets.ts), so an ordinary import costs nothing.
+ */
+export type PagesDevGlobalCssImportCheck = {
+  /**
+   * Returns the css-global error for an edge, from the importer's id to the
+   * resolved id of a stylesheet it imports, or null when Next.js accepts it.
+   * It doesn't read the project layout: an error only applies while
+   * {@link isEnabled} holds.
+   */
+  check: (root: string, importer: string, resolvedId: string) => string | null;
+  /**
+   * Whether the check applies now (a Pages-only project, no `app/`). Read when
+   * an error is reported, not when a walk is cached: creating or removing an
+   * empty `app/` directory changes no module.
+   */
+  isEnabled: () => boolean;
+  /**
+   * The ids of the client modules every page loads besides `_app` and the
+   * page: the client instrumentation (the instrumentation-client file, or the
+   * module composing it with `instrumentationClientInject`). Turbopack's dev
+   * traversal starts from every module of the page's chunk group, the client
+   * runtime among them.
+   */
+  runtimeModules: () => readonly string[];
+};
+
+export function createPagesDevGlobalCssImportCheck(
+  options: PagesGlobalCssImportsOptions,
+  getInstrumentationClientModule: () => string | null,
+): PagesDevGlobalCssImportCheck {
+  return {
+    // The dev check skips what the build skips, and no more. Vite's dev
+    // server injects a `?transform-only` stylesheet, which only its build
+    // leaves out of the page, so the dev check doesn't skip it. It doesn't
+    // skip `?direct` either: the dev server injects no stylesheet for it but
+    // can't render the page (its SSR fails to parse the stylesheet), and the
+    // build rejects it, so dev reports the build's error.
+    check: (root, importer, resolvedId) =>
+      checkGlobalCssImport(options, root, importer, resolvedId),
+    isEnabled: () => options.isEnabled(),
+    runtimeModules: () => {
+      const moduleId = getInstrumentationClientModule();
+      return moduleId === null ? [] : [moduleId];
     },
   };
 }

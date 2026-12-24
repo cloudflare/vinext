@@ -387,6 +387,25 @@ export type PagesPipelineDeps = {
    * handle the request. Its 404 is chosen from the request middleware leaves.
    */
   dataNotFoundResponse?: Response | null;
+  /**
+   * Runs once routing has settled on `dataNotFoundResponse`'s JSON 404, before
+   * it is sent: the dev server checks the 404 page's client graph there, as
+   * Next.js renders /404 for that request. A throw answers the request. It
+   * doesn't run when a config rewrite's source matches the request, which
+   * Next.js would apply before rendering /404.
+   */
+  beforeDataNotFoundResponse?: (() => Promise<void>) | null;
+  /**
+   * Runs before a middleware prefetch of a `getServerSideProps` page gets its
+   * `x-middleware-skip` response, with the matched route's pattern. Resolves
+   * true when the page renders instead: the dev server checks the page's
+   * client graph there, as Next.js loads the page (`findPageComponents()`,
+   * which `next dev` compiles) before that bailout, and a failed check is
+   * reported by the page's render, with the staged response headers.
+   */
+  middlewarePrefetchSkipNeedsRender?:
+    | ((routePattern: string | undefined) => Promise<boolean>)
+    | null;
   renderPage?:
     | ((
         request: Request,
@@ -858,11 +877,40 @@ export async function runPagesRequest(
     // plain-text 404. That case sets status 404 after middleware's, so both
     // responses keep middleware's headers but not its status.
     deps.dataNotFoundResponse.body?.cancel().catch(() => {});
+    if (isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))) {
+      return {
+        type: "response",
+        response: notFoundStaticAssetResponse(headersFromRecord(middlewareHeaders), request.method),
+      };
+    }
+    // Next.js applies config rewrites before rendering /404, so a rewrite that
+    // matches the URL answers it without compiling the 404 page. vinext sends
+    // this 404 before its rewrites run, so it keeps that response and skips
+    // the hook when any rewrite's source matches: the first rewrite that
+    // applies always matches the request's own pathname.
+    if (deps.beforeDataNotFoundResponse) {
+      const rewriteContext: RequestContext = {
+        ...postMwReqCtx,
+        query: new URL(resolvedUrl, url).searchParams,
+      };
+      const matchesConfigRewrite = [
+        ...(configRewrites.beforeFiles ?? []),
+        ...(configRewrites.afterFiles ?? []),
+        ...(configRewrites.fallback ?? []),
+      ].some(
+        (rewrite) =>
+          matchRewrite(
+            requestConfigMatchPathname,
+            [rewrite],
+            rewriteContext,
+            currentBasePathState(),
+          ) !== null,
+      );
+      if (!matchesConfigRewrite) await deps.beforeDataNotFoundResponse();
+    }
     return {
       type: "response",
-      response: isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))
-        ? notFoundStaticAssetResponse(headersFromRecord(middlewareHeaders), request.method)
-        : mergeHeaders(buildNextDataNotFoundResponse(), middlewareHeaders),
+      response: mergeHeaders(buildNextDataNotFoundResponse(), middlewareHeaders),
     };
   }
   if (isPrerenderNotFoundRequest(request) !== isPrerenderNotFoundPath) {
@@ -899,9 +947,9 @@ export async function runPagesRequest(
     }
     return matchResolvedPathname(matchedPathname);
   };
-  const buildMiddlewarePrefetchSkipResult = (
+  const buildMiddlewarePrefetchSkipResult = async (
     match: PageRouteMatch | null,
-  ): PagesPipelineResult | null => {
+  ): Promise<PagesPipelineResult | null> => {
     if (!match) return null;
 
     const dataKind = match.route.dataKind;
@@ -914,6 +962,7 @@ export async function runPagesRequest(
       return null;
     }
 
+    if (await deps.middlewarePrefetchSkipNeedsRender?.(match.route.pattern)) return null;
     return {
       type: "response",
       response: mergeHeaders(
@@ -1257,7 +1306,7 @@ export async function runPagesRequest(
       if (outcome && "result" in outcome) return outcome.result;
       if (outcome) renderPageMatch = outcome.match;
     }
-    const prefetchSkipResult = buildMiddlewarePrefetchSkipResult(renderPageMatch);
+    const prefetchSkipResult = await buildMiddlewarePrefetchSkipResult(renderPageMatch);
     if (prefetchSkipResult) return prefetchSkipResult;
     if (isOutsideBasePathUnclaimed()) return outOfBasePathNotFound();
     // A data request must not defer-render the error page or run fallback rewrites.
@@ -1375,7 +1424,7 @@ export async function runPagesRequest(
       if (resumed) {
         // Next.js's retried request reaches the final route's prefetch guard.
         // A rewrite to no route leaves a route miss (`match: null`).
-        const resumedPrefetchSkip = buildMiddlewarePrefetchSkipResult(resumed.match);
+        const resumedPrefetchSkip = await buildMiddlewarePrefetchSkipResult(resumed.match);
         if (resumedPrefetchSkip) return resumedPrefetchSkip;
         renderPageMatch = resumed.match;
         resumedPastNoFallback = true;
@@ -1535,7 +1584,7 @@ export async function runPagesRequest(
     if (outcome && "result" in outcome) return outcome.result;
     if (outcome) devPageMatch = outcome.match;
   }
-  const prefetchSkipResult = buildMiddlewarePrefetchSkipResult(devPageMatch);
+  const prefetchSkipResult = await buildMiddlewarePrefetchSkipResult(devPageMatch);
   if (prefetchSkipResult) return prefetchSkipResult;
   if (isOutsideBasePathUnclaimed()) return outOfBasePathNotFound();
   refreshDataRewriteHeader();
@@ -1560,7 +1609,7 @@ export async function runPagesRequest(
       const resumed = await resumePastNoFallback(pattern);
       if (!resumed) return null;
       if ("result" in resumed) return resumed.result;
-      return buildMiddlewarePrefetchSkipResult(resumed.match) ?? devRenderIntent();
+      return (await buildMiddlewarePrefetchSkipResult(resumed.match)) ?? devRenderIntent();
     },
   });
   return devRenderIntent();

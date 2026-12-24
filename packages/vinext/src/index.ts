@@ -27,8 +27,7 @@ import {
   isTypeOnlyImport,
   parseModuleRecord,
   parseProgram,
-  TRIVIA_PATTERN,
-  type ModuleRecord,
+  runtimeStaticDependencySpecifiers,
 } from "./plugins/ast-utils.js";
 import {
   pagesRouter,
@@ -60,7 +59,11 @@ import {
   findFileWithExts,
   findRouteFileWithExts,
 } from "./routing/file-matcher.js";
-import { createSSRHandler } from "./server/dev-server.js";
+import {
+  assertPagesDevNotFoundPageGlobalCssImports,
+  assertPagesDevPageGlobalCssImports,
+  createSSRHandler,
+} from "./server/dev-server.js";
 import { handleApiRoute } from "./server/api-handler.js";
 import { signalFromNodeResponse } from "./server/node-response-signal.js";
 import {
@@ -294,7 +297,11 @@ import { clientReferenceDedupPlugin } from "./plugins/client-reference-dedup.js"
 import { dataUrlCssPlugin } from "./plugins/css-data-url.js";
 import { createCssModuleImportCompatibilityPlugin } from "./plugins/css-module-imports.js";
 import { createCssModuleSideEffectsPlugin } from "./plugins/css-module-side-effects.js";
-import { createPagesGlobalCssImportsPlugin } from "./plugins/pages-global-css-imports.js";
+import {
+  createPagesDevGlobalCssImportCheck,
+  createPagesGlobalCssImportsPlugin,
+  type PagesGlobalCssImportsOptions,
+} from "./plugins/pages-global-css-imports.js";
 import { createCssTargetPlugin } from "./plugins/css-target.js";
 import {
   createRouteClientReferencesFallbackPlugin,
@@ -489,6 +496,7 @@ import { hasMdxFiles, loadMdxEsmReader, pageExtensionsIncludeMdx } from "./utils
 import { scanPublicFileRoutes, scanPublicFiles } from "./utils/public-routes.js";
 import { publicFileRouteKey } from "./utils/public-file-path.js";
 import {
+  isNonHtmlSubresourceRequest,
   methodNotAllowedResponse,
   notFoundStaticAssetResponse,
 } from "./server/http-error-responses.js";
@@ -1015,52 +1023,6 @@ function commonjsTransformFilter(
     return transformProjectLocalCommonJs;
   }
   return undefined;
-}
-
-// Matches `export {}`, which may be an `export {} from "x"` re-export. oxc's
-// module record omits those, but they still load `x`.
-const EMPTY_EXPORT_PRESCAN = new RegExp(
-  String.raw`\bexport${TRIVIA_PATTERN}*\{${TRIVIA_PATTERN}*\}`,
-);
-
-/**
- * Sources of a module's static imports and re-exports, in source order.
- * Type-only declarations and declarations with import attributes are skipped.
- */
-function runtimeStaticDependencySpecifiers(
-  code: string,
-  record: ModuleRecord,
-  lang: ReturnType<typeof parserLanguageForScript>,
-): string[] {
-  const dependencies: Array<{ start: number; specifier: string }> = [];
-  for (const statement of record.staticImports) {
-    if (isTypeOnlyImport(code, statement)) continue;
-    if (hasImportAttributes(code, statement.moduleRequest.end, statement.end)) continue;
-    dependencies.push({ start: statement.start, specifier: statement.moduleRequest.value });
-  }
-  for (const statement of record.staticExports) {
-    const source = statement.entries[0]?.moduleRequest;
-    if (!source || statement.entries.every((entry) => entry.isType)) continue;
-    if (hasImportAttributes(code, source.end, statement.end)) continue;
-    dependencies.push({ start: statement.start, specifier: source.value });
-  }
-  if (EMPTY_EXPORT_PRESCAN.test(code)) {
-    let program: ESTree.Program | null = null;
-    try {
-      program = parseProgram(code, { lang });
-    } catch {
-      // The prescan matched, but this fallback can't collect `export {}`
-      // statements from code it can't parse. The invalid module fails
-      // elsewhere, so skip it here.
-    }
-    for (const statement of program?.body ?? []) {
-      if (statement.type !== "ExportNamedDeclaration" || !statement.source) continue;
-      if (statement.specifiers.length > 0 || statement.exportKind === "type") continue;
-      if (statement.attributes.length > 0) continue;
-      dependencies.push({ start: statement.start, specifier: statement.source.value });
-    }
-  }
-  return dependencies.sort((a, b) => a.start - b.start).map(({ specifier }) => specifier);
 }
 
 function resolvedStylesheetToDevManifestAsset(root: string, resolvedId: string): string | null {
@@ -3464,6 +3426,27 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // shows Vite would load that config.
   let postcssConfigFailure: { error: unknown; searchPath: string | undefined } | undefined;
 
+  // The css-global check for first-party global CSS imported outside
+  // pages/_app in a Pages-only project: the build plugin and the dev Pages
+  // server share it. See plugins/pages-global-css-imports.ts.
+  const pagesGlobalCssImportsOptions: PagesGlobalCssImportsOptions = {
+    // Turbopack skips the check when an `app/` directory exists, even when
+    // vinext's App Router is disabled.
+    isEnabled: () => hasPagesDir && !fs.existsSync(appDir),
+    pagesClientEntryId: RESOLVED_CLIENT_ENTRY,
+    getAppFile: () => findRouteFileWithExts(pagesDir, "_app", fileMatcher),
+    canonicalize,
+    includeExternalCssImports: () => nextConfig?.includeExternalCssImports ?? false,
+  };
+  const pagesDevGlobalCssImportCheck = createPagesDevGlobalCssImportCheck(
+    pagesGlobalCssImportsOptions,
+    // The module `private-next-instrumentation-client` resolves to: with
+    // `instrumentationClientInject`, the virtual module importing each inject
+    // and the instrumentation-client file.
+    () =>
+      clientInjectModule !== null ? RESOLVED_INSTRUMENTATION_CLIENT : instrumentationClientPath,
+  );
+
   const [serverExternalsResolveStart, serverExternalsManifest] =
     createServerExternalsManifestPlugins();
   const plugins: PluginOption[] = [
@@ -3941,15 +3924,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     createCssModuleSideEffectsPlugin(),
     // Rejects first-party global CSS imported outside pages/_app in a
     // Pages-only project, like next build. See plugins/pages-global-css-imports.ts.
-    createPagesGlobalCssImportsPlugin({
-      // Turbopack skips the check when an `app/` directory exists, even when
-      // vinext's App Router is disabled.
-      isEnabled: () => hasPagesDir && !fs.existsSync(appDir),
-      pagesClientEntryId: RESOLVED_CLIENT_ENTRY,
-      getAppFile: () => findRouteFileWithExts(pagesDir, "_app", fileMatcher),
-      canonicalize,
-      includeExternalCssImports: () => nextConfig?.includeExternalCssImports ?? false,
-    }),
+    createPagesGlobalCssImportsPlugin(pagesGlobalCssImportsOptions),
     // Pins `build.cssTarget` where the app leaves it unset. See plugins/css-target.ts.
     createCssTargetPlugin(),
     createDevServerLifecyclePlugin(
@@ -8819,11 +8794,28 @@ export const loadServerActionClient = ${
                   // instead of trying to parse Vite's HTML 404 as JSON. Its
                   // x-nextjs-deployment-id header protects against deployment
                   // skew (#1829); a subresource gets the plain-text 404.
+                  // Without middleware, Next.js answers it by rendering /404
+                  // (base-server.ts `handleNextDataRequest()`), which
+                  // `next dev` compiles first, so the 404 page's css-global
+                  // error answers it, except for a subresource, which gets
+                  // the plain-text 404 before /404 renders. With
+                  // skipProxyUrlNormalize, the pipeline routes the request
+                  // first (a config redirect answers it before /404) and
+                  // checks the 404 page only before its deferred 404.
                   const notFound = buildStaleNextDataNotFoundResponse(
                     req.method,
                     req.headers["sec-fetch-dest"],
                   );
                   if (!nextConfig?.skipProxyUrlNormalize) {
+                    if (!isNonHtmlSubresourceRequest(req.method, req.headers["sec-fetch-dest"])) {
+                      await assertPagesDevNotFoundPageGlobalCssImports(
+                        server,
+                        pagesDir,
+                        fileMatcher,
+                        capturedMiddlewarePath !== null,
+                        pagesDevGlobalCssImportCheck,
+                      );
+                    }
                     await writeWebResponseToNodeRes(res, notFound);
                     return;
                   }
@@ -8998,6 +8990,42 @@ export const loadServerActionClient = ${
                 isDataRequest,
                 hasMiddleware: capturedMiddlewarePath !== null,
                 dataNotFoundResponse,
+                beforeDataNotFoundResponse: dataNotFoundResponse
+                  ? () =>
+                      assertPagesDevNotFoundPageGlobalCssImports(
+                        server,
+                        pagesDir,
+                        fileMatcher,
+                        capturedMiddlewarePath !== null,
+                        pagesDevGlobalCssImportCheck,
+                      )
+                  : null,
+                // `next dev` loads (and so compiles) the page before a
+                // middleware prefetch's skip response (base-server.ts). When
+                // the page's check fails, the page renders instead: its render
+                // runs the same (cached) check before any of its code and
+                // answers with the error through the dev error path, after
+                // flushing middleware's and next.config's response headers.
+                // With middleware, `next dev` answers a `_next/data` request
+                // for /404 before it loads the page (router-server.ts
+                // `invokeRender`), so /404 keeps its skip response unchecked.
+                middlewarePrefetchSkipNeedsRender: async (routePattern) => {
+                  if (routePattern === "/404") return false;
+                  const route = devPageRoutes.find((r) => r.pattern === routePattern);
+                  if (!route) return false;
+                  try {
+                    await assertPagesDevPageGlobalCssImports(
+                      server,
+                      pagesDir,
+                      fileMatcher,
+                      route.filePath,
+                      pagesDevGlobalCssImportCheck,
+                    );
+                    return false;
+                  } catch {
+                    return true;
+                  }
+                },
                 // Raw query so redirect Locations aren't re-encoded by URL parsing.
                 rawSearch: url.includes("?") ? url.slice(url.indexOf("?")) : "",
                 configMatchPathname,
@@ -9351,6 +9379,7 @@ export const loadServerActionClient = ${
                             ownerKey: (id) => fontOwnerKey(root, id),
                           });
                         },
+                        pagesDevGlobalCssImportCheck,
                       ),
                     };
                   }

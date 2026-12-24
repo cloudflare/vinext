@@ -112,7 +112,7 @@ export function parseModuleRecord(code: string, lang: ParserOptions["lang"]): Mo
  * way (a block comment stops at the first `*\/`, a line comment runs to the
  * line end), so repeating it cannot backtrack exponentially.
  */
-export const TRIVIA_PATTERN = String.raw`(?:\s|\/\*(?:[^*]|\*(?!\/))*\*\/|\/\/[^\n\r\u2028\u2029]*(?![^\n\r\u2028\u2029]))`;
+const TRIVIA_PATTERN = String.raw`(?:\s|\/\*(?:[^*]|\*(?!\/))*\*\/|\/\/[^\n\r\u2028\u2029]*(?![^\n\r\u2028\u2029]))`;
 
 /** Leading whitespace and comments. */
 export const LEADING_TRIVIA_RE = new RegExp(`^${TRIVIA_PATTERN}*`);
@@ -131,6 +131,52 @@ export function hasImportAttributes(
   const afterSource = code.slice(sourceEnd, statementEnd);
   const triviaLength = LEADING_TRIVIA_RE.exec(afterSource)?.[0].length ?? 0;
   return /^(?:with|assert)\b/.test(afterSource.slice(triviaLength));
+}
+
+// Matches `export {}`, which may be an `export {} from "x"` re-export. oxc's
+// module record omits those, but they still load `x`.
+const EMPTY_EXPORT_PRESCAN = new RegExp(
+  String.raw`\bexport${TRIVIA_PATTERN}*\{${TRIVIA_PATTERN}*\}`,
+);
+
+/**
+ * Sources of a module's static imports and re-exports, in source order.
+ * Type-only declarations and declarations with import attributes are skipped.
+ */
+export function runtimeStaticDependencySpecifiers(
+  code: string,
+  record: ModuleRecord,
+  lang: ParserOptions["lang"],
+): string[] {
+  const dependencies: Array<{ start: number; specifier: string }> = [];
+  for (const statement of record.staticImports) {
+    if (isTypeOnlyImport(code, statement)) continue;
+    if (hasImportAttributes(code, statement.moduleRequest.end, statement.end)) continue;
+    dependencies.push({ start: statement.start, specifier: statement.moduleRequest.value });
+  }
+  for (const statement of record.staticExports) {
+    const source = statement.entries[0]?.moduleRequest;
+    if (!source || statement.entries.every((entry) => entry.isType)) continue;
+    if (hasImportAttributes(code, source.end, statement.end)) continue;
+    dependencies.push({ start: statement.start, specifier: source.value });
+  }
+  if (EMPTY_EXPORT_PRESCAN.test(code)) {
+    let program: ESTree.Program | null = null;
+    try {
+      program = parseProgram(code, { lang });
+    } catch {
+      // The prescan matched, but this fallback can't collect `export {}`
+      // statements from code it can't parse. The invalid module fails
+      // elsewhere, so skip it here.
+    }
+    for (const statement of program?.body ?? []) {
+      if (statement.type !== "ExportNamedDeclaration" || !statement.source) continue;
+      if (statement.specifiers.length > 0 || statement.exportKind === "type") continue;
+      if (statement.attributes.length > 0) continue;
+      dependencies.push({ start: statement.start, specifier: statement.source.value });
+    }
+  }
+  return dependencies.sort((a, b) => a.start - b.start).map(({ specifier }) => specifier);
 }
 
 const EMPTY_TYPE_IMPORT_RE = new RegExp(
