@@ -4,7 +4,7 @@ import {
   IMAGE_TYPE_NOT_ALLOWED_MESSAGE as IMAGE_TYPE_NOT_ALLOWED,
   type ImageHandlers,
   INVALID_IMAGE_SOURCE_MESSAGE as INVALID_IMAGE,
-  markImageBuildAsset,
+  markImageStaticSource,
   routeResponseImageSource,
 } from "../packages/vinext/src/server/image-optimization.js";
 import { createStaticFileSignal } from "../packages/vinext/src/server/static-file-signal.js";
@@ -39,6 +39,14 @@ function sourceOptions(overrides: Partial<WorkerImageSourceOptions> = {}) {
     ...overrides,
   };
   return { options, assets, fetchPipelineSource };
+}
+
+// Node and Workers can't build a Response with a 1xx status (a Worker's 101
+// upgrade carries its webSocket), so the test sets it on a built one.
+function withUnconstructibleStatus(status: number): Response {
+  const response = new Response(null, { status: 500 });
+  Object.defineProperty(response, "status", { value: status });
+  return response;
 }
 
 describe("fetchWorkerImageSource", () => {
@@ -158,8 +166,10 @@ describe("fetchWorkerImageSource", () => {
     }
   });
 
-  // Next.js serves a static file to GET and HEAD only (router-server.ts).
-  it("refuses build output requested with another method, without the binding", async () => {
+  // Next.js serves a static file to GET and HEAD only (router-server.ts
+  // answers any other method with 405), and fetchInternalImage keeps that
+  // status (packages/next/src/server/image-optimizer.ts).
+  it("answers build output requested with another method with 405", async () => {
     for (const source of ["/_next/static/media/a.png", "/client-build.png"]) {
       const { options, assets, fetchPipelineSource } = sourceOptions({
         clientBuildFiles: new Set(["/client-build.png"]),
@@ -170,11 +180,46 @@ describe("fetchWorkerImageSource", () => {
 
       const response = await fetchWorkerImageSource(source, request, options);
 
-      expect(response.status, source).toBe(400);
-      expect(await response.text(), source).toBe("The requested resource isn't a valid image.");
-      expect(assets.fetch, source).not.toHaveBeenCalled();
+      expect(response.status, source).toBe(405);
+      expect(response.body, source).toBeNull();
+      // Only a `_next/static` file is looked up, to tell it from a missing one;
+      // a client build file is one the build emitted.
+      expect(assets.fetch.mock.calls.length, source).toBe(source === "/client-build.png" ? 0 : 1);
       expect(fetchPipelineSource, source).not.toHaveBeenCalled();
+
+      const image = await handleImageOptimization(
+        new Request(`https://example.com/_next/image?url=${encodeURIComponent(source)}&w=64&q=75`, {
+          method: "POST",
+        }),
+        { fetchAsset: (path, imageRequest) => fetchWorkerImageSource(path, imageRequest, options) },
+        [64],
+      );
+      expect(image.status, source).toBe(405);
+      expect(await image.text(), source).toBe(
+        '"url" parameter is valid but internal response is invalid',
+      );
     }
+  });
+
+  // Next.js answers 405 only once a file matched (router-server.ts), so a
+  // `_next/static` path no file matches keeps its 404 for any method.
+  it("keeps the 404 of missing build output requested with another method", async () => {
+    const { options, fetchPipelineSource } = sourceOptions({
+      assets: { fetch: vi.fn(async () => new Response("Not Found", { status: 404 })) },
+    });
+    const source = "/_next/static/missing.png";
+
+    const image = await handleImageOptimization(
+      new Request(`https://example.com/_next/image?url=${encodeURIComponent(source)}&w=64&q=75`, {
+        method: "POST",
+      }),
+      { fetchAsset: (path, imageRequest) => fetchWorkerImageSource(path, imageRequest, options) },
+      [64],
+    );
+
+    expect(image.status).toBe(404);
+    expect(await image.text()).toBe('"url" parameter is valid but internal response is invalid');
+    expect(fetchPipelineSource).not.toHaveBeenCalled();
   });
 
   it("fetches build output as a GET for a GET or HEAD image request", async () => {
@@ -205,10 +250,8 @@ describe("fetchWorkerImageSource", () => {
     expect(Reflect.get(fetchPipelineSource.mock.calls[0][0], "cf")).toBe(cf);
   });
 
-  it("answers 400 when the pipeline serves nothing or a non-2xx or no-body outcome", async () => {
-    const cancel = vi.fn();
-    const denied = new Response(new ReadableStream({ cancel }), { status: 403 });
-    for (const result of [null, denied, new Response(null, { status: 204 })]) {
+  it("answers 400 when the pipeline serves nothing or a no-body outcome", async () => {
+    for (const result of [null, new Response(null, { status: 204 })]) {
       const { options } = sourceOptions({ fetchPipelineSource: async () => result });
 
       const response = await fetchWorkerImageSource("/a.png", callerRequest(), options);
@@ -216,11 +259,94 @@ describe("fetchWorkerImageSource", () => {
       expect(response.status).toBe(400);
       expect(await response.text()).toBe("The requested resource isn't a valid image.");
     }
+  });
+
+  // Next.js rejects a local source whose internal response is outside 200-299
+  // with that status, and follows a redirect's Location (fetchInternalImage in
+  // packages/next/src/server/image-optimizer.ts), so the pipeline's status and
+  // a redirect's Location reach the image handler without the body.
+  it("keeps the status of a non-2xx pipeline outcome without its body", async () => {
+    const cancel = vi.fn();
+    const denied = new Response(new ReadableStream({ cancel }), { status: 403 });
+    for (const [result, status] of [
+      [denied, 403],
+      [new Response("missing", { status: 404 }), 404],
+      [new Response(null, { status: 307, headers: { Location: "/b.png" } }), 307],
+      // A status a Response can't be built with becomes the 500 it maps to.
+      [Response.error(), 500],
+      [withUnconstructibleStatus(101), 500],
+    ] as const) {
+      const { options } = sourceOptions({ fetchPipelineSource: async () => result });
+
+      const response = await fetchWorkerImageSource("/a.png", callerRequest(), options);
+
+      expect(response.status).toBe(status);
+      expect(response.body).toBeNull();
+      expect(response.headers.get("location")).toBe(status === 307 ? "/b.png" : null);
+    }
     expect(cancel).toHaveBeenCalledOnce();
   });
 });
 
 describe("Worker image source Cache-Control", () => {
+  // Next.js reads `isStatic`, which makes the image immutable, from the
+  // requested URL in validateParams, before fetchInternalImage follows a
+  // redirect (packages/next/src/server/image-optimizer.ts). A URL that
+  // redirects to a build asset is revalidated after the max-age of the
+  // immutable Cache-Control Next.js' static server sends the asset with.
+  it.each([
+    ["without an optimizer", undefined],
+    [
+      "with an optimizer",
+      async () => new Response("optimized", { headers: { "Content-Type": "image/webp" } }),
+    ],
+  ] as const)(
+    "keeps a build asset a redirect reaches out of the immutable policy %s",
+    async (_label, transformImage) => {
+      const asset = "/_next/static/media/a.png";
+      const { options } = sourceOptions({
+        // Workers Static Assets sends this with every file.
+        assets: {
+          fetch: vi.fn(
+            async () =>
+              new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), {
+                headers: {
+                  "Cache-Control": "public, max-age=0, must-revalidate",
+                  "Content-Type": "image/png",
+                },
+              }),
+          ),
+        },
+        fetchPipelineSource: async () =>
+          new Response(null, { status: 307, headers: { Location: asset } }),
+      });
+      const optimize = (source: string) =>
+        handleImageOptimization(
+          new Request(
+            `https://example.com/_next/image?url=${encodeURIComponent(source)}&w=64&q=75`,
+            { headers: { Accept: "image/webp" } },
+          ),
+          {
+            fetchAsset: (path, request) => fetchWorkerImageSource(path, request, options),
+            transformImage,
+          },
+          [64],
+        );
+
+      const direct = await optimize(asset);
+      expect(direct.status).toBe(200);
+      expect(direct.headers.get("cache-control")).toBe("public, max-age=315360000, immutable");
+      await direct.arrayBuffer();
+
+      const redirected = await optimize("/avatar");
+      expect(redirected.status).toBe(200);
+      expect(redirected.headers.get("cache-control")).toBe(
+        "public, max-age=31536000, must-revalidate",
+      );
+      await redirected.arrayBuffer();
+    },
+  );
+
   // Next.js serves only its `_next/static` output immutably (`isStatic` in
   // packages/next/src/server/image-optimizer.ts); a public file keeps the
   // larger of minimumCacheTTL and the max-age a direct request receives.
@@ -240,7 +366,47 @@ describe("Worker image source Cache-Control", () => {
   it("keeps build output immutable", async () => {
     const { options } = sourceOptions({ assets: { fetch: async () => icon() } });
     const response = await serve("/_next/static/media/a.ico", options);
-    expect(response.headers.get("Cache-Control")).toBe("public, max-age=31536000, immutable");
+    expect(response.headers.get("Cache-Control")).toBe("public, max-age=315360000, immutable");
+  });
+
+  // Next.js's `isStatic` is an href under `${basePath}/_next/static/media` or
+  // `${basePath}/_next/static/immutable/media`.
+  it("keeps a static media href under basePath immutable", async () => {
+    const { options } = sourceOptions({ basePath: "/docs", assets: { fetch: async () => icon() } });
+    for (const source of [
+      "/docs/_next/static/media/a.ico",
+      "/docs/_next/static/immutable/media/a.ico",
+    ]) {
+      const response = await serve(source, options);
+      expect(response.headers.get("Cache-Control"), source).toBe(
+        "public, max-age=315360000, immutable",
+      );
+    }
+  });
+
+  it("revalidates build output outside _next/static/media", async () => {
+    const { options } = sourceOptions({
+      assets: { fetch: async () => icon("public, max-age=31536000, immutable") },
+    });
+    const response = await serve("/_next/static/chunks/a.ico", options);
+    expect(response.headers.get("Cache-Control")).toBe("public, max-age=31536000, must-revalidate");
+  });
+
+  it("revalidates build output under a path assetPrefix", async () => {
+    const fetchAsset = vi.fn(async () => icon("public, max-age=31536000, immutable"));
+    const { options } = sourceOptions({ assetPathPrefix: "/cdn", assets: { fetch: fetchAsset } });
+    const response = await serve("/cdn/_next/static/media/a.ico", options);
+    expect(fetchAsset).toHaveBeenCalledOnce();
+    expect(response.headers.get("Cache-Control")).toBe("public, max-age=31536000, must-revalidate");
+  });
+
+  it("revalidates a client build file", async () => {
+    const { options } = sourceOptions({
+      clientBuildFiles: new Set(["/client-build.ico"]),
+      assets: { fetch: async () => icon("public, max-age=0") },
+    });
+    const response = await serve("/client-build.ico", options);
+    expect(response.headers.get("Cache-Control")).toBe("public, max-age=14400, must-revalidate");
   });
 
   it("revalidates a public file under a _next/static folder", async () => {
@@ -335,16 +501,33 @@ describe("resolvePipelineImageSource", () => {
     expect([...assetRequest.headers]).toEqual([["x-from-middleware", "1"]]);
   });
 
-  it("returns null for a non-2xx outcome or a no-body public file", async () => {
+  it("returns null for a no-body public file", async () => {
     const assets = { fetch: vi.fn(async (_request: Request) => new Response("file")) };
     const sourceRequest = new Request("https://example.com/a.png");
 
-    for (const response of [
-      createStaticFileSignal("/a.png", { headers: null, status: 404 }),
-      createStaticFileSignal("/a.png", { headers: null, status: 204 }),
-      new Response("not found", { status: 404 }),
-    ]) {
+    for (const response of [createStaticFileSignal("/a.png", { headers: null, status: 204 })]) {
       expect(resolvePipelineImageSource(response, sourceRequest, assets)).toBeNull();
+    }
+    expect(assets.fetch).not.toHaveBeenCalled();
+  });
+
+  it("returns only the status, and a redirect's Location, of a non-2xx signal or response", async () => {
+    const assets = { fetch: vi.fn(async (_request: Request) => new Response("file")) };
+    const sourceRequest = new Request("https://example.com/a.png");
+
+    for (const [response, status] of [
+      [createStaticFileSignal("/a.png", { headers: null, status: 404 }), 404],
+      [new Response("blocked by middleware", { status: 403 }), 403],
+      [Response.redirect("https://example.com/b.png", 307), 307],
+      [Response.error(), 500],
+      [withUnconstructibleStatus(101), 500],
+    ] as const) {
+      const result = await resolvePipelineImageSource(response, sourceRequest, assets);
+      expect(result?.status).toBe(status);
+      expect(result?.body).toBeNull();
+      expect(result?.headers.get("location")).toBe(
+        status === 307 ? "https://example.com/b.png" : null,
+      );
     }
     expect(assets.fetch).not.toHaveBeenCalled();
   });
@@ -838,10 +1021,10 @@ describe("public-file image sources", () => {
   it("keeps a transformed build asset immutable", async () => {
     const response = await handleImageOptimization(
       imageRequest(),
-      { fetchAsset: async () => markImageBuildAsset(publicFile()), transformImage },
+      { fetchAsset: async () => markImageStaticSource(publicFile()), transformImage },
       [64],
     );
-    expect(response.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+    expect(response.headers.get("cache-control")).toBe("public, max-age=315360000, immutable");
   });
 
   it("gives a transformed public file the ETag of its optimized bytes and answers it with 304", async () => {

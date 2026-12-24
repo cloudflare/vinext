@@ -407,6 +407,11 @@ export type NextConfig = {
      * Defaults to 50000000.
      */
     maximumResponseBody?: number;
+    /**
+     * Most redirects of a local source the image endpoint follows before
+     * answering 508. Defaults to 3.
+     */
+    maximumRedirects?: number;
   };
   /**
    * Enable React Strict Mode. When `true`, the client root is wrapped in
@@ -1643,6 +1648,30 @@ async function resolveBuildId(
  * under a basePath. An unset list stays unset; the image endpoint then applies the
  * Next.js default.
  */
+function resolveImageMaximumRedirects(maximumRedirects: unknown): number | undefined {
+  if (maximumRedirects === undefined) return undefined;
+  // Next.js's config schema (`z.number().int().min(0).max(20)`), fatal for
+  // `images`. The image endpoint counts redirects down from it, so it must be
+  // a finite count.
+  if (
+    typeof maximumRedirects !== "number" ||
+    !Number.isInteger(maximumRedirects) ||
+    maximumRedirects < 0 ||
+    maximumRedirects > 20
+  ) {
+    throw new Error(
+      `Specified images.maximumRedirects should be an integer from 0 to 20, received ${
+        typeof maximumRedirects === "number"
+          ? maximumRedirects
+          : maximumRedirects === null
+            ? "null"
+            : typeof maximumRedirects
+      }.\n` + "See more info here: https://nextjs.org/docs/messages/invalid-images-config",
+    );
+  }
+  return maximumRedirects;
+}
+
 function resolveImageLocalPatterns(
   localPatterns: unknown,
 ): Array<{ pathname?: string; search?: string }> | undefined {
@@ -2754,6 +2783,7 @@ export async function resolveNextConfig(
             : { ...pattern },
         ),
         localPatterns: resolveImageLocalPatterns(config.images.localPatterns),
+        maximumRedirects: resolveImageMaximumRedirects(config.images.maximumRedirects),
       }
     : undefined;
 
