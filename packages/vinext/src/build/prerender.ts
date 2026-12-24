@@ -1412,9 +1412,10 @@ export async function prerenderPages({
           // above. Name the page so its render admits the path without calling
           // getStaticPaths again, as Next.js's export worker renders the listed
           // paths (build/utils.ts `buildPagesStaticPaths` is its only call).
-          // Only the page: its params come from this URL, which no rewrite or
-          // middleware moves for a render the build keeps, and repeating them
-          // could push a long catch-all path past the server's header limit.
+          // Only the page: its params come from this URL (the render ignores
+          // the name when a rewrite moves it, and middleware doesn't run for
+          // it), and repeating them could push a long catch-all path past the
+          // server's header limit.
           const routeParamsHeader =
             route.isDynamic && listed === true
               ? serializePrerenderRouteParamsHeader({ routePattern: route.pattern, params: {} })

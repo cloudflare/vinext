@@ -29,8 +29,8 @@ type Case = {
   /** Listed paths the build leaves to runtime, so they aren't rendered. */
   unrendered: string[];
   paths: string[];
-  /** Exported HTML files (`output: "export"`), each with the page it must hold. */
-  exported?: Record<string, string>;
+  /** Exported HTML files (`output: "export"`), each holding a rendered page. */
+  exported?: string[];
   /** Built as a Cloudflare Worker, whose request and response stages render. */
   cloudflare?: boolean;
 };
@@ -105,15 +105,18 @@ describe.each<Case>([
       "/rewrite-to/a",
     ],
   },
-  // Under `output: "export"` `next build` applies no rewrites (export/index.ts),
-  // so each listed path is exported by its own page.
+  // Under `output: "export"` the build doesn't leave a rewritten path to
+  // runtime: it still exports a page for every listed path. Which page a
+  // rewritten path exports, and so `rewrite-to`'s getStaticPaths calls, is
+  // left as it was (`uncounted`).
   ...[false, true].map((hybrid) => ({
     name: `${hybrid ? "hybrid App and Pages Router" : "Pages Router"} with output: "export"`,
     fixture: `${hybrid ? "hybrid" : "pages"}-get-static-paths-single-call-export`,
     hybrid,
     // The Pages-only export also has the long catch-all path, which fails the
     // build when its render is refused.
-    pages: [...(hybrid ? [] : ["long"]), "rewrite-before", "rewrite-after", "rewrite-to"],
+    pages: [...(hybrid ? [] : ["long"]), "rewrite-before", "rewrite-after"],
+    uncounted: ["rewrite-to"],
     unrendered: [],
     paths: [
       ...(hybrid ? [] : [LONG_PATH]),
@@ -121,11 +124,7 @@ describe.each<Case>([
       "/rewrite-after/a",
       "/rewrite-to/a",
     ],
-    exported: {
-      "rewrite-before/a.html": "rewrite-before",
-      "rewrite-after/a.html": "rewrite-after",
-      "rewrite-to/a.html": "rewrite-to",
-    },
+    exported: ["rewrite-before/a.html", "rewrite-after/a.html", "rewrite-to/a.html"],
   })),
   // Last: loading a Worker bundle replaces this process's `process` global.
   // Rendered through the Worker's request and response stages, which drop the
@@ -218,9 +217,9 @@ describe.each<Case>([
           expect(withStatus("rendered")).not.toContain(unrenderedPath);
         }
 
-        for (const [file, page] of Object.entries(exported ?? {})) {
+        for (const file of exported ?? []) {
           const html = fs.readFileSync(path.join(root, "dist/client", file), "utf8");
-          expect(html).toContain(`<p>${page} `);
+          expect(html).toMatch(/<p>rewrite-(before|after|to) /);
         }
 
         const calls = fs

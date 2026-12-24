@@ -139,12 +139,6 @@ export type PagesRenderOptions = {
   noFallbackRejected?: string;
 };
 
-const NO_CONFIG_REWRITES: PagesPipelineDeps["configRewrites"] = {
-  beforeFiles: [],
-  afterFiles: [],
-  fallback: [],
-};
-
 export type FilesystemRoutePhase = "direct" | "beforeFiles" | "afterFiles" | "fallback";
 
 function headersFromRecord(record: HeaderRecord): Headers {
@@ -318,7 +312,11 @@ export type PagesPipelineDeps = {
    * run for it.
    */
   isBuildPrerender?: boolean;
-  /** next.config `output: "export"`. */
+  /**
+   * next.config `output: "export"`. Read from the embedded config: the
+   * pipeline runs unbundled in the Node prod server, without the
+   * `process.env.__NEXT_CONFIG_OUTPUT` define.
+   */
   isStaticExport?: boolean;
   ctx?: unknown; // Cloudflare ExecutionContext or undefined (for Node)
   /** False when routing and middleware run outside the shared response stage. */
@@ -529,18 +527,12 @@ export async function runPagesRequest(
     skipTrailingSlashRedirect,
     i18nConfig,
     configRedirects,
+    configRewrites,
     configHeaders,
     hadBasePath,
     isDataReq,
     isDataRequest,
   } = deps;
-  // Next.js applies no next.config rewrites to an export (export/index.ts:
-  // "rewrites, redirects, and headers are not applied when exporting"): its
-  // export worker renders each path by its own page.
-  const configRewrites =
-    deps.isBuildPrerender === true && deps.isStaticExport === true
-      ? NO_CONFIG_REWRITES
-      : deps.configRewrites;
   const conditionalRedirectCacheability =
     deps.recordCacheability === false ? undefined : markConditionalRedirectCacheability;
   const conditionalRewriteCacheability =
@@ -1259,8 +1251,8 @@ export async function runPagesRequest(
     };
     let stagedHeaders = stageRenderHeaders(renderPageMatch);
 
-    // The build leaves a path a config rewrite moves to runtime (below), so it
-    // never uses such a render; an export applies no rewrites (above). Next.js's
+    // The build leaves a path a config rewrite moves to runtime outside
+    // `output: "export"` (below), so it never uses such a render. Next.js's
     // export worker renders a listed path by its own page and never reaches
     // the rewrite's destination, so the destination's getStaticPaths runs only
     // for its own paths. Don't render a dynamic destination for the build.

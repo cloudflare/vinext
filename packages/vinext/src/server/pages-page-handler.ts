@@ -152,6 +152,19 @@ type PagesStreamedHtmlResponse = Response & {
   __vinextStreamedHtmlResponse?: boolean;
 };
 
+function withoutTrailingSlash(pathname: string): string {
+  return pathname.length > 1 && pathname.endsWith("/") ? pathname.slice(0, -1) : pathname;
+}
+
+/** Whether `url`, the URL a page renders, has the request's own pathname. */
+function rendersRequestedPathname(request: Request, url: string): boolean {
+  const queryIndex = url.indexOf("?");
+  return (
+    withoutTrailingSlash(queryIndex === -1 ? url : url.slice(0, queryIndex)) ===
+    withoutTrailingSlash(new URL(request.url).pathname)
+  );
+}
+
 function preservePagesBodyMetadata(source: Response, target: Response): Response {
   const result = preserveFullyBufferedBodyMetadata(source, target) as PagesStreamedHtmlResponse;
   if ((source as PagesStreamedHtmlResponse).__vinextStreamedHtmlResponse === true) {
@@ -1279,14 +1292,17 @@ export function createPagesPageHandler(
         // The build names the page of each getStaticPaths path it renders. The
         // entry that verified its secret re-attached it, or a Worker's response
         // stage carries it on its execution context. The params are this
-        // request's own: the build renders the listed URL, and a render a
-        // config rewrite moves is discarded (non-export) or never rewritten
-        // (`output: "export"`), and middleware doesn't run for it.
-        const listedPath = route.isDynamic
-          ? (readTrustedPrerenderRouteParams(request) ??
-            getRequestExecutionContext()?.prerenderRouteParams ??
-            null)
-          : null;
+        // request's own: the build renders the listed URL, and middleware
+        // doesn't run for it. A config rewrite can move the render to another
+        // URL (outside `output: "export"` the build discards that render), and
+        // the name doesn't describe that URL, so it is only read for a render
+        // of the requested URL.
+        const listedPath =
+          route.isDynamic && rendersRequestedPathname(request, url)
+            ? (readTrustedPrerenderRouteParams(request) ??
+              getRequestExecutionContext()?.prerenderRouteParams ??
+              null)
+            : null;
         const pageDataResult = await resolvePagesPageData({
           isDataReq,
           // Next.js's export worker renders a listed path by the page that

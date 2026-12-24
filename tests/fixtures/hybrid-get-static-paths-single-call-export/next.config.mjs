@@ -1,6 +1,5 @@
-// The same config rewrites under `output: "export"`. `next build` applies no
-// rewrites to an export (export/index.ts), so each listed path is exported by
-// its own page and the destination's getStaticPaths still runs once.
+// The same config rewrites under `output: "export"`, where the build must still
+// export a page for every listed path, rewritten or not.
 export default {
   output: "export",
   async rewrites() {
