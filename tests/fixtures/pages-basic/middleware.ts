@@ -44,6 +44,13 @@ export function middleware(request: NextRequest) {
     res.cookies.set("mw-edge", "1", { httpOnly: true, path: "/" });
     return res;
   }
+  // Matched only with this header. The image handler reads the request
+  // headers after middleware's overrides. Coverage: tests/pages-router.test.ts
+  if (url.pathname === "/_next/image" && request.headers.has("x-mw-drop-if-none-match")) {
+    const headers = new Headers(request.headers);
+    headers.delete("if-none-match");
+    return NextResponse.next({ request: { headers } });
+  }
   if (url.pathname === "/api/edge-request-signal") {
     if (!url.searchParams.has("override")) return NextResponse.next();
     const headers = new Headers(request.headers);
@@ -71,8 +78,17 @@ export function middleware(request: NextRequest) {
   ) {
     return NextResponse.next({ headers: { "cache-control": "private, no-store" } });
   }
-  if (url.pathname === "/image-source-redirect.png") {
+  // `/image-source-redirect` is route-shaped, with no image extension, as in
+  // Next.js' test/e2e/image-optimizer-internal-redirect ("/redirect-relative").
+  if (url.pathname === "/image-source-redirect.png" || url.pathname === "/image-source-redirect") {
     return NextResponse.redirect(new URL("/heart.png", request.url));
+  }
+  // Redirects to the build asset named by the rest of the path, which keeps
+  // the policy of the URL requested rather than the asset's immutable one.
+  if (url.pathname.startsWith("/image-source-redirect-to/")) {
+    return NextResponse.redirect(
+      new URL(url.pathname.slice("/image-source-redirect-to".length), request.url),
+    );
   }
   if (url.pathname === "/image-source-rewrite.png") {
     return NextResponse.rewrite(new URL("/heart.png", request.url));
@@ -283,6 +299,12 @@ export function middleware(request: NextRequest) {
     return NextResponse.rewrite(new URL("/gssp-redirect", request.url), { status: 404 });
   }
 
+  // The same rewrite for an image source: the matched page overrides
+  // middleware's status, so the image handler must not send that 404.
+  if (url.pathname === "/middleware-status-gssp-redirect.png") {
+    return NextResponse.rewrite(new URL("/gssp-redirect", request.url), { status: 404 });
+  }
+
   if (url.pathname === "/external-middleware-rewrite-status") {
     const target =
       request.headers.get("x-middleware-test-rewrite-target") ??
@@ -420,6 +442,42 @@ export function middleware(request: NextRequest) {
       headers: { "content-type": "image/png", "x-subresource-mw": "1" },
     });
   }
+  // A rewrite to /404 renders the 404 page, as a direct /404 request does.
+  if (url.pathname === "/subresource-404/mw-rewrite-404.png") {
+    return NextResponse.rewrite(new URL("/404", request.url), {
+      status: 201,
+      headers: { "content-type": "image/png", "x-subresource-mw": "1" },
+    });
+  }
+  // Rewrites to a getStaticProps and a getServerSideProps `notFound` page,
+  // which render the 404 page.
+  if (url.pathname === "/subresource-404/mw-rewrite-gsp-not-found.png") {
+    return NextResponse.rewrite(new URL("/subresource-404/gsp-not-found", request.url), {
+      status: 201,
+      headers: { "content-type": "image/png", "x-subresource-mw": "1" },
+    });
+  }
+  if (url.pathname === "/subresource-404/mw-rewrite-gssp-not-found.png") {
+    return NextResponse.rewrite(new URL("/posts/missing", request.url), {
+      status: 201,
+      headers: { "content-type": "image/png", "x-subresource-mw": "1" },
+    });
+  }
+
+  // A rewrite to /404 whose request-header override deletes `RSC`: Next.js
+  // classified the request as RSC before middleware.
+  if (url.pathname === "/subresource-404/mw-override-404") {
+    const headers = new Headers(request.headers);
+    headers.delete("rsc");
+    return NextResponse.rewrite(new URL("/404", request.url), { request: { headers } });
+  }
+  // A rewrite to /404 whose request-header override adds `RSC: 1`: Next.js
+  // classifies the request again after middleware.
+  if (url.pathname === "/subresource-404/mw-add-rsc-404") {
+    const headers = new Headers(request.headers);
+    headers.set("rsc", "1");
+    return NextResponse.rewrite(new URL("/404", request.url), { request: { headers } });
+  }
 
   if (url.pathname === "/header-override-delete") {
     const headers = new Headers(request.headers);
@@ -481,6 +539,10 @@ export const config = {
     "/api/append-header",
     "/edge-api-rewrite/:path*",
     "/((?!api|_next|favicon\\.ico|mw-object-gated).*)",
+    {
+      source: "/_next/image",
+      has: [{ type: "header", key: "x-mw-drop-if-none-match" }],
+    },
     {
       source: "/api/edge-next-response-cookie",
       has: [{ type: "query", key: "mw" }],

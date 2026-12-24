@@ -24,6 +24,11 @@ import {
 } from "./manifest-paths.js";
 import { isAbsoluteAssetPrefix, resolveAssetsDir } from "./asset-prefix.js";
 import type { ClientReferenceChunks } from "./client-reference-chunks.js";
+import { appendDeploymentIdQuery } from "./deployment-id.js";
+import {
+  collectSubresourceIntegrityManifest,
+  type SubresourceIntegrityManifest,
+} from "../build/subresource-integrity.js";
 
 type ClientRuntimeMetadata = {
   clientEntryFile?: string;
@@ -35,6 +40,7 @@ type ClientRuntimeMetadata = {
   lazyChunks?: string[];
   dynamicPreloads?: Record<string, string[]>;
   sharedChunks?: string[];
+  subresourceIntegrity?: SubresourceIntegrityManifest;
 };
 
 /**
@@ -166,6 +172,9 @@ function collectAppBootstrapModules(
  *   Router module-graph order in the initial HTML.
  * - `clientEntryFile` — the client entry chunk filename (optional, only
  *   needed for Pages Router).
+ * - `subresourceIntegrity` — with `sriAlgorithm`, the `integrity` of the App
+ *   Router browser entry and the chunks above it preinitializes or preloads,
+ *   keyed by URL.
  *
  * All file paths are normalised with the configured `assetBase` (basePath)
  * and `assetPrefix`.
@@ -175,6 +184,8 @@ export function computeClientRuntimeMetadata(opts: {
   assetBase: string;
   assetPrefix: string;
   includeClientEntry?: boolean | "pages-client-entry";
+  sriAlgorithm?: string;
+  deploymentId?: string;
 }): ClientRuntimeMetadata {
   const buildManifestPath = path.join(opts.clientDir, ".vite", "manifest.json");
   const buildManifest = readClientBuildManifest(buildManifestPath);
@@ -210,7 +221,13 @@ export function computeClientRuntimeMetadata(opts: {
       modules: referenceChunks.modules.map((module) => ({
         file: appAssetUrl(module.file),
         imports: module.imports.map(appAssetUrl),
-        css: module.css.map(appAssetUrl),
+        // The server links a stylesheet with the deployment query, and the
+        // loader only skips one whose `<link>` has the same href. Its chunks
+        // stay unversioned for their module identity.
+        css: module.css.map((file) => {
+          const url = appAssetUrl(file);
+          return opts.deploymentId ? appendDeploymentIdQuery(url, opts.deploymentId) : url;
+        }),
         ...(module.host
           ? { host: { file: appAssetUrl(module.host.file), index: module.host.index } }
           : {}),
@@ -230,16 +247,32 @@ export function computeClientRuntimeMetadata(opts: {
     );
   }
 
+  // The App Router files the SSR render names itself, by URL, to hash for SRI.
+  const appBootstrapFiles = new Map<string, string>();
+  const appBootstrapUrl = (file: string): string => {
+    const url = appAssetUrl(file);
+    appBootstrapFiles.set(url, file);
+    return url;
+  };
   const appBootstrapModules = collectAppBootstrapModules(
     buildManifest,
     clientEntryManifest?.appBrowserEntry,
     clientEntryManifest?.appBrowserRuntime,
-    appAssetUrl,
+    appBootstrapUrl,
   );
   metadata.appBootstrapPreinitModules = appBootstrapModules.preinit;
   metadata.appBootstrapPreloadModules = appBootstrapModules.preload;
   if (clientEntryManifest?.appRouteManifest) {
-    metadata.appRouteManifestModule = appAssetUrl(clientEntryManifest.appRouteManifest);
+    metadata.appRouteManifestModule = appBootstrapUrl(clientEntryManifest.appRouteManifest);
+  }
+  if (opts.sriAlgorithm && clientEntryManifest?.appBrowserEntry) {
+    // React's bootstrap script.
+    appBootstrapUrl(clientEntryManifest.appBrowserEntry);
+    metadata.subresourceIntegrity = collectSubresourceIntegrityManifest(
+      opts.clientDir,
+      appBootstrapFiles,
+      opts.sriAlgorithm,
+    );
   }
   // `lazyChunks` and `dynamicPreloads` live in DIFFERENT key-spaces and must be
   // normalised differently:

@@ -31,6 +31,7 @@ import {
   unauthorized,
 } from "../packages/vinext/src/shims/navigation-errors.js";
 import { resolveAppPageRouteStateKey } from "../packages/vinext/src/server/app-page-segment-state.js";
+import { hashMountedLayoutIdentity } from "../packages/vinext/src/server/app-mounted-layouts.js";
 import { registerFrameworkTracingIntegration } from "../packages/vinext/src/server/tracer.js";
 import type { ResolvedFrameworkSpanDescriptor } from "../packages/vinext/src/server/framework-tracer.js";
 import type { MetadataFileRoute } from "../packages/vinext/src/server/metadata-routes.js";
@@ -4660,6 +4661,401 @@ describe("buildPageElements", () => {
     expect(html).toContain("Page has no default export");
     expect(html).not.toContain("club default");
     expect(html).not.toContain("no modal");
+  });
+
+  // Ported from Next.js: packages/next/src/server/app-render/create-component-tree.tsx
+  // (the isValidElementType checks of each segment the render reaches)
+  describe("in dev, a slot interception's segment files without a component default export", () => {
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    const valid = createSyntheticPageModule(() => null);
+    const build = (interceptPage: AppPageModule) =>
+      buildPageElements(
+        createBaseOptions({
+          route: createSyntheticRoute({
+            layouts: [valid, valid],
+            layoutTreePositions: [0, 1],
+            page: valid,
+            pattern: "/feed",
+            routeSegments: ["feed"],
+            slots: {
+              "modal@app/feed/@modal": {
+                name: "modal",
+                layoutIndex: 1,
+                ownerTreePosition: 1,
+                // The intercepting page renders in the slot instead.
+                page: createSyntheticPageModuleWithoutDefault(),
+              },
+            },
+          }),
+          routePath: "/feed",
+          opts: {
+            interceptSlotKey: "modal@app/feed/@modal",
+            interceptPage,
+            interceptSourcePageSegments: ["feed", "@modal", "(.)photo", "[id]"],
+            interceptBranchSegments: ["(.)photo", "[id]"],
+            interceptParams: { id: "1" },
+          },
+        }),
+      );
+
+    it("checks the intercepting files, not the slot's own page", async () => {
+      vi.stubEnv("NODE_ENV", "development");
+      await expect(build(valid)).resolves.toBeDefined();
+      await expect(build(createSyntheticPageModuleWithoutDefault())).rejects.toThrow(
+        'The default export is not a React Component in "/feed/(.)photo/[id]/page"',
+      );
+    });
+
+    // The client keeps the source's segments below the slot's owner and its
+    // other slots, which Next.js's intercepting route tree doesn't reach.
+    it("beneath its source, leaves out the segments the client keeps", async () => {
+      vi.stubEnv("NODE_ENV", "development");
+      const buildBeneathSource = (rendersInterceptionSource: boolean) =>
+        buildPageElements(
+          createBaseOptions({
+            route: createSyntheticRoute({
+              layouts: [valid, valid, createSyntheticPageModuleWithoutDefault()],
+              layoutTreePositions: [0, 1, 2],
+              page: valid,
+              pattern: "/feed/list",
+              routeSegments: ["feed", "list"],
+              slots: {
+                "modal@app/feed/@modal": {
+                  name: "modal",
+                  layoutIndex: 1,
+                  ownerTreePosition: 1,
+                  page: null,
+                },
+                "side@app/feed/@side": {
+                  name: "side",
+                  layoutIndex: 1,
+                  ownerTreePosition: 1,
+                  page: createSyntheticPageModuleWithoutDefault(),
+                },
+              },
+            }),
+            routePath: "/feed/list",
+            opts: {
+              interceptSlotKey: "modal@app/feed/@modal",
+              interceptPage: valid,
+              interceptSourcePageSegments: ["feed", "@modal", "(.)photo", "[id]"],
+              interceptBranchSegments: ["(.)photo", "[id]"],
+              interceptParams: { id: "1" },
+              interceptSlotId: "slot:modal:/feed",
+              interceptSourceMatchedUrl: "/feed/list",
+              rendersInterceptionSource,
+            },
+          }),
+        );
+      await expect(buildBeneathSource(true)).resolves.toBeDefined();
+      await expect(buildBeneathSource(false)).rejects.toThrow(
+        'The default export is not a React Component in "/feed/(.)photo/[id]/layout"',
+      );
+    });
+
+    // On a soft navigation Next.js's client keeps a mounted slot's active
+    // segment in place of its default and never asks the server for the
+    // default (render-tree.ts, reuseActiveSegmentInDefaultSlot), so the default
+    // isn't rendered or checked. A slot the client doesn't hold still renders
+    // its default, which is checked.
+    // An uncacheable soft navigation leaves the layouts the client holds out of
+    // its payload (see buildAppPageElements), so they aren't rendered or
+    // checked. A layout below the first one the client doesn't hold renders,
+    // and is checked.
+    it("leaves out the layouts an uncacheable soft navigation leaves to the client", async () => {
+      const route = createSyntheticRoute({
+        layouts: [createSyntheticPageModuleWithoutDefault(), valid],
+        layoutTreePositions: [0, 1],
+        page: valid,
+        pattern: "/dashboard/settings",
+        routeSegments: ["dashboard", "settings"],
+      });
+      const buildNavigation = (mountedLayouts: ReadonlySet<string> | null) => {
+        const options = createBaseOptions({ route, routePath: "/dashboard/settings" });
+        return buildPageElements({
+          ...options,
+          pageRequest: {
+            ...options.pageRequest,
+            isRscRequest: true,
+            isUncacheableRender: true,
+            mountedLayouts,
+          },
+        });
+      };
+      // Production skips the check, so this reads the layouts' identities.
+      const identities = AppElementsWire.readMetadata(
+        (await buildNavigation(null)) as AppElements,
+      ).bfcacheSegmentIdentities;
+      const held = (...layoutIds: string[]) =>
+        new Set(layoutIds.map((id) => hashMountedLayoutIdentity(identities[id] ?? "")));
+
+      vi.stubEnv("NODE_ENV", "development");
+      await expect(buildNavigation(held("layout:/"))).resolves.toBeDefined();
+      await expect(buildNavigation(held("layout:/dashboard"))).rejects.toThrow(
+        'The default export is not a React Component in "/dashboard/settings/layout"',
+      );
+      await expect(buildNavigation(null)).rejects.toThrow(
+        'The default export is not a React Component in "/dashboard/settings/layout"',
+      );
+    });
+
+    // Next.js's pre-PPR prefetch renders the route's segments down to the one
+    // holding its loading boundary, and checks those segments' files.
+    it("checks a loading-shell prefetch's segments down to its loading boundary", async () => {
+      vi.stubEnv("NODE_ENV", "development");
+      const buildPrefetch = (
+        layouts: AppPageModule[],
+        loading: AppPageModule = createSyntheticPageModule(() => null),
+        routeTreeOnlyPrefetchShell = false,
+      ) => {
+        const options = createBaseOptions({
+          route: createSyntheticRoute({
+            layouts,
+            layoutTreePositions: [0, 1, 2],
+            loadings: [loading],
+            loadingTreePositions: [1],
+            page: valid,
+            pattern: "/a/b",
+            routeSegments: ["a", "b"],
+          }),
+          routePath: "/a/b",
+        });
+        return buildPageElements({
+          ...options,
+          pageRequest: {
+            ...options.pageRequest,
+            isRscRequest: true,
+            renderMode: APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+            routeTreeOnlyPrefetchShell,
+          },
+        });
+      };
+      const invalid = createSyntheticPageModuleWithoutDefault();
+      await expect(buildPrefetch([valid, invalid, valid])).rejects.toThrow(
+        'The default export is not a React Component in "/a/b/layout"',
+      );
+      await expect(buildPrefetch([valid, valid, invalid])).resolves.toBeDefined();
+      // An invalid loading file is still the boundary the prefetch reaches,
+      // which is where Next.js checks it.
+      await expect(buildPrefetch([valid, valid, valid], invalid)).rejects.toThrow(
+        'The default export is not a React Component in "/a/b/loading"',
+      );
+      // A pre-PPR shell, which answers only the route tree without a loading
+      // boundary, still reaches a loading file without a component.
+      await expect(buildPrefetch([valid, valid, valid], invalid, true)).rejects.toThrow(
+        'The default export is not a React Component in "/a/b/loading"',
+      );
+    });
+
+    // Next.js checks the root segment's not-found before the segments below it,
+    // even above a root layout further down.
+    it("checks an app directory not-found above a deeper root layout", async () => {
+      vi.stubEnv("NODE_ENV", "development");
+      const build = (appNotFound: AppPageModule) =>
+        buildPageElements(
+          createBaseOptions({
+            route: createSyntheticRoute({
+              layouts: [valid],
+              layoutTreePositions: [1],
+              page: valid,
+              pattern: "/:locale",
+              params: ["locale"],
+              routeSegments: ["[locale]"],
+              segmentNotFounds: [appNotFound, valid],
+              segmentNotFoundTreePositions: [0, 1],
+            }),
+            params: { locale: "en" },
+            routePath: "/en",
+          }),
+        );
+      await expect(build(valid)).resolves.toBeDefined();
+      await expect(build(createSyntheticPageModuleWithoutDefault())).rejects.toThrow(
+        'The default export is not a React Component in "/[locale]/not-found"',
+      );
+    });
+
+    // A slot page's segment counts its route groups, so a group's error file
+    // above it is checked first.
+    it("checks a slot's route group files before its page", async () => {
+      vi.stubEnv("NODE_ENV", "development");
+      const invalid = createSyntheticPageModuleWithoutDefault();
+      await expect(
+        buildPageElements(
+          createBaseOptions({
+            route: createSyntheticRoute({
+              layouts: [valid],
+              layoutTreePositions: [0],
+              page: valid,
+              pattern: "/",
+              routeSegments: [],
+              slots: {
+                "side@app/@side": {
+                  name: "side",
+                  layoutIndex: 0,
+                  ownerTreePosition: 0,
+                  page: invalid,
+                  pageTreePosition: 1,
+                  errors: [{ a: 1 } as unknown as AppPageErrorModule],
+                  errorTreePositions: [1],
+                  routeSegments: [],
+                },
+              },
+            }),
+            routePath: "/",
+          }),
+        ),
+      ).rejects.toThrow('The default export is not a React Component in "/error"');
+    });
+
+    // An active slot's loading file without a component is reached too.
+    it("checks an active slot's loading file", async () => {
+      vi.stubEnv("NODE_ENV", "development");
+      await expect(
+        buildPageElements(
+          createBaseOptions({
+            route: createSyntheticRoute({
+              layouts: [valid],
+              layoutTreePositions: [0],
+              page: valid,
+              pattern: "/",
+              routeSegments: [],
+              slots: {
+                "side@app/@side": {
+                  name: "side",
+                  layoutIndex: 0,
+                  ownerTreePosition: 0,
+                  page: valid,
+                  loading: createSyntheticPageModuleWithoutDefault(),
+                  routeSegments: [],
+                },
+              },
+            }),
+            routePath: "/",
+          }),
+        ),
+      ).rejects.toThrow('The default export is not a React Component in "/loading"');
+    });
+
+    // Next.js checks a production render of a page that may be stored too (a
+    // cache miss or a regeneration, through prerenderAppPage with
+    // isPrerendering), but not a dynamic one.
+    it("checks a production render of a page that may be stored", async () => {
+      const buildProduction = (isStorableRender?: boolean) => {
+        const options = createBaseOptions({
+          route: createSyntheticRoute({
+            layouts: [createSyntheticPageModuleWithoutDefault()],
+            layoutTreePositions: [0],
+            page: valid,
+            pattern: "/blog",
+            routeSegments: ["blog"],
+          }),
+          routePath: "/blog",
+        });
+        return buildPageElements({
+          ...options,
+          pageRequest: {
+            ...options.pageRequest,
+            isProduction: true,
+            // A production PPR render is never uncacheable (it renders whole),
+            // but that doesn't make it stored: the caller's cache decision does.
+            isUncacheableRender: false,
+            isStorableRender,
+          },
+        });
+      };
+      await expect(buildProduction(true)).rejects.toThrow(
+        'The default export is not a React Component in "/blog/layout"',
+      );
+      await expect(buildProduction(false)).resolves.toBeDefined();
+      // A caller without a cache decision (a server action's rerender) is
+      // never stored.
+      await expect(buildProduction()).resolves.toBeDefined();
+    });
+
+    // The wiring reports the files a loading shell renders: a parallel slot's
+    // down to its own loading boundary too.
+    it("checks a loading-shell prefetch's slot down to its loading boundary", async () => {
+      vi.stubEnv("NODE_ENV", "development");
+      const buildPrefetch = (slotLayout: AppPageModule) => {
+        const options = createBaseOptions({
+          route: createSyntheticRoute({
+            layouts: [valid, valid],
+            layoutTreePositions: [0, 1],
+            loadings: [createSyntheticPageModule(() => null)],
+            loadingTreePositions: [1],
+            page: valid,
+            pattern: "/a/b",
+            routeSegments: ["a", "b"],
+            slots: {
+              "side@app/@side": {
+                name: "side",
+                layoutIndex: 0,
+                ownerTreePosition: 0,
+                layout: slotLayout,
+                loading: createSyntheticPageModule(() => null),
+                page: valid,
+                routeSegments: ["a", "b"],
+              },
+            },
+          }),
+          routePath: "/a/b",
+        });
+        return buildPageElements({
+          ...options,
+          pageRequest: {
+            ...options.pageRequest,
+            isRscRequest: true,
+            renderMode: APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+          },
+        });
+      };
+      await expect(buildPrefetch(valid)).resolves.toBeDefined();
+      await expect(buildPrefetch(createSyntheticPageModuleWithoutDefault())).rejects.toThrow(
+        'The default export is not a React Component in "/a/b/layout"',
+      );
+    });
+
+    it("leaves out an unmatched slot's default that a soft navigation keeps mounted", async () => {
+      vi.stubEnv("NODE_ENV", "development");
+      const buildNavigation = (mountedSlotsHeader: string | null) => {
+        const options = createBaseOptions({
+          route: createSyntheticRoute({
+            layouts: [valid],
+            layoutTreePositions: [0],
+            page: valid,
+            pattern: "/other",
+            routeSegments: ["other"],
+            slots: {
+              "modal@app/@modal": {
+                name: "modal",
+                layoutIndex: 0,
+                ownerTreePosition: 0,
+                default: createSyntheticPageModuleWithoutDefault(),
+                routeSegments: null,
+              },
+            },
+          }),
+          routePath: "/other",
+          mountedSlotsHeader,
+        });
+        return buildPageElements({
+          ...options,
+          pageRequest: { ...options.pageRequest, isRscRequest: true },
+        });
+      };
+      await expect(buildNavigation("slot:modal:/")).resolves.toBeDefined();
+      await expect(buildNavigation(null)).rejects.toThrow(
+        'The default export is not a React Component in "/other/page"',
+      );
+      // A token whose shell identity changed (its owner renders for other
+      // params) doesn't keep the slot, so its default renders and is checked.
+      await expect(buildNavigation("0000000000000000#slot:modal:/")).rejects.toThrow(
+        'The default export is not a React Component in "/other/page"',
+      );
+    });
   });
 
   describe("the source route beneath a slot intercept", () => {

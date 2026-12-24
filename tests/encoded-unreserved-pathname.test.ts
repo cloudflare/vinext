@@ -106,7 +106,8 @@ function defineCanonicalPathnameTests(target: Target): void {
       for (const source of ["/members/photo.png", "/%6Dembers/photo.png", "/members/photo%2Epng"]) {
         expect((await get(source)).status).toBe(403);
         const response = await image(source);
-        expect({ source, status: response.status }).toEqual({ source, status: 400 });
+        // Next.js keeps the status middleware answers the source with.
+        expect({ source, status: response.status }).toEqual({ source, status: 403 });
       }
     },
   );

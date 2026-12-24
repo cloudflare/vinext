@@ -116,10 +116,56 @@ describe.each(targets)("hybrid Pages fallback: false miss (%s)", (_name, start) 
     expect(routeText(html)).toBe("pages closed rest: [unlisted]");
   });
 
+  it("renders the next matching Pages route for a path a closed App route does not list", async () => {
+    const listed = await render("/app-closed/listed");
+    expect(listed.status).toBe(200);
+    expect(routeText(listed.html)).toBe("app closed slug: listed");
+
+    const unlisted = await render("/app-closed/unlisted");
+    expect(unlisted.status).toBe(200);
+    expect(routeText(unlisted.html)).toBe("pages app-closed rest: [unlisted]");
+  });
+
+  it("skips a rejecting page when a closed App route rejects the path after it", async () => {
+    // A `fallback: false` page rejects first, then the closed App route, and
+    // the Pages catch-all after both answers.
+    const pageListed = await render("/chain/a/b/c/listed");
+    expect(pageListed.status).toBe(200);
+    expect(routeText(pageListed.html)).toBe("pages chain id: listed");
+
+    const appListed = await render("/chain/a/b/c/app-listed");
+    expect(appListed.status).toBe(200);
+    expect(routeText(appListed.html)).toBe("app chain rest: [app-listed]");
+
+    const unlisted = await render("/chain/a/b/c/unlisted");
+    expect(unlisted.status).toBe(200);
+    expect(routeText(unlisted.html)).toBe("pages chain all: [b|c|unlisted]");
+  });
+
   it("answers with the App not-found page when no other route matches", async () => {
     const { status, html } = await render("/only-closed/unlisted");
     expect(status).toBe(404);
     expect(routeText(html)).toBe("app not found");
+  });
+
+  // Next.js base-server.ts: a Pages /404 render answers a non-HTML
+  // `Sec-Fetch-Dest` with the plain-text 404, after middleware, so a
+  // middleware rewrite's status and content type yield to it.
+  it("returns a plain-text 404 for subresource requests to the Pages /404 page", async () => {
+    for (const pathname of ["/404", "/subresource-404/mw-rewrite-404.png"]) {
+      const response = await fetch(`${target.baseUrl}${pathname}`, {
+        headers: { "sec-fetch-dest": "image" },
+      });
+      expect(response.status, pathname).toBe(404);
+      expect(response.headers.get("content-type"), pathname).toBe("text/plain; charset=utf-8");
+      expect(response.headers.get("cache-control"), pathname).toBe(
+        "private, no-cache, no-store, max-age=0, must-revalidate",
+      );
+      expect(response.headers.get("x-subresource-mw"), pathname).toBe(
+        pathname === "/404" ? null : "1",
+      );
+      expect(await response.text(), pathname).toBe("Not Found");
+    }
   });
 
   it("answers a data request with the next matching Pages route", async () => {

@@ -7,6 +7,7 @@ import path from "node:path";
 import { createRequire } from "node:module";
 import { assertOutputDirIsSafe } from "./clean-output.js";
 import { NATIVE_ADDON_LOADERS } from "../config/server-external-packages.js";
+import type { ServerExternalsManifest } from "../plugins/server-externals-manifest.js";
 import { isUnknownRecord } from "../utils/record.js";
 import { resolvePackageJsonPath } from "../utils/resolve-package-json.js";
 import { readJsonFile } from "../utils/safe-json-file.js";
@@ -75,18 +76,21 @@ function runtimeDeps(pkg: PackageJson): string[] {
  *
  * The manifest (`dist/server/vinext-externals.json`) contains the exact set of
  * npm packages that the bundler left external in the SSR/RSC output — i.e.
- * packages that the server bundle actually imports at runtime. Using this
+ * packages that the server bundle still references. Its `unresolved` list
+ * names those the bundler couldn't resolve, such as guarded requires of
+ * packages that may never load at runtime. Using this
  * instead of scanning emitted files with regexes or seeding from
  * `package.json#dependencies` avoids both false negatives (missed imports) and
  * false positives (client-only deps that are never loaded server-side).
  *
- * Falls back to an empty array if the manifest does not exist (e.g. when
+ * Falls back to an empty manifest if the file does not exist (e.g. when
  * running against a build that predates this feature).
  */
-function readServerExternalsManifest(serverDir: string): string[] {
+function readServerExternalsManifest(serverDir: string): ServerExternalsManifest {
+  const empty: ServerExternalsManifest = { packages: [], unresolved: [] };
   const manifestPath = path.join(serverDir, "vinext-externals.json");
   if (!fs.existsSync(manifestPath)) {
-    return [];
+    return empty;
   }
   const manifest = readJsonFile(manifestPath, {
     onError: (err) => {
@@ -95,8 +99,12 @@ function readServerExternalsManifest(serverDir: string): string[] {
       );
     },
   });
-  if (!Array.isArray(manifest)) return [];
-  return manifest.filter((packageName): packageName is string => typeof packageName === "string");
+  if (!isUnknownRecord(manifest)) return empty;
+  const names = (value: unknown): string[] =>
+    Array.isArray(value)
+      ? value.filter((packageName): packageName is string => typeof packageName === "string")
+      : [];
+  return { packages: names(manifest.packages), unresolved: names(manifest.unresolved) };
 }
 
 function copyPackageAndRuntimeDeps(
@@ -105,6 +113,7 @@ function copyPackageAndRuntimeDeps(
   initialPackages: string[],
   alreadyCopied?: Set<string>,
   isExcluded: OutputFileTracing["isExcluded"] = () => false,
+  unresolvedExternals: ReadonlySet<string> = new Set(),
 ): string[] {
   // Returns the full set of package names in `copied` after the BFS completes —
   // including any entries that were already in `alreadyCopied` before this call.
@@ -112,13 +121,21 @@ function copyPackageAndRuntimeDeps(
   // own snapshot, or use the shared `alreadyCopied` set directly.
   const rootResolver = createRequire(path.join(root, "package.json"));
   const rootPkg = readPackageJson(path.join(root, "package.json"));
+  const rootRequired = new Set(Object.keys(rootPkg.dependencies ?? {}));
   const rootOptional = new Set(Object.keys(rootPkg.optionalDependencies ?? {}));
   const rootDeps = new Set(runtimeDeps(rootPkg));
   const copied = alreadyCopied ?? new Set<string>();
   const queue: QueueEntry[] = initialPackages.map((packageName) => ({
     packageName,
     resolver: rootResolver,
-    optional: rootOptional.has(packageName),
+    // The bundler also leaves external a `require()` it can't resolve inside
+    // a try/catch, such as sharp's `require("@img/sharp-libvips-dev/include")`
+    // (an unguarded one fails the build). Like Next.js's file trace, skip a
+    // package whose every import is such a require when it isn't installed,
+    // unless the root declares it as a dependency.
+    optional:
+      rootOptional.has(packageName) ||
+      (!rootRequired.has(packageName) && unresolvedExternals.has(packageName)),
   }));
 
   while (queue.length > 0) {
@@ -318,9 +335,8 @@ export function emitStandaloneOutput(options: StandaloneBuildOptions): Standalon
   // only). The plugin walks up from options.dir to find the "server" ancestor, so
   // both dist/server (Pages Router) and dist/server/ssr (App Router SSR) resolve
   // to the same dist/server output path.
-  const initialPackages = readServerExternalsManifest(serverDir).filter(
-    (name) => name !== "vinext",
-  );
+  const externalsManifest = readServerExternalsManifest(serverDir);
+  const initialPackages = externalsManifest.packages.filter((name) => name !== "vinext");
   const copiedSet = new Set<string>();
   copyPackageAndRuntimeDeps(
     root,
@@ -328,6 +344,7 @@ export function emitStandaloneOutput(options: StandaloneBuildOptions): Standalon
     initialPackages,
     copiedSet,
     tracing?.isExcluded,
+    new Set(externalsManifest.unresolved),
   );
 
   // Always embed the exact vinext runtime that produced this build.

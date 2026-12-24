@@ -13,6 +13,22 @@ import {
 import { createMetadataRouteEntriesSource } from "../server/metadata-route-build-data.js";
 import type { MetadataFileRoute } from "../server/metadata-routes.js";
 
+export type AppRootSegmentPaths = {
+  layout?: string | null;
+  error: string | null;
+  loading: string | null;
+  forbidden: string | null;
+  unauthorized: string | null;
+};
+
+type AppRootSegmentLoaderVars = {
+  layout: string | null;
+  error: string | null;
+  loading: string | null;
+  forbidden: string | null;
+  unauthorized: string | null;
+};
+
 type AppRscManifestCode = {
   imports: string[];
   importInitializers: string[];
@@ -28,6 +44,11 @@ type AppRscManifestCode = {
   hasAppRootLayout: boolean;
   /** `app/not-found` when the app has no `app/layout`. */
   appNotFoundVar: string | null;
+  /**
+   * Lazy loaders of the app directory's own layout, error, loading, forbidden
+   * and unauthorized files, which Next.js's /_not-found root segment holds.
+   */
+  appRootSegmentLoaderVars: AppRootSegmentLoaderVars;
   globalErrorVar: string | null;
   /**
    * Path expression for the `app/global-not-found.{tsx,ts,js,jsx}` module
@@ -67,6 +88,13 @@ type BuildAppRscManifestCodeOptions = {
   globalNotFoundPath?: string | null;
   /** Optional `app/not-found.tsx` path, which renders without `app/layout`. */
   appNotFoundPath?: string | null;
+  /**
+   * The app directory's own error, loading, forbidden and unauthorized files,
+   * which Next.js's /_not-found root segment holds.
+   */
+  appRootSegmentPaths?: AppRootSegmentPaths | null;
+  /** The project root, which build issues name metadata files relative to. */
+  projectRoot?: string;
 };
 
 function findRootBoundaryRoute(routes: readonly AppRoute[]): AppRoute | undefined {
@@ -727,6 +755,17 @@ export function buildAppRscManifestCode(
   const hasAppRootLayout = options.routes.some(hasAppDirectoryLayout);
   const appNotFoundPath = appDirectoryNotFoundPath(options.routes, options.appNotFoundPath);
   const appNotFoundVar = appNotFoundPath ? imports.getImportVar(appNotFoundPath) : null;
+  // Lazy loaders, which only the route-miss check in dev and the prerender
+  // calls. A page route already registers the same ones.
+  const appRootSegmentLoaderVar = (filePath: string | null | undefined): string | null =>
+    filePath ? imports.getLazyLoaderVar(filePath) : null;
+  const appRootSegmentLoaderVars: AppRootSegmentLoaderVars = {
+    layout: appRootSegmentLoaderVar(options.appRootSegmentPaths?.layout),
+    error: appRootSegmentLoaderVar(options.appRootSegmentPaths?.error),
+    loading: appRootSegmentLoaderVar(options.appRootSegmentPaths?.loading),
+    forbidden: appRootSegmentLoaderVar(options.appRootSegmentPaths?.forbidden),
+    unauthorized: appRootSegmentLoaderVar(options.appRootSegmentPaths?.unauthorized),
+  };
   const globalErrorVar = options.globalErrorPath
     ? imports.getImportVar(options.globalErrorPath)
     : null;
@@ -748,7 +787,11 @@ export function buildAppRscManifestCode(
     imports: imports.imports,
     importInitializers: imports.importInitializers,
     routeEntries,
-    metaRouteEntries: createMetadataRouteEntriesSource(metadataRoutes, imports.importMap),
+    metaRouteEntries: createMetadataRouteEntriesSource(
+      metadataRoutes,
+      imports.importMap,
+      options.projectRoot,
+    ),
     generateStaticParamsEntries: buildGenerateStaticParamsEntries(
       options.routes,
       imports,
@@ -761,6 +804,7 @@ export function buildAppRscManifestCode(
     rootLayoutVars,
     hasAppRootLayout,
     appNotFoundVar,
+    appRootSegmentLoaderVars,
     globalErrorVar,
     globalNotFoundImportSpecifier,
   };
