@@ -986,6 +986,30 @@ describe("app route handler execution helpers", () => {
     });
   });
 
+  it("fails a probe whose handler answered despite a headers() read while a failed revalidation waits for a slower one past the deadline", async () => {
+    const { _queuePendingRevalidation } =
+      await import("../packages/vinext/src/shims/cache-request-state.js");
+    const { probe } = await runRouteInOwner(
+      () =>
+        Promise.all([headers(), Promise.reject(new Error("caught"))]).then(
+          () => new Response("unreachable"),
+          () => {
+            const failed = Promise.reject(new Error("revalidation-boom"));
+            failed.catch(() => {});
+            _queuePendingRevalidation(failed);
+            _queuePendingRevalidation(new Promise((resolve) => setTimeout(resolve, 100)));
+            return new Response("caught");
+          },
+        ),
+      () => {},
+      50,
+    );
+    expect(probe).toMatchObject({
+      reason: "response body did not complete before the probe deadline",
+      state: "probe-failed",
+    });
+  });
+
   it("fails a probe whose body already failed when its deadline passed after a late headers() read", async () => {
     const ctx = {
       [CACHEABILITY_REQUEST_STATE]: {

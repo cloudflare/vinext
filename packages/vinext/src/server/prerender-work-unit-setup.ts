@@ -99,15 +99,7 @@ async function runWithPrerenderWorkUnitOwner(
   // Set once a Route Handler answered: a request API read after that, such as
   // its body's while the handler completes it, can't end the prerender.
   let answered = false;
-  // Set once the route answers with an error, even after a Response whose
-  // body then failed.
-  let answeringError = false;
   const markPrerenderAnswer = (answer: "response" | "error") => {
-    if (answer === "error" && !answeringError) {
-      answeringError = true;
-      // The render resolves once its 500 is built.
-      holdForErrorAnswer(render);
-    }
     if (answered) return;
     answered = true;
     if (!bailoutSignaled) return;
@@ -130,14 +122,16 @@ async function runWithPrerenderWorkUnitOwner(
     );
     bailoutHolds.add(held);
   };
-  // Route Handler errors still being answered: the render is building a 500,
-  // so a deadline that comes first fails the probe.
-  let pendingErrorAnswers = 0;
-  const holdForErrorAnswer = (settled: Promise<unknown>) => {
-    pendingErrorAnswers += 1;
-    const settle = () => void (pendingErrorAnswers -= 1);
-    void settled.then(settle, settle);
-    holdPrerenderBailout(settled);
+  // Route Handler bodies the route is still reading after it answered. A
+  // request API read can leave one unfinished, which makes the route dynamic;
+  // past its body, the route is building its answer, such as a 500 for an
+  // error it reports or a revalidation that failed, so a deadline then fails
+  // the probe.
+  let readingBodies = 0;
+  const trackPrerenderBodyRead = (reading: Promise<unknown>) => {
+    readingBodies += 1;
+    const settle = () => void (readingBodies -= 1);
+    void reading.then(settle, settle);
   };
   const waitForBailoutHolds = async () => {
     while (bailoutHolds.size > 0) await Promise.all(bailoutHolds);
@@ -214,7 +208,8 @@ async function runWithPrerenderWorkUnitOwner(
       route,
       signalPrerenderBailout: signalBailout,
       signalPrerenderError: signalError,
-      holdPrerenderBailout: holdForErrorAnswer,
+      holdPrerenderBailout,
+      trackPrerenderBodyRead,
       markPrerenderAnswer,
       trackPrerenderCacheRead,
       trackPrerenderCacheLookup,
@@ -318,7 +313,7 @@ async function runWithPrerenderWorkUnitOwner(
 
     if (result.kind === "deadline") {
       void render.then((response) => response.body?.cancel()).catch(() => {});
-      return probeDeadlineResponse(pendingErrorAnswers > 0);
+      return probeDeadlineResponse(answered && readingBodies === 0);
     }
 
     if (result.kind === "error") {

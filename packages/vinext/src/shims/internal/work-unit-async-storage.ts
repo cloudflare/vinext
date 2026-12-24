@@ -44,18 +44,24 @@ export type PrerenderStore = {
    * Holds a bailout signaled meanwhile until `settled` resolves, so the
    * render's answer to an error it is still reporting (a Route Handler's 500
    * after an async `onRequestError`) isn't hidden by a request API read next
-   * to the error. A probe deadline reached meanwhile fails the probe.
+   * to the error.
    */
   readonly holdPrerenderBailout?: (settled: Promise<unknown>) => void;
   /**
    * Marks that a Route Handler answered: it returned its Response, or threw
    * an error the route answers with. A request API read before then doesn't
    * end the prerender, as Next.js accepts a Route Handler response completed
-   * in its prerender task. An "error" can follow a "response" whose body then
-   * failed; a probe deadline reached while the route builds that 500 fails
-   * the probe.
+   * in its prerender task. A probe deadline reached after the answer fails
+   * the probe, unless the route is still reading its body
+   * (`trackPrerenderBodyRead`).
    */
   readonly markPrerenderAnswer?: (answer: "response" | "error") => void;
+  /**
+   * Tracks the route reading its handler's response body, until `reading`
+   * settles. A body a request API read left unfinished at a probe deadline
+   * makes the route dynamic.
+   */
+  readonly trackPrerenderBodyRead?: (reading: Promise<unknown>) => void;
   /**
    * Keeps the owning prerender open until `settled` resolves, so a `"use
    * cache"` call that times out fails it even when the page didn't wait on the

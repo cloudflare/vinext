@@ -463,16 +463,20 @@ async function executeAppRouteHandlerImpl(
         requiresCompletedResponseAdmission: isRouteCacheabilityEvaluation(),
       })
     ) {
-      const completed = await completeAppRouteHandlerResponse(response).catch(
-        async (error: unknown) => {
-          // The route now answers the body error with a 500.
-          markPrerenderAnswer("error");
-          // Drain what the body queued before it failed. The body error stays
-          // the response error, as the eager drain above does for handlers.
-          await _drainPendingRevalidations().catch(() => {});
-          throw error;
-        },
-      );
+      const completing = completeAppRouteHandlerResponse(response);
+      const workUnit = workUnitAsyncStorage.getStore();
+      if (workUnit?.type === "prerender") {
+        // A body the capture gave up on at its deadline stays unfinished.
+        workUnit.trackPrerenderBodyRead?.(
+          completing.then((result) => (result.completed ? undefined : new Promise(() => {}))),
+        );
+      }
+      const completed = await completing.catch(async (error: unknown) => {
+        // Drain what the body queued before it failed. The body error stays
+        // the response error, as the eager drain above does for handlers.
+        await _drainPendingRevalidations().catch(() => {});
+        throw error;
+      });
       response = completed.response;
       cleanupDeferredToBody = !completed.completed;
       if (completed.completed) {
