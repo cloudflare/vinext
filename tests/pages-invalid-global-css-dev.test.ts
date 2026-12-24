@@ -242,6 +242,59 @@ describe("A global CSS import added after a page was checked (vinext dev)", () =
   }, 60_000);
 });
 
+// A page that failed to transform has no transform result to compare, so its
+// walk can't be reused once the page is fixed and Vite invalidates it.
+describe("A global CSS import added while fixing a page that failed to transform (vinext dev)", () => {
+  it("reports the error once Vite invalidates the page", async () => {
+    await withIsolatedDevServer("pages-global-css-new-url", async (server, baseUrl) => {
+      // No watcher events: the test drives the invalidation itself.
+      await server.watcher.close();
+      const pageFile = path.join(server.config.root, "pages", "index.js");
+      const source = await fs.readFile(pageFile, "utf8");
+      await fs.writeFile(pageFile, `export default function Home( {\n${source}`);
+      server.environments.client.moduleGraph.onFileChange(pageFile);
+      server.environments.ssr.moduleGraph.onFileChange(pageFile);
+      expect((await fetchPage(baseUrl)).status).toBe(500);
+
+      await fs.writeFile(pageFile, `import "../styles/global.css";\n${source}`);
+      server.environments.client.moduleGraph.onFileChange(pageFile);
+      server.environments.ssr.moduleGraph.onFileChange(pageFile);
+
+      const { status, html } = await fetchPage(baseUrl);
+      expect(status).toBe(500);
+      expect(reportedError(html)).toContain("Import path: ../styles/global.css");
+    });
+  }, 60_000);
+});
+
+// Without middleware, `next dev` answers a `_next/data` request no page
+// matches by rendering /404 (router-server.ts `invokeRender`), so it compiles
+// the 404 page first, and the 404 page's css-global error answers it.
+describe("Invalid Global CSS in the custom 404 page (vinext dev)", () => {
+  it("answers an unmatched page and data request with the error", async () => {
+    await withIsolatedDevServer("pages-invalid-global-css-404", async (_server, baseUrl) => {
+      expect((await fetchPage(baseUrl)).status).toBe(200);
+
+      // The 404 page fails like any page would, so the dev server's own error
+      // page answers, which escapes the message's `<App>`.
+      const page = await fetchPage(baseUrl, "/missing");
+      expect(page.status).toBe(500);
+      expect(page.html).toContain(
+        "Global CSS cannot be imported from files other than your Custom",
+      );
+      expect(page.html).toContain("Location: pages/404.js");
+
+      const data = await fetch(`${baseUrl}/_next/data/test-build-id/missing.json`, {
+        headers: { "x-nextjs-data": "1" },
+      });
+      const body = await data.text();
+      expect(data.status).toBe(500);
+      expect(body).toContain("Global CSS cannot be imported from files other than your Custom");
+      expect(body).toContain("Location: pages/404.js");
+    });
+  }, 60_000);
+});
+
 // Turbopack only validates Pages CSS imports when the project has no App
 // Router. Creating or removing an empty app/ directory changes no module, so a
 // page checked before it must follow the current layout.

@@ -2443,6 +2443,8 @@ importers:
 
   tests/fixtures/pages-invalid-global-css: {}
 
+  tests/fixtures/pages-invalid-global-css-404: {}
+
   tests/fixtures/pages-invalid-global-css-direct: {}
 
   tests/fixtures/pages-invalid-global-css-md-page: {}

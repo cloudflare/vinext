@@ -211,6 +211,8 @@ async function collectTransformedStylesheetAssets(
   const assetKeyIndexes = new Map<string, number>();
   const seenModules = new Set<string>();
   const visited: [EnvironmentModuleNode, TransformResult | null][] = [];
+  // A module that failed to transform has no result to compare in isCurrent().
+  let incomplete = false;
   let globalCssImportError: string | null = null;
   async function addStylesheet(moduleNode: EnvironmentModuleNode): Promise<void> {
     const href = createViteStylesheetHref(moduleNode.url);
@@ -266,6 +268,7 @@ async function collectTransformedStylesheetAssets(
     } catch {
       // Preserve the source-manifest fallback when a third-party client
       // transform fails while the server render itself remains valid.
+      incomplete = true;
     }
   }
 
@@ -283,7 +286,9 @@ async function collectTransformedStylesheetAssets(
     await visitModule(moduleUrl, false);
   }
   const result = { assets, globalCssImportError, visited };
-  cache.set(cacheKey, result);
+  // Vite can invalidate a module that failed to transform after this walk,
+  // with nothing left in `visited` to show it: walk again on the next request.
+  if (!incomplete) cache.set(cacheKey, result);
   return result;
 }
 

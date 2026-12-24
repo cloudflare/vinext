@@ -988,6 +988,21 @@ export function createSSRHandler(
         return;
       }
       if (isDataReq) {
+        // Without middleware, Next.js answers the data miss by rendering /404
+        // (router-server.ts `invokeRender`), which `next dev` compiles first:
+        // a css-global error in the error page's client graph answers it, as
+        // renderErrorPage() checks for a page miss.
+        if (checkGlobalCssImport && !hasMiddleware) {
+          await assertPagesDevGlobalCssImports(
+            server,
+            [
+              findRouteFileWithExts(pagesDir, "_app", matcher),
+              findRouteFileWithExts(pagesDir, "404", matcher) ??
+                findRouteFileWithExts(pagesDir, "_error", matcher),
+            ],
+            checkGlobalCssImport,
+          );
+        }
         // Middleware data misses use Next.js's soft-miss protocol so the
         // client router can distinguish them from stale-build deployment skew.
         // Without middleware, preserve the JSON 404 hard-navigation response.
