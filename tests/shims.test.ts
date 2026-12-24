@@ -5355,8 +5355,10 @@ describe("request APIs in a Cache Components prerender", () => {
             type,
             renderSignal: controller.signal,
             route: "/page",
-            signalPrerenderBailout(expression: string) {
+            // Stands in for an owner whose bailout ends the prerender.
+            signalPrerenderBailout(expression: string, onBailout?: () => void) {
               bailouts.push(expression);
+              onBailout?.();
             },
           }
         : { type };
@@ -5662,6 +5664,58 @@ describe("request APIs in a Cache Components prerender", () => {
     expect(probe).toMatchObject({
       outcome: { cacheable: false, dynamicUsage: true },
       probeBailout: { kind: "request-api" },
+    });
+  });
+
+  it("a probe still fails on a render error next to a read headers()", async () => {
+    const { runWithPrerenderWorkUnit } =
+      await import("../packages/vinext/src/server/prerender-work-unit-setup.js");
+    const headersShim = await import("../packages/vinext/src/shims/headers.js");
+    const { createRequestContext, runWithRequestContext } =
+      await import("../packages/vinext/src/shims/unified-request-context.js");
+    const { runWithExecutionContext } =
+      await import("../packages/vinext/src/shims/request-context.js");
+    const { CACHEABILITY_REQUEST_STATE } =
+      await import("../packages/vinext/src/shims/cacheability-classification.js");
+    const { finalizeWorkerCacheabilityResponse } =
+      await import("../packages/vinext/src/server/cacheability-request.js");
+
+    const probe = {
+      captureDeadlineAt: Date.now() + 1_000,
+      mode: "probe" as const,
+      route: { kind: "app-page" as const, pattern: "/page" },
+    };
+    const ctx = { [CACHEABILITY_REQUEST_STATE]: probe, waitUntil() {} };
+    const render = runWithExecutionContext(ctx, () =>
+      runWithRequestContext(
+        createRequestContext({
+          headersContext: headersShim.headersContextFromRequest(
+            new Request("http://localhost/page"),
+          ),
+        }),
+        () =>
+          runWithPrerenderWorkUnit(
+            async () => {
+              await Promise.all([headersShim.headers(), Promise.reject(new Error("boom"))]);
+              return new Response("rendered");
+            },
+            { cacheComponents: true, route: "/page" },
+          ),
+      ),
+    );
+    await expect(render).rejects.toThrow("boom");
+    // The bailout timer has run by now.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(probe).not.toHaveProperty("probeBailout");
+
+    // The renderer answers the failed render with a 500.
+    const response = await finalizeWorkerCacheabilityResponse(
+      new Response("Internal Server Error", { status: 500 }),
+      ctx,
+    );
+    expect(await response.json()).toMatchObject({
+      reason: "route returned HTTP 500",
+      state: "probe-failed",
     });
   });
 

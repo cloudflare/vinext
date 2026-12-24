@@ -360,13 +360,16 @@ export function preparePrerenderRequestApiBailout(
   }
   const expression = `\`${kind}()\``;
   return () => {
-    recordRouteCacheabilityProbeBailout("request-api", {
-      cacheable: false,
-      dynamicUsage: true,
-      reason: `${expression} requires request-time execution`,
-    });
     suppressHangingPromiseAbortRejections(workUnit.renderSignal);
-    workUnit.signalPrerenderBailout?.(expression);
+    // A probe classifies the route dynamic only if the bailout ends the
+    // prerender: a render error that wins instead must still fail the probe.
+    workUnit.signalPrerenderBailout?.(expression, () =>
+      recordRouteCacheabilityProbeBailout("request-api", {
+        cacheable: false,
+        dynamicUsage: true,
+        reason: `${expression} requires request-time execution`,
+      }),
+    );
   };
 }
 

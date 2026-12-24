@@ -70,12 +70,14 @@ async function runWithPrerenderWorkUnitOwner(
 ): Promise<Response> {
   const controller = new AbortController();
   const route = typeof options?.route === "function" ? options.route() : options?.route;
-  let signalBailout!: (expression: string) => void;
+  let signalBailout!: (expression: string, onBailout?: () => void) => void;
+  let onBailoutWon: (() => void) | undefined;
   const bailout = new Promise<{ kind: "bailout" }>((resolve) => {
     // A task later, so an error the render already has under way (such as a
     // sibling rejection next to the request API in a `Promise.all`) still
     // fails the render first, as it fails Next.js's prerender.
-    signalBailout = () => {
+    signalBailout = (_expression, onBailout) => {
+      if (onBailoutWon === undefined) onBailoutWon = onBailout;
       setTimeout(() => resolve({ kind: "bailout" }), 0);
     };
   });
@@ -178,6 +180,7 @@ async function runWithPrerenderWorkUnitOwner(
       return new Response("Internal Server Error", { status: 500, headers });
     }
 
+    onBailoutWon?.();
     // The suspended render is deliberately abandoned. It must remain pending
     // so user try/catch blocks cannot execute a probe-only fallback. If another
     // renderer branch happens to settle, dispose its body without extending
