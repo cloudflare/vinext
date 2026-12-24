@@ -6336,12 +6336,14 @@ describe("app page dispatch", () => {
       targetSlots,
       whole = false,
       renderMode,
+      branchInner,
     }: {
       intercepts: boolean;
       sourceSlots: NonNullable<TestRoute["slots"]>;
       targetSlots: NonNullable<TestRoute["slots"]>;
       whole?: boolean;
       renderMode?: DispatchOptions["renderMode"];
+      branchInner?: { default?: () => null };
     }) => {
       const buildPageElement = vi.fn(async (route: TestRoute) => route.pattern);
       const sourceRoute = createRoute({
@@ -6374,6 +6376,12 @@ describe("app page dispatch", () => {
                 ...(whole && {
                   ownerDefault: { default: () => null },
                   rendersWholeInterceptingRoute: true,
+                }),
+                ...(branchInner && {
+                  interceptBranchSlots: {
+                    pageSlots: [],
+                    nestedSlots: [{ name: "info", ownerTreePosition: 0, page: branchInner }],
+                  },
                 }),
               }
             : null,
@@ -6446,6 +6454,24 @@ describe("app page dispatch", () => {
     expect(brokenTarget.status).toBe(500);
     expect(brokenTarget.body).toBe("Page has no default export");
     expect(brokenTarget.buildPageElement).not.toHaveBeenCalled();
+
+    // The intercepting route's own layouts render their slots.
+    const brokenBranch = await dispatchWith({
+      branchInner: {},
+      intercepts: true,
+      sourceSlots: fine,
+      targetSlots: fine,
+    });
+    expect(brokenBranch.status).toBe(500);
+    expect(brokenBranch.body).toBe("Page has no default export");
+    const brokenBranchShell = await dispatchWith({
+      branchInner: {},
+      intercepts: true,
+      renderMode: APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+      sourceSlots: fine,
+      targetSlots: fine,
+    });
+    expect(brokenBranchShell.status).toBe(200);
 
     // A loading-shell prefetch never renders a nested slot's page, so it
     // doesn't check it, with or without an interception.

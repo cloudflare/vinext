@@ -755,16 +755,11 @@ function toInterceptOptions(
  * Whether an interception renders, in the matched page's place, a module
  * without a default export: a sibling interception's own page, or, for a
  * whole intercepting route, the slot owner's `default` it renders as its
- * children or its intercepting page (see app-page-element-builder.ts), or a
- * page its layouts' own slots match. It answers as a matched page without one.
+ * children or its intercepting page (see app-page-element-builder.ts). It
+ * answers as a matched page without one.
  */
 function rendersInterceptPageWithoutDefaultExport(interceptOpts: unknown): boolean {
   if (!isUnknownRecord(interceptOpts)) return false;
-  const branchSlots = interceptOpts.interceptBranchSlots as
-    | AppPageInterceptBranchSlots
-    | null
-    | undefined;
-  if (hasNestedSlotPageWithoutDefaultExport({ branch: branchSlots })) return true;
   const pages =
     interceptOpts.interceptSlotKey === SIBLING_PAGE_INTERCEPT_SLOT_KEY &&
     interceptOpts.interceptPage
@@ -783,12 +778,17 @@ function rendersInterceptPageWithoutDefaultExport(interceptOpts: unknown): boole
  * without one. It reads the route the render shows, once interception is
  * resolved: an interception's source route rather than the matched target,
  * with a whole intercepting route's slots at their defaults, and without the
- * slot an intercepting page replaces, whose nested slots don't render.
+ * slot an intercepting page replaces, whose nested slots don't render. The
+ * intercepting route's own layouts render their slots instead.
  */
 function rendersNestedSlotPageWithoutDefaultExport(
   route: AppPageDispatchRoute,
   interceptOpts: unknown,
 ): boolean {
+  const branchSlots = isUnknownRecord(interceptOpts)
+    ? (interceptOpts.interceptBranchSlots as AppPageInterceptBranchSlots | null | undefined)
+    : null;
+  if (hasNestedSlotPageWithoutDefaultExport({ branch: branchSlots })) return true;
   const renderedRoute = resolveRenderedRoute(route, interceptOpts);
   const replacedSlotKey =
     isUnknownRecord(interceptOpts) &&
