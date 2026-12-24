@@ -422,38 +422,103 @@ test("revalidateTag with a cacheLife profile serves the stale value while it reg
   // shared with production, so deployed E2Es never call it.
   test.skip(backend === "workers-cache", "Workers Cache revalidation purges the edge");
   if (!baseURL) throw new Error("deployed test requires a base URL");
-  test.setTimeout(150_000);
+  // For the same reason the PR's Response Store service runs with
+  // WORKERS_RESPONSE_STORE_E2E_EDGE_PURGE_MODE=disabled, so its edge keeps
+  // serving the stored value until its max-age ends, which is the entry's
+  // revalidate time. There the page keeps the one-minute profile, so the edge
+  // copy goes stale within the test, and the Response Store then serves the
+  // old value stale while it regenerates the new one.
+  const short = backend === "response-store";
+  test.setTimeout(270_000);
 
+  // Each attempt, a retry included, reads a cache entry and tag of its own, so
+  // no revalidation or regeneration left by an earlier attempt can touch them.
+  const run = randomUUID();
+  const tag = `getter-args-tagged:${run}`;
   const read = async () => {
-    const response = await request.get(`${baseURL}/use-cache-getter-args-tagged`);
-    expect(response.ok(), JSON.stringify({ backend, headers: response.headers() })).toBe(true);
-    const value = /data-testid="getter-args-tagged">([^<]+)</.exec(await response.text())?.[1];
-    expect(value).toMatch(/^getter-args-tagged:/);
-    return value!;
+    const response = await request.get(
+      `${baseURL}/use-cache-getter-args-tagged?run=${run}${short ? "&short=1" : ""}`,
+    );
+    const headers = response.headers();
+    expect(response.ok(), JSON.stringify({ backend, headers })).toBe(true);
+    const match =
+      /data-testid="getter-args-tagged" data-produced-at="(\d+)" data-requested-at="(\d+)" data-produced-here="(true|false)">([^<]+)</.exec(
+        await response.text(),
+      );
+    expect(match?.[4], JSON.stringify({ backend, headers })).toMatch(new RegExp(`^${tag}:`));
+    const producedAt = Number(match![1]);
+    const requestedAt = Number(match![2]);
+    // Both times come from the server, so the age needs no client clock. It is
+    // negative for a value this request produced.
+    return {
+      value: match![4],
+      producedAt,
+      requestedAt,
+      age: requestedAt - producedAt,
+      producedHere: match![3] === "true",
+      headers,
+    };
   };
-  // Wait until the cached value is stored and served.
-  let before = await read();
+  const reads: Awaited<ReturnType<typeof read>>[] = [];
+  const trace = () => JSON.stringify({ backend, reads: reads.slice(-6) });
+
+  // Wait until the value is stored and served. The entry is new, so the first
+  // read stores it, but the write takes time to show up: on KV a colo caches
+  // the first read's miss for up to 60 seconds. Until then every read renders
+  // and stores a value of its own. Three equal reads of a fresh value mean it
+  // is settled: a fresh read regenerates nothing.
   await expect
     .poll(
       async () => {
-        const value = await read();
-        const reused = value === before;
-        before = value;
-        return reused;
+        reads.push(await read());
+        const recent = reads.slice(-3);
+        return (
+          recent.length === 3 &&
+          recent.every((entry) => entry.value === recent[0].value && entry.age < 30_000)
+        );
       },
-      { intervals: [1_000], timeout: 30_000 },
+      { intervals: [1_000], timeout: 75_000 },
     )
     .toBe(true);
+  const settled = reads.at(-1)!;
+  const before = settled.value;
 
   // The demo route revalidates with the "default" profile, so the next read
   // still serves the stale value and the backend regenerates it.
   const revalidate = await request.post(`${baseURL}/api/revalidate-tag`, {
-    data: { tag: "getter-args-tagged" },
+    data: { tag },
   });
   expect(revalidate.ok(), await revalidate.text()).toBe(true);
-  expect(await read()).toBe(before);
-  // KV colos may cache the earlier marker read for up to 60 seconds.
-  await expect.poll(read, { intervals: [1_000], timeout: 75_000 }).not.toBe(before);
+  const revalidated = reads.length;
+  reads.push(await read());
+  expect(reads.at(-1)!.value, trace()).toBe(before);
+
+  // That read alone can't show the revalidation was seen: on KV the warm-up
+  // reads cached the tag's absent marker in this colo for up to 60 seconds, and
+  // the entry for as long, so a read that never saw the marker returns the same
+  // value. Keep reading until the value changes: up to a minute for the colo to
+  // see the marker, and up to another for it to see the regenerated entry. On
+  // the Response Store, up to a minute for the edge copy to go stale.
+  await expect
+    .poll(
+      async () => {
+        reads.push(await read());
+        return reads.at(-1)!.value;
+      },
+      { intervals: [1_000], timeout: 150_000 },
+    )
+    .not.toBe(before);
+  // On KV the value stays fresh for five minutes, so only the revalidated tag
+  // can have made it stale. The first new value proves a read found the old
+  // value stale and served it: it was produced after the warm-up, and not by the read
+  // that first returned it, so in the background of an earlier read, which
+  // returned the old value. A read that treated the tag as expired would block
+  // on the regeneration and return a value it produced itself. The page tells
+  // which request produced it, so a regeneration still running when that read
+  // starts doesn't matter.
+  const regenerated = reads.slice(revalidated).find((entry) => entry.value !== before)!;
+  expect(regenerated.producedAt, trace()).toBeGreaterThan(settled.requestedAt);
+  expect(regenerated.producedHere, trace()).toBe(false);
 });
 
 test("useSearchParams() inside Suspense keeps the query out of a static page", async ({
