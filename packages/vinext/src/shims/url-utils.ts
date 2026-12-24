@@ -204,7 +204,9 @@ export function resolveRelativeHref(href: string, currentUrl?: string, basePath 
         : basePath
           ? stripBasePath(resolved.pathname, basePath)
           : resolved.pathname;
-    return pathname + resolved.search + resolved.hash;
+    // "..//host/x" resolves to the same-origin pathname "//host/x", which
+    // callers would read as a protocol-relative URL naming another host.
+    return toPathAbsolutePathname(pathname) + resolved.search + resolved.hash;
   } catch {
     return href;
   }
