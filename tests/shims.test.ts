@@ -5959,6 +5959,23 @@ describe("request APIs in a Cache Components prerender", () => {
     expect(result).toMatchObject({ reason: "route returned HTTP 500", state: "probe-failed" });
   });
 
+  it.each([307, 404])(
+    "a render that answers a caught redirect or access fallback with a %i keeps it over a read headers()",
+    async (status) => {
+      const { owned } = await probeInOwner(1_000, async ({ headers }) =>
+        Promise.all([headers(), Promise.reject(new Error("special"))]).then(
+          () => new Response("unreachable"),
+          () =>
+            new Response(null, {
+              status,
+              headers: status === 307 ? { Location: "/elsewhere" } : undefined,
+            }),
+        ),
+      );
+      expect(owned.status).toBe(status);
+    },
+  );
+
   it("a render that answers a caught failure with a 500 keeps it over a read headers()", async () => {
     const { owned, result } = await probeInOwner(1_000, async ({ headers }) =>
       Promise.all([headers(), Promise.reject(new Error("body-boom"))]).then(

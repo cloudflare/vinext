@@ -11,6 +11,7 @@ import type { CachedRouteValue } from "vinext/shims/cache-handler";
 import type { NextRequest } from "vinext/shims/server";
 import { _drainPendingRevalidations } from "vinext/shims/cache-request-state";
 import { runWithRootParamsUsage } from "vinext/shims/root-params";
+import { workUnitAsyncStorage } from "vinext/shims/internal/work-unit-async-storage";
 import {
   applyCdnResponseHeaders,
   hasCdnResponsePolicy,
@@ -708,20 +709,27 @@ async function executeAppRouteHandlerImpl(
     }
 
     logRequestError("[vinext] Route handler error:", error);
-    await options.reportRequestError(
-      error,
-      {
-        path: options.cleanPathname,
-        method: options.request.method,
-        headers: Object.fromEntries(options.request.headers.entries()),
-      },
-      {
-        routerKind: "App Router",
-        routePath: options.routePattern,
-        routeType: "route",
-        revalidateReason: options.revalidateReason,
-      },
+    const reported = Promise.resolve(
+      options.reportRequestError(
+        error,
+        {
+          path: options.cleanPathname,
+          method: options.request.method,
+          headers: Object.fromEntries(options.request.headers.entries()),
+        },
+        {
+          routerKind: "App Router",
+          routePath: options.routePattern,
+          routeType: "route",
+          revalidateReason: options.revalidateReason,
+        },
+      ),
     );
+    // A request API read next to the error must not end a prerender before
+    // its 500 exists.
+    const workUnit = workUnitAsyncStorage.getStore();
+    if (workUnit?.type === "prerender") workUnit.holdPrerenderBailout?.(reported);
+    await reported;
 
     return applyDraftModeCachePolicy(
       applyRouteHandlerMiddlewareContext(

@@ -675,6 +675,64 @@ describe("app route handler execution helpers", () => {
     },
   );
 
+  it("keeps a handler's 500 over a headers() read next to its error while onRequestError is still reporting", async () => {
+    const { runWithPrerenderWorkUnit } =
+      await import("../packages/vinext/src/server/prerender-work-unit-setup.js");
+    const { headersContextFromRequest } = await import("../packages/vinext/src/shims/headers.js");
+    const request = new Request("https://example.com/api/report", {
+      headers: { "x-test": "from-header" },
+    });
+    const reported: unknown[] = [];
+    const previous = process.env.VINEXT_PRERENDER;
+    process.env.VINEXT_PRERENDER = "1";
+    try {
+      const response = await runWithRequestContext(
+        createRequestContext({ headersContext: headersContextFromRequest(request) }),
+        () =>
+          runWithPrerenderWorkUnit(
+            () =>
+              executeAppRouteHandler({
+                buildPageCacheTags: (pathname, extraTags) => [pathname, ...extraTags],
+                cleanPathname: "/api/report",
+                clearRequestContext() {},
+                consumeDynamicUsage: () => false,
+                executionContext: null,
+                getAndClearPendingCookies: () => [],
+                getCollectedFetchTags: () => [],
+                getDraftModeCookieHeader: () => null,
+                handler: { dynamic: "auto" },
+                async handlerFn() {
+                  await Promise.all([headers(), Promise.reject(new Error("route-boom"))]);
+                  return new Response("unreachable");
+                },
+                isAutoHead: false,
+                isProduction: true,
+                isrRouteKey: (pathname) => "route:" + pathname,
+                async isrSet() {},
+                markDynamicUsage() {},
+                method: "GET",
+                middlewareContext: { headers: null, status: null },
+                params: {},
+                async reportRequestError(error) {
+                  await new Promise((resolve) => setTimeout(resolve, 25));
+                  reported.push(error);
+                },
+                request,
+                revalidateSeconds: null,
+                routePattern: "/api/report-" + Date.now(),
+                setHeadersAccessPhase: () => "render",
+              }),
+            { cacheComponents: true, route: "/api/report" },
+          ),
+      );
+      expect(response.status).toBe(500);
+      expect(reported).toHaveLength(1);
+    } finally {
+      if (previous === undefined) delete process.env.VINEXT_PRERENDER;
+      else process.env.VINEXT_PRERENDER = previous;
+    }
+  });
+
   it("marks dynamic route handlers and skips cache writes when request data is read", async () => {
     const dynamicUsage = createDynamicUsageState();
     const routePattern = "/api/dynamic-" + Date.now();

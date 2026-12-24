@@ -88,6 +88,19 @@ async function runWithPrerenderWorkUnitOwner(
   let bailoutSignaled = false;
   // Set once the owner hands back a response that isn't a failure.
   let lateReadsRecordDynamic = false;
+  // Work the render holds a bailout for, such as a Route Handler reporting
+  // the error it answers with a 500.
+  const bailoutHolds = new Set<Promise<unknown>>();
+  const holdPrerenderBailout = (settled: Promise<unknown>) => {
+    const held: Promise<void> = settled.then(
+      () => void bailoutHolds.delete(held),
+      () => void bailoutHolds.delete(held),
+    );
+    bailoutHolds.add(held);
+  };
+  const waitForBailoutHolds = async () => {
+    while (bailoutHolds.size > 0) await Promise.all(bailoutHolds);
+  };
   const bailout = new Promise<{ kind: "bailout" }>((resolve) => {
     // A task later, so an error the render already has under way (such as a
     // sibling rejection next to the request API in a `Promise.all`) still
@@ -105,7 +118,7 @@ async function runWithPrerenderWorkUnitOwner(
       if (bailoutSignaled) return;
       bailoutSignaled = true;
       onBailoutWon = onBailout;
-      setTimeout(() => resolve({ kind: "bailout" }), 0);
+      setTimeout(() => void waitForBailoutHolds().then(() => resolve({ kind: "bailout" })), 0);
     };
   });
   let signalError!: (error: Error) => void;
@@ -159,6 +172,7 @@ async function runWithPrerenderWorkUnitOwner(
       route,
       signalPrerenderBailout: signalBailout,
       signalPrerenderError: signalError,
+      holdPrerenderBailout,
       trackPrerenderCacheRead,
       trackPrerenderCacheLookup,
       prerenderCacheInputReady,
@@ -224,15 +238,17 @@ async function runWithPrerenderWorkUnitOwner(
         await Promise.race([waitForImmediateThenTimer(), ...stops]);
         if (pendingReads.size === 0) break;
       }
-      // A render that already answered with a server error keeps it.
-      if (deadlinePassed && !failedWith && !bailoutSignaled && result.response.status < 500) {
+      // A render that already answered with a redirect, an access fallback
+      // or a server error, such as a Route Handler that caught `redirect()`,
+      // `notFound()` or a failure next to the request API, keeps it, as
+      // Next.js keeps a Route Handler's response completed in its prerender
+      // task: neither the deadline nor the bailout may hide it.
+      const answered = result.response.status >= 300;
+      if (deadlinePassed && !failedWith && !bailoutSignaled && !answered) {
         void result.response.body?.cancel().catch(() => {});
         return probeDeadlineResponse();
       }
-      // A render that already answered a failure with a server error, such as
-      // a Route Handler whose body caught a rejection next to the request API,
-      // keeps it: the bailout must not hide a broken route.
-      if (!failedWith && (!bailoutSignaled || result.response.status >= 500)) {
+      if (!failedWith && (!bailoutSignaled || answered)) {
         lateReadsRecordDynamic = !bailoutSignaled && result.response.status < 500;
         return result.response;
       }

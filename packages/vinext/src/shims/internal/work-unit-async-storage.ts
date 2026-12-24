@@ -36,6 +36,13 @@ export type PrerenderStore = {
    */
   readonly signalPrerenderError?: (error: Error) => void;
   /**
+   * Holds a bailout signaled meanwhile until `settled` resolves, so the
+   * render's answer to an error it is still reporting (a Route Handler's 500
+   * after an async `onRequestError`) isn't hidden by a request API read next
+   * to the error.
+   */
+  readonly holdPrerenderBailout?: (settled: Promise<unknown>) => void;
+  /**
    * Keeps the owning prerender open until `settled` resolves, so a `"use
    * cache"` call that times out fails it even when the page didn't wait on the
    * call, like the `cacheSignal` reads Next.js waits for (`cacheReady()`)
