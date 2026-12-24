@@ -4,11 +4,23 @@ import configExternal from "config-external-missing";
 import pluginExternal from "plugin-external-missing";
 import probedExternal from "probed-external-missing";
 import mixed from "mixed-missing";
-// A plugin probes `rewritten-target-missing`, then resolves this import to it.
+// A plugin probes "rewritten-target-missing", then resolves this import to it.
 import rewritten from "rewritten-source-missing";
 import lib from "./lib.js";
+import requiredOptional from "./optional.cjs";
 
-export default [configExternal, pluginExternal, probedExternal, mixed, rewritten, lib];
+export default [
+  configExternal,
+  pluginExternal,
+  probedExternal,
+  mixed,
+  rewritten,
+  lib,
+  requiredOptional,
+];
+
+// Names the rewritten import's target without importing it.
+export const rewrittenTarget = "rewritten-target-missing";
 
 // Guarded imports the bundler can't resolve, like sharp's
 // `require("@img/sharp-libvips-dev/include")`.

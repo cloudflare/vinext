@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import path from "pathslash";
-import type { Plugin } from "vite";
+import type { ESTree, Plugin } from "vite";
 import { packageNameFromSpecifier } from "../utils/package-name.js";
+import { isIdentifierNamed, parseProgram, staticStringValue, walkAst } from "./ast-utils.js";
 
 /**
  * vinext:server-externals-manifest
@@ -87,14 +88,40 @@ function importKey(importer: string, specifier: string): string {
   return `${importer}\0${specifier}`;
 }
 
+/** Whether the module's own import, export, `import()` or `require()` names `specifier`. */
+function importsSpecifier(code: string | null | undefined, specifier: string): boolean {
+  if (code == null || !code.includes(specifier)) return false;
+  let program: ESTree.Program;
+  try {
+    program = parseProgram(code);
+  } catch {
+    // Code that doesn't parse can't show the import, so the package stays
+    // required.
+    return false;
+  }
+  let found = false;
+  walkAst(program, (node) => {
+    if (found) return false;
+    let source: ESTree.Node | null | undefined;
+    if (
+      node.type === "ImportDeclaration" ||
+      node.type === "ExportNamedDeclaration" ||
+      node.type === "ExportAllDeclaration" ||
+      node.type === "ImportExpression"
+    ) {
+      source = node.source;
+    } else if (node.type === "CallExpression" && isIdentifierNamed(node.callee, "require")) {
+      source = node.arguments[0];
+    }
+    if (staticStringValue(source) === specifier) found = true;
+  });
+  return found;
+}
+
 /**
  * `[resolveStart, manifest]`: `resolveStart` has to come before any plugin
  * that resolves bare imports; `manifest` writes the file.
  */
-function namesSpecifier(code: string | null | undefined, specifier: string): boolean {
-  return code != null && (code.includes(`"${specifier}"`) || code.includes(`'${specifier}'`));
-}
-
 export function createServerExternalsManifestPlugins(): [Plugin, Plugin] {
   // Accumulate external specifiers across all server environments (rsc + ssr).
   // Both environments run writeBundle; we merge their results so Pages Router
@@ -223,10 +250,10 @@ export function createServerExternalsManifestPlugins(): [Plugin, Plugin] {
           if (!pkg) continue;
           // A plugin can probe a package with `this.resolve()`, then resolve
           // another import to it, so an unresolved resolution of the id only
-          // counts when the module itself names it in a string literal, as
-          // its import or `require()` does.
+          // counts when the module's own import, export, `import()` or
+          // `require()` names it.
           const unresolvedImport =
-            imports.has(importKey(moduleId, imported)) && namesSpecifier(info.code, imported);
+            imports.has(importKey(moduleId, imported)) && importsSpecifier(info.code, imported);
           if (!unresolvedImport) packages.add(pkg);
         }
       }
