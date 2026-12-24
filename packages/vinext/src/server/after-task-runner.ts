@@ -1,14 +1,17 @@
+import { _drainPendingRevalidations } from "vinext/shims/cache-request-state";
 import {
   closeAfterResponse,
+  runWithRequestContext,
   runWithUnifiedStateMutation,
   type UnifiedRequestContext,
 } from "vinext/shims/unified-request-context";
 
 export type AfterTaskRunner = {
   /**
-   * Starts the context's `after()` callbacks, waits for them and for its
-   * `after()` promises, also those registered while they run, then rejects
-   * with the first task error.
+   * Starts the context's `after()` callbacks, waits for them, for the cache
+   * invalidations they queue (`revalidateTag()`, `revalidatePath()`) and for
+   * its `after()` promises, also those registered while they run, then
+   * rejects with the first task error.
    */
   executeAfter(): Promise<void>;
   /** Drops the `after()` callbacks registered so far and from now on. */
@@ -37,9 +40,11 @@ export function installAfterTaskRunner(ctx: UnifiedRequestContext): AfterTaskRun
   return {
     async executeAfter() {
       await closeAfterResponse(ctx);
+      await drainAfterRevalidations(ctx);
       while (afterPromises.length > 0) {
         await Promise.all(afterPromises.splice(0));
         await closeAfterResponse(ctx);
+        await drainAfterRevalidations(ctx);
       }
       if (taskError) throw taskError.error;
     },
@@ -49,6 +54,22 @@ export function installAfterTaskRunner(ctx: UnifiedRequestContext): AfterTaskRun
       void closeAfterResponse(ctx);
     },
   };
+}
+
+/**
+ * Waits for the cache invalidations queued so far on `ctx`, as Next.js'
+ * AfterContext runs its callbacks under `withExecuteRevalidates()`
+ * (server/after/after-context.ts). A failure is only logged: Next.js'
+ * AfterRunner awaits that work through its AwaiterOnce, whose rejections go
+ * to `console.error`, not to `onTaskError` (server/after/run-with-after.ts).
+ */
+async function drainAfterRevalidations(ctx: UnifiedRequestContext): Promise<void> {
+  if (ctx.pendingRevalidations.size === 0 && ctx.pendingCdnTagInvalidations.length === 0) return;
+  try {
+    await runWithRequestContext(ctx, () => _drainPendingRevalidations());
+  } catch (error) {
+    console.error("[vinext] cache revalidation failed:", error);
+  }
 }
 
 /**

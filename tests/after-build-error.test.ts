@@ -38,6 +38,10 @@ const NOT_FOUND_FIXTURE = path.resolve(
   import.meta.dirname,
   "./fixtures/app-after-build-error-not-found",
 );
+const REVALIDATE_FIXTURE = path.resolve(
+  import.meta.dirname,
+  "./fixtures/app-after-build-revalidate",
+);
 const NOT_FOUND_REDIRECT_FIXTURE = path.resolve(
   import.meta.dirname,
   "./fixtures/app-after-build-error-not-found-redirect",
@@ -48,6 +52,7 @@ async function prerenderFixture(
   outDir: string,
   nextConfig?: NextConfigInput,
   basePath?: string,
+  onProgress?: (update: { route: string }) => void,
 ): Promise<PrerenderResult> {
   const rscBundlePath = await buildAppFixture(fixture, nextConfig);
   const { prerenderApp } = await import("../packages/vinext/src/build/prerender.js");
@@ -61,6 +66,7 @@ async function prerenderFixture(
     metadataRoutes: scanMetadataFiles(path.join(fixture, "app")),
     outDir,
     config: await resolveNextConfig(basePath === undefined ? {} : { basePath }),
+    onProgress,
   });
 }
 
@@ -71,7 +77,6 @@ describe("after() errors at build time fail the build", () => {
   // logged here.
   const errorMessages: string[] = [];
   const consoleError = vi.spyOn(console, "error");
-
   beforeAll(async () => {
     consoleError.mockImplementation((...args: unknown[]) => {
       errorMessages.push(args.map(String).join(" "));
@@ -84,7 +89,15 @@ describe("after() errors at build time fail the build", () => {
       // closed `[slug]` route rejects: a render the build leaves to runtime,
       // whose failed after() task must still fail the build.
       async rewrites() {
-        return [{ source: "/rewrite-overlap/aliased", destination: "/rewrite-overlap/target" }];
+        return {
+          // The build gets a public file for this page's path, which the
+          // prerender server serves from the response's static-file signal.
+          beforeFiles: [{ source: "/rewrite-to-public", destination: "/after-build-public.txt" }],
+          afterFiles: [
+            { source: "/rewrite-overlap/aliased", destination: "/rewrite-overlap/target" },
+          ],
+          fallback: [],
+        };
       },
       async headers() {
         return [
@@ -228,6 +241,16 @@ describe("after() errors at build time fail the build", () => {
     });
   }
 
+  it("serves the public file a rewrite routes a page's path to", () => {
+    const entry = result.routes.find((r) => r.route === "/rewrite-to-public");
+    expect(entry, JSON.stringify(entry)).toMatchObject({ status: "rendered" });
+    // Rebuilding the response for its after() work must keep its static-file
+    // signal, or the prerender server answers with an empty body.
+    expect(fs.readFileSync(path.join(outDir, "rewrite-to-public.html"), "utf8")).toBe(
+      "Public file a beforeFiles rewrite serves\n",
+    );
+  });
+
   it("leaves a dynamic page whose after() work throws dynamic, still running and logging that work", async () => {
     expect(result.routes.find((r) => r.route === "/dynamic-page-throws-in-after")).toMatchObject({
       status: "skipped",
@@ -320,6 +343,51 @@ describe("after() errors at build time fail the build", () => {
     expect(() => assertNoFatalPrerenderRoutes(result.routes)).toThrow(
       "My cool error thrown inside after on route",
     );
+  });
+});
+
+// Next.js' AfterContext runs after() callbacks under withExecuteRevalidates()
+// (server/after/after-context.ts), so executeAfter() also waits for the cache
+// invalidations they queue. The build's data cache is a no-op handler, so the
+// CDN adapter's purge is the work there is to wait for.
+describe("after() cache invalidations at build time", () => {
+  const CDN_CACHE_ADAPTER_KEY = Symbol.for("vinext.cdnCacheAdapter");
+  const globals = globalThis as unknown as Record<PropertyKey, unknown>;
+  const purgedTags: string[] = [];
+  let purgedBeforeRouteFinished: boolean | undefined;
+  let outDir: string;
+  let result: PrerenderResult;
+
+  beforeAll(async () => {
+    const { DefaultCdnCacheAdapter } = await import("../packages/vinext/src/shims/cdn-cache.js");
+    // The prerender server runs in this process and uses this adapter.
+    globals[CDN_CACHE_ADAPTER_KEY] = new (class extends DefaultCdnCacheAdapter {
+      override async revalidateTag(tags: string | string[]): Promise<void> {
+        // Long enough for the route to finish first if the build didn't wait.
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        purgedTags.push(...[tags].flat());
+      }
+    })();
+    outDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-after-build-revalidate-"));
+    result = await prerenderFixture(REVALIDATE_FIXTURE, outDir, undefined, undefined, (update) => {
+      if (update.route === "/revalidates-in-after") {
+        purgedBeforeRouteFinished = purgedTags.some((tag) =>
+          tag.includes("after-build-revalidate"),
+        );
+      }
+    });
+  }, 180_000);
+
+  afterAll(() => {
+    delete globals[CDN_CACHE_ADAPTER_KEY];
+    if (outDir) fs.rmSync(outDir, { recursive: true, force: true });
+  });
+
+  it("waits for the invalidations an after() callback queues before it uses the page", () => {
+    expect(result.routes.find((r) => r.route === "/revalidates-in-after")).toMatchObject({
+      status: "rendered",
+    });
+    expect(purgedBeforeRouteFinished).toBe(true);
   });
 });
 

@@ -4,6 +4,7 @@ import {
 } from "vinext/shims/unified-request-context";
 import type { AfterTaskRunner } from "./after-task-runner.js";
 import { markFullyBufferedBody } from "./fully-buffered-response.js";
+import { preserveStaticFileSignal } from "./static-file-signal.js";
 import {
   VINEXT_PRERENDER_AFTER_DYNAMIC_HEADER,
   VINEXT_PRERENDER_AFTER_ERROR_HEADER,
@@ -86,11 +87,14 @@ export async function finishBuildPrerenderResponse(
     }
     const headers = new Headers(response.headers);
     for (const name of BUILD_AFTER_HEADERS) headers.delete(name);
-    return new Response(response.body, {
-      headers,
-      status: response.status,
-      statusText: response.statusText,
-    });
+    return preserveStaticFileSignal(
+      response,
+      new Response(response.body, {
+        headers,
+        status: response.status,
+        statusText: response.statusText,
+      }),
+    );
   }
 
   // Reading the body to its end closes the response, which starts the
@@ -106,12 +110,17 @@ export async function finishBuildPrerenderResponse(
   // Only the runner reports a task's outcome: drop a value next.config
   // headers or middleware put on the response.
   for (const name of BUILD_AFTER_HEADERS) headers.delete(name);
-  return markFullyBufferedBody(
-    new Response(body, {
-      headers,
-      status: response.status,
-      statusText: response.statusText,
-    }),
+  // A public file a rewrite routed to is still served by the host from the
+  // response's static-file signal (prod-server.ts).
+  return preserveStaticFileSignal(
+    response,
+    markFullyBufferedBody(
+      new Response(body, {
+        headers,
+        status: response.status,
+        statusText: response.statusText,
+      }),
+    ),
   );
 }
 
