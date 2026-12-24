@@ -295,18 +295,21 @@ class MockedResponse extends Writable {
       }
     }
     // As Node's ServerResponse, the callback runs after write() returns, never
-    // inside it, with an error once the response was destroyed, such as by an
-    // aborted image request or a write past maximumResponseBody.
+    // inside it, with an error once the response was destroyed by then, such
+    // as by an aborted image request or a write past maximumResponseBody.
     if (callback) {
-      if (this.destroyed) {
+      const done = callback;
+      process.nextTick(() => {
+        if (!this.destroyed) {
+          done();
+          return;
+        }
         const error: NodeJS.ErrnoException = new Error(
           "Cannot call write after a stream was destroyed",
         );
         error.code = "ERR_STREAM_DESTROYED";
-        process.nextTick(callback, error);
-      } else {
-        process.nextTick(callback);
-      }
+        done(error);
+      });
     }
     return !this.destroyed;
   }

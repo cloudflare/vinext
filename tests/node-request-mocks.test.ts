@@ -145,6 +145,27 @@ describe("createNodeImageSourceHost", () => {
     expect(callbackError?.code).toBe("ERR_STREAM_DESTROYED");
   });
 
+  // As Node's ServerResponse, a callback whose write was taken still reports
+  // the response destroyed before it ran, so the writer stops there.
+  it("calls write's callback with an error when the image request aborts before it runs", async () => {
+    const controller = new AbortController();
+    let callbackError: NodeJS.ErrnoException | null | undefined;
+    let called = false;
+    const response = await createNodeImageSourceHost((_req, res) => {
+      res.writeHead(200);
+      res.write(PNG, (error) => {
+        called = true;
+        callbackError = error as NodeJS.ErrnoException | null | undefined;
+      });
+      // Aborted after write() returns, before its callback runs.
+      controller.abort();
+    })(imageRequest, "/source.png", "GET", controller.signal, 50_000_000);
+    expect(response?.status).toBe(200);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(called).toBe(true);
+    expect(callbackError?.code).toBe("ERR_STREAM_DESTROYED");
+  });
+
   // Like Next.js' check of `mocked.res.buffers.length`, a source that writes an
   // empty chunk goes on to type checking, unlike one that writes nothing.
   it("passes an empty write on as a chunk", async () => {
