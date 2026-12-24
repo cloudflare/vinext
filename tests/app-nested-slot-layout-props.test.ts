@@ -152,6 +152,26 @@ function defineNestedSlotTests(getBaseUrl: () => string): void {
     expect(photo.html).toContain("Actual photo page");
   });
 
+  // Next.js's createComponentTree reports a page module without a default
+  // export as an error, never the slot's default, inside an intercepting
+  // branch too.
+  it("answers an intercepting layout's matched slot page without a default export as a page without one", async () => {
+    const sibling = await fetchRsc(getBaseUrl(), "/broken", {
+      headers: { "X-Vinext-Interception-Context": "/gallery" },
+    });
+    expect(sibling.status).toBe(500);
+    expect(await sibling.text()).not.toContain("Intercepted broken info default");
+    const slot = await fetchRsc(getBaseUrl(), "/modal-broken", {
+      headers: { "X-Vinext-Interception-Context": "/" },
+    });
+    expect(slot.status).toBe(500);
+    expect(await slot.text()).not.toContain("Intercepted modal-broken sidebar default");
+    // The intercepted routes themselves still render.
+    const actual = await fetchHtml(getBaseUrl(), "/broken");
+    expect(actual.res.status).toBe(200);
+    expect(actual.html).toContain("Actual broken page");
+  });
+
   it("renders @outer's layout around its default when only @outer/@inner matches (/nested-parallel/other)", async () => {
     const { res, html } = await fetchHtml(getBaseUrl(), "/nested-parallel/other");
     expect(res.status).toBe(200);

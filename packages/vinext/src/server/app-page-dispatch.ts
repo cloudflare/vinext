@@ -154,7 +154,10 @@ import { SIBLING_PAGE_INTERCEPT_SLOT_KEY } from "./app-rsc-route-matching.js";
 import { isUnknownRecord } from "../utils/record.js";
 import { isRscErrorReported } from "./app-rsc-errors.js";
 import { toWholeInterceptingRouteRender } from "./app-page-whole-intercepting-route.js";
-import type { AppPageInterceptBranchSlots } from "./app-page-route-wiring.js";
+import {
+  hasNestedSlotPageWithoutDefaultExport,
+  type AppPageInterceptBranchSlots,
+} from "./app-page-route-wiring.js";
 
 type AppPageParams = Record<string, string | string[]>;
 type AppPageElement = ReactNode | Readonly<Record<string, ReactNode>>;
@@ -752,11 +755,16 @@ function toInterceptOptions(
  * Whether an interception renders, in the matched page's place, a module
  * without a default export: a sibling interception's own page, or, for a
  * whole intercepting route, the slot owner's `default` it renders as its
- * children or its intercepting page (see app-page-element-builder.ts). It
- * answers as a matched page without one.
+ * children or its intercepting page (see app-page-element-builder.ts), or a
+ * page its layouts' own slots match. It answers as a matched page without one.
  */
 function rendersInterceptPageWithoutDefaultExport(interceptOpts: unknown): boolean {
   if (!isUnknownRecord(interceptOpts)) return false;
+  const branchSlots = interceptOpts.interceptBranchSlots as
+    | AppPageInterceptBranchSlots
+    | null
+    | undefined;
+  if (hasNestedSlotPageWithoutDefaultExport({ branch: branchSlots })) return true;
   const pages =
     interceptOpts.interceptSlotKey === SIBLING_PAGE_INTERCEPT_SLOT_KEY &&
     interceptOpts.interceptPage
