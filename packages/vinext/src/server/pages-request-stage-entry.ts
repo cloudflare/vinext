@@ -761,8 +761,12 @@ async function handleRequestImpl(
           return consumed.response;
         });
         if (!isHeadRequest) return responsePromise;
-        return responsePromise.then(async (response) => {
-          await response.body?.cancel();
+        return responsePromise.then((response) => {
+          // HEAD discards the body. Cancel the producer so it stops, but
+          // never let a rejecting or never-settling cancellation fail or
+          // delay the HEAD response (the pattern finalizeRouteHandlerResponse
+          // already uses for auto-implemented App Router HEAD).
+          void response.body?.cancel().catch(() => {});
           return new Response(null, {
             headers: response.headers,
             status: response.status,
