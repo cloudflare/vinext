@@ -420,6 +420,32 @@ describe("prerender static shell validation", () => {
     disposePrerenderStaticShellOwner(owner);
   });
 
+  // Like Next.js's `getCacheSignal()`, which returns null in an
+  // `unstable-cache` work unit: the enclosing call holds the render, so a
+  // detached nested call that never settles doesn't keep it from aborting.
+  it("doesn't wait for an unstable_cache call nested in another one's callback", async () => {
+    const { unstable_cache } = await import("../packages/vinext/src/shims/cache.js");
+    const never = unstable_cache(
+      () => new Promise<string>(() => {}),
+      ["static-shell-nested-never"],
+    );
+    const outer = unstable_cache(async () => {
+      void never();
+      return "outer";
+    }, ["static-shell-nested-outer"]);
+
+    const { owner, render } = startRender();
+    const value = runInPrerenderStaticShellRender(render, () => {
+      // A hole inside <Suspense>.
+      void suspendForPrerenderStaticShell<void>("connection()")?.catch(() => {});
+      return outer();
+    });
+    await expect(value).resolves.toBe("outer");
+    expect(await aborted(render, 2_000)).toBe(true);
+    expect(render.pendingTasks).toBe(0);
+    disposePrerenderStaticShellOwner(owner);
+  });
+
   // Next.js's prerender leaves a short-lived entry out of the static shell
   // whichever caller reads it (use-cache-wrapper.ts): one that joins a fill
   // whose function rejects can't complete the shell by catching the error

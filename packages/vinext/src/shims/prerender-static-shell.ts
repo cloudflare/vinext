@@ -34,6 +34,7 @@
 import { getOrCreateAls } from "./internal/als-registry.js";
 import { makeHangingPromise } from "./internal/make-hanging-promise.js";
 import { trackPromiseUse } from "./internal/track-promise-use.js";
+import { isInsideAnyCacheScope } from "./internal/headers-state.js";
 
 /** The digest of the abort's error as it crosses from Flight to SSR. */
 const HOLE_DIGEST = "VINEXT_PRERENDER_STATIC_SHELL_HOLE";
@@ -511,7 +512,13 @@ export function trackPrerenderStaticShellTask<T>(
   options?: { waitsForInput?: boolean },
 ): Promise<T> {
   const render = activeRender();
-  if (!render) return fn(() => {});
+  // Inside a cache scope (`"use cache"`, `"use cache: private"`,
+  // `unstable_cache`), the work is part of the enclosing cache call, which the
+  // render already waits for. Like Next.js's `getCacheSignal()`, which returns
+  // null in `cache`, `private-cache` and `unstable-cache` work units, nothing
+  // is tracked there: a detached call that never settles mustn't hold the
+  // render's abort off.
+  if (!render || isInsideAnyCacheScope()) return fn(() => {});
   // A task counts in `pendingTasks` only between starting and settling.
   let state: "input" | "pending" | "settled" = "input";
   const start = () => {
