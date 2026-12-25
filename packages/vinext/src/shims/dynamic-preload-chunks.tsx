@@ -88,7 +88,12 @@ export function DynamicPreloadChunks(props: {
     const assetHref = dynamicPreloadHref(file);
     if (assetHref.endsWith(".css")) {
       if (props.assets !== "styles") continue;
-      const href = appendAssetDeploymentIdQuery(assetHref);
+      // Before Vite 8.3.2 every stylesheet href stays unversioned (see
+      // renderVinextBuiltUrl), so this one matches the page's links.
+      const href =
+        process.env.__VINEXT_UNVERSIONED_STYLESHEETS === "1"
+          ? assetHref
+          : appendAssetDeploymentIdQuery(assetHref);
       if (initialStylesheetHrefs?.has(href)) continue;
       preloadLinks.push(
         React.createElement("link", {
