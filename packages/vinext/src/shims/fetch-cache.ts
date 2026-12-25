@@ -52,6 +52,17 @@ import {
 } from "./cache-request-state.js";
 import { getRequestExecutionContext } from "./request-context.js";
 import {
+  getPrerenderStaticShellRender,
+  isInPrerenderStaticShellRender,
+  makePrerenderStaticShellHangingPromise,
+  type PrerenderStaticShellRender,
+  runForPrerenderStaticShellCaller,
+  suspendForPrerenderStaticShell,
+  suspendForPrerenderStaticShellOnCallerRead,
+  trackPrerenderStaticShellTask,
+} from "./prerender-static-shell.js";
+import { trackPromiseUse } from "./internal/track-promise-use.js";
+import {
   getRequestContext,
   isInsideUnifiedScope,
   runWithUnifiedStateMutation,
@@ -857,6 +868,18 @@ type PendingUncachedFetch = { url?: string };
  */
 class ConsumptionTrackedPromise<T> extends Promise<T> {
   pending: PendingUncachedFetch | undefined;
+  /**
+   * The validating render that left this fetch unissued. Consuming it in that
+   * render opens a hole; anywhere else it's a normal promise bound to that
+   * render's lifetime, as Next.js's hanging promise is.
+   */
+  staticShellRender: PrerenderStaticShellRender | undefined;
+  /**
+   * Opens a hole the fetch's own code left in the validating render (an
+   * explicit `no-store`) once the caller reads this promise: `then`, `catch`
+   * or `finally`.
+   */
+  staticShellCallerRead: (() => void) | undefined;
 
   static track<T>(source: PromiseLike<T>, pending: PendingUncachedFetch): Promise<T> {
     const tracked = new ConsumptionTrackedPromise<T>((resolve, reject) => {
@@ -866,15 +889,40 @@ class ConsumptionTrackedPromise<T> extends Promise<T> {
     return tracked;
   }
 
+  /**
+   * A fetch the static shell validation leaves unissued. It settles as
+   * `hanging` does: pending while the render validates, rejected once the
+   * render's request is done, like Next.js's `makeDynamicHangingPromise`.
+   */
+  static unissued<T>(
+    hanging: Promise<T>,
+    pending: PendingUncachedFetch,
+    render: PrerenderStaticShellRender,
+  ): Promise<T> {
+    return carryPendingFetch(ConsumptionTrackedPromise.track(hanging, pending), pending, render);
+  }
+
   // oxlint-disable-next-line unicorn/no-thenable -- a Promise subclass; await must reach this then
   override then<TResult1 = T, TResult2 = never>(
     onfulfilled?: ((value: T) => TResult1 | PromiseLike<TResult1>) | null,
     onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null,
   ): Promise<TResult1 | TResult2> {
+    this.staticShellCallerRead?.();
     recordPendingFetch(this.pending);
+    const pending = this.pending;
+    if (this.staticShellRender && this.staticShellRender === getPrerenderStaticShellRender()) {
+      // The build's static shell validation never issued this fetch: its
+      // consumer in the same render suspends here, as on Next.js's hanging
+      // promise. Another render, such as a concurrent prerender awaiting it
+      // through module scope, waits for it to settle with its render.
+      const hole = suspendForPrerenderStaticShell<T>("fetch()");
+      if (hole) return hole.then(onfulfilled, onrejected);
+    }
     // A derived promise, such as a memoized `fetch(url).then(r => r.json())`,
-    // records again in whichever request awaits it later.
-    return carryPendingFetch(super.then(onfulfilled, onrejected), this.pending);
+    // records again in whichever request awaits it later. One derived in
+    // another render stays bound to the render that left the fetch unissued,
+    // which still suspends on it.
+    return carryPendingFetch(super.then(onfulfilled, onrejected), pending, this.staticShellRender);
   }
 
   // A detached handler still runs once the fetch settles, where Next.js's
@@ -883,6 +931,7 @@ class ConsumptionTrackedPromise<T> extends Promise<T> {
   override catch<TResult = never>(
     onrejected?: ((reason: unknown) => TResult | PromiseLike<TResult>) | null,
   ): Promise<T | TResult> {
+    this.staticShellCallerRead?.();
     const pending = this.pending;
     const result = super.then(
       undefined,
@@ -893,10 +942,11 @@ class ConsumptionTrackedPromise<T> extends Promise<T> {
           }
         : onrejected,
     );
-    return carryPendingFetch(result, pending);
+    return carryPendingFetch(result, pending, this.staticShellRender);
   }
 
   override finally(onfinally?: (() => void) | null): Promise<T> {
+    this.staticShellCallerRead?.();
     const pending = this.pending;
     const run =
       typeof onfinally === "function"
@@ -914,12 +964,30 @@ class ConsumptionTrackedPromise<T> extends Promise<T> {
             }),
         )
       : super.then();
-    return carryPendingFetch(result, pending);
+    return carryPendingFetch(result, pending, this.staticShellRender);
   }
 }
 
-function carryPendingFetch<T>(promise: Promise<T>, pending: PendingUncachedFetch | undefined) {
-  if (pending && promise instanceof ConsumptionTrackedPromise) promise.pending = pending;
+/**
+ * Carries the pending fetch onto a derived promise. A fetch the static shell
+ * validation left unissued doesn't settle while the render validates, so a
+ * promise derived through `catch()` or `finally()` opens the hole too when
+ * it's consumed in that render. Once the render's request is done such a promise rejects,
+ * and one nobody consumed rejects silently.
+ */
+function carryPendingFetch<T>(
+  promise: Promise<T>,
+  pending: PendingUncachedFetch | undefined,
+  staticShellRender?: PrerenderStaticShellRender,
+) {
+  if (promise instanceof ConsumptionTrackedPromise) {
+    if (pending) promise.pending = pending;
+    if (staticShellRender) {
+      promise.staticShellRender = staticShellRender;
+      // The native `then`: consuming it here mustn't record the fetch or open a hole.
+      void Promise.prototype.then.call(promise, undefined, () => {});
+    }
+  }
   return promise;
 }
 
@@ -949,6 +1017,19 @@ function recordAutoNoCacheFetchObservation(
   if (isInsideAnyCacheScope()) return;
   addDynamicFetchObservation(input);
   markNoCacheConfigFetch(input, hasNoExplicitCacheConfig);
+}
+
+/**
+ * Next.js leaves a fetch that resolves to revalidate 0 (`no-store`, `no-cache`,
+ * `revalidate: 0`) hanging in a prerender. In the build's static shell
+ * validation, the page's own such fetch suspends instead of running.
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/lib/patch-fetch.ts
+ */
+function suspendUncachedPageFetch(): Promise<Response> | null {
+  if (isInsideAnyCacheScope()) return null;
+  // The fetch's own code returns the hole: it opens once the caller reads the
+  // promise `fetch()` returned (see the fetch wrapper below).
+  return suspendForPrerenderStaticShellOnCallerRead<Response>("fetch()");
 }
 
 function markUncachedFetchForPageOutput(input: string | URL | Request): void {
@@ -1233,6 +1314,36 @@ function resolveSegmentCacheDirective(
   return cacheDirective;
 }
 
+/**
+ * Next.js's `hasNoExplicitCacheConfig` (server/lib/patch-fetch.ts): no route
+ * `fetchCache` (even "auto"), no call-level cache mode other than "default",
+ * and no `next.revalidate`. Tags don't count. With cacheComponents, a
+ * prerender leaves such a fetch hanging. Like Next.js's `getNextField`, the
+ * `revalidate` of `init.next` wins, and a Request input's own `next` is read
+ * when `init` doesn't set one.
+ */
+function hasNoExplicitFetchCacheConfig(
+  state: ReturnType<typeof _getState>,
+  input: string | URL | Request,
+  init: RequestInit | undefined,
+): boolean {
+  const requestedCacheDirective = getFetchCacheDirective(input, init);
+  const initRevalidate = (
+    (init as ExtendedRequestInit | undefined)?.next as NextFetchOptions | undefined
+  )?.revalidate;
+  const revalidate =
+    initRevalidate !== undefined
+      ? initRevalidate
+      : input instanceof Request
+        ? (input as Request & { next?: NextFetchOptions }).next?.revalidate
+        : undefined;
+  return (
+    state.currentFetchCacheMode === null &&
+    (requestedCacheDirective === undefined || requestedCacheDirective === "default") &&
+    (revalidate === undefined || revalidate === null)
+  );
+}
+
 function getFetchCacheDirective(
   input: string | URL | Request,
   init: RequestInit | undefined,
@@ -1503,15 +1614,8 @@ function createPatchedFetch(): typeof globalThis.fetch {
     };
     const fetchCacheMode = state.currentFetchCacheMode;
     const requestedCacheDirective = getFetchCacheDirective(input, init);
-    // Next.js's `hasNoExplicitCacheConfig` (server/lib/patch-fetch.ts): no
-    // route `fetchCache` (even "auto"), no call-level cache mode other than
-    // "default", and no `next.revalidate`. Tags don't count. With
-    // cacheComponents, a prerender leaves such a fetch hanging.
     const hasNoExplicitCacheConfig =
-      tracksUncachedFetches &&
-      fetchCacheMode === null &&
-      (requestedCacheDirective === undefined || requestedCacheDirective === "default") &&
-      (nextOpts?.revalidate === undefined || nextOpts.revalidate === null);
+      tracksUncachedFetches && hasNoExplicitFetchCacheConfig(state, input, init);
     // Next.js's `validateRevalidate` throws "Invalid revalidate value" for this
     // whatever the fetch's other cache settings (unless they force it to 0,
     // which makes the page dynamic anyway), so Next.js never stores its page.
@@ -1567,6 +1671,8 @@ function createPatchedFetch(): typeof globalThis.fetch {
       // Strip the `next` property before passing to real fetch
       const cleanInit = stripNextFromInit(init);
       markUncachedFetchForPageOutput(input);
+      const staticShellHole = suspendUncachedPageFetch();
+      if (staticShellHole) return staticShellHole;
       return recordFetchOutcome(await dedupeFetch(input, cleanInit), "skip", skipReason);
     }
 
@@ -1623,6 +1729,8 @@ function createPatchedFetch(): typeof globalThis.fetch {
         if (routeRevalidate === 0) {
           const cleanInit = stripNextFromInit(init);
           markUncachedFetchForPageOutput(input);
+          const staticShellHole = suspendUncachedPageFetch();
+          if (staticShellHole) return staticShellHole;
           return recordFetchOutcome(await dedupeFetch(input, cleanInit), "skip", "revalidate: 0");
         }
         // Tags aren't a cache config, so with cacheComponents Next.js leaves
@@ -1851,8 +1959,43 @@ function createPatchedFetch(): typeof globalThis.fetch {
     if ((init?.next as InternalNextFetchOptions | undefined)?.internal === true) {
       return originalFetch(input, init);
     }
-    const run = () => traceAppFetch(input, init, (span) => patchedFetch(input, init, span));
-    return tracksUncachedFetches ? recordUncachedFetchWhenConsumed(run) : run();
+    // Like Next.js's prerender, the build's static shell validation leaves a
+    // page fetch with no cache config unissued: whoever consumes it suspends.
+    // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/lib/patch-fetch.ts
+    if (tracksUncachedFetches && isInPrerenderStaticShellRender() && !isInsideAnyCacheScope()) {
+      const state = _getState();
+      const render = getPrerenderStaticShellRender();
+      const hanging =
+        render &&
+        !state.isDraftMode &&
+        !isDraftModeEnabled() &&
+        hasNoExplicitFetchCacheConfig(state, input, init)
+          ? makePrerenderStaticShellHangingPromise<Response>("fetch()")
+          : null;
+      if (render && hanging) {
+        return ConsumptionTrackedPromise.unissued(
+          hanging,
+          { url: getFetchObservationUrl(input) },
+          render,
+        );
+      }
+    }
+    // The build's static shell validation waits for the fetch. A fetch it
+    // leaves hanging (an explicit `no-store`) opens its hole once the caller
+    // reads the returned promise, not when the fetch's own code returns it.
+    const run = () =>
+      trackPrerenderStaticShellTask(() =>
+        traceAppFetch(input, init, (span) => patchedFetch(input, init, span)),
+      );
+    const { result, read } = runForPrerenderStaticShellCaller(() =>
+      tracksUncachedFetches ? recordUncachedFetchWhenConsumed(run) : run(),
+    );
+    if (!read) return result;
+    if (result instanceof ConsumptionTrackedPromise) {
+      result.staticShellCallerRead = read;
+      return result;
+    }
+    return trackPromiseUse(result, read);
   }) as typeof globalThis.fetch;
 }
 

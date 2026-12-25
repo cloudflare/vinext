@@ -100,6 +100,11 @@ import {
 import { RSC_FORM_STATE_GLOBAL } from "../client/browser-globals.js";
 import { ssrServerConsumerManifest } from "./app-client-reference-manifest.js";
 import { isPprFallbackShellAbortError } from "vinext/shims/ppr-fallback-shell";
+import {
+  beginPrerenderStaticShellHtml,
+  isPrerenderStaticShellHoleError,
+  reportPrerenderStaticShellMissing,
+} from "vinext/shims/prerender-static-shell";
 import DefaultGlobalError from "vinext/shims/default-global-error";
 import { appendAssetDeploymentIdQuery } from "../utils/deployment-id.js";
 import { ssrAppRouterInstance } from "./app-ssr-router-instance.js";
@@ -608,10 +613,24 @@ export async function handleSsr(
       options?.scriptNonce,
       assetCrossOrigin,
     );
-    await clientReferencePreloader.preload(
-      routeReferences?.references,
-      streamedReferences?.streamed,
-    );
+    // A build prerender that validates the page's static shell validates its
+    // HTML render too. The route's client modules evaluate outside it, and the
+    // render waits for those it asks for while they still load, as Next.js's
+    // prerender waits for its pending module loads. A fallback document
+    // (`not-found.tsx`, an error boundary) only validates its Flight render:
+    // like Next.js's fallback recovery, its HTML render isn't held to a static
+    // shell. A PPR fallback shell suspends on its own.
+    const staticShellHtml =
+      options?.isBoundaryRender || options?.pprFallbackShellSignal
+        ? null
+        : beginPrerenderStaticShellHtml();
+    const preloadReferences = () =>
+      clientReferencePreloader.preload(routeReferences?.references, streamedReferences?.streamed);
+    await (staticShellHtml ? staticShellHtml.load(preloadReferences) : preloadReferences());
+    const renderStaticShellHtml = <T>(
+      signal: AbortSignal | undefined,
+      renderHtml: (signal: AbortSignal | undefined) => T,
+    ): T => (staticShellHtml ? staticShellHtml.render(signal, renderHtml) : renderHtml(signal));
 
     setNavigationContext(ssrNavigationContext);
 
@@ -886,6 +905,11 @@ export async function handleSsr(
             if (isAppRenderAbortError(error) || htmlCancellation.isReason(error)) {
               return undefined;
             }
+            // A hole the build's static shell validation aborted inside a
+            // <Suspense> boundary: the shell stands, so it's not an error.
+            if (isPrerenderStaticShellHoleError(error)) {
+              return getNextErrorDigest(error) ?? undefined;
+            }
 
             errorMetaRenderer.capture(error);
 
@@ -1087,9 +1111,9 @@ export async function handleSsr(
           let streamingHtmlStream: Awaited<ReturnType<typeof renderToReadableStream>> | undefined;
           try {
             streamingHtmlStream = await runWithStreamedClientReferences(streamedReferences, () =>
-              renderToReadableStream(ssrRoot, {
-                ...renderOptions,
-              }),
+              renderStaticShellHtml(renderOptions.signal, (signal) =>
+                renderToReadableStream(ssrRoot, { ...renderOptions, signal }),
+              ),
             );
             renderComplete = streamingHtmlStream.allReady;
 
@@ -1102,6 +1126,12 @@ export async function handleSsr(
             htmlStream = streamingHtmlStream;
           } catch (error) {
             void streamingHtmlStream?.cancel().catch(() => {});
+            // A hole outside <Suspense> left the route without a static shell,
+            // which fails its build prerender.
+            if (isPrerenderStaticShellHoleError(error)) {
+              reportPrerenderStaticShellMissing();
+              throw error;
+            }
             let caughtRoot = prepareCaughtNotFoundRoot(error);
             if (caughtRoot) {
               for (;;) {
@@ -1111,7 +1141,9 @@ export async function handleSsr(
                 try {
                   const root = caughtRoot;
                   caughtHtmlStream = await runWithStreamedClientReferences(streamedReferences, () =>
-                    renderToReadableStream(root, renderOptions),
+                    renderStaticShellHtml(renderOptions.signal, (signal) =>
+                      renderToReadableStream(root, { ...renderOptions, signal }),
+                    ),
                   );
                   if (options?.waitForAllReady === true) await caughtHtmlStream.allReady;
                   renderComplete = caughtHtmlStream.allReady;
@@ -1120,6 +1152,12 @@ export async function handleSsr(
                   htmlStream = caughtHtmlStream;
                 } catch (caughtRenderError) {
                   void caughtHtmlStream?.cancel().catch(() => {});
+                  // The caught document's shell failed on a hole: the route has
+                  // no static shell either, whichever error came first.
+                  if (isPrerenderStaticShellHoleError(caughtRenderError)) {
+                    reportPrerenderStaticShellMissing();
+                    throw caughtRenderError;
+                  }
                   const widenedRoot = widenCaughtNotFoundRoot(error, caughtRenderError);
                   if (widenedRoot) {
                     caughtRoot = widenedRoot;

@@ -27,6 +27,10 @@ import {
   createPprFallbackShellSuspensePromise,
   getPprFallbackShellState,
 } from "./ppr-fallback-shell.js";
+import {
+  createPrerenderStaticShellHole,
+  isPrerenderStaticShellValidating,
+} from "./prerender-static-shell.js";
 import { getMiddlewareRequestHeaders } from "./internal/middleware-request-headers-scope.js";
 import { workUnitAsyncStorage } from "./internal/work-unit-async-storage.js";
 import { suppressHangingPromiseAbortRejections } from "./internal/make-hanging-promise.js";
@@ -361,12 +365,19 @@ export function preparePrerenderRequestApiBailout(
   // leave the build without `404.html`, or waiting on a Suspense boundary
   // that never completes. The marker header alone doesn't count, as a
   // subrequest can forward it to a route that matches.
+  // A read outside the page render while it validates its static shell, such
+  // as `headers()` in `generateMetadata()`, reads the request and only marks
+  // the route dynamic: ending the prerender here would skip the route before
+  // the validation finds a hole the page leaves outside <Suspense>, which
+  // Next.js still reports beside dynamic metadata (`dynamic-metadata-error-route`
+  // in test/e2e/app-dir/cache-components-errors).
   if (
     !hangs ||
     headersContext?.forceStatic ||
     headersContext?.prerenderNotFound ||
     getMiddlewareRequestHeaders() !== undefined ||
-    getPprFallbackShellState() !== null
+    getPprFallbackShellState() !== null ||
+    isPrerenderStaticShellValidating()
   ) {
     return null;
   }
@@ -383,6 +394,22 @@ export function preparePrerenderRequestApiBailout(
       }),
     );
   };
+}
+
+/**
+ * The build's page render that validates its static shell suspends here
+ * instead of reading the request. Like Next.js's hanging `cookies()` and
+ * `headers()`, whose use it tracks (`makeSessionDataHangingPromise`), the
+ * hole counts once the application reads the promise, by awaiting it or by a
+ * synchronous property read: a call nobody reads holds no part of the shell
+ * up.
+ */
+function _suspendForPrerenderStaticShell<T extends object>(
+  expression: string,
+): (Promise<T> & T) | null {
+  const hole = createPrerenderStaticShellHole<T>(expression);
+  if (!hole) return null;
+  return _decorateSuspendingRequestApiPromise(trackPromiseUse(hole.promise, hole.open), hole.open);
 }
 
 // One hanging promise per prerender and API, as Next.js caches them by
@@ -1157,6 +1184,8 @@ export function headers(): Promise<Headers> & Headers {
   if (fallbackShellPromise) {
     return _decorateSuspendingRequestApiPromise(fallbackShellPromise);
   }
+  const staticShellHole = _suspendForPrerenderStaticShell<Headers>("headers()");
+  if (staticShellHole) return staticShellHole;
   const prerenderPromise = suspendPrerenderRequestApi<Headers>("headers");
   if (prerenderPromise) return prerenderPromise;
 
@@ -1203,6 +1232,8 @@ function cookiesImpl(): Promise<RequestCookies> & RequestCookies {
   if (fallbackShellPromise) {
     return _decorateSuspendingRequestApiPromise(fallbackShellPromise);
   }
+  const staticShellHole = _suspendForPrerenderStaticShell<RequestCookies>("cookies()");
+  if (staticShellHole) return staticShellHole;
   const prerenderPromise = suspendPrerenderRequestApi<RequestCookies>("cookies");
   if (prerenderPromise) return prerenderPromise;
 

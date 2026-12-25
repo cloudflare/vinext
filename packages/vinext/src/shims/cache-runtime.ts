@@ -51,9 +51,14 @@ import {
   runWithDetachedFetchObservations,
 } from "./fetch-cache.js";
 import { getOrCreateAls } from "./internal/als-registry.js";
+import {
+  getStaticPageGenerationTimeoutSeconds,
+  readSecondsDefine,
+} from "./internal/static-page-generation-timeout.js";
 import { isWellKnownProperty } from "./internal/thenable-well-known-properties.js";
 import {
   createUseCacheAccessError,
+  isInsideAnyCacheScope,
   isRenderDynamicLatched,
   recordInvalidDynamicUsageError,
 } from "./internal/headers-state.js";
@@ -84,6 +89,12 @@ import {
 } from "./cacheability-classification.js";
 import { workUnitAsyncStorage } from "./internal/work-unit-async-storage.js";
 import { suppressHangingPromiseAbortRejections } from "./internal/make-hanging-promise.js";
+import {
+  isInPrerenderStaticShellRender,
+  suspendForPrerenderStaticShellOnCallerRead,
+  trackPrerenderStaticShellCallerRead,
+  trackPrerenderStaticShellTask,
+} from "./prerender-static-shell.js";
 import type { VinextCacheFunctionInvocation } from "../server/multi-stage.js";
 import { shareIsolatePromise } from "../server/isolate-shared-promise.js";
 import { isInsideWorkStoreScope } from "./internal/work-store-scope.js";
@@ -129,12 +140,48 @@ const MIN_PREFETCHABLE_STALE = 30;
  * stale into its own entry instead, which is checked when it is read.
  *
  * vinext has no partial shell for such a route, so the entry makes the render
- * dynamic, like `cookies()`, and suspends in a PPR fallback shell.
+ * dynamic, like `cookies()`, and suspends in a PPR fallback shell. The
+ * build's static shell validation leaves out more entries
+ * (`suspendDynamicEntryInStaticShell`).
  */
-function excludeUnprefetchableEntry<T>(stale: number | undefined, value: T): T | Promise<T> {
-  if (!isUnprefetchableInRender(stale)) return value;
+function excludeUnprefetchableEntry<T>(life: CacheEntryLife | undefined, value: T): T | Promise<T> {
+  const staticShellHole = suspendDynamicEntryInStaticShell<T>(life);
+  if (staticShellHole) return staticShellHole;
+  if (!isUnprefetchableInRender(life?.stale)) return value;
   markDynamicUsage();
   return suspendInPprFallbackShell<T>('dynamic "use cache"') ?? value;
+}
+
+/** An entry's life, from its cache life or its stored cache-control. */
+type CacheEntryLife = { stale?: number; revalidate?: number | false; expire?: number };
+
+/**
+ * Like Next.js's `prerender` work unit (use-cache-wrapper.ts), which returns a
+ * hanging promise for an outermost entry with `revalidate: 0` or an `expire`
+ * under `MIN_PRERENDERABLE_EXPIRE`, and for one with a stale time under
+ * `MIN_PREFETCHABLE_STALE`, the build's render that validates its static
+ * shell suspends on such an entry: outside `<Suspense>` it fails the route.
+ * An enclosing cache runs in a `cache` work unit, and an unstable_cache
+ * callback in an `unstable-cache` one, where nothing suspends (vinext runs the
+ * callback in the prerender's work unit, inside its own cache scope). vinext
+ * has no partial shell, so the entry makes the render dynamic too.
+ */
+function suspendDynamicEntryInStaticShell<T>(life: CacheEntryLife | undefined): Promise<T> | null {
+  if (!life || workUnitAsyncStorage.getStore()?.type !== "prerender") return null;
+  if (isInsideAnyCacheScope()) return null;
+  const excluded =
+    life.revalidate === 0 ||
+    (life.expire !== undefined && life.expire < DYNAMIC_EXPIRE) ||
+    (life.stale !== undefined && life.stale < MIN_PREFETCHABLE_STALE);
+  if (!excluded || !isInPrerenderStaticShellRender()) return null;
+  markDynamicUsage();
+  // The call returns the hole through its caller's promise: it opens once the
+  // caller reads it (see `invoke` in `registerCachedFunction`).
+  const hole = suspendForPrerenderStaticShellOnCallerRead<T>('dynamic "use cache"');
+  // Like Next.js, which ends the call's cache read before it returns the
+  // hanging promise, the call stops holding the owning prerender open.
+  if (hole) useCacheFillTimeoutStorage.getStore()?.endRead?.();
+  return hole;
 }
 
 function isUnprefetchableInRender(stale: number | undefined): boolean {
@@ -192,6 +239,8 @@ async function excludeUnprefetchableRejection<R>(
       rejectedLife = life;
     });
   } catch (error) {
+    const staticShellHole = suspendDynamicEntryInStaticShell<R>(rejectedLife);
+    if (staticShellHole) return staticShellHole;
     if (rejectedLife && isUnprefetchableInRender(rejectedLife.stale)) {
       markDynamicUsage();
       const suspended = suspendInPprFallbackShell<R>('dynamic "use cache"');
@@ -273,26 +322,6 @@ export class UseCacheTimeoutError extends Error {
       `Route "${route}": ` +
         'A `"use cache"` function took too long during prerendering. The most common cause is passing unresolved request-specific arguments, such as `params` or `searchParams`, into the cached function. Resolve the data before calling the function and pass only the values you need.\nLearn more: https://nextjs.org/docs/messages/next-request-in-use-cache',
     );
-  }
-}
-
-// The define holds the resolved config value as a string, which may be
-// `"Infinity"`: like Next.js, any configured number is used as is.
-function readSecondsDefine(value: string | undefined): number | undefined {
-  if (value === undefined || value === "") return undefined;
-  // The plugin writes the resolved config value, which may be NaN, as
-  // Next.js keeps a configured NaN.
-  return Number(value);
-}
-
-function getStaticPageGenerationTimeoutSeconds(): number {
-  try {
-    // Keep this direct reference so Vite's define transform can inline it for
-    // Worker bundles where the process global might not exist at runtime.
-    return readSecondsDefine(process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT) ?? 60;
-  } catch (error) {
-    if (error instanceof ReferenceError) return 60;
-    throw error;
   }
 }
 
@@ -386,10 +415,22 @@ function prepareUseCacheFillTimeout(
       // Next.js leaves a prerender's code after a dynamic API suspended, so it
       // never runs a fill there. vinext's prerender carries on, and skips the
       // page as dynamic: a fill started once the render turned dynamic is
-      // one Next.js doesn't run, and gets no timeout.
-      if (isRenderDynamicLatched()) return undefined;
+      // one Next.js doesn't run, and gets no timeout. A render that validates
+      // its static shell suspends at each dynamic API as Next.js's does, so a
+      // fill it still runs (after an unawaited `headers()`, say) is one
+      // Next.js runs too, and keeps its timeout: the validation waits for it.
+      if (isRenderDynamicLatched() && !isInPrerenderStaticShellRender()) return undefined;
       route = workUnit.route;
       record = (error) => workUnit.signalPrerenderError?.(error);
+      // vinext runs an unstable_cache callback in the prerender's work unit.
+      // Next.js runs it in an `unstable-cache` one, whose `getCacheSignal()` is
+      // null: a call made there holds the prerender only through the
+      // unstable_cache call that awaits it, so a detached one that never
+      // settles can't hold it open. Next.js arms no fill timer there either,
+      // and bounds such a call by `staticPageGenerationTimeout` instead, which
+      // vinext doesn't have: the timer stays, so an awaited call still fails
+      // the page rather than hang the build.
+      if (isInsideAnyCacheScope()) break;
       track = workUnit.trackPrerenderCacheRead;
       trackLookup = workUnit.trackPrerenderCacheLookup;
       inputReady = workUnit.prerenderCacheInputReady;
@@ -1393,7 +1434,18 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
   const isDevPrivate = isDev && cacheVariant === "private";
   const devRegistrationKey = isDevPrivate ? `:dev-registration:${nextDevRegistrationId()}` : "";
 
+  // In the build's render that validates its static shell, a hole the call
+  // leaves (a private cache, a short-lived entry) opens once the caller reads
+  // the call's promise, as Next.js's hanging promise holds the shell up only
+  // where something awaits it: a call nobody reads holds nothing up.
   const invoke = (
+    args: TArgs,
+    caller: (...args: never[]) => unknown,
+    replay?: CacheFlightArguments,
+  ): Promise<TResult> =>
+    trackPrerenderStaticShellCallerRead(() => invokeForCaller(args, caller, replay));
+
+  const invokeForCaller = (
     args: TArgs,
     // The function the call came through, where the timeout error's stack starts.
     caller: (...args: never[]) => unknown,
@@ -1414,6 +1466,12 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       // the cache boundary, before key serialization or any private user code.
       markDynamicUsage();
       const expression = '"use cache: private"';
+      // Like Next.js's prerender, which returns
+      // `makeUnknownRuntimeDataHangingPromise` for a private cache, the build's
+      // render that validates its static shell suspends here: outside
+      // `<Suspense>` it fails the route.
+      const staticShellHole = suspendForPrerenderStaticShellOnCallerRead<TResult>(expression);
+      if (staticShellHole) return staticShellHole;
       const workUnit = workUnitAsyncStorage.getStore();
       const isPrerenderWorkUnit =
         workUnit?.type === "prerender" ||
@@ -1451,6 +1509,9 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
     // before the fill settles must still settle it, or later requests for the
     // key would wait on it forever.
     let registeredFillLeader: CacheFillLeader | undefined;
+    // The build's static shell validation waits for the call once its
+    // arguments are encoded.
+    let staticShellInputReady = () => {};
     const lookupAndFill = async (
       inputTimeout: UseCacheInputTimeout | undefined,
     ): Promise<TResult> => {
@@ -1551,6 +1612,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           ),
           isPageInvocation ? pagePropsArgIndex : undefined,
         ));
+      staticShellInputReady();
       // The key is built: from here the fill's own timer bounds the call.
       inputTimeout?.clear();
       if (!replay && layoutPropsArgIndex !== -1) {
@@ -1591,7 +1653,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         const execution = await excludeUnprefetchableRejection((onRejected) =>
           executeWithContext(callFn, callArgs, cacheVariant, rsc, onRejected),
         );
-        return excludeUnprefetchableEntry(execution.stale, execution.result);
+        return excludeUnprefetchableEntry(execution.effectiveLife, execution.result);
       }
 
       // "use cache: private" uses per-request in-memory cache. In dev, a miss
@@ -1694,7 +1756,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         const execution = await excludeUnprefetchableRejection((onRejected) =>
           executeWithContext(callFn, callArgs, cacheVariant, rsc, onRejected),
         );
-        return excludeUnprefetchableEntry(execution.stale, execution.result);
+        return excludeUnprefetchableEntry(execution.effectiveLife, execution.result);
       }
 
       // Shared cache: plain "use cache" in this isolate's memory, "use cache:
@@ -1791,6 +1853,12 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
             if (!(excludesShortStale && isOmittedFromRender(cacheControl.stale))) {
               recordRequestScopedCacheControl(cacheControl);
             }
+            // As the leader's `excludeUnprefetchableRejection` does, the build's
+            // static shell validation suspends on a short-lived entry.
+            if (rejected && excludesShortStale) {
+              const staticShellHole = suspendDynamicEntryInStaticShell<TResult>(cacheControl);
+              if (staticShellHole) return staticShellHole;
+            }
             if (rejected && excludesShortStale && isUnprefetchableInRender(cacheControl.stale)) {
               markDynamicUsage();
               const suspended = suspendInPprFallbackShell<TResult>('dynamic "use cache"');
@@ -1818,9 +1886,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           readRootParamNames: fill.readRootParamNames,
           life: fill.cacheControl && cacheControlToLife(fill.cacheControl),
         });
-        return excludesShortStale
-          ? excludeUnprefetchableEntry(fill.cacheControl?.stale, result)
-          : result;
+        return excludesShortStale ? excludeUnprefetchableEntry(fill.cacheControl, result) : result;
       }
       const fillLeader = replay ? undefined : leadCacheFill(cacheKey);
       registeredFillLeader = fillLeader;
@@ -2153,7 +2219,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         }
         // A background regeneration doesn't feed the request that served the stale value.
         return propagate && excludesShortStale
-          ? excludeUnprefetchableEntry(effectiveLife.stale, finalResult)
+          ? excludeUnprefetchableEntry(effectiveLife, finalResult)
           : finalResult;
       };
 
@@ -2207,9 +2273,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
             const staleEntry = existing;
             regenerateInBackground(id, cacheKey, () => generate(false, staleEntry));
           }
-          return excludesShortStale
-            ? excludeUnprefetchableEntry(cacheControl.stale, result)
-            : result;
+          return excludesShortStale ? excludeUnprefetchableEntry(cacheControl, result) : result;
         } catch {
           // Corrupted entry, fall through to re-execute
         }
@@ -2222,21 +2286,29 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       }
       return generation;
     };
-    return runWithUseCacheFillTimeout(fillTimeout, () =>
-      trackPprFallbackShellCacheTask(() => {
-        const inputTimeout = replay ? undefined : startUseCacheInputTimeout(fillTimeout);
-        const lookup = lookupAndFill(inputTimeout);
-        if (inputTimeout) lookup.then(inputTimeout.clear, inputTimeout.clear);
-        // A failed function has already failed the fill (only the first
-        // settlement counts); any other failure lets joiners run their own lookup.
-        lookup.catch(() => registeredFillLeader?.settle(null));
-        // The call's read of the owning prerender ends when it settles.
-        if (fillTimeout?.track) {
-          const endRead = () => fillTimeout.endRead?.();
-          lookup.then(endRead, endRead);
-        }
-        return lookup;
-      }, cacheVariant),
+    // The build's static shell validation waits for the fill too, from when
+    // its arguments are encoded: an argument that waits on a hole never is.
+    return trackPrerenderStaticShellTask(
+      (inputReady) => {
+        staticShellInputReady = inputReady;
+        return runWithUseCacheFillTimeout(fillTimeout, () =>
+          trackPprFallbackShellCacheTask(() => {
+            const inputTimeout = replay ? undefined : startUseCacheInputTimeout(fillTimeout);
+            const lookup = lookupAndFill(inputTimeout);
+            if (inputTimeout) lookup.then(inputTimeout.clear, inputTimeout.clear);
+            // A failed function has already failed the fill (only the first
+            // settlement counts); any other failure lets joiners run their own lookup.
+            lookup.catch(() => registeredFillLeader?.settle(null));
+            // The call's read of the owning prerender ends when it settles.
+            if (fillTimeout?.track) {
+              const endRead = () => fillTimeout.endRead?.();
+              lookup.then(endRead, endRead);
+            }
+            return lookup;
+          }, cacheVariant),
+        );
+      },
+      { waitsForInput: true },
     );
   };
 

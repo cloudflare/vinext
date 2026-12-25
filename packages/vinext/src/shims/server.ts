@@ -18,6 +18,7 @@ import { encodeMiddlewareRequestHeaders } from "../utils/middleware-request-head
 import { validateCookieAttributeValue, validateCookieName } from "./internal/cookie-serialize.js";
 import { parseEdgeRequestCookieHeader } from "../utils/parse-cookie.js";
 import { getRequestExecutionContext } from "./request-context.js";
+import { createPrerenderStaticShellHole } from "./prerender-static-shell.js";
 import { userAgent, userAgentFromString } from "./user-agent.js";
 import {
   bindRequestContextSnapshot,
@@ -1541,6 +1542,15 @@ async function connectionImpl(use: ConnectionUse): Promise<void> {
         );
       });
     });
+    return;
+  }
+  // The build's page render that validates its static shell suspends at the
+  // hole instead of ending the prerender. The hole counts once the caller
+  // reads the promise: awaiting it here doesn't.
+  const staticShellHole = createPrerenderStaticShellHole<void>("connection()");
+  if (staticShellHole) {
+    onConnectionRead(use, staticShellHole.open);
+    await staticShellHole.promise;
     return;
   }
   const bailout = preparePrerenderRequestApiBailout("connection");

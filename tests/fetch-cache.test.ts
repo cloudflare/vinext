@@ -73,6 +73,12 @@ beforeAll(() => {
     else process.env.__NEXT_CACHE_COMPONENTS = previousCacheComponents;
   }
 });
+const {
+  beginPrerenderStaticShellRender,
+  disposePrerenderStaticShellOwner,
+  runInPrerenderStaticShellRender,
+  runWithPrerenderStaticShellOwner,
+} = await import("../packages/vinext/src/shims/prerender-static-shell.js");
 const { getCacheHandler, revalidatePath, revalidateTag, MemoryCacheHandler, setCacheHandler } =
   await import("../packages/vinext/src/shims/cache.js");
 const { consumeDynamicUsage, setHeadersContext } =
@@ -4966,6 +4972,201 @@ describe("fetch cache shim", () => {
       expect(tracedFetchSpans).toEqual([]);
       expect(fetchMock).toHaveBeenCalledOnce();
       expect((fetchMock.mock.calls[0]?.[1]?.next as { internal?: boolean })?.internal).toBe(true);
+    });
+  });
+
+  // Like Next.js's prerender (`makeDynamicHangingPromise` in
+  // server/lib/patch-fetch.ts), the build's static shell validation leaves a
+  // page fetch with no cache config unissued, bound to the render's lifetime.
+  describe("static shell validation", () => {
+    function startStaticShellRender() {
+      const owner = { render: null, fail: () => {} };
+      const render = runWithPrerenderStaticShellOwner(owner, () =>
+        beginPrerenderStaticShellRender("/page"),
+      );
+      if (!render) throw new Error("expected a static shell render");
+      return { owner, render };
+    }
+
+    it("leaves a fetch with no cache config unissued, and rejects it once the render's request is done", async () => {
+      const { owner, render } = startStaticShellRender();
+      const pending = runInPrerenderStaticShellRender(render, () =>
+        fetch("https://api.example.com/static-shell-unissued"),
+      );
+      // A promise derived in the render that nobody consumes rejects silently.
+      runInPrerenderStaticShellRender(render, () => {
+        void pending.finally(() => {});
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      // Consumed after the render, such as by a later request through module scope.
+      disposePrerenderStaticShellOwner(owner);
+      await expect(pending).rejects.toThrow(
+        "Route /page used fetch() during prerendering but the render was aborted.",
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    // A promise the render created and a later request consumes: once the
+    // render's request is done it rejects instead of hanging that request.
+    it("rejects a promise derived from an unissued fetch once the render's request is done", async () => {
+      const { owner, render } = startStaticShellRender();
+      const derived = runInPrerenderStaticShellRender(render, () =>
+        fetch("https://api.example.com/static-shell-derived").then((response) => response.status),
+      );
+      disposePrerenderStaticShellOwner(owner);
+      await expect(derived).rejects.toThrow(
+        "Route /page used fetch() during prerendering but the render was aborted.",
+      );
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    // Like Next.js's hanging promise, which settles as a normal promise once
+    // its render is done, a settled unissued fetch and its caught derivative
+    // give a later validating render their result instead of a new hole.
+    it("gives a later validating render the settled result of another render's unissued fetch", async () => {
+      const first = startStaticShellRender();
+      const { source, caught } = runInPrerenderStaticShellRender(first.render, () => {
+        const source = fetch("https://api.example.com/static-shell-module-scope");
+        return { source, caught: source.catch(() => "fallback") };
+      });
+      disposePrerenderStaticShellOwner(first.owner);
+      await expect(caught).resolves.toBe("fallback");
+      await expect(source).rejects.toThrow();
+
+      const second = startStaticShellRender();
+      try {
+        await expect(
+          runInPrerenderStaticShellRender(second.render, () => caught.then((value) => value)),
+        ).resolves.toBe("fallback");
+        await expect(
+          runInPrerenderStaticShellRender(second.render, () => source.then(() => "fulfilled")),
+        ).rejects.toThrow(
+          "Route /page used fetch() during prerendering but the render was aborted.",
+        );
+      } finally {
+        disposePrerenderStaticShellOwner(second.owner);
+      }
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    // Next.js's hanging promise is bound to the render that made it: another
+    // render awaiting it concurrently, through module scope, gets its result
+    // once that render is done, and opens no hole of its own.
+    it("gives a concurrent validating render the result of another render's unissued fetch", async () => {
+      const first = startStaticShellRender();
+      const second = startStaticShellRender();
+      try {
+        const { source, caught } = runInPrerenderStaticShellRender(first.render, () => {
+          const source = fetch("https://api.example.com/static-shell-concurrent");
+          return { source, caught: source.catch(() => "fallback") };
+        });
+        // Its own render suspends on it.
+        runInPrerenderStaticShellRender(first.render, () => {
+          void caught.then(
+            () => {},
+            () => {},
+          );
+        });
+        expect(first.render.hasHole).toBe(true);
+
+        const fromCaught = runInPrerenderStaticShellRender(second.render, () =>
+          caught.then((value) => value),
+        );
+        const fromSource = runInPrerenderStaticShellRender(second.render, () =>
+          source.then(() => "fulfilled"),
+        );
+        void fromSource.catch(() => {});
+        expect(second.render.hasHole).toBe(false);
+
+        disposePrerenderStaticShellOwner(first.owner);
+        await expect(fromCaught).resolves.toBe("fallback");
+        await expect(fromSource).rejects.toThrow(
+          "Route /page used fetch() during prerendering but the render was aborted.",
+        );
+        expect(second.render.hasHole).toBe(false);
+      } finally {
+        disposePrerenderStaticShellOwner(first.owner);
+        disposePrerenderStaticShellOwner(second.owner);
+      }
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it("suspends the render that left a fetch unissued on a promise another render derived from it", async () => {
+      const first = startStaticShellRender();
+      const second = startStaticShellRender();
+      try {
+        const source = runInPrerenderStaticShellRender(first.render, () =>
+          fetch("https://api.example.com/static-shell-foreign-derived"),
+        );
+        const derived = runInPrerenderStaticShellRender(second.render, () =>
+          source.then((response) => response.status),
+        );
+        void derived.catch(() => {});
+        expect(second.render.hasHole).toBe(false);
+
+        runInPrerenderStaticShellRender(first.render, () => {
+          void derived.then(
+            () => {},
+            () => {},
+          );
+        });
+        expect(first.render.hasHole).toBe(true);
+        expect(second.render.hasHole).toBe(false);
+      } finally {
+        disposePrerenderStaticShellOwner(first.owner);
+        disposePrerenderStaticShellOwner(second.owner);
+      }
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it("leaves an explicit no-store fetch unissued, and rejects it once the render's request is done", async () => {
+      const { owner, render } = startStaticShellRender();
+      const pending = runInPrerenderStaticShellRender(render, () =>
+        fetch("https://api.example.com/static-shell-no-store", { cache: "no-store" }),
+      );
+      disposePrerenderStaticShellOwner(owner);
+      await expect(pending).rejects.toThrow(
+        "Route /page used fetch() during prerendering but the render was aborted.",
+      );
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    // Like Next.js's hanging promise, which holds a prerender up only where
+    // something awaits it: the fetch's own code returning the hole isn't a read.
+    it("opens the hole of an explicit no-store fetch only once the caller reads it", async () => {
+      const { owner, render } = startStaticShellRender();
+      try {
+        const pending = runInPrerenderStaticShellRender(render, () =>
+          fetch("https://api.example.com/static-shell-no-store-unread", { cache: "no-store" }),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        expect(render.hasHole).toBe(false);
+        expect(render.pendingTasks).toBe(0);
+
+        void pending.catch(() => {});
+        expect(render.hasHole).toBe(true);
+      } finally {
+        disposePrerenderStaticShellOwner(owner);
+      }
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it("issues a Request whose own next.revalidate configures it", async () => {
+      const { owner, render } = startStaticShellRender();
+      // Next.js's `getNextField` reads a Request input's `next` when `init`
+      // doesn't set it.
+      const request = Object.assign(new Request("https://api.example.com/static-shell-request"), {
+        next: { revalidate: 60 },
+      });
+      try {
+        const response = await runInPrerenderStaticShellRender(render, () => fetch(request));
+        expect(response).toBeInstanceOf(Response);
+        expect(fetchMock).toHaveBeenCalledOnce();
+      } finally {
+        disposePrerenderStaticShellOwner(owner);
+      }
     });
   });
 });

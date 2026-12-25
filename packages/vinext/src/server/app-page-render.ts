@@ -78,6 +78,10 @@ import {
 } from "./app-page-render-observation.js";
 import { isRenderDynamicLatched, peekDynamicUsage } from "vinext/shims/headers";
 import {
+  renderPrerenderStaticShellFlight,
+  type PrerenderStaticShellRender,
+} from "vinext/shims/prerender-static-shell";
+import {
   bindRequestContext,
   preserveFullyBufferedBodyMetadata,
 } from "vinext/shims/unified-request-context";
@@ -231,6 +235,11 @@ type RenderAppPageLifecycleOptionsBase = {
   params: Record<string, unknown>;
   pprFallbackShellSignal?: AbortSignal;
   pprFallbackShellReactSignal?: AbortSignal;
+  /**
+   * The build prerender's static shell validation: request data accesses in
+   * the Flight render suspend, and the render is aborted once it goes quiet.
+   */
+  prerenderStaticShell?: PrerenderStaticShellRender | null;
   abortPprFallbackShell?: () => void;
   rootParams?: RootParams;
   peekRenderObservationState?: () => AppPageRenderObservationState;
@@ -793,6 +802,15 @@ async function renderAppPageLifecycleImpl(
         setTimeout(options.abortPprFallbackShell, 0);
       }
       return (await pendingResult).prelude;
+    }
+
+    const staticShell = options.prerenderStaticShell;
+    if (staticShell) {
+      return renderPrerenderStaticShellFlight(
+        staticShell,
+        rscErrorTracker.onRenderError,
+        (renderOptions) => options.renderToReadableStream(outgoingElement, renderOptions),
+      );
     }
 
     return options.renderToReadableStream(outgoingElement, {
