@@ -5330,6 +5330,8 @@ describe("request APIs in a Cache Components prerender", () => {
       fallbackShell?: object;
       read?: boolean;
       forceStatic?: boolean;
+      prerenderNotFound?: boolean;
+      notFoundMarker?: boolean;
     } = {},
   ) {
     const headersShim = await import("../packages/vinext/src/shims/headers.js");
@@ -5365,6 +5367,7 @@ describe("request APIs in a Cache Components prerender", () => {
     let settled = false;
     let dynamicUsage = false;
     const requestHeaders = new Headers({ cookie: "x-sentinel=hello", "x-sentinel": "hi" });
+    if (options.notFoundMarker) requestHeaders.set("x-vinext-prerender-not-found", "1");
 
     await runWithExecutionContext(
       { ...(options.probe ? { [CACHEABILITY_REQUEST_STATE]: options.probe } : {}), waitUntil() {} },
@@ -5376,6 +5379,7 @@ describe("request APIs in a Cache Components prerender", () => {
                 new Request("http://localhost/page", { headers: requestHeaders }),
               ),
               ...(options.forceStatic ? { forceStatic: true } : {}),
+              ...(options.prerenderNotFound ? { prerenderNotFound: true } : {}),
             },
           }),
           () =>
@@ -5528,6 +5532,33 @@ describe("request APIs in a Cache Components prerender", () => {
         dynamicUsage: false,
         settled: true,
       });
+    },
+  );
+
+  it.each(["cookies", "headers", "connection"] as const)(
+    "%s() resolves in the build's render of its 404 page",
+    async (api) => {
+      expect(await callInWorkUnit(api, "prerender", { prerenderNotFound: true })).toEqual({
+        bailouts: [],
+        dynamicUsage: true,
+        settled: true,
+      });
+    },
+  );
+
+  it.each(["cookies", "headers", "connection"] as const)(
+    "%s() still never resolves for a request that only forwards the build's 404 marker",
+    async (api) => {
+      const previous = process.env.VINEXT_PRERENDER;
+      process.env.VINEXT_PRERENDER = "1";
+      try {
+        const result = await callInWorkUnit(api, "prerender", { notFoundMarker: true });
+        expect(result.settled).toBe(false);
+        expect(result.bailouts).toEqual([`\`${api}()\``]);
+      } finally {
+        if (previous === undefined) delete process.env.VINEXT_PRERENDER;
+        else process.env.VINEXT_PRERENDER = previous;
+      }
     },
   );
 

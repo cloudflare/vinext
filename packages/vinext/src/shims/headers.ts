@@ -32,7 +32,6 @@ import { workUnitAsyncStorage } from "./internal/work-unit-async-storage.js";
 import { suppressHangingPromiseAbortRejections } from "./internal/make-hanging-promise.js";
 import { trackPromiseUse } from "./internal/track-promise-use.js";
 import { recordRouteCacheabilityProbeBailout } from "./cacheability-classification.js";
-import { hasPrerenderNotFoundMarker } from "../server/prerender-not-found.js";
 import type { RenderRequestApiKind } from "../server/cache-proof.js";
 import type { ReadonlyRequestCookies } from "@vinext/types/next/upstream/dist/server/web/spec-extension/adapters/request-cookies";
 import type { ResponseCookie } from "@vinext/types/next/upstream/dist/compiled/@edge-runtime/cookies/index";
@@ -85,6 +84,11 @@ export type HeadersContext = {
   staticParamsRoute?: string;
   draftModeEnabled?: boolean;
   forceStatic?: boolean;
+  /**
+   * Set once routing finds the build's own request for the 404 page a miss:
+   * its render reads the build request instead of suspending on it.
+   */
+  prerenderNotFound?: boolean;
   mutableCookies?: RequestCookies;
   readonlyCookies?: RequestCookies;
   readonlyHeaders?: Headers;
@@ -352,13 +356,15 @@ export function preparePrerenderRequestApiBailout(
   const headersContext = _getState().headersContext;
   // A force-static route reads an empty request instead (as in Next.js,
   // before it looks at the work unit), and its render stays static. The
-  // build's request for the 404 page reads its own empty request too: vinext
-  // stores no partial shell, so a hang would leave the build without
-  // `404.html`, or waiting on a Suspense boundary that never completes.
+  // build's request for the 404 page, once routing found it a miss, reads its
+  // own empty request too: vinext stores no partial shell, so a hang would
+  // leave the build without `404.html`, or waiting on a Suspense boundary
+  // that never completes. The marker header alone doesn't count, as a
+  // subrequest can forward it to a route that matches.
   if (
     !hangs ||
     headersContext?.forceStatic ||
-    (headersContext && hasPrerenderNotFoundMarker(headersContext.headers)) ||
+    headersContext?.prerenderNotFound ||
     getMiddlewareRequestHeaders() !== undefined ||
     getPprFallbackShellState() !== null
   ) {
