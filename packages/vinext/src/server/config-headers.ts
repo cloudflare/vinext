@@ -14,12 +14,7 @@ import { isCdnResponsePolicyHeader, isNonCacheableCdnResponsePolicy } from "./ca
 import {
   NEXTJS_CACHE_HEADER,
   VINEXT_CACHE_HEADER,
-  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
-  VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER,
-  VINEXT_PRERENDER_RESUMED_ROUTE_HEADER,
-  VINEXT_PRERENDER_REWRITTEN_HEADER,
-  VINEXT_ROUTE_MISS_HEADER,
-  VINEXT_SPECIAL_ERROR_STATUS_HEADER,
+  VINEXT_INTERNAL_RESPONSE_MARKERS,
 } from "./headers.js";
 import { mergeVaryHeader } from "./middleware-response-headers.js";
 
@@ -215,16 +210,7 @@ export function applyConfigHeadersToResponse(
   for (const header of matched) {
     const lowerName = header.key.toLowerCase();
     // vinext's own markers, which a config header can't forge.
-    if (
-      lowerName === VINEXT_SPECIAL_ERROR_STATUS_HEADER ||
-      lowerName === VINEXT_ROUTE_MISS_HEADER ||
-      lowerName === VINEXT_PRERENDER_RESUMED_ROUTE_HEADER ||
-      lowerName === VINEXT_PRERENDER_REWRITTEN_HEADER ||
-      lowerName === VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER ||
-      lowerName === VINEXT_PRERENDER_RENDER_ERROR_HEADER
-    ) {
-      continue;
-    }
+    if (VINEXT_INTERNAL_RESPONSE_MARKERS.has(lowerName)) continue;
     if (lowerName === "set-cookie") {
       configCookies.push(header.value);
     } else if (lowerName === "link") {
@@ -319,9 +305,9 @@ export function applyConfigHeadersToHeaderRecord(
     findHeaderRecordKey(headers, "set-cookie") !== undefined;
   for (const header of matched) {
     const lowerName = header.key.toLowerCase();
-    // vinext's prerender render error marker, which a config header can't
-    // forge on this path either.
-    if (lowerName === VINEXT_PRERENDER_RENDER_ERROR_HEADER) continue;
+    // vinext's own markers, which a config header can't forge on this path
+    // either.
+    if (VINEXT_INTERNAL_RESPONSE_MARKERS.has(lowerName)) continue;
     if (lowerName === "set-cookie") {
       if (!middlewareSetsCookie) appendHeaderRecord(headers, lowerName, header.value);
     } else if (lowerName === "vary") {
