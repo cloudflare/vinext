@@ -60,10 +60,14 @@ import {
   VINEXT_PRERENDER_REWRITTEN_HEADER,
   VINEXT_PRERENDER_METADATA_ROUTES_PATH,
   VINEXT_PRERENDER_NOT_FOUND_HEADER,
+  VINEXT_PRERENDER_AFTER_DYNAMIC_HEADER,
+  VINEXT_PRERENDER_AFTER_ERROR_HEADER,
   VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR,
   VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_SPECIAL_ERROR_HEADER,
+  VINEXT_PRERENDER_ROUTE_HANDLER_HEADER,
+  VINEXT_PRERENDER_SKIP_AFTER_HEADER,
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
   VINEXT_PRERENDER_SECRET_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
@@ -2243,10 +2247,28 @@ export async function prerenderApp({
     }: UrlToRender): Promise<PrerenderRouteResult> {
       try {
         if (kind === "metadata") {
-          const request = new Request(`http://localhost${config.basePath ?? ""}${urlPath}`);
+          // Marked as a route handler export, so the server skips the route's
+          // after() work when its status leaves it dynamic (see below).
+          const request = new Request(`http://localhost${config.basePath ?? ""}${urlPath}`, {
+            headers: { [VINEXT_PRERENDER_ROUTE_HANDLER_HEADER]: "1" },
+          });
           const response = await runWithHeadersContext(headersContextFromRequest(request), () =>
             rscHandler(request),
           );
+          // exportAppRoute waits for the after() work before it reads the
+          // route's revalidate. Checked first: the server reports an after()
+          // error only for a handler that returned, so a render-error marker
+          // beside it came from the route, not from a failed render. A task
+          // that threw a dynamic usage error leaves the route dynamic.
+          if (isPrerenderAfterDynamic(response.headers)) {
+            await response.body?.cancel();
+            return { route: routePattern, status: "skipped", reason: "dynamic" };
+          }
+          const afterError = readPrerenderAfterErrorHeader(response.headers);
+          if (afterError !== null) {
+            await response.body?.cancel();
+            return afterErrorResult(routePattern, afterError);
+          }
           if (response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1") {
             await response.body?.cancel();
             return {
@@ -2258,7 +2280,8 @@ export async function prerenderApp({
           }
           // Like Next.js' exportAppRoute (export/routes/app-route.ts), a
           // metadata route's 3xx or 404 response is stored, and any other
-          // status from 400 up leaves the route dynamic.
+          // status from 400 up leaves the route dynamic, before its after()
+          // work runs: the server drops that work for such a response.
           if (response.status >= 400 && response.status !== 404) {
             await response.body?.cancel();
             return { route: routePattern, status: "skipped", reason: "dynamic" };
@@ -2343,11 +2366,12 @@ export async function prerenderApp({
           headersContextFromRequest(htmlRequest),
           async () => {
             const response = await rscHandler(htmlRequest);
+            const afterDynamic = isPrerenderAfterDynamic(response.headers);
+            const afterError = readPrerenderAfterErrorHeader(response.headers);
             const cacheControl = response.headers.get("cache-control") ?? "";
             const linkHeader = response.headers.get("link");
             const responseCacheLife = readPrerenderCacheLifeHeader(response.headers);
             const cacheTags = readPrerenderCacheTagsHeader(response.headers);
-            const fatal = response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1";
             // As in Next.js's build, the page's own special error that
             // escaped the shell is written with its status and location. A
             // static export writes an access fallback's document, as Next.js's
@@ -2360,6 +2384,10 @@ export async function prerenderApp({
                 : markedSpecialError;
             const isSpecialError = specialError !== null;
             const ok = response.ok || isSpecialError;
+            // The server marks a render that failed on its plain 500. A rendered
+            // page can still carry the marker's name from a config or
+            // middleware header, which must not hide a failed after() task.
+            const fatal = !ok && response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1";
             // A route reached past a dynamicParams = false route that rejected
             // the path keeps a cache entry of its own, which the rejecting
             // route does not read: the build seeds that entry when this route
@@ -2372,11 +2400,19 @@ export async function prerenderApp({
               mode === "default" &&
               (response.headers.get(VINEXT_PRERENDER_REWRITTEN_HEADER) === "1" ||
                 (resumedRoute !== null && (resumedRoute !== routePattern || isFallback)));
-            if (!ok || leftToRuntime || cacheControl.includes("no-store")) {
+            if (
+              afterDynamic ||
+              afterError !== null ||
+              !ok ||
+              leftToRuntime ||
+              cacheControl.includes("no-store")
+            ) {
               // A render error's body is the error, which the build prints.
-              const errorText = fatal && !ok ? await response.text() : null;
+              const errorText = fatal ? await response.text() : null;
               if (errorText === null) await response.body?.cancel();
               return {
+                afterDynamic,
+                afterError,
                 cacheControl,
                 leftToRuntime,
                 resumed: false,
@@ -2399,6 +2435,8 @@ export async function prerenderApp({
             // process-local value to drain/fallback when no header exists.
             const processCacheLife = _consumeRequestScopedCacheLife();
             return {
+              afterDynamic: false,
+              afterError: null,
               cacheControl,
               leftToRuntime: false,
               resumed: resumedRoute !== null,
@@ -2416,6 +2454,25 @@ export async function prerenderApp({
           },
         );
         const htmlCacheControl = htmlRender.cacheControl;
+        // Like Next.js' export (export/routes/app-page.ts), a failed after()
+        // task fails the page, speculative or not: it awaits executeAfter()
+        // right after buffering the render, before it reads the status or the
+        // revalidate. The server never reports a task error for a render that
+        // used a dynamic API, which ends Next.js' prerender before that point.
+        // Nor for a render that threw, which ends it before too: the server's
+        // render-error marker only comes on that 500, never beside an after()
+        // error, so a marker the route set can't hide the error. Checked before a render left to runtime (rewritten or resumed past a
+        // closed route) too: its after() work ran in this build, and Next.js,
+        // which exports the page directly, fails on the error.
+        // An after() task that threw a dynamic usage error leaves the page
+        // dynamic, as exportAppPage catches `isDynamicUsageError` from
+        // executeAfter().
+        if (htmlRender.afterDynamic) {
+          return { route: routePattern, status: "skipped", reason: "dynamic" };
+        }
+        if (htmlRender.afterError !== null) {
+          return afterErrorResult(routePattern, htmlRender.afterError);
+        }
         if (htmlRender.leftToRuntime) {
           return { route: routePattern, status: "skipped", reason: "dynamic" };
         }
@@ -2480,6 +2537,14 @@ export async function prerenderApp({
           if (isSpeculative) {
             rscHeaders.set(VINEXT_PRERENDER_SPECULATIVE_HEADER, "1");
           }
+          // A special error's document render was the page's own render, and
+          // its after() work already ran and passed above. Next.js renders the
+          // page once, so this second render drops its after() work. A
+          // document without chunks didn't render the page (a middleware
+          // short-circuit), so its RSC request keeps the page's after() work.
+          if (htmlRender.isSpecialError) {
+            rscHeaders.set(VINEXT_PRERENDER_SKIP_AFTER_HEADER, "1");
+          }
           // The RSC request carries its cache-busting `_rsc` param, which an
           // App page's RSC request otherwise redirects to add.
           const rscRequest = new Request(
@@ -2489,6 +2554,17 @@ export async function prerenderApp({
           const rscRes = await runWithHeadersContext(headersContextFromRequest(rscRequest), () =>
             rscHandler(rscRequest),
           );
+          // Unless marked above, this request renders the page itself, so its
+          // after() work can fail too: fail the route before writing anything.
+          if (isPrerenderAfterDynamic(rscRes.headers)) {
+            await rscRes.body?.cancel();
+            return { route: routePattern, status: "skipped", reason: "dynamic" };
+          }
+          const rscAfterError = readPrerenderAfterErrorHeader(rscRes.headers);
+          if (rscAfterError !== null) {
+            await rscRes.body?.cancel();
+            return afterErrorResult(routePattern, rscAfterError);
+          }
           if (rscRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1") {
             // Same rule as the HTML render: a render error the page can't hide
             // (a timed-out "use cache" fill) fails the build, even for a
@@ -2647,11 +2723,21 @@ export async function prerenderApp({
         headersContextFromRequest(notFoundRequest),
         () => rscHandler(notFoundRequest),
       );
-      // Like next build's /_not-found prerender, an error of the not-found
-      // page's own render fails the build, not one of a dynamic route the
-      // nonexistent path reached. The fallback renderer answers that error
-      // with a 500 marked `not-found`.
-      if (
+      // Next.js exports the 404 page as a page (export/routes/app-page.ts),
+      // so a failed after() task in its render fails the build. It awaits
+      // executeAfter() before it reads the status, so this holds for any
+      // status the render answers with (a redirect too).
+      const notFoundAfterError = readPrerenderAfterErrorHeader(notFoundRes.headers);
+      if (isPrerenderAfterDynamic(notFoundRes.headers)) {
+        // An after() task left the 404 page dynamic: nothing is stored for it.
+      } else if (notFoundAfterError !== null) {
+        await notFoundRes.body?.cancel();
+        results.push({ route: "/404", status: "error", error: notFoundAfterError, fatal: true });
+      } else if (
+        // Like next build's /_not-found prerender, an error of the not-found
+        // page's own render fails the build, not one of a dynamic route the
+        // nonexistent path reached. The fallback renderer answers that error
+        // with a 500 marked `not-found`.
         notFoundRes.status === 500 &&
         notFoundRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) ===
           VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR
@@ -2766,6 +2852,36 @@ function readPrerenderCacheLifeHeader(headers: Headers): PrerenderCacheLife | nu
       : cacheLife;
   } catch {
     return null;
+  }
+}
+
+/** A route failed by its after() work, as Next.js fails it when `executeAfter()` rejects. */
+function afterErrorResult(route: string, error: string): PrerenderRouteResult {
+  return { route, status: "error", error, fatal: true };
+}
+
+/**
+ * Whether an `after()` task left the route dynamic, as the prerender
+ * response's VINEXT_PRERENDER_AFTER_DYNAMIC_HEADER reports it
+ * (server/prerender-after-work.ts).
+ */
+function isPrerenderAfterDynamic(headers: Headers): boolean {
+  return headers.get(VINEXT_PRERENDER_AFTER_DYNAMIC_HEADER) === "1";
+}
+
+/**
+ * The error the route's `after()` work failed with, as the prerender
+ * response's VINEXT_PRERENDER_AFTER_ERROR_HEADER reports it
+ * (server/prerender-after-work.ts), or null.
+ */
+function readPrerenderAfterErrorHeader(headers: Headers): string | null {
+  const value = headers.get(VINEXT_PRERENDER_AFTER_ERROR_HEADER);
+  if (value === null) return null;
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    // Not encoded by the prerender server: report the value as it came.
+    return value;
   }
 }
 

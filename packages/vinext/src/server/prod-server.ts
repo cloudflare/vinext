@@ -113,6 +113,8 @@ import type {
 import { collectInlineCssManifest } from "../build/inline-css.js";
 import { readPrerenderSecret, readServerCompress } from "../build/server-manifest.js";
 import {
+  VINEXT_PRERENDER_AFTER_DYNAMIC_HEADER,
+  VINEXT_PRERENDER_AFTER_ERROR_HEADER,
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_SECRET_HEADER,
@@ -2011,12 +2013,22 @@ function createNodeExecutionContext(
  * Sets the prerender special-error marker only from the page's recorded
  * special error, which middleware, route handlers and external rewrites can't
  * reach, and drops one they set.
+ *
+ * A response for a failed after() task, or one an after() task left dynamic
+ * (prerender-after-work.ts), gets no marker: the route fails or stays dynamic,
+ * so the special error is never stored, and the marker (a redirect's route-controlled `location`) could push
+ * the response's headers past the build's HTTP client limit, hiding the
+ * task error.
  */
 function markPrerenderSpecialError(
   response: Response,
   marker: PrerenderSpecialErrorMarker | undefined,
 ): Response {
-  const trusted = marker !== undefined && marker.status === response.status;
+  const trusted =
+    marker !== undefined &&
+    marker.status === response.status &&
+    !response.headers.has(VINEXT_PRERENDER_AFTER_ERROR_HEADER) &&
+    !response.headers.has(VINEXT_PRERENDER_AFTER_DYNAMIC_HEADER);
   if (!trusted && !response.headers.has(VINEXT_PRERENDER_SPECIAL_ERROR_HEADER)) return response;
   const headers = new Headers(response.headers);
   headers.delete(VINEXT_PRERENDER_SPECIAL_ERROR_HEADER);

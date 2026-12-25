@@ -1142,6 +1142,7 @@ import {
   lastDynamicSegmentHasGenerateStaticParams as __lastDynamicSegmentHasGenerateStaticParams,
   resolveAppPageFetchCacheMode as __resolveAppPageFetchCacheMode,
   resolveAppPageSegmentConfig as __resolveAppPageSegmentConfig,
+  resolveAppPagePrerenderDynamicBailout as __resolveAppPagePrerenderDynamicBailout,
   resolveAppPageStaticGenerationRuntime as __resolveAppPageStaticGenerationRuntime,
 } from ${JSON.stringify(appSegmentConfigPath)};
 import { makeThenableParams } from ${JSON.stringify(thenableParamsShimPath)};
@@ -1799,6 +1800,15 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       dynamicConfig: __segmentConfig.dynamicConfig,
       dynamicStaleTimeSeconds: __segmentConfig.dynamicStaleTimeSeconds,
       dynamicParamsConfig: __segmentConfig.dynamicParamsConfig,
+      resolvePrerenderDynamicBailout() {
+        return __resolveAppPagePrerenderDynamicBailout({
+          // A synthetic slot-only route's children slot renders a sibling
+          // catch-all page, which Next.js renders under its own layouts.
+          layouts: [...route.layouts, ...(route.childrenConfigLayouts ?? [])],
+          page: route.page,
+          parallelBranches: __segmentConfigBranches,
+        });
+      },
       fetchCache: __segmentConfig.fetchCache ?? null,
       isEdgeRuntime: __isEdgeRuntime(__segmentConfig.runtime),
       isStaticGenerationEdgeRuntime: __staticGeneration.isStaticGenerationEdgeRuntime,

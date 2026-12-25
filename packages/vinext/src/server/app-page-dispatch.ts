@@ -31,6 +31,7 @@ import { getRequestExecutionContext } from "vinext/shims/request-context";
 import {
   closeAfterResponse,
   createRequestContext,
+  getRequestContext,
   runWithRequestContext,
 } from "vinext/shims/unified-request-context";
 import {
@@ -434,6 +435,12 @@ export type DispatchAppPageOptions<TRoute extends AppPageDispatchRoute> = {
   dynamicConfig?: string;
   dynamicStaleTimeSeconds?: number;
   dynamicParamsConfig?: boolean;
+  /**
+   * Whether Next.js' build prerender bails out of the page on its segment
+   * config (`force-dynamic`, or `revalidate = 0` above any `force-static`),
+   * before any component renders. Called only on a build prerender's request.
+   */
+  resolvePrerenderDynamicBailout?: () => boolean;
   /**
    * Hydrate a source route's lazy page/route-handler modules before reading
    * `route.page` (e.g. for fetch-cache-mode resolution) on intercept and ISR
@@ -998,6 +1005,21 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     if (patternDynamicReason) markRouteCacheabilityPatternDynamic(patternDynamicReason);
   }
   const isPrerender = process.env.VINEXT_PRERENDER === "1";
+  // Next.js never runs the after() work of a page it doesn't export: its
+  // createComponentTree throws DynamicServerError for `force-dynamic`, or for
+  // a `revalidate = 0` no segment above set `force-static` for, during the
+  // build's prerender, before any component renders, and its build marks an
+  // edge-runtime page neither static nor SSG (build/index.ts), so it is never
+  // exported. vinext's render goes on and ends no-store, so drop the build
+  // prerender's after() work instead.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/create-component-tree.tsx
+  if (
+    getRequestExecutionContext()?.isBuildPrerender === true &&
+    (options.isStaticGenerationEdgeRuntime === true ||
+      options.resolvePrerenderDynamicBailout?.() === true)
+  ) {
+    getRequestContext().afterContext.cancelled = true;
+  }
   let traceOperation: "prerender" | "render" = isPrerender ? "prerender" : "render";
   const serveStreamingMetadata = shouldServeStreamingMetadata(
     options.request.headers.get("user-agent") ?? "",

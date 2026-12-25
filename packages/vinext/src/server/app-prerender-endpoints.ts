@@ -21,6 +21,7 @@ import {
   runInWorkStoreScope,
   runOutsideWorkStoreScope,
 } from "vinext/shims/internal/work-store-scope";
+import { runWithOwnAfterWork } from "./after-task-runner.js";
 
 type GenerateStaticParams = (args: {
   params: RootParams;
@@ -139,16 +140,23 @@ async function handleStaticParamsEndpoint(
 
   try {
     const params = parseParentParams(url.searchParams.get("parentParams"));
-    // Next.js calls generateStaticParams with a work store, getStaticPaths without.
-    const result = await runInWorkStoreScope(() =>
-      callAppPrerenderStaticParams({
-        fn: generateStaticParams,
-        params,
-        pattern,
-        rejectEmptyResults: url.searchParams.get("rejectEmptyResults") === "1",
-        route: url.searchParams.get("route") ?? undefined,
-        rootParamNamesByPattern: options.rootParamNamesByPattern ?? {},
-      }),
+    // Next.js calls generateStaticParams with a work store, getStaticPaths
+    // without, and awaits the generators' after() work, failing on a failed
+    // task, before it uses their params (build/static-paths/app.ts). Unlike
+    // a page's export, that wait has no staticPageGenerationTimeout bound.
+    const result = await runWithOwnAfterWork(
+      () => {},
+      () =>
+        runInWorkStoreScope(() =>
+          callAppPrerenderStaticParams({
+            fn: generateStaticParams,
+            params,
+            pattern,
+            rejectEmptyResults: url.searchParams.get("rejectEmptyResults") === "1",
+            route: url.searchParams.get("route") ?? undefined,
+            rootParamNamesByPattern: options.rootParamNamesByPattern ?? {},
+          }),
+        ),
     );
     if (result === null) return jsonNullResponse();
     return jsonResponse(staticParamsToJson(result));

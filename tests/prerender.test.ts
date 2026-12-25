@@ -31,6 +31,7 @@ import {
 import { handleAppPrerenderEndpoint } from "../packages/vinext/src/server/app-prerender-endpoints.js";
 import { createAppPrerenderStaticParamsResolver } from "../packages/vinext/src/server/app-prerender-static-params.js";
 import {
+  VINEXT_PRERENDER_AFTER_ERROR_HEADER,
   VINEXT_PRERENDER_SPECIAL_ERROR_HEADER,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
@@ -46,6 +47,10 @@ import {
 const PAGES_FIXTURE = path.resolve(import.meta.dirname, "./fixtures/pages-basic");
 const APP_FIXTURE = path.resolve(import.meta.dirname, "./fixtures/app-basic");
 const CF_FIXTURE = path.resolve(import.meta.dirname, "./fixtures/cf-app-basic");
+const AFTER_BUILD_ERROR_FIXTURE = path.resolve(
+  import.meta.dirname,
+  "./fixtures/app-after-build-error",
+);
 
 // ─── Helper ──────────────────────────────────────────────────────────────────
 
@@ -749,6 +754,80 @@ describe("prerenderApp — RSC extraction", () => {
       });
       expect(fs.readFileSync(path.join(outDir, "index.rsc"), "utf-8")).toBe(fallbackRscPayload);
       expect(seenSpeculativeHeaders).toEqual(["1", "1"]);
+    } finally {
+      await closeServer(server);
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("fails the route as fatal when the middleware short-circuit fallback RSC request reports an after() error", async () => {
+    // The fallback RSC request renders the page itself, so the page's
+    // after() work runs (and can fail) on it.
+    const appDir = path.join(AFTER_BUILD_ERROR_FIXTURE, "app");
+    const routePattern = "/page-throws-in-after/callback";
+    const root = tmpDir("vinext-prerender-rsc-fallback-after-error-");
+    const outDir = path.join(root, "out");
+    const middlewareHtml = "<html><body>middleware short-circuit</body></html>";
+    let pageRequestCount = 0;
+    let rscRequestCount = 0;
+    const server = createServer((req, res) => {
+      const isRsc = req.headers.rsc === "1" || req.headers.accept === "text/x-component";
+
+      if (req.url === "/__vinext_nonexistent_for_404__") {
+        res.statusCode = 404;
+        res.end("<html><body>not found</body></html>");
+        return;
+      }
+
+      if (isRsc) {
+        rscRequestCount++;
+        res.setHeader("content-type", "text/x-component");
+        res.setHeader(
+          VINEXT_PRERENDER_AFTER_ERROR_HEADER,
+          encodeURIComponent("My cool error thrown inside after on route"),
+        );
+        res.end('0:["$","div",null,{"children":"from fallback"}]\n');
+        return;
+      }
+
+      pageRequestCount++;
+      res.setHeader("content-type", "text/html");
+      res.end(middlewareHtml);
+    });
+
+    const port = await listen(server);
+    try {
+      const { prerenderApp } = await import("../packages/vinext/src/build/prerender.js");
+      const { appRouter } = await import("../packages/vinext/src/routing/app-router.js");
+      const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
+      const routes = (await appRouter(appDir)).filter((r) => r.pattern === routePattern);
+      expect(routes).toHaveLength(1);
+      const config = await resolveNextConfig({});
+
+      const prerenderResult = await prerenderApp({
+        mode: "default",
+        rscBundlePath: path.join(root, "dist", "server", "index.js"),
+        routes,
+        outDir,
+        config,
+        _prodServer: { port },
+      });
+
+      const route = findRoute(prerenderResult.routes, routePattern);
+      expect(route).toMatchObject({ route: routePattern, status: "error", fatal: true });
+      if (route?.status !== "error") throw new Error("expected route to fail prerender");
+      expect(route.error).toBe("My cool error thrown inside after on route");
+      expect(fs.existsSync(path.join(outDir, getOutputPath(routePattern, false)))).toBe(false);
+      expect(
+        fs.existsSync(
+          path.join(
+            outDir,
+            getRscOutputPath(routePattern, { mode: "default", trailingSlash: false }),
+          ),
+        ),
+      ).toBe(false);
+      expect(pageRequestCount).toBe(1);
+      expect(rscRequestCount).toBe(1);
     } finally {
       await closeServer(server);
       fs.rmSync(root, { recursive: true, force: true });

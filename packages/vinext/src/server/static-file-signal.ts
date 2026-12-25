@@ -94,6 +94,17 @@ export function createStaticFileSignal(
   );
 }
 
+/**
+ * Carry a static-file signal from `source` over to `target`, a response
+ * rebuilt from it, so a host still serves the file. `target` is returned
+ * unchanged when `source` isn't a signal.
+ */
+export function preserveStaticFileSignal(source: Response, target: Response): Response {
+  const urlPathname = readStaticFileSignal(source);
+  if (urlPathname === null) return target;
+  return markStaticFileSignal(target, urlPathname, readStaticFileSignalRequestHeaders(source));
+}
+
 /** Whether this response was created by vinext's public-file router. */
 export function isStaticFileSignal(response: Response): boolean {
   return typeof Reflect.get(response, STATIC_FILE_SIGNAL) === "string";

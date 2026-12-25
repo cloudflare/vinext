@@ -28,6 +28,12 @@ export type HeadersAccessPhase = "render" | "action" | "route-handler";
 export type RenderDynamicLatch = {
   dynamic: boolean;
   listeners: Set<() => void>;
+  /**
+   * Static generation only: whether `dynamic` was already set when the
+   * render's HTML shell was ready (see markRenderShellReady). Unset when no
+   * HTML shell was rendered.
+   */
+  dynamicAtShell?: boolean;
 };
 
 export function createRenderDynamicLatch(): RenderDynamicLatch {
@@ -137,6 +143,17 @@ function latchRenderDynamic(latch: RenderDynamicLatch): void {
       console.error(error);
     }
   }
+}
+
+/**
+ * Records whether the current render had used a dynamic API by the time its
+ * HTML shell (everything outside Suspense boundaries) was ready. Only the
+ * first shell counts. A dynamic API first used after that ran inside a
+ * Suspense boundary.
+ */
+export function markRenderShellReady(): void {
+  const latch = ensureRenderDynamicLatch(getHeadersShimState());
+  latch.dynamicAtShell ??= latch.dynamic;
 }
 
 /** Whether the current render has used a dynamic API at any point so far. */

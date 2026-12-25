@@ -3,11 +3,13 @@ import {
   collectAppPageStaticGenerationRuntimes,
   collectAppPageStaticParamsWalkSegments,
   hasAppPageGenerateStaticParamsAtLastDynamicSegment,
+  isAppNotFoundPagePrerenderDynamic,
   isAppPageStaticEligible,
   isEdgeRuntime,
   lastDynamicSegmentHasGenerateStaticParams,
   resolveAppPageDynamicConfig,
   resolveAppPageFetchCacheMode,
+  resolveAppPagePrerenderDynamicBailout,
   resolveAppPageSegmentConfig,
   resolveAppPageStaticGenerationRuntime,
   resolveAppRouteHandlerFetchCacheMode,
@@ -538,6 +540,71 @@ describe("resolveAppPageSegmentConfig", () => {
   });
 });
 
+describe("resolveAppPagePrerenderDynamicBailout", () => {
+  it("bails out on force-dynamic in any segment, or a revalidate = 0 no segment above set force-static for", () => {
+    // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/create-component-tree.tsx
+    expect(
+      resolveAppPagePrerenderDynamicBailout({
+        layouts: [{ dynamic: "force-dynamic" }],
+        page: { dynamic: "force-static" },
+      }),
+    ).toBe(true);
+    expect(resolveAppPagePrerenderDynamicBailout({ layouts: [{ revalidate: 0 }], page: {} })).toBe(
+      true,
+    );
+    // The layout is visited first, so its revalidate = 0 wins over the page's
+    // force-static.
+    expect(
+      resolveAppPagePrerenderDynamicBailout({
+        layouts: [{ revalidate: 0 }],
+        page: { dynamic: "force-static" },
+      }),
+    ).toBe(true);
+    expect(
+      resolveAppPagePrerenderDynamicBailout({
+        layouts: [{ dynamic: "force-static" }],
+        page: { revalidate: 0 },
+      }),
+    ).toBe(false);
+    expect(resolveAppPagePrerenderDynamicBailout({ layouts: [{}], page: { revalidate: 60 } })).toBe(
+      false,
+    );
+  });
+
+  it("bails out on a default slot's config without its slot layouts", () => {
+    // An unmatched slot renders its default as Next.js' bare
+    // ['__DEFAULT__', {}, { defaultPage }] node, so createComponentTree never
+    // visits the slot directory's layouts: their force-static doesn't cover
+    // the default's revalidate = 0.
+    // https://github.com/vercel/next.js/blob/v16.2.7/crates/next-core/src/app_structure.rs#L1515-L1548
+    const branch = {
+      configLayouts: [{ dynamic: "force-static" }],
+      layout: { dynamic: "force-static" },
+      page: { revalidate: 0 },
+    };
+    expect(
+      resolveAppPagePrerenderDynamicBailout({
+        page: {},
+        parallelBranches: [{ ...branch, isDefault: true }],
+      }),
+    ).toBe(true);
+    // Nor does their force-dynamic make Next.js bail out.
+    expect(
+      resolveAppPagePrerenderDynamicBailout({
+        page: {},
+        parallelBranches: [{ isDefault: true, layout: { dynamic: "force-dynamic" }, page: {} }],
+      }),
+    ).toBe(false);
+    // A matched slot's layouts are in the tree, so their force-static does.
+    expect(
+      resolveAppPagePrerenderDynamicBailout({
+        page: {},
+        parallelBranches: [{ ...branch, isDefault: false }],
+      }),
+    ).toBe(false);
+  });
+});
+
 describe("resolveAppRouteHandlerFetchCacheMode", () => {
   it("returns the handler module's fetchCache export when valid", () => {
     expect(resolveAppRouteHandlerFetchCacheMode({ fetchCache: "force-cache" })).toBe("force-cache");
@@ -1058,5 +1125,30 @@ describe("isAppPageStaticEligible", () => {
         isAppPageStaticEligible({ ...base, ...config, isStaticGenerationEdgeRuntime: true }),
       ).toBe(false);
     }
+  });
+});
+
+describe("isAppNotFoundPagePrerenderDynamic", () => {
+  it("bails out of the 404 page's prerender on its layouts' or its own config, in segment order", () => {
+    expect(isAppNotFoundPagePrerenderDynamic([{ dynamic: "force-dynamic" }], null)).toBe(true);
+    expect(isAppNotFoundPagePrerenderDynamic([{ revalidate: 0 }], {})).toBe(true);
+    expect(isAppNotFoundPagePrerenderDynamic([{}], { revalidate: 0 })).toBe(true);
+    // A layout's force-static, visited first, keeps a page's revalidate = 0
+    // from bailing out (create-component-tree.tsx).
+    expect(
+      isAppNotFoundPagePrerenderDynamic([{ dynamic: "force-static" }], { revalidate: 0 }),
+    ).toBe(false);
+    expect(isAppNotFoundPagePrerenderDynamic([{ revalidate: 60 }], {})).toBe(false);
+  });
+
+  it("ignores the runtime of the 404 page, its layouts' and its own", () => {
+    // /_not-found's page file is Next.js' built-in one (build/route-discovery.ts),
+    // which inherits nothing from the app's layouts
+    // (build/get-static-info-including-layouts.ts).
+    expect(isAppNotFoundPagePrerenderDynamic([{ runtime: "edge" }], {})).toBe(false);
+    expect(isAppNotFoundPagePrerenderDynamic([{ runtime: "edge" }], null)).toBe(false);
+    expect(isAppNotFoundPagePrerenderDynamic([], { runtime: "edge" })).toBe(false);
+    expect(isAppNotFoundPagePrerenderDynamic([], { revalidate: 0, runtime: "edge" })).toBe(true);
+    expect(isAppNotFoundPagePrerenderDynamic([], { dynamic: "force-dynamic" })).toBe(true);
   });
 });
