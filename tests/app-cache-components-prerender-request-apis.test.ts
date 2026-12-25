@@ -11,6 +11,7 @@
  * Source: packages/next/src/server/request/{cookies,headers,connection}.ts
  */
 import { execFile } from "node:child_process";
+import fs from "node:fs";
 import type http from "node:http";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -74,6 +75,14 @@ describe("cacheComponents request APIs while the build prerenders", () => {
     expect(output).not.toMatch('Error: Route "/');
     expect(output).not.toMatch("Error occurred prerendering page");
     expect(output).not.toMatch("ran past connection() while prerendering");
+  });
+
+  it("writes the 404 page whose not-found boundary reads cookies() under Suspense", () => {
+    const html404 = path.join(root, "dist/server/prerendered-routes/404.html");
+    expect(fs.existsSync(html404)).toBe(true);
+    expect(fs.readFileSync(html404, "utf-8")).toContain(
+      '<h1 id="not-found">This page could not be found</h1>',
+    );
   });
 
   it("reads the request's cookies at request time", async () => {

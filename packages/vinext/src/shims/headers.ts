@@ -32,6 +32,7 @@ import { workUnitAsyncStorage } from "./internal/work-unit-async-storage.js";
 import { suppressHangingPromiseAbortRejections } from "./internal/make-hanging-promise.js";
 import { trackPromiseUse } from "./internal/track-promise-use.js";
 import { recordRouteCacheabilityProbeBailout } from "./cacheability-classification.js";
+import { hasPrerenderNotFoundMarker } from "../server/prerender-not-found.js";
 import type { RenderRequestApiKind } from "../server/cache-proof.js";
 import type { ReadonlyRequestCookies } from "@vinext/types/next/upstream/dist/server/web/spec-extension/adapters/request-cookies";
 import type { ResponseCookie } from "@vinext/types/next/upstream/dist/compiled/@edge-runtime/cookies/index";
@@ -348,11 +349,16 @@ export function preparePrerenderRequestApiBailout(
     workUnit.type === "prerender" ||
     (kind === "connection" &&
       (workUnit.type === "prerender-client" || workUnit.type === "prerender-runtime"));
+  const headersContext = _getState().headersContext;
   // A force-static route reads an empty request instead (as in Next.js,
-  // before it looks at the work unit), and its render stays static.
+  // before it looks at the work unit), and its render stays static. The
+  // build's request for the 404 page reads its own empty request too: vinext
+  // stores no partial shell, so a hang would leave the build without
+  // `404.html`, or waiting on a Suspense boundary that never completes.
   if (
     !hangs ||
-    _getState().headersContext?.forceStatic ||
+    headersContext?.forceStatic ||
+    (headersContext && hasPrerenderNotFoundMarker(headersContext.headers)) ||
     getMiddlewareRequestHeaders() !== undefined ||
     getPprFallbackShellState() !== null
   ) {

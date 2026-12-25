@@ -17,6 +17,7 @@ import {
   isRouteCacheabilityProbe,
   PROBE_BODY_DEADLINE_FAILURE,
 } from "vinext/shims/cacheability-classification";
+import { copyLinkHeaderProvenance } from "./app-response-header-provenance.js";
 import { NO_STORE_CACHE_CONTROL } from "./cache-control.js";
 import { applyPrerenderCacheLifeHeader } from "./prerender-cache-life-header.js";
 import { VINEXT_PRERENDER_RENDER_ERROR_HEADER } from "./headers.js";
@@ -42,6 +43,70 @@ function waitForImmediateThenTimer(): Promise<void> {
     if (typeof setImmediate === "function") setImmediate(scheduleTimer);
     else scheduleTimer();
   });
+}
+
+// Reads between yields to the event loop, so a body that always has more
+// can't starve the window's timer.
+const REST_OF_BODY_READS_PER_TURN = 64;
+
+/**
+ * Reads the rest of `response`'s body into a whole response within one
+ * immediate-then-timer window, as Next.js bounds a Route Handler's body to an
+ * immediate in its prerender. Resolves `null` for a body the window ends
+ * before. Once the handler's own body ended (`sourceEnded`), the route only
+ * finishes its cleanup, such as revalidations it drains, so the read waits
+ * for that.
+ */
+async function readRestOfBody(
+  response: Response,
+  body: ReadableStream<Uint8Array>,
+  sourceEnded: () => boolean,
+): Promise<Response | null> {
+  const init = {
+    headers: response.headers,
+    status: response.status,
+    statusText: response.statusText,
+  };
+  const rebuild = (whole: BodyInit) => {
+    const rebuilt = new Response(whole, init);
+    copyLinkHeaderProvenance(response.headers, rebuilt.headers);
+    return rebuilt;
+  };
+  let windowEnded = false;
+  const window = waitForImmediateThenTimer().then(() => {
+    windowEnded = true;
+    return null;
+  });
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let abandoned = false;
+  let pending: Promise<ReadableStreamReadResult<Uint8Array>> | undefined;
+  try {
+    for (let reads = 1; ; reads++) {
+      pending ??= reader.read();
+      const result = sourceEnded() ? await pending : await Promise.race([pending, window]);
+      if (result === null) {
+        if (sourceEnded()) continue;
+        abandoned = true;
+        return null;
+      }
+      pending = undefined;
+      if (result.done) return rebuild(new Blob(chunks as BlobPart[]));
+      chunks.push(result.value);
+      if (reads % REST_OF_BODY_READS_PER_TURN === 0) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        if (windowEnded && !sourceEnded()) {
+          abandoned = true;
+          return null;
+        }
+      }
+    }
+  } catch (error) {
+    // The body's error stays the response's, for the build to report.
+    return rebuild(new ReadableStream<Uint8Array>({ start: (c) => c.error(error) }));
+  } finally {
+    if (abandoned) void reader.cancel().catch(() => {});
+  }
 }
 
 function nextTick(callback: () => void): void {
@@ -128,10 +193,18 @@ async function runWithPrerenderWorkUnitOwner(
   // error it reports or a revalidation that failed, so a deadline then fails
   // the probe.
   let readingBodies = 0;
+  // Set once a handler body the route streams ended on its own.
+  let bodyEnded = false;
+  const markPrerenderBodyEnded = () => {
+    bodyEnded = true;
+  };
   const trackPrerenderBodyRead = (reading: Promise<unknown>) => {
     readingBodies += 1;
     const settle = () => void (readingBodies -= 1);
     void reading.then(settle, settle);
+    // The handler answered after a request API read, such as its body's
+    // `start()`, already signaled: the body read is bounded the same way.
+    if (answeredAfterBailout) endUnfinishedBodyAfterWindow();
   };
   const waitForBailoutHolds = async () => {
     while (bailoutHolds.size > 0) await Promise.all(bailoutHolds);
@@ -142,6 +215,15 @@ async function runWithPrerenderWorkUnitOwner(
   const unfinishedBody = new Promise<{ kind: "bailout" }>((resolve) => {
     endUnfinishedBody = resolve;
   });
+  // A build has no deadline. As Next.js bounds a Route Handler's body to its
+  // prerender task, a body the route still reads once the work under way
+  // drains makes the route dynamic.
+  const endUnfinishedBodyAfterWindow = () => {
+    if (readingBodies === 0 || isRouteCacheabilityProbe()) return;
+    void waitForImmediateThenTimer().then(() => {
+      if (readingBodies > 0) endUnfinishedBody({ kind: "bailout" });
+    });
+  };
   const bailout = new Promise<{ kind: "bailout" }>((resolve) => {
     // A task later, so an error the render already has under way (such as a
     // sibling rejection next to the request API in a `Promise.all`) still
@@ -155,14 +237,7 @@ async function runWithPrerenderWorkUnitOwner(
       // deadline.
       if (lateReadsRecordDynamic || answered) {
         onBailout?.(false);
-        // A build has no deadline. As Next.js bounds a Route Handler's body
-        // to its prerender task, a body the route still reads once the work
-        // under way drains makes the route dynamic.
-        if (!lateReadsRecordDynamic && readingBodies > 0 && !isRouteCacheabilityProbe()) {
-          void waitForImmediateThenTimer().then(() => {
-            if (readingBodies > 0) endUnfinishedBody({ kind: "bailout" });
-          });
-        }
+        if (!lateReadsRecordDynamic) endUnfinishedBodyAfterWindow();
         return;
       }
       if (bailoutSignaled) return;
@@ -215,22 +290,21 @@ async function runWithPrerenderWorkUnitOwner(
       inputReadyListeners.push(resolve);
       if (pendingLookups === 0) checkInputReady();
     });
-  const render = workUnitAsyncStorage.run(
-    {
-      type: "prerender",
-      renderSignal: controller.signal,
-      route,
-      signalPrerenderBailout: signalBailout,
-      signalPrerenderError: signalError,
-      holdPrerenderBailout,
-      trackPrerenderBodyRead,
-      markPrerenderAnswer,
-      trackPrerenderCacheRead,
-      trackPrerenderCacheLookup,
-      prerenderCacheInputReady,
-    },
-    fn,
-  );
+  const store = {
+    type: "prerender" as const,
+    renderSignal: controller.signal,
+    route,
+    signalPrerenderBailout: signalBailout,
+    signalPrerenderError: signalError,
+    holdPrerenderBailout,
+    trackPrerenderBodyRead,
+    markPrerenderBodyEnded,
+    markPrerenderAnswer,
+    trackPrerenderCacheRead,
+    trackPrerenderCacheLookup,
+    prerenderCacheInputReady,
+  };
+  const render = workUnitAsyncStorage.run(store, fn);
   // A probe waits for the whole render (see app-page-render.ts), so it stops
   // at its capture deadline: a Suspense child that never settles must not
   // hold it open.
@@ -276,6 +350,27 @@ async function runWithPrerenderWorkUnitOwner(
       ]);
     } else if (result.kind === "deadline" && failedWith) {
       result = failedWith;
+    }
+    if (
+      result.kind === "response" &&
+      probeDeadlineAt === undefined &&
+      readingBodies > 0 &&
+      result.response.ok &&
+      result.response.body
+    ) {
+      // A build has no deadline, and the route hands back a Route Handler
+      // body it couldn't finish reading as a stream. Read the rest here, as
+      // Next.js reads a Route Handler's whole body in its prerender: a body
+      // that ends within the window keeps its answer, and one that doesn't,
+      // such as one a request API read leaves hanging, makes the route
+      // dynamic instead of hanging the build. In the prerender's store, so
+      // the body's request API reads suspend.
+      const { response } = result;
+      const body = result.response.body;
+      const whole = await workUnitAsyncStorage.run(store, () =>
+        readRestOfBody(response, body, () => bodyEnded),
+      );
+      result = failedWith ?? (whole ? { kind: "response", response: whole } : { kind: "bailout" });
     }
     if (result.kind === "response") {
       // Like Next.js, which awaits `cacheSignal.cacheReady()` before it
