@@ -276,7 +276,9 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
 
     // ── App Router phase ──────────────────────────────────────────────────────
     if (appDir) {
-      const routes = await appRouter(appDir, config.pageExtensions);
+      const routes = await appRouter(appDir, config.pageExtensions, undefined, {
+        strictRouteMatching: config.strictRouteMatching,
+      });
       const metadataRoutes = scanMetadataFiles(appDir, config.pageExtensions);
 
       // We don't know the exact render-queue size until prerenderApp starts, so

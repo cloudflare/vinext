@@ -17,6 +17,7 @@ import {
   createServer,
   build,
   type AliasOptions,
+  type Logger,
   type Plugin,
   type PluginOption,
   type ViteDevServer,
@@ -173,6 +174,8 @@ export async function startFixtureServer(
     /** Plugins listed after vinext() in the plugins array. */
     appendPlugins?: PluginOption[];
     publicDir?: string | false;
+    /** Receives the server's log output, which is otherwise silent. */
+    customLogger?: Logger;
     resolve?: { alias?: AliasOptions; preserveSymlinks?: boolean };
     server?: {
       host?: string;
@@ -226,6 +229,7 @@ export async function startFixtureServer(
       ...opts?.server,
     },
     logLevel: "silent",
+    customLogger: opts?.customLogger,
   });
 
   let baseUrl = "";

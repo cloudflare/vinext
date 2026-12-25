@@ -2727,6 +2727,7 @@ export async function deploy(options: DeployOptions): Promise<void> {
     await printBuildReport({
       root: info.root,
       pageExtensions: nextConfig.pageExtensions,
+      strictRouteMatching: nextConfig.strictRouteMatching,
       prerenderResult: prerenderResult ?? undefined,
     });
     console.log("\n  Build complete.\n");

@@ -425,6 +425,13 @@ export type NextConfig = {
   output?: "export" | "standalone";
   /** File extensions treated as routable pages/routes (Next.js pageExtensions) */
   pageExtensions?: string[];
+  deprecated?: {
+    /**
+     * Use the legacy loose App Router matching instead of omitting routes
+     * that can't construct a complete parallel route tree.
+     */
+    looseRouteMatching?: true;
+  };
   /** Turbopack-compatible module resolution options. */
   turbopack?: {
     resolveAlias?: Record<string, unknown>;
@@ -629,6 +636,12 @@ export type ResolvedNextConfig = {
   typescript: { tsconfigPath?: string };
   output: "" | "export" | "standalone";
   pageExtensions: string[];
+  /**
+   * Next.js strict route matching: App Router matchers that can't construct
+   * a complete parallel route tree are omitted. On unless
+   * `deprecated.looseRouteMatching` is `true`, as in Next.js.
+   */
+  strictRouteMatching: boolean;
   resolveExtensions: string[] | null;
   serverResolveExtensions: string[] | null;
   instrumentationClientInject: string[];
@@ -2347,6 +2360,7 @@ export async function resolveNextConfig(
       typescript: {},
       output: "",
       pageExtensions: normalizePageExtensions(),
+      strictRouteMatching: true,
       resolveExtensions: null,
       serverResolveExtensions: null,
       cacheComponents: false,
@@ -2816,6 +2830,9 @@ export async function resolveNextConfig(
         : {},
     output: output === "export" || output === "standalone" ? output : "",
     pageExtensions,
+    // Next.js sets experimental.strictRouteMatching to
+    // !deprecated.looseRouteMatching (packages/next/src/server/config.ts).
+    strictRouteMatching: readOptionalRecord(config.deprecated)?.looseRouteMatching !== true,
     resolveExtensions: resolveExtensions ?? webpackProbe.resolveExtensions,
     serverResolveExtensions: resolveExtensions ?? webpackProbe.serverResolveExtensions,
     instrumentationClientInject: Array.isArray(config.instrumentationClientInject)
