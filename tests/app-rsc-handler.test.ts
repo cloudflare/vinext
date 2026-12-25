@@ -451,13 +451,17 @@ describe("createAppRscHandler", () => {
           routeHandler: { GET: () => new Response("route") },
         });
         const setNavigationContext = vi.fn();
+        const { getCacheScopeRoute } =
+          await import("../packages/vinext/src/shims/internal/headers-state.js");
         let renderContext: unknown = null;
+        let handlerCacheScopeRoute: string | undefined;
         const handler = createHandler({
           configHeaders: [
             ...cacheableConfigHeaders,
             { source: "/:path*", headers: [{ key: "Set-Cookie", value: "config=1" }] },
           ],
           async dispatchMatchedRouteHandler({ renderNotFound }) {
+            handlerCacheScopeRoute = getCacheScopeRoute();
             // Dispatch marks the 404 it rebuilds as a routing-level miss.
             return markRouteMissResponse(await renderNotFound());
           },
@@ -467,6 +471,9 @@ describe("createAppRscHandler", () => {
             const { getCurrentRootParams } =
               await import("../packages/vinext/src/shims/root-params.js");
             renderContext = {
+              // Cache-scope errors in the 404 tree name Next.js's `/_not-found`
+              // page, not the rejected handler.
+              cacheScopeRoute: getCacheScopeRoute(),
               navigationParams: setNavigationContext.mock.lastCall?.[0].params,
               rootParams: getCurrentRootParams(),
             };
@@ -494,9 +501,84 @@ describe("createAppRscHandler", () => {
         // Traced as the unmatched route, not the rejected route handler.
         expect(tracedRoute).toBe("/404");
         expect(await response.text()).toBe("rendered not found");
-        expect(renderContext).toEqual({ navigationParams: {}, rootParams: {} });
+        expect(handlerCacheScopeRoute).toBe("/[slug]");
+        expect(renderContext).toEqual({
+          cacheScopeRoute: "/_not-found",
+          navigationParams: {},
+          rootParams: {},
+        });
       },
     );
+
+    it("names the not-found route in the 404 after an afterFiles rewrite discards a dynamic match", async () => {
+      const route = createPageRoute({
+        isDynamic: true,
+        params: ["slug"],
+        pattern: "/posts/:slug",
+        routeSegments: ["posts", "[slug]"],
+      });
+      const { getCacheScopeRoute } =
+        await import("../packages/vinext/src/shims/internal/headers-state.js");
+      let notFoundCacheScopeRoute: string | null | undefined = null;
+      const handler = createHandler({
+        configHeaders: [],
+        configRewrites: {
+          beforeFiles: [],
+          afterFiles: [{ source: "/posts/hello", destination: "/missing" }],
+          fallback: [],
+        },
+        dispatchMatchedPage: async () => {
+          throw new Error("the rewritten URL matches no page");
+        },
+        matchRoute: (pathname) =>
+          pathname.startsWith("/posts/") ? { params: { slug: pathname.slice(7) }, route } : null,
+        async renderNotFound() {
+          // Cache-scope errors in the 404 tree don't name the discarded route.
+          notFoundCacheScopeRoute = getCacheScopeRoute();
+          return new Response("rendered not found", { status: 404 });
+        },
+      });
+
+      const response = await handler(new Request("https://example.test/docs/posts/hello"), null);
+
+      expect(response.status).toBe(404);
+      expect(await response.text()).toBe("rendered not found");
+      // Next.js renders an unmatched URL as its `/_not-found` page.
+      expect(notFoundCacheScopeRoute).toBe("/_not-found");
+    });
+
+    it("names no route in a Pages route a dynamic App match yields to, and the App route once Pages declines", async () => {
+      const route = createPageRoute({
+        isDynamic: true,
+        params: ["slug"],
+        pattern: "/posts/:slug",
+        routeSegments: ["posts", "[slug]"],
+      });
+      const { getCacheScopeRoute } =
+        await import("../packages/vinext/src/shims/internal/headers-state.js");
+      const pagesCacheScopeRoutes: (string | undefined)[] = [];
+      let pageCacheScopeRoute: string | undefined;
+      const handler = createHandler({
+        configHeaders: [],
+        async dispatchMatchedPage() {
+          pageCacheScopeRoute = getCacheScopeRoute();
+          return new Response("app page");
+        },
+        matchRoute: (pathname) =>
+          pathname.startsWith("/posts/") ? { params: { slug: pathname.slice(7) }, route } : null,
+        async renderPagesFallback() {
+          // Pages Router has no Next.js work store, so no route.
+          pagesCacheScopeRoutes.push(getCacheScopeRoute());
+          return null;
+        },
+      });
+
+      const response = await handler(new Request("https://example.test/docs/posts/hello"), null);
+
+      expect(await response.text()).toBe("app page");
+      expect(pagesCacheScopeRoutes).toEqual([undefined, undefined]);
+      expect(pageCacheScopeRoute).toBe("/posts/[slug]");
+    });
 
     it.each([
       { name: "dispatched directly", staged: false },
@@ -5982,6 +6064,34 @@ describe("createAppRscHandler", () => {
     );
 
     expect(sourceConfigHeader).toBe("applied");
+  });
+
+  it.each([
+    { pathname: "/about", route: "/about" },
+    // Next.js runs an action on a path with no route inside its /_not-found
+    // page, whose work store names that route.
+    { pathname: "/missing", route: "/_not-found" },
+  ])("names $route in cache-scope errors of a Server Action on $pathname", async (expected) => {
+    const { getCacheScopeRoute } =
+      await import("../packages/vinext/src/shims/internal/headers-state.js");
+    let actionCacheScopeRoute: string | undefined;
+    const handler = createHandler({
+      handleServerActionRequest: async () => {
+        actionCacheScopeRoute = getCacheScopeRoute();
+        return new Response("action");
+      },
+    });
+
+    const response = await handler(
+      new Request(`https://example.test/docs${expected.pathname}`, {
+        method: "POST",
+        headers: { "next-action": "action-id", "content-type": "text/plain" },
+      }),
+      null,
+    );
+
+    expect(await response.text()).toBe("action");
+    expect(actionCacheScopeRoute).toBe(expected.route);
   });
 
   // Next.js stages next.config headers before middleware, whose own Set-Cookie

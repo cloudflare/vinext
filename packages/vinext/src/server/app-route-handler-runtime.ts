@@ -6,7 +6,7 @@ import {
   sealRequestHeaders,
   type NextURL,
 } from "vinext/shims/server";
-import { throwIfInsideCacheScope } from "vinext/shims/internal/headers-state";
+import { throwIfRouteHandlerRequestInsideCacheScope } from "vinext/shims/internal/headers-state";
 import { cloneRequestWithHeaders, cloneRequestWithUrl } from "./request-pipeline.js";
 import { buildRequestHeadersFromMiddlewareResponse } from "../utils/middleware-request-headers.js";
 import { addBasePathToPathname } from "../utils/base-path.js";
@@ -329,7 +329,9 @@ export function createTrackedAppRouteRequest(
     // hands `force-dynamic` handlers the unproxied request, so that mode
     // never rejects them. Ported from
     // packages/next/src/server/route-modules/app-route/module.ts.
-    if (trackedByNext && requestMode !== "force-dynamic") throwIfInsideCacheScope(access);
+    if (trackedByNext && requestMode !== "force-dynamic") {
+      throwIfRouteHandlerRequestInsideCacheScope(access);
+    }
     didAccessDynamicRequest = true;
     options.onDynamicAccess?.(access);
   };

@@ -56,11 +56,13 @@ export {
   createRenderDynamicLatch,
   getAfterPhaseRequestApiError,
   getHeadersAccessPhase,
+  getRequestRoutePattern,
   isInsideAnyCacheScope,
   isRenderDynamicLatched,
   markDynamicUsage,
   markRenderRequestApiUsage,
   onRenderDynamicLatched,
+  setRequestRoutePattern,
   throwIfInsideCacheScope,
   throwIfStaticGenerationAccessError,
   type HeadersAccessPhase,
@@ -631,6 +633,7 @@ export function runWithHeadersContext<T>(
     pendingSetCookies: [],
     draftModeCookieHeader: null,
     phase: "render",
+    routePattern: null,
   };
 
   return _als.run(state, fn);
@@ -1121,12 +1124,14 @@ export function headers(): Promise<Headers> & Headers {
   // Thrown before returning, as Next.js does.
   const afterPhaseError = getAfterPhaseRequestApiError("headers");
   if (afterPhaseError) throw afterPhaseError;
-  markRenderRequestApiUsage("headers");
+  // A cache scope's error is thrown before the read is tracked, as Next.js
+  // throws it before its dynamic tracking.
   try {
     throwIfInsideCacheScope("headers()");
   } catch (error) {
     return _decorateRejectedRequestApiPromise<Headers>(error);
   }
+  markRenderRequestApiUsage("headers");
 
   const state = _getState();
   // A "use cache: private" scope reads the headers taken when its invocation
@@ -1176,12 +1181,14 @@ function cookiesImpl(): Promise<RequestCookies> & RequestCookies {
   // Thrown before returning, as Next.js does.
   const afterPhaseError = getAfterPhaseRequestApiError("cookies");
   if (afterPhaseError) throw afterPhaseError;
-  markRenderRequestApiUsage("cookies");
+  // A cache scope's error is thrown before the read is tracked, as Next.js
+  // throws it before its dynamic tracking.
   try {
     throwIfInsideCacheScope("cookies()");
   } catch (error) {
     return _decorateRejectedRequestApiPromise<RequestCookies>(error);
   }
+  markRenderRequestApiUsage("cookies");
 
   const state = _getState();
   const privateScope = getPrivateUseCacheScope();

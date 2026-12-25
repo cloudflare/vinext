@@ -229,6 +229,8 @@ async function runInRouteHandlerRevalidationContext(
     // Regeneration runs the handler directly, so it needs the phase that
     // executeAppRouteHandler() would have set for a live request.
     phase: "route-handler",
+    // The route cache-scope errors name, as Next.js restores its work store's.
+    routePattern: options.routePattern,
     unstableCacheRevalidation: "foreground",
   });
 

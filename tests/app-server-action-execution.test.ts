@@ -4258,6 +4258,141 @@ describe("app server action execution helpers", () => {
     forceDynamicSpy.mockRestore();
   });
 
+  it("names the intercepting route in cache-scope errors of an intercepted action's re-render", async () => {
+    // The re-render renders app/feed/@modal/(.)photos/[id], which Next.js'
+    // work store names /feed/(.)photos/[id]. The re-render target is resolved
+    // only after the action, so the action keeps the route the handler set.
+    const { getCacheScopeRoute } =
+      await import("../packages/vinext/src/shims/internal/headers-state.js");
+    const sourceRoute: TestRoute = {
+      id: "feed",
+      page: {},
+      params: [],
+      pattern: "/feed",
+      routeSegments: ["feed"],
+    };
+    const routes: Record<string, string | undefined> = {};
+
+    // The handler records the source route before the action.
+    const response = await runWithRequestContext(
+      createRequestContext({ routePattern: "/feed" }),
+      () =>
+        handleServerActionRscRequest(
+          createRscOptions({
+            buildPageElement: vi.fn(() => {
+              routes.rerender = getCacheScopeRoute();
+              return "intercepted-page";
+            }),
+            cleanPathname: "/photos/42",
+            currentRouteMatch: { params: {}, route: sourceRoute },
+            currentRoutePathname: "/photos/42",
+            findIntercept() {
+              return {
+                matchedParams: { id: "42" },
+                page: { default: "modal-photo" },
+                slotKey: "modal",
+                sourceRouteIndex: 0,
+              };
+            },
+            getSourceRoute() {
+              return sourceRoute;
+            },
+            loadServerAction() {
+              return Promise.resolve(async () => {
+                routes.action = getCacheScopeRoute();
+                // A revalidating action re-renders the page.
+                await Promise.resolve(revalidatePath("/photos/42"));
+                return "done";
+              });
+            },
+            toInterceptOpts(intercept) {
+              return {
+                interceptBranchSegments: ["(.)photos", "[id]"],
+                interceptPage: intercept.page,
+                interceptSlotKey: intercept.slotKey,
+                slot: intercept.slotKey,
+              };
+            },
+          }),
+        ),
+    );
+
+    expect(response?.status).toBe(200);
+    expect(routes).toEqual({
+      action: "/feed",
+      rerender: "/feed/(.)photos/[id]",
+    });
+  });
+
+  it("names /_not-found in cache-scope errors of a route-less action and its re-render", async () => {
+    // Without a matched route Next.js runs the action and its re-render in its
+    // /_not-found page, whose work store names that route. The App handler
+    // records it before the action runs; the re-render records it again.
+    const { getCacheScopeRoute } =
+      await import("../packages/vinext/src/shims/internal/headers-state.js");
+    const routes: Record<string, string | undefined> = {};
+
+    const response = await runWithRequestContext(
+      createRequestContext({ routePattern: "/_not-found" }),
+      () =>
+        handleServerActionRscRequest(
+          createRscOptions({
+            cleanPathname: "/missing",
+            createNotFoundElement(routeId) {
+              routes.rerender = getCacheScopeRoute();
+              return `not-found:${routeId}`;
+            },
+            currentRouteMatch: null,
+            currentRoutePathname: "/missing",
+            loadServerAction() {
+              return Promise.resolve(async () => {
+                routes.action = getCacheScopeRoute();
+                await Promise.resolve(revalidatePath("/missing"));
+                return "done";
+              });
+            },
+          }),
+        ),
+    );
+
+    expect(response?.status).toBe(200);
+    expect(routes).toEqual({ action: "/_not-found", rerender: "/_not-found" });
+  });
+
+  it.each([
+    // An external target, so no target render loads a page of its own.
+    ["redirects", () => redirect("https://other.example/target")],
+    ["doesn't revalidate", () => Promise.resolve("done")],
+  ])(
+    "doesn't load the re-render's page modules for an action that %s",
+    async (_name, actionBody) => {
+      const route: TestRoute = {
+        id: "feed",
+        page: {},
+        params: [],
+        pattern: "/feed",
+        routeSegments: ["feed"],
+      };
+      const ensureRouteLoaded = vi.fn();
+      const findIntercept = vi.fn(() => null);
+
+      const response = await handleServerActionRscRequest(
+        createRscOptions({
+          currentRouteMatch: { params: {}, route },
+          ensureRouteLoaded,
+          findIntercept,
+          loadServerAction() {
+            return Promise.resolve(async () => actionBody());
+          },
+        }),
+      );
+
+      expect(response?.status).toBe(200);
+      expect(findIntercept).not.toHaveBeenCalled();
+      expect(ensureRouteLoaded).not.toHaveBeenCalled();
+    },
+  );
+
   // Like an intercepted navigation, the whole intercepting route re-renders
   // under its source's params, root params included.
   it("re-renders a whole intercepting route under its source's root params", async () => {

@@ -1522,8 +1522,8 @@ async function connectionImpl(use: ConnectionUse): Promise<void> {
   if (headersContext?.forceStatic) {
     return;
   }
-  markRenderRequestApiUsage("connection");
   throwIfInsideCacheScope("connection()");
+  markRenderRequestApiUsage("connection");
   markDynamicUsage();
   const pendingProbe = suspendConnectionProbe();
   if (pendingProbe) {

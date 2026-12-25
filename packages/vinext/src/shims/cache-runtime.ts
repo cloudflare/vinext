@@ -53,10 +53,18 @@ import {
 import { getOrCreateAls } from "./internal/als-registry.js";
 import { isWellKnownProperty } from "./internal/thenable-well-known-properties.js";
 import {
-  createUseCacheAccessError,
+  getCacheScopeRoute,
   isRenderDynamicLatched,
   recordInvalidDynamicUsageError,
 } from "./internal/headers-state.js";
+import {
+  createNestedCacheShortExpireError,
+  createNestedCacheZeroRevalidateError,
+  createSearchParamsInUseCacheError,
+  createUseCachePrivateInsidePublicUseCacheError,
+  createUseCachePrivateInsideUnstableCacheError,
+  createUseCachePrivateOutsideRequestContextError,
+} from "./internal/cache-scope-messages.js";
 import {
   isInsideUnifiedScope,
   getRequestContext,
@@ -212,49 +220,6 @@ export class NestedDynamicUseCacheError extends Error {
     super('This "use cache" has a dynamic cache life that was propagated to its parent.');
     this.name = 'Nested dynamic "use cache"';
   }
-}
-
-/**
- * Returns the human-readable phrase describing the current context for use in
- * nested-dynamic error messages. The throw is gated to fire only during the
- * build's prerender phase (`VINEXT_PRERENDER=1`) or development; this phrase
- * tells the user which one they're in so the message isn't misleading.
- *
- * `VINEXT_PRERENDER` takes priority over `NODE_ENV=development`: if the
- * prerender flag is set, the user really is prerendering regardless of
- * NODE_ENV (this matters for scenarios like a dev-config prerender). Defaults
- * to "during prerendering" to match Next.js wording when called from a
- * context we don't recognize (the throw also wouldn't fire in that case).
- */
-function nestedCacheContextPhrase(): string {
-  if (typeof process === "undefined") return "during prerendering";
-  if (process.env.VINEXT_PRERENDER === "1") return "during prerendering";
-  if (process.env.NODE_ENV === "development") return "in development";
-  return "during prerendering";
-}
-
-function getNestedCacheZeroRevalidateErrorMessage(): string {
-  const phrase = nestedCacheContextPhrase();
-  return (
-    `A "use cache" with zero \`revalidate\` is nested inside another "use cache" ` +
-    `that has no explicit \`cacheLife\`, which is not allowed ${phrase}. ` +
-    `Add \`cacheLife()\` to the outer "use cache" to choose ` +
-    `whether it should be prerendered (with non-zero \`revalidate\`) or remain ` +
-    `dynamic (with zero \`revalidate\`). Read more: ` +
-    `https://nextjs.org/docs/messages/nested-use-cache-no-explicit-cachelife`
-  );
-}
-
-function getNestedCacheShortExpireErrorMessage(): string {
-  const phrase = nestedCacheContextPhrase();
-  return (
-    `A "use cache" with short \`expire\` (under 5 minutes) is nested inside ` +
-    `another "use cache" that has no explicit \`cacheLife\`, which is not ` +
-    `allowed ${phrase}. Add \`cacheLife()\` to the outer "use cache" ` +
-    `to choose whether it should be prerendered (with longer \`expire\`) or remain ` +
-    `dynamic (with short \`expire\`). Read more: ` +
-    `https://nextjs.org/docs/messages/nested-use-cache-no-explicit-cachelife`
-  );
 }
 
 // ---------------------------------------------------------------------------
@@ -643,6 +608,10 @@ export const cacheContextStorage = getOrCreateAls<CacheContext>("vinext.cacheRun
 // registry directly here so checking the parent does not pull the full
 // `next/cache` implementation into the use-cache runtime chunk.
 const unstableCacheContextStorage = getOrCreateAls<boolean>("vinext.unstableCache.als");
+// The "use cache" scope an unstable_cache() callback started in, set by cache.ts.
+const unstableCacheCallbackStorage = getOrCreateAls<{ useCacheContext: unknown }>(
+  "vinext.unstableCache.callbackAls",
+);
 
 // Register the context accessor so cacheLife()/cacheTag() in cache.ts can
 // access the context without a circular import.
@@ -1400,12 +1369,19 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
     replay?: CacheFlightArguments,
   ): Promise<TResult> => {
     if (cacheVariant === "private") {
+      // The innermost cache scope decides, as Next.js switches on its
+      // innermost work unit: an unstable_cache() callback that entered no
+      // "use cache" function since it started.
       const parentCtx = cacheContextStorage.getStore();
+      const unstableCallback = unstableCacheCallbackStorage.getStore();
+      if (
+        unstableCacheContextStorage.getStore() === true &&
+        (unstableCallback?.useCacheContext ?? null) === (parentCtx ?? null)
+      ) {
+        throwPrivateUseCacheInsideUnstableCacheError();
+      }
       if (parentCtx && parentCtx.variant !== "private") {
         throwPrivateUseCacheInsidePublicUseCacheError();
-      }
-      if (unstableCacheContextStorage.getStore() === true) {
-        throwPrivateUseCacheInsideUnstableCacheError();
       }
       if (workUnitAsyncStorage.getStore()?.type === "generate-static-params") {
         throwPrivateUseCacheOutsideRequestError();
@@ -2305,23 +2281,25 @@ export function isUseCacheFunction(
 }
 
 function throwPrivateUseCacheInsidePublicUseCacheError(): never {
-  const error = new Error(
-    '"use cache: private" must not be used within "use cache". It can only be nested inside of another "use cache: private".',
-  );
+  const error = createUseCachePrivateInsidePublicUseCacheError(getCacheScopeRoute());
   const ctx = getRequestContext();
   if (ctx) ctx.invalidDynamicUsageError = error;
   throw error;
 }
 
 function throwPrivateUseCacheInsideUnstableCacheError(): never {
-  const error = new Error('"use cache: private" must not be used within `unstable_cache()`.');
+  const error = createUseCachePrivateInsideUnstableCacheError(getCacheScopeRoute());
   const ctx = getRequestContext();
   if (ctx) ctx.invalidDynamicUsageError = error;
   throw error;
 }
 
 function throwPrivateUseCacheOutsideRequestError(): never {
-  const error = new Error('"use cache: private" cannot be used outside of a request context.');
+  // vinext runs no build-time generator but generateStaticParams without a request.
+  const error = createUseCachePrivateOutsideRequestContextError(
+    getCacheScopeRoute(),
+    "generateStaticParams",
+  );
   const ctx = getRequestContext();
   if (ctx) ctx.invalidDynamicUsageError = error;
   throw error;
@@ -2685,9 +2663,8 @@ async function runCachedFunctionWithContext<
   // Production dynamic SSR is not subject to the throw — a runtime request
   // that nests a dynamic cache inside a non-cacheLife() outer will just run
   // both functions; the outer simply won't be cached (its effective
-  // revalidate resolves to the nested 0). The error messages explicitly say "not
-  // allowed during prerendering" — outside prerendering/dev, surfacing the
-  // throw would be misleading and would diverge from Next.js.
+  // revalidate resolves to the nested 0). Surfacing the throw there would
+  // diverge from Next.js.
   //
   const shouldThrow =
     typeof process !== "undefined" &&
@@ -2699,18 +2676,14 @@ async function runCachedFunctionWithContext<
     (defaultCacheLife.expire === undefined || defaultCacheLife.expire >= DYNAMIC_EXPIRE);
   if (shouldThrow && shouldReportNestedCacheError) {
     if (effectiveLife.revalidate === 0 && !ctx.hasExplicitRevalidate) {
-      throw new Error(getNestedCacheZeroRevalidateErrorMessage(), {
-        cause: ctx.dynamicNestedCacheError,
-      });
+      throw createNestedCacheZeroRevalidateError(getCacheScopeRoute(), ctx.dynamicNestedCacheError);
     }
     if (
       effectiveLife.expire !== undefined &&
       effectiveLife.expire < DYNAMIC_EXPIRE &&
       !ctx.hasExplicitExpire
     ) {
-      throw new Error(getNestedCacheShortExpireErrorMessage(), {
-        cause: ctx.dynamicNestedCacheError,
-      });
+      throw createNestedCacheShortExpireError(getCacheScopeRoute(), ctx.dynamicNestedCacheError);
     }
   }
 
@@ -2788,7 +2761,10 @@ function makeErroringPageSearchParams(): Promise<Record<string, never>> {
         typeof prop === "string" &&
         (prop === "then" || !isNextWellKnownProperty(prop))
       ) {
-        const error = createUseCacheAccessError("searchParams");
+        // Like Next.js, which reads the route from the workStore it closed over.
+        const error = createSearchParamsInUseCacheError(
+          getCacheScopeRoute(requestContext ?? undefined),
+        );
         if (cacheContext) cacheContext.invalidDynamicUsageError ??= error;
         // A cache the value escaped into must not store a result either.
         const activeCacheContext = cacheContextStorage.getStore();
