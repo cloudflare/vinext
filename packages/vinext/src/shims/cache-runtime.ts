@@ -86,6 +86,7 @@ import { workUnitAsyncStorage } from "./internal/work-unit-async-storage.js";
 import { suppressHangingPromiseAbortRejections } from "./internal/make-hanging-promise.js";
 import {
   isInPrerenderStaticShellRender,
+  suspendForPrerenderStaticShell,
   trackPrerenderStaticShellTask,
 } from "./prerender-static-shell.js";
 import type { VinextCacheFunctionInvocation } from "../server/multi-stage.js";
@@ -133,12 +134,43 @@ const MIN_PREFETCHABLE_STALE = 30;
  * stale into its own entry instead, which is checked when it is read.
  *
  * vinext has no partial shell for such a route, so the entry makes the render
- * dynamic, like `cookies()`, and suspends in a PPR fallback shell.
+ * dynamic, like `cookies()`, and suspends in a PPR fallback shell. The
+ * build's static shell validation leaves out more entries
+ * (`suspendDynamicEntryInStaticShell`).
  */
-function excludeUnprefetchableEntry<T>(stale: number | undefined, value: T): T | Promise<T> {
-  if (!isUnprefetchableInRender(stale)) return value;
+function excludeUnprefetchableEntry<T>(life: CacheEntryLife | undefined, value: T): T | Promise<T> {
+  const staticShellHole = suspendDynamicEntryInStaticShell<T>(life);
+  if (staticShellHole) return staticShellHole;
+  if (!isUnprefetchableInRender(life?.stale)) return value;
   markDynamicUsage();
   return suspendInPprFallbackShell<T>('dynamic "use cache"') ?? value;
+}
+
+/** An entry's life, from its cache life or its stored cache-control. */
+type CacheEntryLife = { stale?: number; revalidate?: number | false; expire?: number };
+
+/**
+ * Like Next.js's `prerender` work unit (use-cache-wrapper.ts), which returns a
+ * hanging promise for an outermost entry with `revalidate: 0` or an `expire`
+ * under `MIN_PRERENDERABLE_EXPIRE`, and for one with a stale time under
+ * `MIN_PREFETCHABLE_STALE`, the build's render that validates its static
+ * shell suspends on such an entry: outside `<Suspense>` it fails the route.
+ * An enclosing cache runs in a `cache` work unit, where nothing suspends.
+ * vinext has no partial shell, so the entry makes the render dynamic too.
+ */
+function suspendDynamicEntryInStaticShell<T>(life: CacheEntryLife | undefined): Promise<T> | null {
+  if (!life || workUnitAsyncStorage.getStore()?.type !== "prerender") return null;
+  const excluded =
+    life.revalidate === 0 ||
+    (life.expire !== undefined && life.expire < DYNAMIC_EXPIRE) ||
+    (life.stale !== undefined && life.stale < MIN_PREFETCHABLE_STALE);
+  if (!excluded || !isInPrerenderStaticShellRender()) return null;
+  markDynamicUsage();
+  const hole = suspendForPrerenderStaticShell<T>('dynamic "use cache"');
+  // Like Next.js, which ends the call's cache read before it returns the
+  // hanging promise, the call stops holding the owning prerender open.
+  if (hole) useCacheFillTimeoutStorage.getStore()?.endRead?.();
+  return hole;
 }
 
 function isUnprefetchableInRender(stale: number | undefined): boolean {
@@ -196,6 +228,8 @@ async function excludeUnprefetchableRejection<R>(
       rejectedLife = life;
     });
   } catch (error) {
+    const staticShellHole = suspendDynamicEntryInStaticShell<R>(rejectedLife);
+    if (staticShellHole) return staticShellHole;
     if (rejectedLife && isUnprefetchableInRender(rejectedLife.stale)) {
       markDynamicUsage();
       const suspended = suspendInPprFallbackShell<R>('dynamic "use cache"');
@@ -1421,6 +1455,12 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       // the cache boundary, before key serialization or any private user code.
       markDynamicUsage();
       const expression = '"use cache: private"';
+      // Like Next.js's prerender, which returns
+      // `makeUnknownRuntimeDataHangingPromise` for a private cache, the build's
+      // render that validates its static shell suspends here: outside
+      // `<Suspense>` it fails the route.
+      const staticShellHole = suspendForPrerenderStaticShell<TResult>(expression);
+      if (staticShellHole) return staticShellHole;
       const workUnit = workUnitAsyncStorage.getStore();
       const isPrerenderWorkUnit =
         workUnit?.type === "prerender" ||
@@ -1602,7 +1642,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         const execution = await excludeUnprefetchableRejection((onRejected) =>
           executeWithContext(callFn, callArgs, cacheVariant, rsc, onRejected),
         );
-        return excludeUnprefetchableEntry(execution.stale, execution.result);
+        return excludeUnprefetchableEntry(execution.effectiveLife, execution.result);
       }
 
       // "use cache: private" uses per-request in-memory cache. In dev, a miss
@@ -1705,7 +1745,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         const execution = await excludeUnprefetchableRejection((onRejected) =>
           executeWithContext(callFn, callArgs, cacheVariant, rsc, onRejected),
         );
-        return excludeUnprefetchableEntry(execution.stale, execution.result);
+        return excludeUnprefetchableEntry(execution.effectiveLife, execution.result);
       }
 
       // Shared cache: plain "use cache" in this isolate's memory, "use cache:
@@ -1829,9 +1869,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           readRootParamNames: fill.readRootParamNames,
           life: fill.cacheControl && cacheControlToLife(fill.cacheControl),
         });
-        return excludesShortStale
-          ? excludeUnprefetchableEntry(fill.cacheControl?.stale, result)
-          : result;
+        return excludesShortStale ? excludeUnprefetchableEntry(fill.cacheControl, result) : result;
       }
       const fillLeader = replay ? undefined : leadCacheFill(cacheKey);
       registeredFillLeader = fillLeader;
@@ -2164,7 +2202,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         }
         // A background regeneration doesn't feed the request that served the stale value.
         return propagate && excludesShortStale
-          ? excludeUnprefetchableEntry(effectiveLife.stale, finalResult)
+          ? excludeUnprefetchableEntry(effectiveLife, finalResult)
           : finalResult;
       };
 
@@ -2218,9 +2256,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
             const staleEntry = existing;
             regenerateInBackground(id, cacheKey, () => generate(false, staleEntry));
           }
-          return excludesShortStale
-            ? excludeUnprefetchableEntry(cacheControl.stale, result)
-            : result;
+          return excludesShortStale ? excludeUnprefetchableEntry(cacheControl, result) : result;
         } catch {
           // Corrupted entry, fall through to re-execute
         }

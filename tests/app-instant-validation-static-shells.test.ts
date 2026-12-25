@@ -84,6 +84,11 @@ describe("instant validation - opting out of static shells", () => {
     expect(exitCode, `the build should succeed, but it printed:\n${output.slice(-3000)}`).toBe(0);
     expect(output).not.toContain("during prerendering");
     expect(output).toContain("Build complete.");
+    // A private or short-lived cache inside <Suspense> leaves the shell intact,
+    // and the route is dynamic.
+    expect(output).not.toContain('Route "/private-cache-suspended"');
+    expect(output).not.toContain('Route "/short-lived-cache-suspended"');
+    expect([...prerendered.keys()]).not.toContain("short-lived-cache-suspended.html");
     // Like Next.js's fallback recovery, a not-found boundary's HTML render
     // isn't held to a static shell, and the route keeps its static artifact.
     // (test/e2e/app-dir/cache-components-errors/http-access-fallback-prerender.util.ts)
@@ -175,7 +180,26 @@ describe("instant validation", () => {
     expect(output).toContain(
       'Route "/not-found-hole": Next.js encountered uncached or runtime data during prerendering.',
     );
-    expect(output).toContain("Prerender failed: 17 routes errored during static generation.");
+    // Next.js's prerender leaves a "use cache: private" call hanging, and
+    // leaves out a "use cache" entry with revalidate 0, an expire under five
+    // minutes or a stale time under 30 seconds, also when another route
+    // filled it, and when it rejects and the page catches the error.
+    expect(output).toContain(
+      'Route "/private-cache": Next.js encountered uncached or runtime data during prerendering.',
+    );
+    expect(output).toContain(
+      'Route "/short-lived-cache": Next.js encountered uncached or runtime data during prerendering.',
+    );
+    expect(output).toContain(
+      'Route "/short-lived-cache-shared": Next.js encountered uncached or runtime data during prerendering.',
+    );
+    expect(output).toContain(
+      'Route "/revalidate-zero-cache": Next.js encountered uncached or runtime data during prerendering.',
+    );
+    expect(output).toContain(
+      'Route "/short-lived-cache-rejected": Next.js encountered uncached or runtime data during prerendering.',
+    );
+    expect(output).toContain("Prerender failed: 22 routes errored during static generation.");
   }, 240_000);
 });
 
