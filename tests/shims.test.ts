@@ -33210,8 +33210,8 @@ describe("next/legacy/image shim", () => {
         height: 480,
       }),
     );
-    expect(html).toContain('width="640"');
-    expect(html).toContain('height="480"');
+    // Like Next.js, the wrapper's SVG sizer carries the size, not the <img>.
+    expect(html).toContain("width=%27640%27%20height=%27480%27");
   });
 
   it("renders LegacyImage with string width/height (converts to number)", async () => {
@@ -33227,8 +33227,7 @@ describe("next/legacy/image shim", () => {
         height: "150",
       }),
     );
-    expect(html).toContain('width="200"');
-    expect(html).toContain('height="150"');
+    expect(html).toContain("width=%27200%27%20height=%27150%27");
   });
 });
 

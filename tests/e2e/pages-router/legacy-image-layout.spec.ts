@@ -37,3 +37,19 @@ test("legacy fixed and responsive layouts retain their sizing", async ({ page })
   await expectDimensions(page, "fixed-image", 640, 320);
   await expectDimensions(page, "responsive-image", 160, 80);
 });
+
+// Ported from Next.js's legacy data-nimg check (`img8` is `intrinsic`, then
+// `fixed`): https://github.com/vercel/next.js/blob/canary/test/e2e/next-image-legacy/default/default.test.ts
+test("legacy images carry data-nimg={layout} inside their wrapper span", async ({ page }) => {
+  await page.goto("/legacy-image-layout");
+  for (const [id, layout] of [
+    ["default-image", "intrinsic"],
+    ["intrinsic-image", "intrinsic"],
+    ["fixed-image", "fixed"],
+    ["responsive-image", "responsive"],
+  ]) {
+    const image = page.locator(`#${id}`);
+    await expect(image).toHaveAttribute("data-nimg", layout);
+    expect(await image.evaluate((img) => img.parentElement?.tagName)).toBe("SPAN");
+  }
+});
