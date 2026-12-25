@@ -5313,6 +5313,766 @@ describe("next/headers shim", () => {
   });
 });
 
+// Ported from Next.js: in a Cache Components prerender, cookies(), headers()
+// and connection() return a promise that never resolves, so no code after them
+// runs (packages/next/src/server/request/{cookies,headers,connection}.ts).
+// https://github.com/vercel/next.js/blob/canary/packages/next/src/server/request/cookies.ts
+describe("request APIs in a Cache Components prerender", () => {
+  type RequestApi = "cookies" | "headers" | "connection";
+  type WorkUnitType = "prerender" | "prerender-runtime" | "prerender-legacy" | "request";
+
+  async function callInWorkUnit(
+    api: RequestApi,
+    type: WorkUnitType,
+    options: {
+      probe?: object;
+      middleware?: boolean;
+      fallbackShell?: object;
+      read?: boolean;
+      forceStatic?: boolean;
+      prerenderNotFound?: boolean;
+      notFoundMarker?: boolean;
+    } = {},
+  ) {
+    const headersShim = await import("../packages/vinext/src/shims/headers.js");
+    const { connection } = await import("../packages/vinext/src/shims/server.js");
+    const { createRequestContext, runWithRequestContext } =
+      await import("../packages/vinext/src/shims/unified-request-context.js");
+    const { runWithExecutionContext } =
+      await import("../packages/vinext/src/shims/request-context.js");
+    const { CACHEABILITY_REQUEST_STATE } =
+      await import("../packages/vinext/src/shims/cacheability-classification.js");
+    const { runWithMiddlewareRequestHeaders } =
+      await import("../packages/vinext/src/shims/internal/middleware-request-headers-scope.js");
+    const { workUnitAsyncStorage } =
+      await import("../packages/vinext/src/shims/internal/work-unit-async-storage.js");
+    const { runWithPprFallbackShellState } =
+      await import("../packages/vinext/src/shims/ppr-fallback-shell.js");
+
+    const controller = new AbortController();
+    const bailouts: string[] = [];
+    const store =
+      type === "prerender" || type === "prerender-runtime"
+        ? {
+            type,
+            renderSignal: controller.signal,
+            route: "/page",
+            // Stands in for an owner whose bailout ends the prerender.
+            signalPrerenderBailout(expression: string, onBailout?: (ended: boolean) => void) {
+              bailouts.push(expression);
+              onBailout?.(true);
+            },
+          }
+        : { type };
+    let settled = false;
+    let dynamicUsage = false;
+    const requestHeaders = new Headers({ cookie: "x-sentinel=hello", "x-sentinel": "hi" });
+    if (options.notFoundMarker) requestHeaders.set("x-vinext-prerender-not-found", "1");
+
+    await runWithExecutionContext(
+      { ...(options.probe ? { [CACHEABILITY_REQUEST_STATE]: options.probe } : {}), waitUntil() {} },
+      () =>
+        runWithRequestContext(
+          createRequestContext({
+            headersContext: {
+              ...headersShim.headersContextFromRequest(
+                new Request("http://localhost/page", { headers: requestHeaders }),
+              ),
+              ...(options.forceStatic ? { forceStatic: true } : {}),
+              ...(options.prerenderNotFound ? { prerenderNotFound: true } : {}),
+            },
+          }),
+          () =>
+            workUnitAsyncStorage.run(store, async () => {
+              const call = () =>
+                api === "cookies"
+                  ? headersShim.cookies()
+                  : api === "headers"
+                    ? headersShim.headers()
+                    : connection();
+              const pending = options.middleware
+                ? runWithMiddlewareRequestHeaders(requestHeaders, call)
+                : options.fallbackShell
+                  ? runWithPprFallbackShellState(
+                      options.fallbackShell as Parameters<typeof runWithPprFallbackShellState>[0],
+                      call,
+                    )
+                  : call();
+              if (options.read !== false) {
+                void Promise.resolve(pending).then(
+                  () => {
+                    settled = true;
+                  },
+                  () => {
+                    settled = true;
+                  },
+                );
+              }
+              await new Promise((resolve) => setTimeout(resolve, 0));
+              dynamicUsage = headersShim.consumeDynamicUsage();
+            }),
+        ),
+    );
+    controller.abort();
+    // An aborted prerender leaves the promise pending rather than rejecting
+    // into user code.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    return { bailouts, dynamicUsage, settled };
+  }
+
+  it.each(["cookies", "headers", "connection"] as const)(
+    "%s() never resolves and ends the prerender as dynamic",
+    async (api) => {
+      const result = await callInWorkUnit(api, "prerender");
+      expect(result).toEqual({ bailouts: [`\`${api}()\``], dynamicUsage: true, settled: false });
+    },
+  );
+
+  it.each(["cookies", "headers", "connection"] as const)(
+    "%s() ends the prerender only once its promise is read",
+    async (api) => {
+      // As canary's `trackPromiseUsed`: a call alone doesn't hang the render.
+      expect(await callInWorkUnit(api, "prerender", { read: false })).toEqual({
+        bailouts: [],
+        dynamicUsage: true,
+        settled: false,
+      });
+    },
+  );
+
+  it.each(["cookies", "headers", "connection"] as const)(
+    "a render that calls %s() without reading it and then throws still fails",
+    async (api) => {
+      const { runWithPrerenderWorkUnit } =
+        await import("../packages/vinext/src/server/prerender-work-unit-setup.js");
+      const headersShim = await import("../packages/vinext/src/shims/headers.js");
+      const { connection } = await import("../packages/vinext/src/shims/server.js");
+      const { createRequestContext, runWithRequestContext } =
+        await import("../packages/vinext/src/shims/unified-request-context.js");
+
+      const previous = process.env.VINEXT_PRERENDER;
+      process.env.VINEXT_PRERENDER = "1";
+      try {
+        const render = runWithRequestContext(
+          createRequestContext({
+            headersContext: headersShim.headersContextFromRequest(
+              new Request("http://localhost/page"),
+            ),
+          }),
+          () =>
+            runWithPrerenderWorkUnit(
+              async () => {
+                void (api === "cookies"
+                  ? headersShim.cookies()
+                  : api === "headers"
+                    ? headersShim.headers()
+                    : connection());
+                await new Promise((resolve) => setTimeout(resolve, 0));
+                throw new Error("boom");
+              },
+              { cacheComponents: true, route: "/page" },
+            ),
+        );
+        await expect(render).rejects.toThrow("boom");
+      } finally {
+        if (previous === undefined) delete process.env.VINEXT_PRERENDER;
+        else process.env.VINEXT_PRERENDER = previous;
+      }
+    },
+  );
+
+  it.each(["cookies", "headers", "connection"] as const)(
+    "a render error next to a read %s() still fails the render",
+    async (api) => {
+      const { runWithPrerenderWorkUnit } =
+        await import("../packages/vinext/src/server/prerender-work-unit-setup.js");
+      const headersShim = await import("../packages/vinext/src/shims/headers.js");
+      const { connection } = await import("../packages/vinext/src/shims/server.js");
+      const { createRequestContext, runWithRequestContext } =
+        await import("../packages/vinext/src/shims/unified-request-context.js");
+
+      const previous = process.env.VINEXT_PRERENDER;
+      process.env.VINEXT_PRERENDER = "1";
+      try {
+        const render = runWithRequestContext(
+          createRequestContext({
+            headersContext: headersShim.headersContextFromRequest(
+              new Request("http://localhost/page"),
+            ),
+          }),
+          () =>
+            runWithPrerenderWorkUnit(
+              async () => {
+                await Promise.all([
+                  api === "cookies"
+                    ? headersShim.cookies()
+                    : api === "headers"
+                      ? headersShim.headers()
+                      : connection(),
+                  Promise.reject(new Error("boom")),
+                ]);
+                return new Response("rendered");
+              },
+              { cacheComponents: true, route: "/page" },
+            ),
+        );
+        await expect(render).rejects.toThrow("boom");
+      } finally {
+        if (previous === undefined) delete process.env.VINEXT_PRERENDER;
+        else process.env.VINEXT_PRERENDER = previous;
+      }
+    },
+  );
+
+  it.each(["cookies", "headers", "connection"] as const)(
+    "%s() resolves on a force-static route",
+    async (api) => {
+      expect(await callInWorkUnit(api, "prerender", { forceStatic: true })).toEqual({
+        bailouts: [],
+        dynamicUsage: false,
+        settled: true,
+      });
+    },
+  );
+
+  it.each(["cookies", "headers", "connection"] as const)(
+    "%s() resolves in the build's render of its 404 page",
+    async (api) => {
+      expect(await callInWorkUnit(api, "prerender", { prerenderNotFound: true })).toEqual({
+        bailouts: [],
+        dynamicUsage: true,
+        settled: true,
+      });
+    },
+  );
+
+  it.each(["cookies", "headers", "connection"] as const)(
+    "%s() still never resolves for a request that only forwards the build's 404 marker",
+    async (api) => {
+      const previous = process.env.VINEXT_PRERENDER;
+      process.env.VINEXT_PRERENDER = "1";
+      try {
+        const result = await callInWorkUnit(api, "prerender", { notFoundMarker: true });
+        expect(result.settled).toBe(false);
+        expect(result.bailouts).toEqual([`\`${api}()\``]);
+      } finally {
+        if (previous === undefined) delete process.env.VINEXT_PRERENDER;
+        else process.env.VINEXT_PRERENDER = previous;
+      }
+    },
+  );
+
+  it.each(["cookies", "headers"] as const)(
+    "%s() returns the same promise for every call in a prerender",
+    async (api) => {
+      const headersShim = await import("../packages/vinext/src/shims/headers.js");
+      const { workUnitAsyncStorage } =
+        await import("../packages/vinext/src/shims/internal/work-unit-async-storage.js");
+      const { createRequestContext, runWithRequestContext } =
+        await import("../packages/vinext/src/shims/unified-request-context.js");
+      const call = () => (api === "cookies" ? headersShim.cookies() : headersShim.headers());
+      const controller = new AbortController();
+      const store = () => ({
+        type: "prerender" as const,
+        renderSignal: controller.signal,
+        route: "/page",
+        signalPrerenderBailout() {},
+      });
+
+      const calls: unknown[] = [];
+      void runWithRequestContext(
+        createRequestContext({
+          headersContext: headersShim.headersContextFromRequest(
+            new Request("http://localhost/page"),
+          ),
+        }),
+        () => {
+          workUnitAsyncStorage.run(store(), () => calls.push(call(), call()));
+          workUnitAsyncStorage.run(store(), () => calls.push(call()));
+        },
+      );
+      const [first, second, other] = calls;
+      controller.abort();
+      // The suspending promise throws on property reads, so compare identity
+      // without letting the matcher inspect it.
+      expect(Object.is(first, second)).toBe(true);
+      expect(Object.is(other, first)).toBe(false);
+    },
+  );
+
+  it("an unread tracked request-API promise that rejects isn't an unhandled rejection", async () => {
+    const { trackPromiseUse } =
+      await import("../packages/vinext/src/shims/internal/track-promise-use.js");
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      void trackPromiseUse(Promise.reject(new Error("aborted")), () => {});
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("an unread connection() leaves a fallback shell static", async () => {
+    const { connection } = await import("../packages/vinext/src/shims/server.js");
+    const { createPprFallbackShellState, runWithPprFallbackShellState } =
+      await import("../packages/vinext/src/shims/ppr-fallback-shell.js");
+    const { workUnitAsyncStorage } =
+      await import("../packages/vinext/src/shims/internal/work-unit-async-storage.js");
+    const fallbackShell = createPprFallbackShellState({
+      fallbackParamNames: ["slug"],
+      routePattern: "/blog/:slug",
+    });
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      await workUnitAsyncStorage.run(
+        { type: "prerender", renderSignal: new AbortController().signal, route: "/blog/[slug]" },
+        () =>
+          runWithPprFallbackShellState(fallbackShell, async () => {
+            void connection();
+            await new Promise((resolve) => setTimeout(resolve, 0));
+          }),
+      );
+      // As canary's hanging promise, it only suspends the render that reads it.
+      expect(fallbackShell.hasDynamicBoundary).toBe(false);
+      fallbackShell.abortController.abort();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("connection() also hangs in a runtime prerender, cookies() and headers() don't", async () => {
+    expect(await callInWorkUnit("connection", "prerender-runtime")).toMatchObject({
+      bailouts: ["`connection()`"],
+      settled: false,
+    });
+    for (const api of ["cookies", "headers"] as const) {
+      expect(await callInWorkUnit(api, "prerender-runtime")).toMatchObject({
+        bailouts: [],
+        settled: true,
+      });
+    }
+  });
+
+  it.each(["cookies", "headers", "connection"] as const)(
+    "%s() resolves outside a Cache Components prerender",
+    async (api) => {
+      for (const type of ["request", "prerender-legacy"] as const) {
+        expect(await callInWorkUnit(api, type)).toEqual({
+          bailouts: [],
+          dynamicUsage: true,
+          settled: true,
+        });
+      }
+    },
+  );
+
+  it.each(["cookies", "headers"] as const)(
+    "%s() in middleware resolves, as middleware has a request store of its own",
+    async (api) => {
+      expect(await callInWorkUnit(api, "prerender", { middleware: true })).toMatchObject({
+        bailouts: [],
+        settled: true,
+      });
+    },
+  );
+
+  it.each(["cookies", "headers", "connection"] as const)(
+    "%s() suspends into a fallback shell's Suspense fallbacks",
+    async (api) => {
+      const { createPprFallbackShellState } =
+        await import("../packages/vinext/src/shims/ppr-fallback-shell.js");
+      const fallbackShell = createPprFallbackShellState({
+        fallbackParamNames: ["slug"],
+        routePattern: "/blog/:slug",
+      });
+      expect(await callInWorkUnit(api, "prerender", { fallbackShell })).toMatchObject({
+        bailouts: [],
+        settled: false,
+      });
+      expect(fallbackShell.hasDynamicBoundary).toBe(true);
+    },
+  );
+
+  it("classifies a cacheability probe dynamic before code after cookies() runs", async () => {
+    const probe = {
+      captureDeadlineAt: Date.now() + 1_000,
+      mode: "probe" as const,
+      route: { kind: "app-page" as const, pattern: "/page" },
+    };
+    const result = await callInWorkUnit("cookies", "prerender", { probe });
+    expect(result.settled).toBe(false);
+    expect(probe).toMatchObject({
+      outcome: { cacheable: false, dynamicUsage: true },
+      probeBailout: { kind: "request-api" },
+    });
+  });
+
+  it("a probe still fails on a render error next to a read headers()", async () => {
+    const { runWithPrerenderWorkUnit } =
+      await import("../packages/vinext/src/server/prerender-work-unit-setup.js");
+    const headersShim = await import("../packages/vinext/src/shims/headers.js");
+    const { createRequestContext, runWithRequestContext } =
+      await import("../packages/vinext/src/shims/unified-request-context.js");
+    const { runWithExecutionContext } =
+      await import("../packages/vinext/src/shims/request-context.js");
+    const { CACHEABILITY_REQUEST_STATE } =
+      await import("../packages/vinext/src/shims/cacheability-classification.js");
+    const { finalizeWorkerCacheabilityResponse } =
+      await import("../packages/vinext/src/server/cacheability-request.js");
+
+    const probe = {
+      captureDeadlineAt: Date.now() + 1_000,
+      mode: "probe" as const,
+      route: { kind: "app-page" as const, pattern: "/page" },
+    };
+    const ctx = { [CACHEABILITY_REQUEST_STATE]: probe, waitUntil() {} };
+    const render = runWithExecutionContext(ctx, () =>
+      runWithRequestContext(
+        createRequestContext({
+          headersContext: headersShim.headersContextFromRequest(
+            new Request("http://localhost/page"),
+          ),
+        }),
+        () =>
+          runWithPrerenderWorkUnit(
+            async () => {
+              await Promise.all([headersShim.headers(), Promise.reject(new Error("boom"))]);
+              return new Response("rendered");
+            },
+            { cacheComponents: true, route: "/page" },
+          ),
+      ),
+    );
+    await expect(render).rejects.toThrow("boom");
+    // The bailout timer has run by now.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(probe).not.toHaveProperty("probeBailout");
+
+    // The renderer answers the failed render with a 500.
+    const response = await finalizeWorkerCacheabilityResponse(
+      new Response("Internal Server Error", { status: 500 }),
+      ctx,
+    );
+    expect(await response.json()).toMatchObject({
+      reason: "route returned HTTP 500",
+      state: "probe-failed",
+    });
+  });
+
+  it("marks the bailout response dynamic for the build", async () => {
+    const { runWithPrerenderWorkUnit } =
+      await import("../packages/vinext/src/server/prerender-work-unit-setup.js");
+    const { cookies } = await import("../packages/vinext/src/shims/headers.js");
+    const { createRequestContext, runWithRequestContext } =
+      await import("../packages/vinext/src/shims/unified-request-context.js");
+    const { headersContextFromRequest } = await import("../packages/vinext/src/shims/headers.js");
+    const { VINEXT_PRERENDER_CACHE_LIFE_HEADER } =
+      await import("../packages/vinext/src/server/headers.js");
+
+    const previous = process.env.VINEXT_PRERENDER;
+    process.env.VINEXT_PRERENDER = "1";
+    let ranPastCookies = false;
+    try {
+      const response = await runWithRequestContext(
+        createRequestContext({
+          headersContext: headersContextFromRequest(new Request("http://localhost/sitemap.xml")),
+        }),
+        () =>
+          runWithPrerenderWorkUnit(
+            async () => {
+              await cookies();
+              ranPastCookies = true;
+              return new Response("rendered");
+            },
+            { cacheComponents: true, route: "/sitemap.xml" },
+          ),
+      );
+      expect(ranPastCookies).toBe(false);
+      expect(await response.text()).toBe("");
+      expect(response.headers.get("cache-control")).toContain("no-store");
+      expect(JSON.parse(response.headers.get(VINEXT_PRERENDER_CACHE_LIFE_HEADER)!)).toEqual({
+        revalidate: 0,
+      });
+    } finally {
+      if (previous === undefined) delete process.env.VINEXT_PRERENDER;
+      else process.env.VINEXT_PRERENDER = previous;
+    }
+  });
+
+  async function readInOwner(
+    kind: "connection" | "cookies" | "headers",
+    schedule: (read: () => void) => void,
+    body: (read: () => Promise<string>) => BodyInit,
+  ): Promise<{ ranPast: boolean; response: Response }> {
+    const { runWithPrerenderWorkUnit } =
+      await import("../packages/vinext/src/server/prerender-work-unit-setup.js");
+    const headersShim = await import("../packages/vinext/src/shims/headers.js");
+    const { connection } = await import("../packages/vinext/src/shims/server.js");
+    const { createRequestContext, runWithRequestContext } =
+      await import("../packages/vinext/src/shims/unified-request-context.js");
+    let ranPast = false;
+    const read = async (): Promise<string> => {
+      let value: string;
+      if (kind === "headers") value = (await headersShim.headers()).get("x-test") ?? "";
+      else if (kind === "cookies") value = (await headersShim.cookies()).get("test")?.value ?? "";
+      else value = String(await connection());
+      ranPast = true;
+      return value;
+    };
+    const previous = process.env.VINEXT_PRERENDER;
+    process.env.VINEXT_PRERENDER = "1";
+    try {
+      const response = await runWithRequestContext(
+        createRequestContext({
+          headersContext: headersShim.headersContextFromRequest(
+            new Request("http://localhost/page", {
+              headers: { cookie: "test=cookie-value", "x-test": "header-value" },
+            }),
+          ),
+        }),
+        () =>
+          runWithPrerenderWorkUnit(
+            async () => {
+              schedule(() => void read());
+              return new Response(body(read));
+            },
+            { cacheComponents: true, route: "/page" },
+          ),
+      );
+      return { ranPast, response };
+    } finally {
+      if (previous === undefined) delete process.env.VINEXT_PRERENDER;
+      else process.env.VINEXT_PRERENDER = previous;
+    }
+  }
+
+  async function probeInOwner(
+    deadlineMs: number,
+    render: (
+      headersShim: typeof import("../packages/vinext/src/shims/headers.js"),
+    ) => Promise<Response>,
+  ): Promise<{ owned: Response; result: Record<string, unknown> }> {
+    const { runWithPrerenderWorkUnit } =
+      await import("../packages/vinext/src/server/prerender-work-unit-setup.js");
+    const headersShim = await import("../packages/vinext/src/shims/headers.js");
+    const { createRequestContext, runWithRequestContext } =
+      await import("../packages/vinext/src/shims/unified-request-context.js");
+    const { runWithExecutionContext } =
+      await import("../packages/vinext/src/shims/request-context.js");
+    const { CACHEABILITY_REQUEST_STATE } =
+      await import("../packages/vinext/src/shims/cacheability-classification.js");
+    const { finalizeWorkerCacheabilityResponse } =
+      await import("../packages/vinext/src/server/cacheability-request.js");
+    const probe = {
+      captureDeadlineAt: Date.now() + deadlineMs,
+      mode: "probe" as const,
+      route: { kind: "app-page" as const, pattern: "/page" },
+    };
+    const ctx = { [CACHEABILITY_REQUEST_STATE]: probe, waitUntil() {} };
+    return runWithExecutionContext(ctx, () =>
+      runWithRequestContext(
+        createRequestContext({
+          headersContext: headersShim.headersContextFromRequest(
+            new Request("http://localhost/page", { headers: { "x-test": "header-value" } }),
+          ),
+        }),
+        async () => {
+          const owned = await runWithPrerenderWorkUnit(() => render(headersShim), {
+            cacheComponents: true,
+            route: "/page",
+          });
+          const finalized = await finalizeWorkerCacheabilityResponse(owned, ctx);
+          return { owned, result: (await finalized.json()) as Record<string, unknown> };
+        },
+      ),
+    );
+  }
+
+  it("a probe stops waiting for a render that never settles at its deadline", async () => {
+    const { owned, result } = await probeInOwner(50, () => new Promise<Response>(() => {}));
+    expect(owned.headers.get("cache-control")).toContain("no-store");
+    expect(result).toMatchObject({
+      reason: "response body did not complete before the probe deadline",
+      retryable: true,
+      state: "probe-failed",
+    });
+  });
+
+  it("a probe stops waiting for a cache read after the response at its deadline", async () => {
+    const { workUnitAsyncStorage } =
+      await import("../packages/vinext/src/shims/internal/work-unit-async-storage.js");
+    const { owned, result } = await probeInOwner(50, async () => {
+      const workUnit = workUnitAsyncStorage.getStore();
+      if (workUnit?.type === "prerender") workUnit.trackPrerenderCacheRead?.(new Promise(() => {}));
+      return new Response("rendered");
+    });
+    expect(owned.headers.get("cache-control")).toContain("no-store");
+    expect(result).toMatchObject({
+      reason: "response body did not complete before the probe deadline",
+      state: "probe-failed",
+    });
+  });
+
+  it("a body that fails next to a headers() read after the owner returns still fails the probe", async () => {
+    const { result } = await probeInOwner(
+      500,
+      async ({ headers }) =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            async start(controller) {
+              controller.enqueue(new TextEncoder().encode("start"));
+              await new Promise((resolve) => setTimeout(resolve, 50));
+              await Promise.all([headers(), Promise.reject(new Error("body-boom"))]).catch(
+                (error: unknown) => controller.error(error),
+              );
+            },
+          }),
+        ),
+    );
+    expect(result).toMatchObject({ reason: "body-boom", state: "probe-failed" });
+  });
+
+  it("a body that fails with the deadline's message next to a headers() read still fails the probe", async () => {
+    const { result } = await probeInOwner(
+      500,
+      async ({ headers }) =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            async start(controller) {
+              controller.enqueue(new TextEncoder().encode("start"));
+              await new Promise((resolve) => setTimeout(resolve, 50));
+              const message = "response body did not complete before the probe deadline";
+              await Promise.all([headers(), Promise.reject(new Error(message))]).catch(
+                (error: unknown) => controller.error(error),
+              );
+            },
+          }),
+        ),
+    );
+    expect(result).toMatchObject({ state: "probe-failed" });
+  });
+
+  it("a headers() read just before the probe deadline still makes the probe dynamic", async () => {
+    const deadlineMs = 30;
+    const { result } = await probeInOwner(deadlineMs, ({ headers }) => {
+      const pastDeadline = Date.now() + deadlineMs + 2;
+      return new Promise<Response>(() => {
+        setTimeout(() => {
+          // Block until the deadline timer is due, so it and the read's
+          // bailout are both pending in the same turn.
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, pastDeadline - Date.now());
+          void headers().then(() => {});
+        }, 5);
+      });
+    });
+    expect(result).toMatchObject({
+      reason: "`headers()` requires request-time execution",
+      state: "dynamic",
+    });
+  });
+
+  it("a synchronous property read of headers() makes the probe dynamic", async () => {
+    const { result } = await probeInOwner(200, ({ headers }) => {
+      try {
+        (headers() as unknown as Headers).get("x-test");
+      } catch {
+        // The read suspends by throwing its pending promise.
+      }
+      return new Promise<Response>(() => {});
+    });
+    expect(result).toMatchObject({
+      reason: "`headers()` requires request-time execution",
+      state: "dynamic",
+    });
+  });
+
+  it("a render's 500 survives a cache read that runs past the probe deadline", async () => {
+    const { workUnitAsyncStorage } =
+      await import("../packages/vinext/src/shims/internal/work-unit-async-storage.js");
+    const { owned, result } = await probeInOwner(50, async () => {
+      const workUnit = workUnitAsyncStorage.getStore();
+      if (workUnit?.type === "prerender") workUnit.trackPrerenderCacheRead?.(new Promise(() => {}));
+      return new Response("failed", { status: 500 });
+    });
+    expect(owned.status).toBe(500);
+    expect(result).toMatchObject({ reason: "route returned HTTP 500", state: "probe-failed" });
+  });
+
+  it.each([307, 404])(
+    "a render that answers a caught redirect or access fallback with a %i keeps it over a read headers()",
+    async (status) => {
+      const { owned } = await probeInOwner(1_000, async ({ headers }) =>
+        Promise.all([headers(), Promise.reject(new Error("special"))]).then(
+          () => new Response("unreachable"),
+          () =>
+            new Response(null, {
+              status,
+              headers: status === 307 ? { Location: "/elsewhere" } : undefined,
+            }),
+        ),
+      );
+      expect(owned.status).toBe(status);
+    },
+  );
+
+  it("a render that answers a caught failure with a 500 keeps it over a read headers()", async () => {
+    const { owned, result } = await probeInOwner(1_000, async ({ headers }) =>
+      Promise.all([headers(), Promise.reject(new Error("body-boom"))]).then(
+        () => new Response("unreachable"),
+        () => new Response("failed", { status: 500 }),
+      ),
+    );
+    expect(owned.status).toBe(500);
+    expect(result).toMatchObject({ reason: "route returned HTTP 500", state: "probe-failed" });
+  });
+
+  it("a headers() read from a body after the owner returns stays suspended and makes the probe dynamic", async () => {
+    let ranPast = false;
+    const { result } = await probeInOwner(
+      200,
+      async ({ headers }) =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            async start(controller) {
+              controller.enqueue(new TextEncoder().encode("start"));
+              await new Promise((resolve) => setTimeout(resolve, 50));
+              await headers();
+              ranPast = true;
+              controller.close();
+            },
+          }),
+        ),
+    );
+    expect(ranPast).toBe(false);
+    expect(result).toMatchObject({
+      reason: "`headers()` requires request-time execution",
+      state: "dynamic",
+    });
+  });
+
+  it.each(["connection", "cookies", "headers"] as const)(
+    "a %s() read after the response starts but before the owner returns still ends the prerender",
+    async (kind) => {
+      // setImmediate runs inside the owner's cache-ready wait.
+      const { ranPast, response } = await readInOwner(
+        kind,
+        (read) => setImmediate(read),
+        () => "x",
+      );
+      expect(ranPast).toBe(false);
+      expect(response.headers.get("cache-control")).toContain("no-store");
+      expect(await response.text()).toBe("");
+    },
+  );
+});
+
 describe("next/headers phase-aware cookies", () => {
   it("cookies().set() works in the route-handler phase and accumulates Set-Cookie headers", async () => {
     const { setHeadersContext, setHeadersAccessPhase, cookies, getAndClearPendingCookies } =
@@ -31666,7 +32426,9 @@ describe("handleImageOptimization", () => {
     expect(response.status).toBe(400);
   });
 
-  it("returns 400 when fetchAsset fails", async () => {
+  // Ported from Next.js: test/unit/image-optimizer/fetch-internal-image.test.ts
+  // ("should throw error when the internal response is a 404")
+  it("keeps a missing source's 404", async () => {
     const { handleImageOptimization } =
       await import("../packages/vinext/src/server/image-optimization.js");
     const request = new Request("http://localhost/_next/image?url=%2Fimg.jpg&w=640&q=75");
@@ -31674,8 +32436,8 @@ describe("handleImageOptimization", () => {
       fetchAsset: async () => new Response("", { status: 404 }),
     };
     const response = await handleImageOptimization(request, handlers);
-    expect(response.status).toBe(400);
-    expect(await response.text()).toBe("The requested resource isn't a valid image.");
+    expect(response.status).toBe(404);
+    expect(await response.text()).toBe('"url" parameter is valid but internal response is invalid');
   });
 
   it("returns original image when no transformImage handler", async () => {
@@ -31777,7 +32539,7 @@ describe("handleImageOptimization", () => {
         fetchAsset: source("image/svg+xml"),
       }),
     ];
-    expect(errors.map((response) => response.status)).toEqual([400, 400, 400]);
+    expect(errors.map((response) => response.status)).toEqual([400, 404, 400]);
     for (const response of errors) {
       expect(response.headers.get("x-nextjs-cache")).toBeNull();
       expect(response.headers.get("x-vinext-cache")).toBeNull();
@@ -31864,7 +32626,7 @@ describe("handleImageOptimization", () => {
     expect(response.headers.get("Vary")).toBe("Accept");
   });
 
-  it("returns 400 when refetch fallback cannot reload the source image", async () => {
+  it("keeps the status of a refetch fallback that cannot reload the source image", async () => {
     const { handleImageOptimization } =
       await import("../packages/vinext/src/server/image-optimization.js");
     const request = new Request("http://localhost/_next/image?url=%2Fimg.jpg&w=640&q=75");
@@ -31887,8 +32649,8 @@ describe("handleImageOptimization", () => {
     };
     const response = await handleImageOptimization(request, handlers);
     expect(fetchCount).toBe(2);
-    expect(response.status).toBe(400);
-    expect(await response.text()).toBe("The requested resource isn't a valid image.");
+    expect(response.status).toBe(404);
+    expect(await response.text()).toBe('"url" parameter is valid but internal response is invalid');
   });
 
   it("returns 400 when refetch fallback reloads an unsafe content type", async () => {
@@ -31914,7 +32676,9 @@ describe("handleImageOptimization", () => {
     const response = await handleImageOptimization(request, handlers);
     expect(fetchCount).toBe(2);
     expect(response.status).toBe(400);
-    expect(await response.text()).toBe('"url" parameter is valid but image type is not allowed');
+    // Like Next.js' imageOptimizerTransform, a source that is no image is not
+    // a valid image.
+    expect(await response.text()).toBe("The requested resource isn't a valid image.");
   });
 
   it("returns 400 for backslash open redirect (/\\evil.com)", async () => {

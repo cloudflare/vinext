@@ -293,6 +293,7 @@ import { createClientCompileHintsPlugin } from "./plugins/client-compile-hints.j
 import { clientReferenceDedupPlugin } from "./plugins/client-reference-dedup.js";
 import { dataUrlCssPlugin } from "./plugins/css-data-url.js";
 import { createCssModuleImportCompatibilityPlugin } from "./plugins/css-module-imports.js";
+import { createCssModuleSideEffectsPlugin } from "./plugins/css-module-side-effects.js";
 import { createPagesGlobalCssImportsPlugin } from "./plugins/pages-global-css-imports.js";
 import { createCssTargetPlugin } from "./plugins/css-target.js";
 import {
@@ -348,7 +349,7 @@ import {
   SSR_EXTERNAL_REACT_ENTRIES,
   VINEXT_OPTIMIZE_DEPS_EXCLUDE,
 } from "./plugins/rsc-client-shim-excludes.js";
-import { createServerExternalsManifestPlugin } from "./plugins/server-externals-manifest.js";
+import { createServerExternalsManifestPlugins } from "./plugins/server-externals-manifest.js";
 import { createTransitiveExternalsPlugin } from "./plugins/transitive-externals.js";
 // Keep this source-relative: resolving through vinext's package export can read
 // a stale built copy while developing or testing the source tree.
@@ -696,6 +697,11 @@ const CLIENT_OPTIONAL_OPTIMIZE_DEPS_INCLUDE = Object.freeze([
   "vinext > ipaddr.js",
   "vinext > web-vitals",
 ]);
+
+// Server-only defines the `"use cache"` runtime reads its fill timeout from.
+const USE_CACHE_TIMEOUT_REFERENCE = "process.env.__VINEXT_USE_CACHE_TIMEOUT";
+const STATIC_PAGE_GENERATION_TIMEOUT_REFERENCE =
+  "process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT";
 
 const ANSI_ESCAPE_RE = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g");
 const RSC_ENVIRONMENTS = new Set(["rsc", "ssr", "client"]);
@@ -2350,6 +2356,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   const {
     supportsNativeTypeofWindowFolding: useNativeTypeofWindowFolding,
     supportsTopLevelTsconfig: canPassTsconfigToVite,
+    supportsQueryStylesheetPreload: versionStylesheetsInJs,
   } = assertSupportedViteVersion();
   // Reserve CLI ownership while evaluating the outer config, before an earlier
   // plugin's config hook can create a nested programmatic Vite server.
@@ -3457,7 +3464,12 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // shows Vite would load that config.
   let postcssConfigFailure: { error: unknown; searchPath: string | undefined } | undefined;
 
+  const [serverExternalsResolveStart, serverExternalsManifest] =
+    createServerExternalsManifestPlugins();
   const plugins: PluginOption[] = [
+    // Sees each server bare-import resolution start, before any plugin that
+    // resolves or externalizes it (see serverExternalsManifest below).
+    serverExternalsResolveStart,
     buildLifecyclePlugins[0],
     {
       // Resolve PostCSS string plugin names that Vite can't handle.
@@ -3924,6 +3936,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     // `css-modules-data-urls` fixture. See plugins/css-data-url.ts.
     dataUrlCssPlugin(),
     createCssModuleImportCompatibilityPlugin(),
+    // Keeps CSS Modules imported only for side effects in builds, like
+    // Next.js. See plugins/css-module-side-effects.ts.
+    createCssModuleSideEffectsPlugin(),
     // Rejects first-party global CSS imported outside pages/_app in a
     // Pages-only project, like next build. See plugins/pages-global-css-imports.ts.
     createPagesGlobalCssImportsPlugin({
@@ -4498,6 +4513,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         defines["process.env.__VINEXT_DEPLOYMENT_ID"] = JSON.stringify(
           nextConfig.deploymentId ?? "",
         );
+        // Before Vite 8.3.2 a stylesheet URL in JavaScript stays unversioned
+        // (see renderVinextBuiltUrl), so the server's stylesheet links do too.
+        defines["process.env.__VINEXT_UNVERSIONED_STYLESHEETS"] = JSON.stringify(
+          versionStylesheetsInJs ? "" : "1",
+        );
         // Public `process.env.NEXT_DEPLOYMENT_ID` — Next.js statically inlines
         // this into client (and web worker) bundles via its DefinePlugin so
         // that user code like `new Worker(new URL('./w.ts', import.meta.url))`
@@ -4573,6 +4593,8 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         const serverOnlyDefines = new Set([
           DRAFT_MODE_SECRET_REFERENCE,
           PRERENDER_SECRET_REFERENCE,
+          USE_CACHE_TIMEOUT_REFERENCE,
+          STATIC_PAGE_GENERATION_TIMEOUT_REFERENCE,
         ]);
         for (const [key, value] of Object.entries(nextConfig.compilerDefine)) {
           if (key in defines || serverOnlyDefines.has(key) || key === "process.browser") {
@@ -5256,6 +5278,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                           nextConfig.deploymentId,
                           context.hostType,
                           context.hostId,
+                          versionStylesheetsInJs,
                         ),
                 },
               }
@@ -6715,6 +6738,16 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
               ? findFileWithExts(appDir, "global-not-found", fileMatcher)
               : null;
             const appNotFoundPath = findFileWithExts(appDir, "not-found", fileMatcher);
+            // The app directory's own layout and boundary files, which the
+            // /_not-found page's root segment holds even when no page route
+            // lists them.
+            const appRootSegmentPaths = {
+              layout: findFileWithExts(appDir, "layout", fileMatcher),
+              error: findFileWithExts(appDir, "error", fileMatcher),
+              loading: findFileWithExts(appDir, "loading", fileMatcher),
+              forbidden: findFileWithExts(appDir, "forbidden", fileMatcher),
+              unauthorized: findFileWithExts(appDir, "unauthorized", fileMatcher),
+            };
             if (id !== RESOLVED_APP_REQUEST_ENTRY) {
               rscActionOwnerRoutes =
                 this.environment.config.command === "build" && hasServerActions ? routes : null;
@@ -6777,6 +6810,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                 cacheMaxMemorySize: nextConfig?.cacheMaxMemorySize,
                 inlineCss: nextConfig?.inlineCss,
                 globalNotFound: nextConfig?.globalNotFound,
+                authInterrupts: nextConfig?.authInterrupts,
                 cacheComponents: nextConfig?.cacheComponents,
                 readMdxEsm:
                   !nextConfig?.cacheComponents &&
@@ -6799,6 +6833,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                   contentSecurityPolicy: nextConfig?.images?.contentSecurityPolicy,
                   minimumCacheTTL: nextConfig?.images?.minimumCacheTTL,
                   maximumResponseBody: nextConfig?.images?.maximumResponseBody,
+                  maximumRedirects: nextConfig?.images?.maximumRedirects,
                 },
                 hasPagesDir,
                 publicFiles:
@@ -6812,6 +6847,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                       ),
                 globalNotFoundPath,
                 appNotFoundPath,
+                appRootSegmentPaths,
                 // Dev-only, and never emitted into a client-environment copy.
                 devForwardedMiddlewareContextKey:
                   isServeCommand && this.environment.config.consumer === "server"
@@ -9355,6 +9391,7 @@ export const loadServerActionClient = ${
                     originalRequestUrl,
                     {
                       excludedPatterns: pipelineResult.renderOptions?.noFallbackRoutes,
+                      isRscRequest: pipelineResult.renderOptions?.isRscRequest,
                       resume: resumeAfterNoFallback
                         ? async (pattern) => {
                             // The next result flushes its own headers, and
@@ -9850,6 +9887,16 @@ export const loadServerActionClient = ${
         // server-global accessor instead of baking one phase into the bundle.
         serverDefines["process.env.NEXT_PHASE"] = "globalThis.__VINEXT_NEXT_PHASE";
 
+        // The `"use cache"` fill timeout's inputs, in seconds, which Next.js
+        // carries on its work store (`useCacheTimeout`,
+        // `staticPageGenerationTimeout`). The cache runtime reads them.
+        serverDefines[USE_CACHE_TIMEOUT_REFERENCE] = JSON.stringify(
+          String(nextConfig.useCacheTimeout),
+        );
+        serverDefines[STATIC_PAGE_GENERATION_TIMEOUT_REFERENCE] = JSON.stringify(
+          String(nextConfig.staticPageGenerationTimeout),
+        );
+
         // Per-build values. Builds point each define at the fixed-name leaf
         // module `vinext:build-values-module` emits; dev inlines them.
         const buildValues = getPerBuildServerValues();
@@ -10182,7 +10229,7 @@ export const loadServerActionClient = ${
     // Used by emitStandaloneOutput to determine which packages to copy into
     // standalone/node_modules/ — uses the bundler's own import graph instead of
     // fragile regex scanning of emitted files.
-    createServerExternalsManifestPlugin(),
+    serverExternalsManifest,
     // Preserve importer-relative package identity for nested copies of
     // serverExternalPackages. Next.js refuses to externalize these requests
     // when their importer and project-root resolutions differ.
@@ -10648,6 +10695,9 @@ export const loadServerActionClient = ${
               assetPrefix: nextConfig.assetPrefix,
               includeClientEntry: !hasAppDir ? true : hasPagesDir ? "pages-client-entry" : false,
               sriAlgorithm: hasAppDir ? nextConfig.subresourceIntegrityAlgorithm : undefined,
+              // Flight rows name the stylesheets the server links, which stay
+              // unversioned before Vite 8.3.2 (see renderVinextBuiltUrl).
+              deploymentId: versionStylesheetsInJs ? nextConfig.deploymentId : undefined,
             });
 
             let ssrManifest: Record<string, string[]> | undefined;

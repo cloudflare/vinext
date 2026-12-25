@@ -43,6 +43,12 @@ export type RouteCacheabilityState = {
   /** Private marker surrounding this render's injected client trace metadata. */
   clientTraceMetadataMarker?: string;
   completedResponseBody?: boolean;
+  /**
+   * The handler's own body ended while the route still streams it, waiting
+   * on deferred cleanup such as its revalidations, so a probe deadline then
+   * isn't an unfinished body.
+   */
+  responseBodyEnded?: boolean;
   /** Whether admission must translate a completed response through the active adapter. */
   applyCompletedResponsePolicy?: boolean;
   /** Core- or adapter-owned cache policy headers set by next.config, by lowercased name. */
@@ -64,7 +70,11 @@ export type RouteCacheabilityState = {
   /** Concrete pathname resolved by the trusted request stage before rendering. */
   resolvedRoutePathname?: string;
   probeBailout?: {
-    kind: "private-cache";
+    /**
+     * `late-request-api`: a request API read once the render had answered.
+     * It makes the route dynamic only if the body then doesn't finish.
+     */
+    kind: "private-cache" | "request-api" | "late-request-api";
     outcome: RouteCacheabilityOutcome;
   };
   route?: {
@@ -205,6 +215,17 @@ export function markRouteCacheabilityResponseBodyComplete(): void {
   state.completedResponseBody = true;
 }
 
+/**
+ * Returns a recorder for the end of the handler's own body, which can come
+ * after the request's async context is gone.
+ */
+export function routeCacheabilityResponseBodyEndRecorder(): () => void {
+  const state = readRouteCacheabilityState();
+  return () => {
+    if (state?.mode === "probe") state.responseBodyEnded = true;
+  };
+}
+
 /** Record framework-owned policy so admission can identify policy added later. */
 export function captureRouteCacheabilityResponsePolicy(headers: Headers): void {
   const state = readRouteCacheabilityState();
@@ -274,12 +295,24 @@ export function recordRouteCacheability(outcome: RouteCacheabilityOutcome): void
   state.complete?.(resolvedOutcome);
 }
 
+/** A probe's reason for a response body still unfinished at its deadline. */
+export const PROBE_BODY_DEADLINE_FAILURE =
+  "response body did not complete before the probe deadline";
+
 export function recordRouteCacheabilityProbeBailout(
-  kind: "private-cache",
+  kind: "private-cache" | "request-api" | "late-request-api",
   outcome: RouteCacheabilityOutcome,
 ): void {
   const state = readRouteCacheabilityState();
   if (state?.mode !== "probe" || !state.route) return;
+  if (kind === "late-request-api") {
+    // The response still decides, so leave the outcome to it. The latest
+    // read is the one an unfinished body waits on.
+    if (!state.probeBailout || state.probeBailout.kind === kind) {
+      state.probeBailout = { kind, outcome };
+    }
+    return;
+  }
   state.probeBailout = { kind, outcome };
   state.outcome = outcome;
   state.complete?.(outcome);
