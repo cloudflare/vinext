@@ -1,9 +1,11 @@
 import type { NextI18nConfig } from "../config/next-config.js";
+import { patternToNextRoute } from "../routing/route-pattern.js";
 import {
   getCollectedFetchTags,
   ensureFetchPatch,
   setCurrentFetchCacheMode,
   setCurrentFetchRevalidate,
+  setCurrentFetchRoute,
   setCurrentFetchSoftTags,
   setCurrentForceDynamicFetchDefault,
   type FetchCacheMode,
@@ -238,6 +240,7 @@ async function runInRouteHandlerRevalidationContext(
       setCurrentFetchSoftTags(
         buildRouteHandlerPageCacheTags(options.cleanPathname, [], options.routeSegments),
       );
+      setCurrentFetchRoute(patternToNextRoute(options.routePattern));
       // The revalidation render runs in a fresh request context, so the fetch
       // defaults applied by `dispatchAppRouteHandler` must be re-applied here.
       setCurrentFetchCacheMode(options.fetchCacheMode);
@@ -344,6 +347,7 @@ async function dispatchAppRouteHandlerImpl(
     // Render the 404 as for an unmatched URL, without this route's fetch
     // defaults or tags.
     setCurrentFetchSoftTags([]);
+    setCurrentFetchRoute(null);
     setCurrentFetchCacheMode(null);
     setCurrentFetchRevalidate(null);
     setCurrentForceDynamicFetchDefault(false);

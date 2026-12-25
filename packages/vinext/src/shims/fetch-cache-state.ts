@@ -32,6 +32,12 @@ export type FetchCacheState = {
   currentFetchRevalidate: number | null;
   currentForceDynamicFetchDefault: boolean;
   /**
+   * The App Router route the current work renders, as Next.js's work store
+   * names it (`/blog/[slug]`), for the errors a fetch reports. Null outside
+   * one.
+   */
+  currentFetchRoute: string | null;
+  /**
    * Pages Router preview/draft render. App Router draft state is read from the
    * headers context instead; Pages renders don't have one.
    */
@@ -67,6 +73,7 @@ function createFetchCacheState(): FetchCacheState {
     currentFetchCacheMode: null,
     currentFetchRevalidate: null,
     currentForceDynamicFetchDefault: false,
+    currentFetchRoute: null,
     isDraftMode: false,
     dynamicFetchUrls: new Set<string>(),
     uncachedFetchUrls: new Set<string>(),
@@ -137,6 +144,19 @@ export function addCollectedRequestTags(tags: readonly string[]): void {
  */
 export function getCurrentFetchSoftTags(): string[] {
   return getFetchCacheState().currentFetchSoftTags;
+}
+
+/** The App Router route the current work renders, set by `setCurrentFetchRoute`. */
+export function getCurrentFetchRoute(): string | null {
+  return getFetchCacheState().currentFetchRoute;
+}
+
+/**
+ * Set the App Router route the current work renders, in Next.js's format
+ * (`/blog/[slug]`), which fetch errors name as Next.js's `workStore.route`.
+ */
+export function setCurrentFetchRoute(route: string | null): void {
+  getFetchCacheState().currentFetchRoute = route;
 }
 
 /**

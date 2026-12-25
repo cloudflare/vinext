@@ -4,11 +4,34 @@ import {
   runWithRootParamsScope,
   type RootParams,
 } from "vinext/shims/root-params";
+import { setCurrentFetchRoute } from "vinext/shims/fetch-cache-state";
+import {
+  setCurrentFetchCacheMode,
+  setCurrentForceDynamicFetchDefault,
+  type FetchCacheMode,
+} from "vinext/shims/fetch-cache";
+import { isRouteSegmentFetchCache } from "./app-segment-config.js";
 import { patternToNextRoute } from "../routing/route-pattern.js";
 import { isUnknownRecord } from "../utils/record.js";
 import { shareIsolatePromise } from "./isolate-shared-promise.js";
 
 type GenerateStaticParamsFunction = (input: { params: RootParams }) => unknown;
+
+/** A segment's generator, with the `fetchCache` its module exports. */
+type ResolvedStaticParamsSource = {
+  fetchCache?: FetchCacheMode;
+  generateStaticParams: GenerateStaticParamsFunction;
+};
+
+/**
+ * Before a segment's generator runs, Next.js makes the segment's own
+ * `fetchCache` the work store's, for it and the generators after it.
+ * Ported from Next.js: generateRouteStaticParams in
+ * packages/next/src/build/static-paths/app.ts
+ */
+function applySourceFetchCache(source: ResolvedStaticParamsSource): void {
+  if (source.fetchCache !== undefined) setCurrentFetchCacheMode(source.fetchCache);
+}
 
 /**
  * A prerender resolver's input. `rejectEmptyResults` is set where Next.js
@@ -97,25 +120,31 @@ export function createAppPrerenderStaticParamsResolver(
   // preserves `sources` order: each source maps to its eager function or its
   // awaited lazy function, then non-functions are dropped. The request that
   // starts the shared resolution stays alive until it settles.
-  let resolvedFns: GenerateStaticParamsFunction[] | null = null;
-  let resolvePromise: Promise<GenerateStaticParamsFunction[]> | null = null;
-  const resolveFns = (): Promise<GenerateStaticParamsFunction[]> => {
+  let resolvedFns: ResolvedStaticParamsSource[] | null = null;
+  let resolvePromise: Promise<ResolvedStaticParamsSource[]> | null = null;
+  const resolveFns = (): Promise<ResolvedStaticParamsSource[]> => {
     if (resolvedFns) return Promise.resolve(resolvedFns);
     if (!resolvePromise) {
       resolvePromise = shareIsolatePromise(
         (async () => {
           const maybeFns = await Promise.all(
-            usableSources.map(async (source) => {
-              if (isGenerateStaticParamsFunction(source)) return source;
+            usableSources.map(async (source): Promise<ResolvedStaticParamsSource | null> => {
+              if (isGenerateStaticParamsFunction(source)) return { generateStaticParams: source };
               const mod = await source.load();
-              const fn =
-                mod && typeof mod === "object"
-                  ? (mod as { generateStaticParams?: unknown }).generateStaticParams
-                  : undefined;
-              return isGenerateStaticParamsFunction(fn) ? fn : null;
+              if (!mod || typeof mod !== "object") return null;
+              const { fetchCache, generateStaticParams } = mod as {
+                fetchCache?: unknown;
+                generateStaticParams?: unknown;
+              };
+              if (!isGenerateStaticParamsFunction(generateStaticParams)) return null;
+              return isRouteSegmentFetchCache(fetchCache)
+                ? { fetchCache, generateStaticParams }
+                : { generateStaticParams };
             }),
           );
-          resolvedFns = maybeFns.filter((fn): fn is GenerateStaticParamsFunction => fn !== null);
+          resolvedFns = maybeFns.filter(
+            (source): source is ResolvedStaticParamsSource => source !== null,
+          );
           return resolvedFns;
         })(),
       );
@@ -140,8 +169,9 @@ export function createAppPrerenderStaticParamsResolver(
       // Wrap the single source in the same non-array/non-object guards as the
       // multi-source composition path so the contract is uniform regardless of
       // how many sources were composed.
+      applySourceFetchCache(single);
       return runWithParentRootParams(input.params, async () => {
-        const result = await single({ params: input.params });
+        const result = await single.generateStaticParams({ params: input.params });
         if (!Array.isArray(result)) {
           return invalidGenerateStaticParamsResult("generateStaticParams must return an array");
         }
@@ -161,13 +191,14 @@ export function createAppPrerenderStaticParamsResolver(
     // and while no parent sets exist the next source is called once with `{}`.
     let paramSets: RootParams[] = Object.keys(input.params).length > 0 ? [input.params] : [];
 
-    for (const generateStaticParams of fns) {
+    for (const source of fns) {
+      applySourceFetchCache(source);
       const nextParamSets: RootParams[] = [];
       const hasParentSets = paramSets.length > 0;
 
       for (const parentParams of hasParentSets ? paramSets : [{}]) {
         const result = await runWithParentRootParams(parentParams, async () =>
-          generateStaticParams({ params: parentParams }),
+          source.generateStaticParams({ params: parentParams }),
         );
 
         if (!Array.isArray(result)) {
@@ -211,6 +242,12 @@ export async function callAppPrerenderStaticParams(
 ): Promise<unknown> {
   const picked = pickRootParams(options.params, options.rootParamNamesByPattern[options.pattern]);
   const route = options.route ?? options.pattern;
+  // Like Next.js's generateStaticParams work store, its fetch errors name the
+  // route, and it starts with no fetchCache or force-dynamic default: each
+  // segment's generator applies its own fetchCache.
+  setCurrentFetchRoute(patternToNextRoute(route));
+  setCurrentFetchCacheMode(null);
+  setCurrentForceDynamicFetchDefault(false);
   return runWithRootParamsScope(picked, () =>
     options.fn(
       options.rejectEmptyResults

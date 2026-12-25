@@ -96,8 +96,11 @@ describe("App Worker response stage", () => {
     await invokeCacheFunction(
       {
         encryptedArgs: "[]",
+        fetchCacheMode: null,
+        forceDynamicFetchDefault: false,
         referenceId: "test#cached",
         rootParams: {},
+        route: null,
         softTags: [],
       },
       undefined,
@@ -122,16 +125,23 @@ describe("App Worker response stage", () => {
   it("replays a targeted cache function in the work store scope", async () => {
     const { isInsideWorkStoreScope } =
       await import("../packages/vinext/src/shims/internal/work-store-scope.js");
+    const { getCurrentFetchRoute } =
+      await import("../packages/vinext/src/shims/fetch-cache-state.js");
     let inScope: boolean | undefined;
+    let route: string | null | undefined;
     stages.invokeCacheFunction.mockImplementation(async () => {
       inScope = isInsideWorkStoreScope();
+      route = getCurrentFetchRoute();
     });
 
     await invokeCacheFunction(
       {
         encryptedArgs: "[]",
+        fetchCacheMode: null,
+        forceDynamicFetchDefault: false,
         referenceId: "test#cached",
         rootParams: {},
+        route: "/blog/[slug]",
         softTags: [],
       },
       undefined,
@@ -140,6 +150,56 @@ describe("App Worker response stage", () => {
     );
 
     expect(inScope).toBe(true);
+    // The route of the work that stored the entry, which a fetch's errors name.
+    expect(route).toBe("/blog/[slug]");
+  });
+
+  // Next.js validates a fetch's next.revalidate after the route's fetchCache
+  // and force-dynamic overrides, so a replay needs the settings the original
+  // call ran under. Rule: createPatchedFetcher in
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/lib/patch-fetch.ts
+  it("replays a targeted cache function with the route's fetch settings", async () => {
+    const { getFetchCacheState } =
+      await import("../packages/vinext/src/shims/fetch-cache-state.js");
+    const replay = (fetchCacheMode: "force-no-store" | null, forceDynamicFetchDefault: boolean) => {
+      let settings: { mode: unknown; forceDynamic: unknown } | undefined;
+      let fetched: Promise<string> | undefined;
+      stages.invokeCacheFunction.mockImplementation(async () => {
+        const state = getFetchCacheState();
+        settings = {
+          mode: state.currentFetchCacheMode,
+          forceDynamic: state.currentForceDynamicFetchDefault,
+        };
+        fetched = fetch("data:text/plain,replayed", {
+          next: { revalidate: -1 },
+        }).then((response) => response.text());
+        await fetched.catch(() => {});
+      });
+      return invokeCacheFunction(
+        {
+          encryptedArgs: "[]",
+          fetchCacheMode,
+          forceDynamicFetchDefault,
+          referenceId: "test#cached",
+          rootParams: {},
+          route: "/feed",
+          softTags: [],
+        },
+        undefined,
+        undefined,
+        async () => new Response(),
+      ).then(() => ({ settings, fetched: fetched! }));
+    };
+
+    // Under force-no-store, Next.js validates 0 in its place, so the replayed
+    // fetch runs as the original did.
+    const noStore = await replay("force-no-store", true);
+    expect(noStore.settings).toEqual({ mode: "force-no-store", forceDynamic: true });
+    await expect(noStore.fetched).resolves.toBe("replayed");
+    // Without it, the value is rejected.
+    const defaults = await replay(null, false);
+    expect(defaults.settings).toEqual({ mode: null, forceDynamic: false });
+    await expect(defaults.fetched).rejects.toThrow('Invalid revalidate value "-1" on "/feed"');
   });
 
   it("validates readiness from inside the App response stage", async () => {

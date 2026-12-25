@@ -163,6 +163,7 @@ export function createRequestContext(opts?: Partial<UnifiedRequestContext>): Uni
     currentFetchCacheMode: null,
     currentFetchRevalidate: null,
     currentForceDynamicFetchDefault: false,
+    currentFetchRoute: null,
     isDraftMode: false,
     dynamicFetchUrls: new Set<string>(),
     uncachedFetchUrls: new Set<string>(),

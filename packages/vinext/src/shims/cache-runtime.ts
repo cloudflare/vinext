@@ -47,9 +47,11 @@ import {
 import { VINEXT_RSC_MARKER_HEADER } from "../server/headers.js";
 import {
   addCollectedRequestTags,
+  getCurrentFetchRoute,
   getCurrentFetchSoftTags,
   runWithDetachedFetchObservations,
 } from "./fetch-cache.js";
+import { getFetchCacheState } from "./fetch-cache-state.js";
 import { getOrCreateAls } from "./internal/als-registry.js";
 import { isWellKnownProperty } from "./internal/thenable-well-known-properties.js";
 import {
@@ -2004,10 +2006,13 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
                   // page's searchParams: encoding them would read search params
                   // and turn every cached page render dynamic.
                   encryptedArgs: await options.encodeInvocation(flightArguments),
+                  fetchCacheMode: getFetchCacheState().currentFetchCacheMode,
+                  forceDynamicFetchDefault: getFetchCacheState().currentForceDynamicFetchDefault,
                   referenceId: options.serverReferenceId,
                   rootParams: Object.fromEntries(
                     Object.entries(rootParams ?? {}).filter((entry) => entry[1] !== undefined),
                   ) as Record<string, string | string[]>,
+                  route: getCurrentFetchRoute(),
                   softTags,
                 };
               } catch {

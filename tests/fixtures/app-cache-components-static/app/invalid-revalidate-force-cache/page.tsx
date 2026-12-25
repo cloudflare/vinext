@@ -1,8 +1,8 @@
 import { Suspense } from "react";
 
 // A force-cache fetch whose `next.revalidate` Next.js rejects. Next.js
-// validates the value on its own and throws "Invalid revalidate value", so the
-// cache mode doesn't make it a valid cache config and the page is never stored.
+// validates the value on its own, so the fetch throws "Invalid revalidate
+// value" whatever its cache mode, and the page is never stored.
 async function Data() {
   const response = await fetch("data:text/plain,invalid-revalidate-force-cache-value", {
     cache: "force-cache",

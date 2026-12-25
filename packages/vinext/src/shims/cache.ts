@@ -32,6 +32,7 @@ import { workUnitAsyncStorage, type WorkUnitStore } from "./internal/work-unit-a
 import { recordUseCacheInvalidDynamicUsageError } from "./internal/headers-state.js";
 import { makeHangingPromise } from "./internal/make-hanging-promise.js";
 import { isInsideWorkStoreScope } from "./internal/work-store-scope.js";
+import { validateRevalidate } from "./internal/validate-revalidate.js";
 import { encodeCacheTag, encodeCacheTags } from "../utils/encode-cache-tag.js";
 import {
   getDataCacheHandler,
@@ -974,9 +975,21 @@ export function unstable_cache<T extends (...args: any[]) => Promise<any>>(
   // keyParts array don't move the entry. The source is minification-sensitive,
   // so the same callback may key differently across builds.
   // Source: https://github.com/vercel/next.js/blob/canary/packages/next/src/server/web/spec-extension/unstable-cache.ts
+  // Next.js rejects `revalidate: 0` first, with an invariant error of its own.
+  if (options?.revalidate === 0) {
+    throw new Error(
+      `Invariant revalidate: 0 can not be passed to unstable_cache(), must be "false" or "> 0" ${fn.toString()}`,
+    );
+  }
   const fixedKey = JSON.stringify([fn.toString(), keyParts ?? null]);
   const tags = encodeCacheTags(options?.tags ?? []);
-  const revalidateSeconds = options?.revalidate;
+  // Like Next.js, validate the value when the wrapper is created, and adopt
+  // what validation returns: a value its error can't name counts as unset.
+  // Source: https://github.com/vercel/next.js/blob/canary/packages/next/src/server/web/spec-extension/unstable-cache.ts
+  const revalidateSeconds = validateRevalidate(
+    options?.revalidate,
+    `unstable_cache ${fn.name || fn.toString()}`,
+  ) as UnstableCacheOptions["revalidate"];
 
   const cachedFn = async (...args: Parameters<T>) => {
     const keyedArgs = JSON.stringify(args);

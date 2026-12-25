@@ -323,14 +323,21 @@ export function createVinextResponseStoreOptions<Env extends VinextResponseStore
           typeof parsed.referenceId !== "string" ||
           typeof parsed.encryptedArgs !== "string" ||
           !isRouteParams(parsed.rootParams) ||
+          (parsed.route !== null && typeof parsed.route !== "string") ||
+          (parsed.fetchCacheMode !== null && typeof parsed.fetchCacheMode !== "string") ||
+          typeof parsed.forceDynamicFetchDefault !== "boolean" ||
           !Array.isArray(parsed.softTags)
         ) {
           throw new TypeError("Invalid vinext cache function invocation");
         }
         const invocation: VinextCacheFunctionInvocation = {
           encryptedArgs: parsed.encryptedArgs,
+          // Written by the response stage that stored the entry.
+          fetchCacheMode: parsed.fetchCacheMode as VinextCacheFunctionInvocation["fetchCacheMode"],
+          forceDynamicFetchDefault: parsed.forceDynamicFetchDefault,
           referenceId: parsed.referenceId,
           rootParams: parsed.rootParams,
+          route: parsed.route,
           softTags: parsed.softTags,
         };
         return captureResponseStoreDataRegeneration(input.args[0], async () => {

@@ -37,6 +37,7 @@ import {
   getFetchCacheState as _getState,
   resetFallbackFetchCacheState as _resetFallbackState,
   type FetchCacheMode,
+  type FetchCacheState,
   type FetchDedupeEntry,
 } from "./fetch-cache-state.js";
 import {
@@ -51,6 +52,12 @@ import {
   _setRequestScopedCacheLife,
 } from "./cache-request-state.js";
 import { getRequestExecutionContext } from "./request-context.js";
+import { getOrCreateAls } from "./internal/als-registry.js";
+import {
+  isInsideMiddlewareWorkStoreScope,
+  isInsidePatchedFetchWorkStoreScope,
+} from "./internal/work-store-scope.js";
+import { isValidRevalidateValue, validateRevalidate } from "./internal/validate-revalidate.js";
 import {
   getRequestContext,
   isInsideUnifiedScope,
@@ -59,8 +66,10 @@ import {
 
 export {
   addCollectedRequestTags,
+  getCurrentFetchRoute,
   getCurrentFetchSoftTags,
   runWithDetachedFetchObservations,
+  setCurrentFetchRoute,
 } from "./fetch-cache-state.js";
 export type { FetchCacheMode, FetchCacheState } from "./fetch-cache-state.js";
 
@@ -1156,14 +1165,64 @@ function isCacheableFetch(
   );
 }
 
-// The `next.revalidate` values Next.js's `validateRevalidate`
-// (server/lib/patch-fetch.ts) accepts: `false`, or a number that isn't NaN and
-// is greater than -1.
-function isValidRevalidateValue(revalidate: unknown): boolean {
-  return (
-    revalidate === false ||
-    (typeof revalidate === "number" && !Number.isNaN(revalidate) && revalidate > -1)
-  );
+// The unstable_cache callback scope registered by cache.ts, read without
+// importing it.
+const _unstableCacheCallbackAls = getOrCreateAls<{ useCacheContext: unknown }>(
+  "vinext.unstableCache.callbackAls",
+);
+const _useCacheContextAls = getOrCreateAls<unknown>("vinext.cacheRuntime.contextAls");
+
+// Whether the innermost cache scope is an unstable_cache callback, where
+// Next.js's work unit is `unstable-cache` and the fetch counts as
+// `fetchCache = "force-no-store"`.
+function isInsideUnstableCacheCallback(): boolean {
+  const callback = _unstableCacheCallbackAls.getStore();
+  return callback !== undefined && callback.useCacheContext === _useCacheContextAls.getStore();
+}
+
+/**
+ * Throw Next.js's "Invalid revalidate value" error for a `next.revalidate` it
+ * rejects. Next.js validates only with a work store (App Router work and
+ * middleware, not Pages Router) in an app whose App Router modules patched
+ * fetch, so not in a Pages-only app's middleware, and only the value left
+ * after its overrides:
+ * a fetch that opts out of caching (`cache: "no-store"` or `"no-cache"`, a
+ * no-store `fetchCache`, inside unstable_cache) or a falsy value under
+ * `dynamic = "force-dynamic"` with no other cache config validates 0 instead.
+ * Ported from Next.js: `validateRevalidate` and its call in createPatchedFetcher
+ * (packages/next/src/server/lib/patch-fetch.ts).
+ */
+function throwIfInvalidFetchRevalidate(
+  input: string | URL | Request,
+  init: RequestInit | undefined,
+  revalidate: unknown,
+  state: FetchCacheState,
+): void {
+  if (isValidRevalidateValue(revalidate) || !isInsidePatchedFetchWorkStoreScope()) return;
+  // Middleware's work store is its own in Next.js: route "/", with no
+  // `fetchCache` or force-dynamic default. Its `waitUntil` work shares the
+  // request's fetch state with the page rendered after it, so it reads none
+  // of that page's settings.
+  const inMiddleware = isInsideMiddlewareWorkStoreScope();
+  // Next.js's `getRequestMeta('cache')`: the call's mode, else the Request's,
+  // which is "default" when it set none.
+  const cacheConfig = init?.cache || (input instanceof Request ? input.cache : undefined);
+  const mode = inMiddleware ? null : state.currentFetchCacheMode;
+  const optsOut =
+    cacheConfig === "no-cache" ||
+    cacheConfig === "no-store" ||
+    mode === "force-no-store" ||
+    mode === "only-no-store" ||
+    isInsideUnstableCacheCallback();
+  const forceDynamicDefault =
+    !inMiddleware &&
+    state.currentForceDynamicFetchDefault &&
+    mode === null &&
+    !cacheConfig &&
+    !revalidate;
+  if (optsOut || forceDynamicDefault) return;
+  // Middleware's work store names the route "/" in Next.js.
+  validateRevalidate(revalidate, inMiddleware ? "/" : (state.currentFetchRoute ?? "/"));
 }
 
 // Returns true when the fetch call carries any defined `next.revalidate` value.
@@ -1187,12 +1246,13 @@ function resolveSegmentCacheDirective(
   mode: FetchCacheMode | null,
   forceDynamicFetchDefault: boolean,
 ): RequestCache | undefined {
-  // Explicit segment fetchCache modes (e.g. default-cache/default-no-store)
-  // skip this guard and are handled below, taking precedence over the
-  // force-dynamic no-store default.
+  // Any explicit segment fetchCache mode, "auto" included, skips this guard
+  // and is handled below, taking precedence over the force-dynamic no-store
+  // default: Next.js's `noFetchConfigAndForceDynamic` requires
+  // `!pageFetchCacheMode` (server/lib/patch-fetch.ts).
   if (
     forceDynamicFetchDefault &&
-    (!mode || mode === "auto") &&
+    !mode &&
     (cacheDirective === undefined || cacheDirective === "default") &&
     isFalsyRevalidate(nextOpts)
   ) {
@@ -1475,14 +1535,33 @@ function createPatchedFetch(): typeof globalThis.fetch {
     // (deduped) original fetch in server/lib/patch-fetch.ts, which passes
     // `init` through unchanged.
     const state = _getState();
-    if (state.isDraftMode || isDraftModeEnabled()) {
-      recordDynamicFetchObservation(input);
-      return dedupeFetch(input, init);
-    }
-
+    const isDraftMode = state.isDraftMode || isDraftModeEnabled();
     const nextOpts = (init as ExtendedRequestInit | undefined)?.next as
       | NextFetchOptions
       | undefined;
+    // Next.js's middleware work store has no `isDraftMode`
+    // (server/web/adapter.ts), so a middleware fetch is validated on a
+    // draft-mode request too, where a page's isn't.
+    if (!isDraftMode || isInsideMiddlewareWorkStoreScope()) {
+      throwIfInvalidFetchRevalidate(
+        input,
+        init,
+        // Next.js's `getNextField('revalidate')`: the call's value, else one an
+        // augmented Request input carries. With an `init`, Next.js first merges
+        // it into `new Request(input, overrides)`, which drops the input's own
+        // `next`, so the Request's value only counts for a call without one.
+        nextOpts?.revalidate !== undefined
+          ? nextOpts.revalidate
+          : !init && input instanceof Request
+            ? (input as Request & { next?: NextFetchOptions }).next?.revalidate
+            : undefined,
+        state,
+      );
+    }
+    if (isDraftMode) {
+      recordDynamicFetchObservation(input);
+      return dedupeFetch(input, init);
+    }
     const hasWorkContext =
       isInsideUnifiedScope() || _als.getStore() !== undefined || _fallbackState.isFetchDedupeActive;
     const fetchIdx = hasWorkContext ? (state.nextFetchId ?? 1) + 1 : undefined;
@@ -1512,17 +1591,6 @@ function createPatchedFetch(): typeof globalThis.fetch {
       fetchCacheMode === null &&
       (requestedCacheDirective === undefined || requestedCacheDirective === "default") &&
       (nextOpts?.revalidate === undefined || nextOpts.revalidate === null);
-    // Next.js's `validateRevalidate` throws "Invalid revalidate value" for this
-    // whatever the fetch's other cache settings (unless they force it to 0,
-    // which makes the page dynamic anyway), so Next.js never stores its page.
-    // Count it as uncached in every combination.
-    if (
-      tracksUncachedFetches &&
-      nextOpts?.revalidate !== undefined &&
-      !isValidRevalidateValue(nextOpts.revalidate)
-    ) {
-      markNoCacheConfigFetch(input, true);
-    }
     const cacheDirective = resolveSegmentCacheDirective(
       requestedCacheDirective,
       nextOpts,
@@ -1946,6 +2014,7 @@ export async function runWithFetchCache<T>(fn: () => Promise<T>): Promise<T> {
       currentFetchCacheMode: null,
       currentFetchRevalidate: null,
       currentForceDynamicFetchDefault: false,
+      currentFetchRoute: null,
       isDraftMode: false,
       dynamicFetchUrls: new Set<string>(),
       uncachedFetchUrls: new Set<string>(),
