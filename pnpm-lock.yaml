@@ -1513,6 +1513,8 @@ importers:
 
   tests/fixtures/app-build-outdir: {}
 
+  tests/fixtures/app-cache-components-prerender-request-apis: {}
+
   tests/fixtures/app-cache-components-prospective-errors: {}
 
   tests/fixtures/app-cache-components-route-handler-errors: {}
@@ -1655,6 +1657,24 @@ importers:
       vinext:
         specifier: workspace:*
         version: link:../../../packages/vinext
+
+  tests/fixtures/app-undefined-default-export: {}
+
+  tests/fixtures/app-undefined-default-export-layout-only: {}
+
+  tests/fixtures/app-undefined-default-export-not-found: {}
+
+  tests/fixtures/app-undefined-default-export-root-loading: {}
+
+  tests/fixtures/app-undefined-default-export-route-handler-only: {}
+
+  tests/fixtures/app-use-cache-configured-timeout: {}
+
+  tests/fixtures/app-use-cache-default-expire-zero: {}
+
+  tests/fixtures/app-use-cache-hanging: {}
+
+  tests/fixtures/app-use-cache-hanging-not-found: {}
 
   tests/fixtures/app-use-cache-private-route-handler: {}
 
