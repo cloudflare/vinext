@@ -170,6 +170,19 @@ export function hasRuntimeExportedName(code: string, name: string): boolean {
   return program !== null && hasRuntimeExportedNameInProgram(program, name);
 }
 
+/**
+ * Whether the module's runtime value exports may include the given name: it
+ * exports it by name, or has a value `export *`, whose names can't be read
+ * without resolving the module it re-exports.
+ */
+export function mayHaveRuntimeExportedName(code: string, name: string): boolean {
+  const program = parseRouteModule(code);
+  return (
+    program !== null &&
+    (hasRuntimeExportedNameInProgram(program, name) || hasRuntimeExportAllInProgram(program))
+  );
+}
+
 function hasNamedExportInProgram(program: Program, name: string): boolean {
   for (const node of program.body) {
     if (node.type !== "ExportNamedDeclaration") continue;

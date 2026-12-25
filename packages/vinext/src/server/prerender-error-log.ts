@@ -4,6 +4,7 @@
  */
 
 import { removeTrailingSlash } from "../utils/base-path.js";
+import { isPrerenderValidationError } from "./prerender-validation-error.js";
 
 // Export diagnostics can include both a page template and a concrete path.
 // Leave room for nested routes while bounding the escaped text in each label.
@@ -112,12 +113,15 @@ function thrownValueMessage(error: unknown): string {
  * The 500 body a prerender discovery endpoint sends when a user's
  * generateStaticParams / getStaticPaths throws: the error as text, its stack,
  * which the build prints as `next build` does, and, when the endpoint knows
- * it, the page whose data failed (`/blog/[slug]`).
+ * it, the page whose data failed (`/blog/[slug]`). `validation` marks an
+ * error vinext raised itself (createPrerenderValidationError), not the app's
+ * code.
  */
 export type PrerenderEndpointErrorBody = {
   error: string;
   stack?: string;
   page?: string;
+  validation?: true;
 };
 
 export function prerenderEndpointErrorBody(
@@ -128,6 +132,7 @@ export function prerenderEndpointErrorBody(
     error: thrownValueText(error),
     ...readStack(error),
     ...(page ? { page } : {}),
+    ...(isPrerenderValidationError(error) ? { validation: true as const } : {}),
   };
 }
 

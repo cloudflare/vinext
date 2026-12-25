@@ -1,3 +1,4 @@
+import { createPrerenderValidationError } from "../server/prerender-validation-error.js";
 import { getOrCreateAls } from "./internal/als-registry.js";
 import {
   _recordUseCacheRootParamRead,
@@ -30,7 +31,8 @@ export type RootParamsUsageController = {
 };
 
 function createRootParamsUsageError(message: string): Error {
-  return new Error(message);
+  // Next.js's own error, which fails the build wherever it is raised.
+  return createPrerenderValidationError(message);
 }
 
 const _FALLBACK_KEY = Symbol.for("vinext.rootParams.fallback");

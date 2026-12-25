@@ -125,7 +125,29 @@ describe("App prerender endpoint helpers", () => {
     await expect(response?.json()).resolves.toEqual({
       error: "Error: generateStaticParams must return an array of objects",
       stack: expect.stringContaining("Error: generateStaticParams must return an array of objects"),
+      // vinext's own validation, which path discovery never skips as an app
+      // failure that may need the Workers runtime.
+      validation: true,
     });
+  });
+
+  // A param entry JSON can't carry, nested in an array, still reaches the
+  // build's check on the array (build/static-paths/app.ts validateParams:
+  // "received object"), instead of failing the endpoint's serialization.
+  it("sends a bigint nested in an array param through to the build's check", async () => {
+    const response = await handleAppPrerenderEndpoint(
+      new Request("http://localhost/__vinext/prerender/static-params?pattern=%2F%3Aregion"),
+      {
+        isPrerenderEnabled: () => true,
+        pathname: "/__vinext/prerender/static-params",
+        staticParamsMap: {
+          "/:region": createAppPrerenderStaticParamsResolver([() => [{ region: [1n] }]]),
+        },
+      },
+    );
+
+    expect(response?.status).toBe(200);
+    expect(staticParamsFromJson(await response?.json())).toEqual([{ region: [1n] }]);
   });
 
   // Next.js names its work store's route, the page being built, in a root
@@ -163,6 +185,7 @@ describe("App prerender endpoint helpers", () => {
         "Route /[lang]/[locale]/other/[slug] used `import('next/root-params').lang()` inside `generateStaticParams`",
       ),
       stack: expect.any(String),
+      validation: true,
     });
   });
 

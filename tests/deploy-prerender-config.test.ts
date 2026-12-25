@@ -12,6 +12,7 @@ import type { TPRRouteResult } from "../packages/cloudflare/src/tpr.js";
 const runPrerenderMock = vi.hoisted(() => vi.fn(async () => ({ routes: [] })));
 const emitPrerenderPathManifestMock = vi.hoisted(() => vi.fn());
 const discoverPrerenderPathManifestMock = vi.hoisted(() => vi.fn());
+const validateAppRootParamsMock = vi.hoisted(() => vi.fn());
 const resolveTPRRoutesMock = vi.hoisted(() =>
   vi.fn(async (): Promise<TPRRouteResult> => ({ routes: [] })),
 );
@@ -55,6 +56,14 @@ vi.mock("vinext/internal/build/prerender-paths", async (importOriginal) => {
     ) => {
       emitPrerenderPathManifestMock(options);
       return actual.emitPrerenderPathManifest(options);
+    },
+    validateAppRootParams: async (options: Parameters<typeof actual.validateAppRootParams>[0]) => {
+      // The environment generateStaticParams sees in the forked server.
+      validateAppRootParamsMock({
+        cloudflareEnv: process.env.CLOUDFLARE_ENV,
+        isPreview: process.env.CLOUDFLARE_PREVIEW_BUILD === "true",
+      });
+      return actual.validateAppRootParams(options);
     },
   };
 });
@@ -306,6 +315,7 @@ describe("deploy prerender config wiring", () => {
     runPrerenderMock.mockClear();
     emitPrerenderPathManifestMock.mockClear();
     discoverPrerenderPathManifestMock.mockClear();
+    validateAppRootParamsMock.mockClear();
     resolveTPRRoutesMock.mockClear();
     resolveVersionAnnotationsMock.mockClear();
     vi.mocked(execFileSync).mockClear();
@@ -461,6 +471,12 @@ describe("deploy prerender config wiring", () => {
           fs.readFileSync(path.join(resolveBuildOutputDir(tmpDir), "config.json"), "utf8"),
         ),
       ).toMatchObject({ buildContext: { mode, isPreview: true } });
+      // The Cache Components root param check runs generateStaticParams in the
+      // build's environment (withBuildContext), as recorded above.
+      expect(validateAppRootParamsMock).toHaveBeenCalledWith({
+        cloudflareEnv: "other",
+        isPreview: true,
+      });
       expect(process.env.CLOUDFLARE_PREVIEW_BUILD).toBe("false");
       expect(process.env.CLOUDFLARE_ENV).toBe("other");
       expect(spawn).toHaveBeenCalledTimes(1);
