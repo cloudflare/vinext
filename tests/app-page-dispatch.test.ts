@@ -63,7 +63,10 @@ import {
   runWithRequestContext,
 } from "../packages/vinext/src/shims/unified-request-context.js";
 import { cacheForRequest } from "../packages/vinext/src/shims/cache-for-request.js";
-import { _isOnDemandRevalidate } from "../packages/vinext/src/shims/cache-request-state.js";
+import {
+  _isOnDemandRevalidate,
+  _setRequestScopedCacheLife,
+} from "../packages/vinext/src/shims/cache-request-state.js";
 import {
   consumeDynamicUsage,
   consumeRenderRequestApiUsage,
@@ -83,10 +86,12 @@ import {
   VINEXT_DYNAMIC_STALE_TIME_HEADER,
   VINEXT_INTERCEPTION_ID_HEADER,
   VINEXT_MOUNTED_LAYOUTS_HEADER,
+  VINEXT_PRERENDER_CACHE_LIFE_HEADER,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_ROUTE_MISS_HEADER,
   VINEXT_RSC_REDIRECT_HEADER,
 } from "../packages/vinext/src/server/headers.js";
+import { runWithPrerenderWorkUnit } from "../packages/vinext/src/server/prerender-work-unit-setup.js";
 import { createMissingDefaultExportError } from "../packages/vinext/src/server/app-segment-default-export.js";
 import {
   getFrameworkLinkHeader,
@@ -3617,6 +3622,10 @@ describe("app page dispatch", () => {
       failingStreams?: (render: number) => boolean;
       /** The request's execution context, as the prerender server installs it. */
       executionContext?: ExecutionContextLike;
+      /** Renders whose RSC stream never ends, as one a request API read holds. */
+      hangingStreams?: (render: number) => boolean;
+      /** Runs the dispatch in the prerender's work unit, as the prerender server does. */
+      inPrerenderWorkUnit?: boolean;
     }) {
       vi.stubEnv("VINEXT_PRERENDER", "1");
       const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -3666,15 +3675,24 @@ describe("app page dispatch", () => {
               },
             });
           }
+          if (options.hangingStreams?.(renders)) return new ReadableStream<Uint8Array>();
           return createStream(["flight"]);
         },
       });
+      const dispatch = () => dispatchAppPage(dispatchOptions);
+      const dispatchInWorkUnit = options.inPrerenderWorkUnit
+        ? () =>
+            runWithRequestContext(
+              createRequestContext({
+                headersContext: headersContextFromRequest(new Request("https://example.test/")),
+              }),
+              () => runWithPrerenderWorkUnit(dispatch, { cacheComponents: true }),
+            )
+        : dispatch;
       try {
         const response = options.executionContext
-          ? await runWithExecutionContext(options.executionContext, () =>
-              dispatchAppPage(dispatchOptions),
-            )
-          : await dispatchAppPage(dispatchOptions);
+          ? await runWithExecutionContext(options.executionContext, dispatchInWorkUnit)
+          : await dispatchInWorkUnit();
         const body = await response.text();
         return {
           body,
@@ -3790,6 +3808,66 @@ describe("app page dispatch", () => {
       expect(result.renders).toBe(1);
       expect(recorded).toEqual([marker]);
       expect(executionContext.recordPrerenderSpecialError).toBe(record);
+    });
+
+    it("sends only the cache life of the render it keeps", async () => {
+      const result = await prerender({
+        failingRenders: (render) => render === 1,
+        onRender(render) {
+          _setRequestScopedCacheLife({ revalidate: render === 1 ? 5 : 60 });
+        },
+      });
+
+      expect(result.renders).toBe(2);
+      expect(JSON.parse(result.headers.get(VINEXT_PRERENDER_CACHE_LIFE_HEADER) ?? "null")).toEqual(
+        expect.objectContaining({ revalidate: 60 }),
+      );
+    });
+
+    it("doesn't end the prerender for a request API read of an attempt it discards", async () => {
+      // Next.js's prospective render tracks no dynamic usage.
+      const result = await prerender({
+        failingRenders: (render) => render === 1,
+        inPrerenderWorkUnit: true,
+        onRender(render) {
+          if (render === 1) void headers().then(() => {});
+        },
+      });
+
+      expect(result.renders).toBe(2);
+      expect(result.status).toBe(200);
+      expect(result.body).toBe("<html>page</html>");
+    });
+
+    it("renders again when a request API read holds an attempt that errored", async () => {
+      const result = await prerender({
+        failingRenders: (render) => render === 1,
+        hangingStreams: (render) => render === 1,
+        inPrerenderWorkUnit: true,
+        onRender(render) {
+          if (render === 1) void headers().then(() => {});
+        },
+      });
+
+      expect(result.renders).toBe(2);
+      expect(result.status).toBe(200);
+      expect(result.body).toBe("<html>page</html>");
+      expect(result.loggedErrors).toEqual([]);
+    });
+
+    it("ends the prerender for a request API read of an attempt it keeps", async () => {
+      const result = await prerender({
+        failingRenders: () => false,
+        hangingStreams: (render) => render === 1,
+        inPrerenderWorkUnit: true,
+        onRender(render) {
+          if (render === 1) void headers().then(() => {});
+        },
+      });
+
+      expect(result.renders).toBe(1);
+      expect(result.body).toBe("");
+      expect(result.headers.get("cache-control")).toBe("no-store, must-revalidate");
     });
 
     it("renders a prerender once without Cache Components", async () => {

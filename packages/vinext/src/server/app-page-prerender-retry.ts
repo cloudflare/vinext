@@ -1,4 +1,7 @@
-import { workUnitAsyncStorage } from "vinext/shims/internal/work-unit-async-storage";
+import {
+  workUnitAsyncStorage,
+  type PrerenderStore,
+} from "vinext/shims/internal/work-unit-async-storage";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
 import { copyLinkHeaderProvenance } from "./app-response-header-provenance.js";
 import { preserveFullyBufferedBodyMetadata } from "./fully-buffered-response.js";
@@ -19,33 +22,33 @@ export type RenderAppPagePrerenderWithRetryOptions = {
   routePattern: string;
 };
 
-type PrerenderAttemptResult =
+type PrerenderAttemptRead =
   | { kind: "response"; response: Response; body: ArrayBuffer | null; bodyError?: undefined }
   | { kind: "response"; response: Response; body: null; bodyError: { error: unknown } }
   | { kind: "error"; error: unknown };
 
-/**
- * Runs an attempt the way the prerender's work unit owner runs a render: its
- * dynamic APIs hang until the response is ready, then reject, so reading its
- * whole body never waits on them.
- */
-async function runPrerenderAttempt(render: () => Promise<Response>): Promise<Response> {
-  const store = workUnitAsyncStorage.getStore();
-  if (store?.type !== "prerender") return render();
-  const controller = new AbortController();
-  try {
-    return await workUnitAsyncStorage.run({ ...store, renderSignal: controller.signal }, render);
-  } finally {
-    controller.abort();
-  }
-}
+type PrerenderAttemptResult =
+  | PrerenderAttemptRead
+  /** A request API read ended the attempt, whose read is still under way. */
+  | { kind: "bailout"; rest: Promise<PrerenderAttemptRead> };
 
-async function readAttempt(render: () => Promise<Response>): Promise<PrerenderAttemptResult> {
+/** The request API read that ended an attempt, held back from the owner. */
+type PrerenderAttemptBailout = {
+  expression: string;
+  onBailout?: (ended: boolean) => void;
+};
+
+async function readResponse(
+  render: () => Promise<Response>,
+  onResponse: () => void,
+): Promise<PrerenderAttemptRead> {
   let response: Response;
   try {
-    response = await runPrerenderAttempt(render);
+    response = await render();
   } catch (error) {
     return { kind: "error", error };
+  } finally {
+    onResponse();
   }
   if (!response.body) return { kind: "response", response, body: null };
   try {
@@ -53,6 +56,45 @@ async function readAttempt(render: () => Promise<Response>): Promise<PrerenderAt
   } catch (error) {
     return { kind: "response", response, body: null, bodyError: { error } };
   }
+}
+
+/**
+ * Runs an attempt the way the prerender's work unit owner runs a render: its
+ * dynamic APIs hang until the response is ready, then reject, so reading its
+ * whole body never waits on them. A request API read in the attempt ends the
+ * attempt, not the owner's prerender, as Next.js's prospective render tracks
+ * no dynamic usage: the read is recorded in `bailout`, and the owner hears of
+ * it only if the attempt is kept.
+ */
+async function readAttempt(
+  store: PrerenderStore | undefined,
+  render: () => Promise<Response>,
+  bailout: { signaled?: PrerenderAttemptBailout },
+): Promise<PrerenderAttemptResult> {
+  if (!store) return readResponse(render, () => {});
+  const controller = new AbortController();
+  let endAttempt!: () => void;
+  const ended = new Promise<"bailout">((resolve) => {
+    endAttempt = () => resolve("bailout");
+  });
+  const attemptStore: PrerenderStore = {
+    ...store,
+    renderSignal: controller.signal,
+    signalPrerenderBailout(expression, onBailout) {
+      if (bailout.signaled) return;
+      bailout.signaled = { expression, onBailout };
+      // A task later, as the owner ends its prerender, so an error the render
+      // already has under way still counts.
+      setTimeout(endAttempt, 0);
+    },
+  };
+  const read = workUnitAsyncStorage.run(attemptStore, () =>
+    readResponse(render, () => controller.abort()),
+  );
+  const result = await Promise.race([read, ended]);
+  if (result !== "bailout") return result;
+  controller.abort();
+  return { kind: "bailout", rest: read };
 }
 
 /**
@@ -72,7 +114,7 @@ function deferPrerenderSpecialErrorMarker(attempt: PrerenderAttemptErrors): () =
   };
 }
 
-function rebuildResponse(result: Extract<PrerenderAttemptResult, { kind: "response" }>): Response {
+function rebuildResponse(result: Extract<PrerenderAttemptRead, { kind: "response" }>): Response {
   const { bodyError, response } = result;
   const body = bodyError
     ? new ReadableStream<Uint8Array>({
@@ -110,10 +152,15 @@ export async function renderAppPagePrerenderWithRetry(
     hasRenderError: false,
     keptEffects: [],
   };
+  const workUnit = workUnitAsyncStorage.getStore();
+  const store = workUnit?.type === "prerender" ? workUnit : undefined;
+  const bailout: { signaled?: PrerenderAttemptBailout } = {};
   const restoreMarker = deferPrerenderSpecialErrorMarker(attempt);
   let result: PrerenderAttemptResult;
   try {
-    result = await runWithPrerenderAttemptErrors(attempt, () => readAttempt(options.render));
+    result = await runWithPrerenderAttemptErrors(attempt, () =>
+      readAttempt(store, options.render, bailout),
+    );
   } finally {
     restoreMarker();
   }
@@ -121,8 +168,13 @@ export async function renderAppPagePrerenderWithRetry(
   if (!attempt.hasRenderError) {
     for (const effect of attempt.keptEffects) effect();
     for (const entry of attempt.deferredLogs) entry.log();
-    if (result.kind === "error") throw result.error;
-    return rebuildResponse(result);
+    // The kept attempt's request API read ends the prerender, as a single
+    // render's read would.
+    const { signaled } = bailout;
+    if (signaled) store?.signalPrerenderBailout?.(signaled.expression, signaled.onBailout);
+    const read = result.kind === "bailout" ? await result.rest : result;
+    if (read.kind === "error") throw read.error;
+    return rebuildResponse(read);
   }
 
   const printsDiscardedErrors = isBuildDebugLoggingEnabled();
