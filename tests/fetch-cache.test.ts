@@ -5051,6 +5051,45 @@ describe("fetch cache shim", () => {
       expect(fetchMock).not.toHaveBeenCalled();
     });
 
+    // Next.js's hanging promise is bound to the render that made it: another
+    // render awaiting it concurrently, through module scope, gets its result
+    // once that render is done, and opens no hole of its own.
+    it("gives a concurrent validating render the result of another render's unissued fetch", async () => {
+      const first = startStaticShellRender();
+      const second = startStaticShellRender();
+      try {
+        const { source, caught } = runInPrerenderStaticShellRender(first.render, () => {
+          const source = fetch("https://api.example.com/static-shell-concurrent");
+          return { source, caught: source.catch(() => "fallback") };
+        });
+        // Its own render suspends on it.
+        runInPrerenderStaticShellRender(first.render, () => {
+          void caught.then(() => {});
+        });
+        expect(first.render.hasHole).toBe(true);
+
+        const fromCaught = runInPrerenderStaticShellRender(second.render, () =>
+          caught.then((value) => value),
+        );
+        const fromSource = runInPrerenderStaticShellRender(second.render, () =>
+          source.then(() => "fulfilled"),
+        );
+        void fromSource.catch(() => {});
+        expect(second.render.hasHole).toBe(false);
+
+        disposePrerenderStaticShellOwner(first.owner);
+        await expect(fromCaught).resolves.toBe("fallback");
+        await expect(fromSource).rejects.toThrow(
+          "Route /page used fetch() during prerendering but the render was aborted.",
+        );
+        expect(second.render.hasHole).toBe(false);
+      } finally {
+        disposePrerenderStaticShellOwner(first.owner);
+        disposePrerenderStaticShellOwner(second.owner);
+      }
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
     it("leaves an explicit no-store fetch unissued, and rejects it once the render's request is done", async () => {
       const { owner, render } = startStaticShellRender();
       const pending = runInPrerenderStaticShellRender(render, () =>

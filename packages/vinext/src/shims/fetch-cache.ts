@@ -52,8 +52,10 @@ import {
 } from "./cache-request-state.js";
 import { getRequestExecutionContext } from "./request-context.js";
 import {
+  getPrerenderStaticShellRender,
   isInPrerenderStaticShellRender,
   makePrerenderStaticShellHangingPromise,
+  type PrerenderStaticShellRender,
   suspendForPrerenderStaticShell,
   trackPrerenderStaticShellTask,
 } from "./prerender-static-shell.js";
@@ -863,8 +865,12 @@ type PendingUncachedFetch = { url?: string };
  */
 class ConsumptionTrackedPromise<T> extends Promise<T> {
   pending: PendingUncachedFetch | undefined;
-  /** A fetch the static shell validation left unissued; consuming it opens a hole until it settles. */
-  opensStaticShellHole = false;
+  /**
+   * The validating render that left this fetch unissued. Consuming it in that
+   * render opens a hole; anywhere else it's a normal promise bound to that
+   * render's lifetime, as Next.js's hanging promise is.
+   */
+  staticShellRender: PrerenderStaticShellRender | undefined;
 
   static track<T>(source: PromiseLike<T>, pending: PendingUncachedFetch): Promise<T> {
     const tracked = new ConsumptionTrackedPromise<T>((resolve, reject) => {
@@ -879,8 +885,12 @@ class ConsumptionTrackedPromise<T> extends Promise<T> {
    * `hanging` does: pending while the render validates, rejected once the
    * render's request is done, like Next.js's `makeDynamicHangingPromise`.
    */
-  static unissued<T>(hanging: Promise<T>, pending: PendingUncachedFetch): Promise<T> {
-    return carryPendingFetch(ConsumptionTrackedPromise.track(hanging, pending), pending, true);
+  static unissued<T>(
+    hanging: Promise<T>,
+    pending: PendingUncachedFetch,
+    render: PrerenderStaticShellRender,
+  ): Promise<T> {
+    return carryPendingFetch(ConsumptionTrackedPromise.track(hanging, pending), pending, render);
   }
 
   // oxlint-disable-next-line unicorn/no-thenable -- a Promise subclass; await must reach this then
@@ -890,9 +900,11 @@ class ConsumptionTrackedPromise<T> extends Promise<T> {
   ): Promise<TResult1 | TResult2> {
     recordPendingFetch(this.pending);
     const pending = this.pending;
-    if (this.opensStaticShellHole) {
+    if (this.staticShellRender && this.staticShellRender === getPrerenderStaticShellRender()) {
       // The build's static shell validation never issued this fetch: its
-      // consumer suspends here, as on Next.js's hanging promise.
+      // consumer in the same render suspends here, as on Next.js's hanging
+      // promise. Another render, such as a concurrent prerender awaiting it
+      // through module scope, waits for it to settle with its render.
       const hole = suspendForPrerenderStaticShell<T>("fetch()");
       if (hole) return hole.then(onfulfilled, onrejected);
     }
@@ -917,7 +929,7 @@ class ConsumptionTrackedPromise<T> extends Promise<T> {
           }
         : onrejected,
     );
-    return carryPendingFetch(result, pending, this.opensStaticShellHole);
+    return carryPendingFetch(result, pending, this.staticShellRender);
   }
 
   override finally(onfinally?: (() => void) | null): Promise<T> {
@@ -938,7 +950,7 @@ class ConsumptionTrackedPromise<T> extends Promise<T> {
             }),
         )
       : super.then();
-    return carryPendingFetch(result, pending, this.opensStaticShellHole);
+    return carryPendingFetch(result, pending, this.staticShellRender);
   }
 }
 
@@ -946,26 +958,20 @@ class ConsumptionTrackedPromise<T> extends Promise<T> {
  * Carries the pending fetch onto a derived promise. A fetch the static shell
  * validation left unissued doesn't settle while the render validates, so a
  * promise derived through `catch()` or `finally()` opens the hole too when
- * it's consumed. Once the render's request is done such a promise rejects,
+ * it's consumed in that render. Once the render's request is done such a promise rejects,
  * and one nobody consumed rejects silently.
  */
 function carryPendingFetch<T>(
   promise: Promise<T>,
   pending: PendingUncachedFetch | undefined,
-  opensStaticShellHole = false,
+  staticShellRender?: PrerenderStaticShellRender,
 ) {
   if (promise instanceof ConsumptionTrackedPromise) {
     if (pending) promise.pending = pending;
-    if (opensStaticShellHole) {
-      promise.opensStaticShellHole = true;
-      // Once it settles (its render's request is done, or a `catch()` handler
-      // gave a value), it's a normal promise for later consumers, as Next.js's
-      // hanging promise is. The native `then`: consuming it here mustn't
-      // record the fetch or open a hole.
-      const settled = () => {
-        promise.opensStaticShellHole = false;
-      };
-      void Promise.prototype.then.call(promise, settled, settled);
+    if (staticShellRender) {
+      promise.staticShellRender = staticShellRender;
+      // The native `then`: consuming it here mustn't record the fetch or open a hole.
+      void Promise.prototype.then.call(promise, undefined, () => {});
     }
   }
   return promise;
@@ -1942,14 +1948,20 @@ function createPatchedFetch(): typeof globalThis.fetch {
     // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/lib/patch-fetch.ts
     if (tracksUncachedFetches && isInPrerenderStaticShellRender() && !isInsideAnyCacheScope()) {
       const state = _getState();
+      const render = getPrerenderStaticShellRender();
       const hanging =
+        render &&
         !state.isDraftMode &&
         !isDraftModeEnabled() &&
         hasNoExplicitFetchCacheConfig(state, input, init)
           ? makePrerenderStaticShellHangingPromise<Response>("fetch()")
           : null;
-      if (hanging) {
-        return ConsumptionTrackedPromise.unissued(hanging, { url: getFetchObservationUrl(input) });
+      if (render && hanging) {
+        return ConsumptionTrackedPromise.unissued(
+          hanging,
+          { url: getFetchObservationUrl(input) },
+          render,
+        );
       }
     }
     // The build's static shell validation waits for the fetch.

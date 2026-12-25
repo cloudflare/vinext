@@ -270,6 +270,11 @@ export function isInPrerenderStaticShellRender(): boolean {
   return activeRender() !== null;
 }
 
+/** The page render, validating its static shell, that the caller runs in, or null. */
+export function getPrerenderStaticShellRender(): PrerenderStaticShellRender | null {
+  return activeRender();
+}
+
 /**
  * A promise that stays pending while the caller's page render validates its
  * static shell, and rejects once that render's request is done, like
