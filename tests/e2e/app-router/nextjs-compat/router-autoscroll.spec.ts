@@ -1,6 +1,10 @@
 import type { Page } from "@playwright/test";
 import { expect, test } from "@playwright/test";
-import { waitForAppRouterHydration } from "../../helpers";
+import {
+  isAppRouterRscRequestForPath,
+  waitForAppRouterHydration,
+  waitForResponseEnd,
+} from "../../helpers";
 
 const BASE = "http://localhost:4174";
 const ROUTE_BASE = `${BASE}/nextjs-compat/router-autoscroll`;
@@ -10,6 +14,7 @@ type RouterAutoscrollControls = {
   pushThenRefresh: (href: string) => void;
   pushNoScroll: (href: string) => void;
   refresh: () => void;
+  replace: (href: string) => void;
 };
 
 type HydrationCallbackState = {
@@ -19,6 +24,7 @@ type HydrationCallbackState = {
 declare global {
   // oxlint-disable-next-line typescript/consistent-type-definitions -- Window augmentation requires interface merging.
   interface Window {
+    __vinextReleaseHeldBody?: () => void;
     __vinextRouterAutoscroll?: RouterAutoscrollControls;
     __vinextRouterAutoscrollHydrationCallbackState?: HydrationCallbackState;
   }
@@ -489,6 +495,124 @@ test.describe("Next.js compat: App Router autoscroll", () => {
         ),
       )
       .toBe(0);
+  });
+
+  // Next.js puts a navigation's scroll on the segments it creates, and a
+  // history traversal creates none, so a navigation the user leaves with
+  // back/forward never scrolls the page they return to:
+  // packages/next/src/client/components/render-tree.ts (accumulateScrollRef)
+  // Next.js has no test for this in test/e2e/app-dir.
+  test.describe("back/forward while a navigation is still loading", () => {
+    async function openSourcePage(page: Page, direction: "back" | "forward") {
+      await page.goto(ROUTE_BASE);
+      await waitForControls(page);
+      await scrollTo(page, { x: 0, y: 1500 });
+      await push(page, "/nextjs-compat/router-autoscroll/empty-loading");
+      await expect(page.locator("#to-empty-loading-slow-hash")).toBeAttached();
+      await expectScroll(page, { x: 0, y: 0 });
+      await scrollTo(page, { x: 0, y: 600 });
+      if (direction === "forward") {
+        await page.goBack();
+        await expect(page.locator("#to-focus-target")).toBeAttached();
+        await expectScroll(page, { x: 0, y: 1500 });
+      }
+    }
+
+    async function goForwardToSourcePage(page: Page) {
+      await page.goForward();
+      await expect(page).toHaveURL(`${ROUTE_BASE}/empty-loading`);
+      await expect(page.locator("#to-empty-loading-slow-hash")).toBeAttached();
+      await scrollTo(page, { x: 0, y: 600 });
+    }
+
+    for (const direction of ["back", "forward"] as const) {
+      test(`keeps the scroll position after going ${direction} before the navigation commits`, async ({
+        page,
+      }) => {
+        // Hold the response's body once its headers have arrived: from then on
+        // the router no longer aborts the request.
+        await page.addInitScript((pathname) => {
+          const originalFetch = window.fetch;
+          window.fetch = async (input, init) => {
+            const response = await originalFetch(input, init);
+            const url = new URL(response.url);
+            if (url.pathname !== pathname || !url.searchParams.has("_rsc") || !response.body) {
+              return response;
+            }
+            const released = new Promise<void>((resolve) => {
+              window.__vinextReleaseHeldBody = resolve;
+            });
+            const body = response.body.pipeThrough(new TransformStream({ start: () => released }));
+            return Object.defineProperty(new Response(body, response), "url", {
+              value: response.url,
+            });
+          };
+        }, "/nextjs-compat/router-autoscroll/non-focusable-target");
+        await openSourcePage(page, direction);
+
+        await page.locator("#to-non-focusable").click();
+        await page.waitForFunction(() => window.__vinextReleaseHeldBody !== undefined);
+        if (direction === "forward") {
+          await goForwardToSourcePage(page);
+        } else {
+          await page.goBack();
+          await expect(page).toHaveURL(ROUTE_BASE);
+          await expect(page.locator("#to-focus-target")).toBeAttached();
+        }
+        const position = { x: 0, y: direction === "forward" ? 600 : 1500 };
+        await expectScroll(page, position);
+
+        // Restoring the scroll position can take another frame. Let it finish,
+        // or it could undo the scroll this test looks for.
+        await page.evaluate(
+          () =>
+            new Promise((resolve) =>
+              requestAnimationFrame(() => requestAnimationFrame(() => resolve(undefined))),
+            ),
+        );
+        await page.evaluate(() => window.__vinextReleaseHeldBody!());
+        // Give a scroll time to happen before checking it did not.
+        await page.waitForTimeout(500);
+        await expectScroll(page, position);
+      });
+
+      test(`keeps the scroll position after going ${direction} once the navigation commits`, async ({
+        page,
+      }) => {
+        // The loading fallback is empty, so its commit has nothing to scroll
+        // and the navigation's scroll is still pending.
+        const slowPath = "/nextjs-compat/router-autoscroll/empty-loading/slow";
+        // Compile the slow route first: in dev, a cold compile can hold the
+        // navigation until the page is ready, so no fallback would commit.
+        await page.request.get(`${BASE}${slowPath}`);
+        await openSourcePage(page, direction);
+
+        const slowResponse = page.waitForResponse((response) =>
+          isAppRouterRscRequestForPath(response.request(), slowPath),
+        );
+        if (direction === "forward") {
+          // Unlike a push, a replace keeps the forward entry.
+          await page.evaluate((href) => window.__vinextRouterAutoscroll!.replace(href), slowPath);
+        } else {
+          await push(page, slowPath);
+        }
+        await expect(page).toHaveURL(`${BASE}${slowPath}`);
+        await expect(page.locator("#empty-loading-slow-page")).toHaveCount(0);
+        if (direction === "forward") {
+          await goForwardToSourcePage(page);
+        } else {
+          await page.goBack();
+          await expect(page).toHaveURL(`${ROUTE_BASE}/empty-loading`);
+          await expect(page.locator("#to-empty-loading-slow-hash")).toBeAttached();
+        }
+        await expectScroll(page, { x: 0, y: 600 });
+
+        await waitForResponseEnd(page, await slowResponse);
+        // Give a scroll time to happen before checking it did not.
+        await page.waitForTimeout(500);
+        await expectScroll(page, { x: 0, y: 600 });
+      });
+    }
   });
 
   test("does not scroll when scroll is false", async ({ page }) => {
