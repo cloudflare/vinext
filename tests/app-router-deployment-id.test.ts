@@ -51,4 +51,22 @@ describe("App Router deployment ID", () => {
     expect(res.headers.get("content-type")).toBe("text/x-component");
     expect(res.headers.get("x-nextjs-deployment-id")).toBe("test-deployment-id");
   });
+
+  // Ported from Next.js: test/e2e/app-dir/segment-cache/deployment-skew/deployment-skew.test.ts
+  // https://github.com/vercel/next.js/blob/abb0567fd10920f677497e857be9e61160b14a13/test/e2e/app-dir/segment-cache/deployment-skew/deployment-skew.test.ts
+  it("sets the deployment ID header on a Server Action response", async () => {
+    const res = await fetchRsc(baseUrl, "/actions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "text/plain",
+        "x-rsc-action": "/app/actions/actions.ts#firstAliasedAction",
+      },
+      body: JSON.stringify(["deployment-id-check"]),
+    });
+
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("text/x-component");
+    expect(await res.text()).toContain("aliased:deployment-id-check");
+    expect(res.headers.get("x-nextjs-deployment-id")).toBe("test-deployment-id");
+  });
 });

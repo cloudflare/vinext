@@ -39,6 +39,7 @@ import {
   ACTION_REDIRECT_STATUS_HEADER,
   ACTION_REDIRECT_TYPE_HEADER,
   ACTION_REVALIDATED_HEADER,
+  NEXTJS_DEPLOYMENT_ID_HEADER,
   NEXT_ROUTER_STATE_TREE_HEADER,
   RSC_HEADER,
   VINEXT_MOUNTED_LAYOUTS_HEADER,
@@ -49,6 +50,7 @@ import {
   VINEXT_RSC_CONTENT_TYPE,
   VINEXT_RSC_VARY_HEADER,
   applyRscCompatibilityIdHeader,
+  applyRscDeploymentIdHeader,
   createRscRequestUrl,
   stripRscCacheBustingSearchParam,
 } from "./app-rsc-cache-busting.js";
@@ -808,9 +810,11 @@ const ACTION_REDIRECT_PROTECTED_HEADERS = [
   ACTION_REVALIDATED_HEADER,
 ];
 
-const ACTION_REDIRECT_SOURCE_PROTECTED_HEADERS = ACTION_REDIRECT_PROTECTED_HEADERS.filter(
-  (name) => name !== "set-cookie",
-);
+const ACTION_REDIRECT_SOURCE_PROTECTED_HEADERS = [
+  ...ACTION_REDIRECT_PROTECTED_HEADERS.filter((name) => name !== "set-cookie"),
+  // The redirect target supplies the deployment ID when it returns Flight.
+  NEXTJS_DEPLOYMENT_ID_HEADER,
+];
 
 function mergeActionRedirectSourceHeaders(target: Headers, responseHeaders: Headers | null): void {
   if (!responseHeaders) return;
@@ -1672,6 +1676,7 @@ async function renderFetchActionBodyExceededResponse<
   applyEdgeRuntimeHeader(headers, options.isEdgeRuntime);
   mergeMiddlewareResponseHeaders(headers, options.middlewareHeaders);
   applyRscCompatibilityIdHeader(headers);
+  applyRscDeploymentIdHeader(headers);
 
   return createServerActionRscResponse(
     rscStream,
@@ -2001,6 +2006,7 @@ export async function handleServerActionRscRequest<
       applyEdgeRuntimeHeader(actionHeaders, options.isEdgeRuntime);
       mergeMiddlewareResponseHeaders(actionHeaders, options.middlewareHeaders);
       applyRscCompatibilityIdHeader(actionHeaders);
+      applyRscDeploymentIdHeader(actionHeaders);
       for (const cookie of actionPendingCookies) {
         actionHeaders.append("Set-Cookie", cookie);
       }
@@ -2173,6 +2179,7 @@ export async function handleServerActionRscRequest<
     applyEdgeRuntimeHeader(actionHeaders, actionRerenderIsEdgeRuntime);
     mergeMiddlewareResponseHeaders(actionHeaders, options.middlewareHeaders);
     applyRscCompatibilityIdHeader(actionHeaders);
+    applyRscDeploymentIdHeader(actionHeaders);
     setActionRevalidatedHeader(actionHeaders, actionRevalidationKind);
     // A rewrite can give the re-render another query than the page had, and
     // its client pages read this one, as after a navigation.
