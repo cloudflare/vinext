@@ -91,6 +91,8 @@ describe("instant validation - opting out of static shells", () => {
     expect([...prerendered.keys()]).not.toContain("short-lived-cache-suspended.html");
     // Request data the page calls for but never reads doesn't cut its shell short.
     expect(output).not.toContain('Route "/unread-request-data"');
+    // The build waits for a slow `unstable_cache` call outside <Suspense>.
+    expect(output).not.toContain('Route "/unstable-cache-shell"');
     // Like Next.js's fallback recovery, a not-found boundary's HTML render
     // isn't held to a static shell, and the route keeps its static artifact.
     // (test/e2e/app-dir/cache-components-errors/http-access-fallback-prerender.util.ts)
