@@ -1,5 +1,6 @@
 import type { NextI18nConfig } from "../config/next-config.js";
 import type { HeadersAccessPhase } from "vinext/shims/headers";
+import type { CachedRouteValue } from "vinext/shims/cache-handler";
 import { isrCacheControl, resolveRouteExpireSeconds, type ISRCacheEntry } from "./isr-cache.js";
 import type { RouteHandlerMiddlewareContext } from "./app-route-handler-response.js";
 import {
@@ -12,9 +13,12 @@ import {
 import { markKnownDynamicAppRoute } from "./app-route-handler-runtime.js";
 import { resolveAppRouteHandlerSpecialError } from "./app-route-handler-policy.js";
 import { makeThenableParams } from "vinext/shims/thenable-params";
+import { _consumeRequestScopedCacheLife } from "vinext/shims/cache-request-state";
+import { readAppRouteHandlerBodyWithinTask } from "./app-route-handler-task-completion.js";
 import {
   completeAppRouteHandlerResponse,
   runAppRouteHandler,
+  storableAppRouteSpecialErrorValue,
   traceAppRouteHandlerExecution,
   type AppRouteDebugLogger,
   type AppRouteDynamicUsageFn,
@@ -51,6 +55,8 @@ type ReadAppRouteHandlerCacheOptions = {
   /** `null` for non-dynamic routes. See `AppRouteHandlerFunction` for details. */
   params: AppRouteParams | null;
   requestUrl: string;
+  /** Cache Components: store only a run that finishes within the task. */
+  requiresTaskCompletion?: boolean;
   revalidateSearchParams: URLSearchParams;
   expireSeconds?: number;
   revalidateSeconds: number;
@@ -122,6 +128,7 @@ export async function readAppRouteHandlerCacheResponse(
           let tracedResult:
             | { handlerResult: Awaited<ReturnType<typeof runAppRouteHandler>> }
             | { specialError: unknown };
+          let handlerSettledWithinTask = true;
           try {
             tracedResult = await traceAppRouteHandlerExecution(options.routePattern, async () => {
               try {
@@ -137,6 +144,14 @@ export async function readAppRouteHandlerCacheResponse(
                     markDynamicUsage: options.markDynamicUsage,
                     params: options.params === null ? null : makeThenableParams(options.params),
                     request: new Request(options.requestUrl, { method: "GET" }),
+                    requiresTaskCompletion: options.requiresTaskCompletion,
+                    // No client waits on a regeneration, so, like Next.js's
+                    // aborting final pass, it stops at the deadline instead of
+                    // holding its background slot for a handler that never settles.
+                    abandonAtTaskDeadline: options.requiresTaskCompletion,
+                    onHandlerSettled(completedWithinTask) {
+                      handlerSettledWithinTask = completedWithinTask;
+                    },
                     routePattern: options.routePattern,
                     setHeadersAccessPhase: options.setHeadersAccessPhase,
                   }),
@@ -151,40 +166,85 @@ export async function readAppRouteHandlerCacheResponse(
           } finally {
             options.setNavigationContext(null);
           }
-          if ("specialError" in tracedResult) return;
+          let routeCacheValue: CachedRouteValue;
+          if ("specialError" in tracedResult) {
+            // Under Cache Components, a redirect() or notFound() thrown within
+            // the task is stored, as the live run stores it.
+            const specialError = resolveAppRouteHandlerSpecialError(tracedResult.specialError);
+            const specialValue =
+              specialError && options.requiresTaskCompletion
+                ? storableAppRouteSpecialErrorValue(specialError)
+                : null;
+            // Request data read before it makes the route dynamic, as a
+            // returned response's does below.
+            if (options.consumeDynamicUsage()) {
+              markKnownDynamicAppRoute(options.routePattern);
+              options.isrDebug?.("route regen skipped (dynamic usage)", options.cleanPathname);
+              return;
+            }
+            if (!specialValue || !handlerSettledWithinTask) return;
+            routeCacheValue = specialValue;
+          } else {
+            const {
+              dynamicUsedInHandler,
+              handlerCompletedWithinTask,
+              response,
+              didAccessDynamicRequest,
+            } = tracedResult.handlerResult;
+            assertSupportedAppRouteHandlerResponse(response);
 
-          const { dynamicUsedInHandler, response, didAccessDynamicRequest } =
-            tracedResult.handlerResult;
-          assertSupportedAppRouteHandlerResponse(response);
-
-          const completed = await completeAppRouteHandlerResponse(response);
-          const lateDynamicUsage = options.consumeDynamicUsage();
-          const becameDynamic =
-            dynamicUsedInHandler || lateDynamicUsage || didAccessDynamicRequest();
-          if (!completed.completed || becameDynamic || response.headers.has("set-cookie")) {
-            void completed.response.body?.cancel().catch(() => {});
-            if (becameDynamic) markKnownDynamicAppRoute(options.routePattern);
-            options.isrDebug?.("route regen skipped (dynamic usage)", options.cleanPathname);
-            return;
+            // Cache Components keeps only a handler and body that finish within
+            // the task, as the live run's write does.
+            if (options.requiresTaskCompletion && !handlerCompletedWithinTask) {
+              void response.body?.cancel().catch(() => {});
+              options.isrDebug?.("route regen skipped (incomplete task)", options.cleanPathname);
+              return;
+            }
+            const completed = options.requiresTaskCompletion
+              ? await readAppRouteHandlerBodyWithinTask(response)
+              : await completeAppRouteHandlerResponse(response);
+            const lateDynamicUsage = options.consumeDynamicUsage();
+            const becameDynamic =
+              dynamicUsedInHandler || lateDynamicUsage || didAccessDynamicRequest();
+            // Under Cache Components a cookie on the returned Response is stored
+            // with it, as the live run's write stores it.
+            const responseCookiesVeto =
+              !options.requiresTaskCompletion && response.headers.has("set-cookie");
+            if (!completed.completed || becameDynamic || responseCookiesVeto) {
+              void completed.response.body?.cancel().catch(() => {});
+              if (becameDynamic) markKnownDynamicAppRoute(options.routePattern);
+              options.isrDebug?.("route regen skipped (dynamic usage)", options.cleanPathname);
+              return;
+            }
+            // The body's producer may have set headers while completing.
+            routeCacheValue = await buildAppRouteCacheValue(
+              stripAppRouteHandlerRouteMissMarker(completed.response),
+              response.headers.get("Cache-Control") ?? undefined,
+            );
+          }
+          let revalidateSeconds = options.revalidateSeconds;
+          let expireSeconds = options.expireSeconds;
+          if (options.requiresTaskCompletion) {
+            const cacheLife = _consumeRequestScopedCacheLife();
+            if (typeof cacheLife?.revalidate === "number") {
+              revalidateSeconds = Math.min(revalidateSeconds, cacheLife.revalidate);
+            }
+            if (typeof cacheLife?.expire === "number") expireSeconds = cacheLife.expire;
+            if (revalidateSeconds <= 0) {
+              options.isrDebug?.("route regen skipped (dynamic usage)", options.cleanPathname);
+              return;
+            }
           }
 
           const routeTags = options.buildPageCacheTags(
             options.cleanPathname,
             options.getCollectedFetchTags(),
           );
-          // The body's producer may have set headers while completing.
-          const routeCacheValue = await buildAppRouteCacheValue(
-            stripAppRouteHandlerRouteMissMarker(completed.response),
-            response.headers.get("Cache-Control") ?? undefined,
-          );
           await options.isrSet(routeKey, routeCacheValue, {
             cacheControl: isrCacheControl(
-              options.revalidateSeconds === Infinity ? false : options.revalidateSeconds,
+              revalidateSeconds === Infinity ? false : revalidateSeconds,
               {
-                expireSeconds: resolveRouteExpireSeconds(
-                  options.revalidateSeconds,
-                  options.expireSeconds,
-                ),
+                expireSeconds: resolveRouteExpireSeconds(revalidateSeconds, expireSeconds),
               },
             ),
             tags: routeTags,

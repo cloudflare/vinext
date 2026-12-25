@@ -108,13 +108,16 @@ import { normalizePathnameForRouteMatchStrict } from "../routing/utils.js";
 import { isUnknownRecord } from "../utils/record.js";
 import type {
   ExecutionContextLike,
+  PrerenderRouteHandlerMarker,
   PrerenderSpecialErrorMarker,
 } from "vinext/shims/request-context";
+import { createPrerenderRouteHandlerEnvelopeResponse } from "./prerender-route-handler-marker.js";
 import { collectInlineCssManifest } from "../build/inline-css.js";
 import { readPrerenderSecret, readServerCompress } from "../build/server-manifest.js";
 import {
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+  VINEXT_PRERENDER_ROUTE_HANDLER_HEADER,
   VINEXT_PRERENDER_SECRET_HEADER,
   VINEXT_PRERENDER_SPECIAL_ERROR_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
@@ -2739,10 +2742,20 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
         middlewareOrigin: resolveNodeMiddlewareOrigin(req, request.url, host, port),
         requestSignal: signal,
       });
-      const recorded: { marker?: PrerenderSpecialErrorMarker } = {};
+      const recorded: {
+        marker?: PrerenderSpecialErrorMarker;
+        routeHandler?: PrerenderRouteHandlerMarker;
+        routeHandlerThrew?: boolean;
+      } = {};
       if (purpose === "prerender") {
         ctx.recordPrerenderSpecialError = (marker) => {
           recorded.marker = marker;
+        };
+        ctx.recordPrerenderRouteHandler = (marker) => {
+          recorded.routeHandler = marker;
+        };
+        ctx.recordPrerenderRouteHandlerError = () => {
+          recorded.routeHandlerThrew = true;
         };
         // The build's own render requests carry the secret. Next.js's export
         // worker renders their pages without running the proxy, so a proxy
@@ -2754,6 +2767,25 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
       const response = await rscHandler(request, ctx);
       if (request.signal.aborted) {
         cancelResponseBody(response, request.signal.reason);
+        return;
+      }
+
+      // The build's own Route Handler request gets what execution recorded,
+      // as the response body: no response header the handler sends reaches it.
+      if (
+        purpose === "prerender" &&
+        ctx.isBuildPrerender === true &&
+        req.headers[VINEXT_PRERENDER_ROUTE_HANDLER_HEADER] === "1"
+      ) {
+        await sendWebResponse(
+          await createPrerenderRouteHandlerEnvelopeResponse(response, {
+            entry: recorded.routeHandler,
+            threw: recorded.routeHandlerThrew,
+          }),
+          req,
+          res,
+          compress,
+        );
         return;
       }
 

@@ -34,6 +34,7 @@ import path from "pathslash";
 import type { CachedAppPageValue, CachedRouteValue } from "vinext/shims/cache-handler";
 import {
   appIsrCacheKey,
+  appIsrRouteKey,
   appIsrFallbackShellKey,
   isrSet,
   isrSetPrerenderedAppPage,
@@ -56,6 +57,8 @@ import {
   getRenderedAppPageCachePathname,
   getRenderedAppRoutes,
   getRenderedMetadataRoutes,
+  getRenderedRouteHandlerRoutes,
+  prerenderedRouteHandlerCachePathname,
   isFallbackShellArtifactPath,
 } from "./prerender-manifest.js";
 
@@ -199,9 +202,19 @@ export async function seedMemoryCacheFromPrerender(
     }
   }
 
-  for (const route of getRenderedMetadataRoutes(routes)) {
+  // Metadata routes and Cache Components Route Handlers both store their
+  // prerendered response as an APP_ROUTE entry.
+  for (const route of [
+    ...getRenderedMetadataRoutes(routes),
+    ...getRenderedRouteHandlerRoutes(routes),
+  ]) {
     const artifactPathname = route.path ?? route.route;
-    const cachePathname = normalizePregeneratedPathname(artifactPathname);
+    const normalizedPathname = normalizePregeneratedPathname(artifactPathname);
+    // A Route Handler is served, and keyed, at its slash form under trailingSlash.
+    const cachePathname =
+      route.router === "route"
+        ? prerenderedRouteHandlerCachePathname(normalizedPathname, trailingSlash)
+        : normalizedPathname;
     const artifactPath = path.join(prerenderDir, getAppRouteOutputPath(artifactPathname));
     if (!fs.existsSync(artifactPath)) continue;
     if (typeof route.revalidate === "number" && route.revalidate <= 0) continue;
@@ -214,7 +227,10 @@ export async function seedMemoryCacheFromPrerender(
       status: route.responseStatus ?? 200,
     };
     const key =
-      options?.buildAppRouteKey?.(cachePathname) ?? appIsrCacheKey(cachePathname, "route", buildId);
+      options?.buildAppRouteKey?.(cachePathname) ??
+      (route.router === "route"
+        ? appIsrRouteKey(cachePathname, buildId)
+        : appIsrCacheKey(cachePathname, "route", buildId));
     await writeAppRouteEntry(key, data, {
       cacheControl: {
         revalidate: typeof route.revalidate === "number" ? route.revalidate : false,

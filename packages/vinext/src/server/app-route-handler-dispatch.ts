@@ -82,6 +82,8 @@ import {
   PRERENDER_REVALIDATE_HEADER,
 } from "./revalidation-request.js";
 import { traceResponseStart } from "./response-start-tracing.js";
+import { normalizeTrailingSlashPathname } from "./request-pipeline.js";
+import { removeTrailingSlash } from "../utils/base-path.js";
 
 type AppRouteHandlerDispatchRoute = {
   pattern: string;
@@ -113,7 +115,11 @@ type DispatchAppRouteHandlerOptions = {
   isProduction?: boolean;
   isrDebug?: AppRouteDebugLogger;
   isrGet: RouteHandlerCacheGetter;
-  isrRouteKey: (pathname: string) => string;
+  /**
+   * The route's cache key for `pathname`. `mapCachePathname`, when given, maps
+   * the pathname the key is built from: the request's, or its rewritten identity.
+   */
+  isrRouteKey: (pathname: string, mapCachePathname?: (cachePathname: string) => string) => string;
   isrSet: RouteHandlerCacheSetter;
   trailingSlash?: boolean;
   skipTrailingSlashRedirect?: boolean;
@@ -194,6 +200,28 @@ async function isAppRouteHandlerParamsMiss(options: {
       }),
   );
   return notFound !== null;
+}
+
+/**
+ * A Cache Components Route Handler's cache pathname. Both slash spellings of a
+ * path can reach the handler without a redirect: every path under
+ * `skipTrailingSlashRedirect`, and `/.well-known/*` and other paths the
+ * redirect leaves alone under `trailingSlash`. Next.js keys a Route Handler's
+ * entry by its route's pathname with the trailing slash removed, whatever the
+ * spelling (`resolvedPathname` in RouteModule.prepare, `cacheKey` in
+ * build/templates/app-route.ts), so both share one entry. This keys it where
+ * the build seeds it: the unslashed path, in the form the trailing-slash
+ * redirect normalizes it to (`prerenderedRouteHandlerCachePathname`). A
+ * rewritten identity keeps its query, with its source path normalized.
+ */
+function sharedSpellingCachePathname(cachePathname: string, trailingSlash: boolean): string {
+  const queryIndex = cachePathname.indexOf("?");
+  const path = queryIndex === -1 ? cachePathname : cachePathname.slice(0, queryIndex);
+  const unslashed = removeTrailingSlash(path);
+  const normalized = trailingSlash
+    ? (normalizeTrailingSlashPathname(unslashed, true) ?? unslashed)
+    : unslashed;
+  return `${normalized}${cachePathname.slice(path.length)}`;
 }
 
 function buildRouteHandlerPageCacheTags(
@@ -292,12 +320,33 @@ async function dispatchAppRouteHandlerImpl(
   // Next.js bails out of static generation when any mutating method is
   // exported. Keep segment revalidation available to inner fetches, but do
   // not read/write ISR or generate a public route-response policy.
-  const revalidateSeconds = hasNonStaticAppRouteHandlerMethods(handler)
-    ? null
-    : configuredRevalidateSeconds;
+  const hasNonStaticMethods = hasNonStaticAppRouteHandlerMethods(handler);
   const isDevelopment = options.isDevelopment ?? process.env.NODE_ENV === "development";
   const isProduction = options.isProduction ?? process.env.NODE_ENV === "production";
   const appendResponseLink = handler.runtime === "edge" || handler.runtime === "experimental-edge";
+  // With Cache Components, Next.js prerenders every GET handler, not only the
+  // ones that opt into static generation, and keeps the response when the
+  // handler finishes within the task (export/routes/app-route.ts,
+  // AppRouteRouteModule.prerenderToResponse). The server stores the same
+  // response when it runs the handler, so a deploy without a build prerender
+  // ends up with what the build would have stored. Edge routes never prerender.
+  const cacheComponents = isProduction && String(process.env.__NEXT_CACHE_COMPONENTS) === "true";
+  const requiresTaskCompletion = cacheComponents && !hasNonStaticMethods && !appendResponseLink;
+  const trailingSlash = options.trailingSlash ?? false;
+  const isrRouteKey: (pathname: string) => string = requiresTaskCompletion
+    ? (pathname) =>
+        options.isrRouteKey(pathname, (cachePathname) =>
+          sharedSpellingCachePathname(cachePathname, trailingSlash),
+        )
+    : (pathname) => options.isrRouteKey(pathname);
+  const revalidateSeconds = hasNonStaticMethods
+    ? null
+    : (configuredRevalidateSeconds ??
+      (requiresTaskCompletion &&
+      handler.revalidate === undefined &&
+      handler.dynamic !== "force-dynamic"
+        ? Infinity
+        : null));
   // Middleware may enable or disable draft mode before dispatch. Prefer the
   // live headers context over the original request cookie, and retain the
   // pending transition now so a force-static context replacement or cache HIT
@@ -439,6 +488,18 @@ async function dispatchAppRouteHandlerImpl(
   }
 
   const resolvedHandlerFn = isAppRouteHandlerFunction(handlerFn) ? handlerFn : undefined;
+  // The build's own prerender request never runs a handler it couldn't store,
+  // as Next.js throws before it invokes one that exports a mutating method
+  // (AppRouteRouteModule.executePrerender). Without the task deadline, such a
+  // handler that never settles would hold the build. Its route stays dynamic.
+  if (
+    resolvedHandlerFn &&
+    cacheComponents &&
+    !(requiresTaskCompletion && revalidateSeconds !== null) &&
+    getRequestExecutionContext()?.isBuildPrerender === true
+  ) {
+    return finalizeFrameworkResponse(new Response(null, { status: 204 }));
+  }
   const isOnDemandRevalidate = isOnDemandRevalidateRequest(
     options.request.headers.get(PRERENDER_REVALIDATE_HEADER),
   );
@@ -492,12 +553,13 @@ async function dispatchAppRouteHandlerImpl(
         isRevalidation = entry?.value.value?.kind === "APP_ROUTE";
         return entry;
       },
-      isrRouteKey: options.isrRouteKey,
+      isrRouteKey,
       isrSet: options.isrSet,
       markDynamicUsage,
       middlewareContext: options.middlewareContext,
       params: options.params,
       requestUrl: options.request.url,
+      requiresTaskCompletion,
       revalidateSearchParams: options.searchParams,
       expireSeconds: options.expireSeconds,
       revalidateSeconds,
@@ -564,7 +626,7 @@ async function dispatchAppRouteHandlerImpl(
       isDraftMode,
       isProduction,
       isrDebug: options.isrDebug,
-      isrRouteKey: options.isrRouteKey,
+      isrRouteKey,
       isrSet: options.isrSet,
       markDynamicUsage,
       method,
@@ -576,6 +638,10 @@ async function dispatchAppRouteHandlerImpl(
       },
       request: options.request,
       requestSignal: getRequestContext().requestSignal ?? undefined,
+      requiresTaskCompletion: requiresTaskCompletion && revalidateSeconds !== null,
+      // Only the build's own prerender request stops waiting; a live request
+      // still answers with whatever the handler returns.
+      abandonAtTaskDeadline: getRequestExecutionContext()?.isBuildPrerender === true,
       expireSeconds: options.expireSeconds,
       revalidateSeconds,
       revalidateReason,
@@ -589,7 +655,7 @@ async function dispatchAppRouteHandlerImpl(
     // isOnDemandRevalidate.
     if (isOnDemandRevalidate && isStoredRoute) {
       return coalesceOnDemandResponse(
-        `${method}:${options.isrRouteKey(options.cleanPathname)}`,
+        `${method}:${isrRouteKey(options.cleanPathname)}`,
         method,
         runHandler,
       );

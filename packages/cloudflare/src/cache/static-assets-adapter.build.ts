@@ -1,7 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { appIsrCacheKey, appIsrFallbackShellKey } from "vinext/internal/server/isr-cache";
+import {
+  appIsrCacheKey,
+  appIsrFallbackShellKey,
+  appIsrRouteKey,
+} from "vinext/internal/server/isr-cache";
 import {
   prerenderedCacheControl,
   prerenderedPagesCacheKey,
@@ -10,6 +14,7 @@ import {
 import {
   getRenderedAppPageCachePathname,
   isFallbackShellArtifactPath,
+  prerenderedRouteHandlerCachePathname,
   readPrerenderManifest,
   type PrerenderManifestRoute,
 } from "vinext/internal/server/prerender-manifest";
@@ -160,12 +165,21 @@ export function finalizeStaticAssetsPrerenderOutput(
                 ),
         );
       }
-    } else if (route.router === "metadata") {
+    } else if (route.router === "metadata" || route.router === "route") {
       count += Number(
         writeCacheAsset(
           outputDir,
           index,
-          appIsrCacheKey(cachePathname, "route", manifest.buildId),
+          route.router === "route"
+            ? // A Route Handler is served, and keyed, at its slash form under trailingSlash.
+              appIsrRouteKey(
+                prerenderedRouteHandlerCachePathname(
+                  cachePathname,
+                  manifest.trailingSlash ?? false,
+                ),
+                manifest.buildId,
+              )
+            : appIsrCacheKey(cachePathname, "route", manifest.buildId),
           "route",
           path.join(prerenderDir, getAppRouteOutputPath(pathname)),
           route,

@@ -131,6 +131,15 @@ export const VINEXT_RENDERED_PATH_AND_SEARCH_HEADER = "X-Vinext-Rendered-Path-An
 /** Prerender-only JSON side channel carrying request cacheLife metadata. */
 export const VINEXT_PRERENDER_CACHE_LIFE_HEADER = "x-vinext-prerender-cache-life";
 
+/**
+ * Prerender-only request header: "1" on the build's own request for a Cache
+ * Components Route Handler. The prerender server, for a request that also
+ * carries the prerender secret, answers it with the JSON envelope of what it
+ * recorded (prerender-route-handler-marker.ts) instead of the handler's
+ * response.
+ */
+export const VINEXT_PRERENDER_ROUTE_HANDLER_HEADER = "x-vinext-prerender-route-handler";
+
 /** Prerender-only Pages marker: "0" confirms the page render used the requested URL. */
 export const VINEXT_PRERENDER_REWRITTEN_HEADER = "x-vinext-prerender-rewritten";
 
@@ -374,6 +383,7 @@ export const VINEXT_INTERNAL_HEADERS = [
   VINEXT_PRERENDER_CACHE_LIFE_HEADER,
   VINEXT_PRERENDER_RESUMED_ROUTE_HEADER,
   VINEXT_PRERENDER_REWRITTEN_HEADER,
+  VINEXT_PRERENDER_ROUTE_HANDLER_HEADER,
   VINEXT_REVALIDATE_HOST_HEADER,
   VINEXT_REVALIDATED_CACHE_TAG_HEADER,
   VINEXT_TRACE_ERROR_HEADER.toLowerCase(),

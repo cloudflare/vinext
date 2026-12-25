@@ -1959,8 +1959,9 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       skipTrailingSlashRedirect: ${JSON.stringify(config?.skipTrailingSlashRedirect ?? false)},
       isrDebug: __isrDebug,
       isrGet: __isrGet,
-      isrRouteKey(pathname) {
-        return __isrRouteKey(pathname === cleanPathname ? cachePathname : pathname);
+      isrRouteKey(pathname, mapCachePathname) {
+        const keyPathname = pathname === cleanPathname ? cachePathname : pathname;
+        return __isrRouteKey(mapCachePathname ? mapCachePathname(keyPathname) : keyPathname);
       },
       isrSet: __isrSet,
       middlewareContext,
