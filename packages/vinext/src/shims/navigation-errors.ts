@@ -74,13 +74,10 @@ export function redirect(url: string, type?: "replace" | "push" | RedirectType):
   );
 }
 
-export function permanentRedirect(
-  url: string,
-  type: "replace" | "push" | RedirectType = "replace",
-): never {
+export function permanentRedirect(url: string, type?: "replace" | "push" | RedirectType): never {
   throw new VinextNavigationError(
     REDIRECT_ERROR_CODE,
-    `${REDIRECT_ERROR_CODE};${type};${encodeURIComponent(url)};308`,
+    `${REDIRECT_ERROR_CODE};${type ?? ""};${encodeURIComponent(url)};308`,
   );
 }
 
