@@ -1046,15 +1046,24 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       },
     );
   };
+  const isRouteTreeOrLoadingShellPrefetch =
+    options.renderMode === APP_RSC_RENDER_MODE_PREFETCH_EMPTY ||
+    options.renderMode === APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL;
+  // Without PPR, a route-tree prefetch and a loading-shell prefetch stop short
+  // of the page, as Next.js's walkTreeWithFlightRouterState() sends only the
+  // router state for one and createComponentTreeInternal() stops at the
+  // loading boundary for the other. A page without a default export doesn't
+  // fail them: only the navigation that follows reaches it. Both bailouts are
+  // gated on !isRoutePPREnabled, so with cacheComponents they reach the page.
+  const rendersPage = !isRouteTreeOrLoadingShellPrefetch || options.pprRuntime !== undefined;
   // Dev and the build's prerender build the page's tree anyway, which throws
-  // Next.js's "The default export is not a React Component" error for it,
-  // except for the prefetches that stop short of the page (see
-  // buildPageElements).
+  // Next.js's "The default export is not a React Component" error for it (see
+  // buildPageElements), except for the prefetches above, whose tree leaves
+  // the page out. Other renders that reach the page answer with a 500.
   const checksSegmentDefaultExports =
-    (process.env.NODE_ENV === "development" || isPrerender) &&
-    options.renderMode !== APP_RSC_RENDER_MODE_PREFETCH_EMPTY &&
-    options.renderMode !== APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL;
-  if (options.hasPageModule && !options.hasPageDefaultExport && !checksSegmentDefaultExports) {
+    (process.env.NODE_ENV === "development" || isPrerender) && !isRouteTreeOrLoadingShellPrefetch;
+  const respondsWithoutPageDefaultExport = rendersPage && !checksSegmentDefaultExports;
+  if (options.hasPageModule && !options.hasPageDefaultExport && respondsWithoutPageDefaultExport) {
     return respondWithoutPageDefaultExport();
   }
 
@@ -1704,7 +1713,10 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     AppPageElement
   >({
     async buildPageElement(interceptRoute, interceptParams, interceptOpts, interceptSearchParams) {
-      if (!checksSegmentDefaultExports && rendersInterceptPageWithoutDefaultExport(interceptOpts)) {
+      if (
+        respondsWithoutPageDefaultExport &&
+        rendersInterceptPageWithoutDefaultExport(interceptOpts)
+      ) {
         interceptPageHasNoDefaultExport = true;
         return null;
       }
@@ -1868,7 +1880,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     return interceptResult.response;
   }
   if (
-    !checksSegmentDefaultExports &&
+    respondsWithoutPageDefaultExport &&
     rendersInterceptPageWithoutDefaultExport(interceptResult.interceptOpts)
   ) {
     return respondWithoutPageDefaultExport();

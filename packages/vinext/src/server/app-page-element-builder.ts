@@ -548,9 +548,16 @@ export async function buildPageElements<
     ? (opts?.interceptPage as AppPageModule | null | undefined)
     : null;
   // A render that checks its segment files reports the page's error with the
-  // others instead, from the root down.
+  // others instead, from the root down. Without PPR, a route-tree or
+  // loading-shell prefetch never reaches the page, so it renders its route
+  // tree or loading shell (see dispatchAppPage).
+  const stopsShortOfPage =
+    String(process.env.__NEXT_CACHE_COMPONENTS) !== "true" &&
+    (renderMode === APP_RSC_RENDER_MODE_PREFETCH_EMPTY ||
+      renderMode === APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL);
   if (
     !segmentFiles &&
+    !stopsShortOfPage &&
     (((hasPageModule || isSiblingIntercept || rendersOwnerDefault) && !EffectivePageComponent) ||
       (wholeRouteInterceptPage && !wholeRouteInterceptPage.default))
   ) {
