@@ -540,7 +540,7 @@ const LIBRARY_SUPPORT: Record<string, { status: Status; detail?: string }> = {
 // ── Scanning functions ─────────────────────────────────────────────────────
 
 const IGNORED_DIRECTORIES = new Set(["node_modules", ".next", "dist", ".git"]);
-const SOURCE_EXTENSIONS = [".ts", ".tsx", ".js", ".jsx", ".mjs"];
+const SOURCE_EXTENSIONS = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".mts"];
 
 type GitignoreRule = { dir: string; matcher: Ignore };
 

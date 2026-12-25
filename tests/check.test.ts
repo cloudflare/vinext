@@ -51,6 +51,38 @@ describe("scanImports", () => {
     expect(items.find((i) => i.name === "next/image")?.status).toBe("supported");
   });
 
+  it("detects imports in .mts runtime modules", () => {
+    writeFile("app/page.tsx", `export { default } from "../lib/content.mts";`);
+    writeFile("lib/content.mts", `import getConfig from "next/config";`);
+
+    expect(scanImports(tmpDir)).toEqual([
+      expect.objectContaining({
+        name: "next/config",
+        status: "partial",
+        files: ["lib/content.mts"],
+      }),
+    ]);
+  });
+
+  it("keeps .mts tests, runner configs and gitignored modules out of import results", () => {
+    writeFile(".gitignore", "lib/generated.mts\n");
+    for (const file of [
+      "lib/content.test.mts",
+      "lib/content.spec.mts",
+      "vitest.config.mts",
+      "jest.config.mts",
+      "playwright.config.mts",
+      "lib/generated.mts",
+    ]) {
+      writeFile(file, `import { useAmp } from "next/amp";`);
+    }
+    writeFile("lib/content.mts", `import Link from "next/link";`);
+
+    expect(scanImports(tmpDir)).toEqual([
+      expect.objectContaining({ name: "next/link", files: ["lib/content.mts"] }),
+    ]);
+  });
+
   it("detects partial imports", () => {
     writeFile("app/page.tsx", `import { useOffline } from "next/offline";`);
 
@@ -1854,6 +1886,24 @@ describe("checkConventions", () => {
     expect(cjs?.files).toContain("lib/db.ts");
   });
 
+  it("checks CJS globals in .mts runtime modules while retaining exclusions", () => {
+    writeFile(".gitignore", "lib/generated.mts\n");
+    for (const file of [
+      "lib/content.mts",
+      "lib/content.test.mts",
+      "lib/content.spec.mts",
+      "vitest.config.mts",
+      "lib/generated.mts",
+      "next.config.mts",
+    ]) {
+      writeFile(file, `export default { directory: __dirname };`);
+    }
+
+    const item = checkConventions(tmpDir).find((i) => i.name.includes("__dirname"));
+    expect(item?.status).toBe("unsupported");
+    expect(item?.files).toEqual(["lib/content.mts"]);
+  });
+
   it("does not flag __dirname in next.config (the config loader provides it)", () => {
     writeFile("next.config.js", `module.exports = { sassOptions: { includePaths: [__dirname] } };`);
     writeFile("app/page.tsx", `export default function Home() { return <div/>; }`);
@@ -2160,6 +2210,26 @@ describe("runCheck", () => {
     // All items should be supported: next/link, no config file, tailwindcss, App Router, 1 page, 1 layout
     expect(result.summary.unsupported).toBe(0);
     expect(result.summary.score).toBe(100);
+  });
+
+  it("includes migration blockers from an imported .mts helper in the report", () => {
+    writeFile("app/page.tsx", `export { default } from "../lib/content.mts";`);
+    writeFile(
+      "lib/content.mts",
+      `import { useAmp } from "next/amp";\nexport default function Content() { return useAmp(); }`,
+    );
+
+    const result = runCheck(tmpDir);
+    expect(result.imports).toEqual([
+      expect.objectContaining({
+        name: "next/amp",
+        status: "unsupported",
+        files: ["lib/content.mts"],
+      }),
+    ]);
+    expect(result.summary.unsupported).toBe(1);
+    expect(result.summary.score).toBeLessThan(100);
+    expect(formatReport(result)).toContain("lib/content.mts");
   });
 
   it("calculates score correctly — partial items count 50%", () => {
