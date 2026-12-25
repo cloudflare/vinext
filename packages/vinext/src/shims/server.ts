@@ -816,19 +816,15 @@ export class NextURL {
   get locale(): string {
     return this._locale ?? "";
   }
-  set locale(value: string | undefined) {
-    if (this._locales) {
-      if (!value) {
-        this._locale = this._defaultLocale;
-        return;
-      }
-      if (!this._locales.includes(value)) {
-        throw new TypeError(
-          `The locale "${value}" is not in the configured locales: ${this._locales.join(", ")}`,
-        );
-      }
+  /**
+   * Like Next.js's NextURL, only a configured locale can be set: anything else,
+   * an empty one included, throws, and so does any locale without i18n.
+   */
+  set locale(value: string) {
+    if (!this._locale || !this._locales?.includes(value)) {
+      throw new TypeError(`The NextURL configuration includes no locale "${value}"`);
     }
-    this._locale = this._locales ? value : this._locale;
+    this._locale = value;
   }
 
   get defaultLocale(): string | undefined {
