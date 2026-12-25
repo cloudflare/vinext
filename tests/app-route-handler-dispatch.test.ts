@@ -2426,6 +2426,88 @@ describe("app route handler dispatch", () => {
     }
   });
 
+  // Next.js's patch-fetch waits for fresh data when a stale fetch entry is read
+  // by a render whose result is stored ("wait for fresh data so it doesn't
+  // persist a stale value"), so a regenerated route stores the fresh response.
+  it("refetches a stale fetch entry in the foreground during stale route background regeneration", async () => {
+    let hits = 0;
+    const server = createServer((_request, response) => {
+      hits += 1;
+      response.end(`fresh-${hits}`);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/data`;
+    const previousHandler = getDataCacheHandler();
+    setDataCacheHandler({
+      async get(_key, ctx) {
+        if (ctx?.kind !== "FETCH") return null;
+        return {
+          lastModified: Date.now() - 120_000,
+          cacheState: "stale",
+          value: {
+            kind: "FETCH",
+            data: { headers: {}, body: Buffer.from("stale-data").toString("base64"), url },
+            revalidate: 60,
+          },
+        };
+      },
+      async set() {},
+      async revalidateTag() {},
+    });
+    let scheduledRender: (() => Promise<void>) | undefined;
+    const isrSet = vi.fn();
+
+    try {
+      const response = await dispatchAppRouteHandler({
+        cleanPathname: "/api/stale-fetch-regeneration",
+        clearRequestContext() {},
+        draftModeSecret: "test-draft-secret",
+        i18n: null,
+        isDevelopment: false,
+        isProduction: true,
+        async isrGet() {
+          return buildISRCacheEntry(buildCachedRouteValue("stale"), true);
+        },
+        isrRouteKey(pathname) {
+          return "route:" + pathname;
+        },
+        isrSet,
+        middlewareContext: { headers: null, status: null },
+        middlewareRequestHeaders: null,
+        params: {},
+        request: new Request("https://example.com/api/stale-fetch-regeneration"),
+        route: {
+          pattern: "/api/stale-fetch-regeneration",
+          routeHandler: {
+            revalidate: 60,
+            async GET() {
+              const upstream = await fetch(url, { next: { revalidate: 60 } });
+              return new Response(await upstream.text());
+            },
+          },
+          routeSegments: ["api", "stale-fetch-regeneration"],
+        },
+        scheduleBackgroundRegeneration(_key, renderFn) {
+          scheduledRender = renderFn;
+        },
+        searchParams: new URLSearchParams(),
+      });
+
+      expect(response.headers.get("x-vinext-cache")).toBe("STALE");
+      if (!scheduledRender) {
+        throw new Error("expected stale route handler cache to schedule regeneration");
+      }
+      await scheduledRender();
+
+      expect(isrSet).toHaveBeenCalledTimes(1);
+      const stored = isrSet.mock.calls[0][1] as CachedRouteValue;
+      expect(new TextDecoder().decode(stored.body)).toBe("fresh-1");
+    } finally {
+      setDataCacheHandler(previousHandler);
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
   it("batches CDN purges queued during stale route background regeneration", async () => {
     const previousAdapter = getCdnCacheAdapter();
     const cdnCalls: string[][] = [];

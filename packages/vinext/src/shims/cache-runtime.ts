@@ -41,7 +41,7 @@ import {
   _setRequestScopedCacheLife,
   _registerCacheContextAccessor,
   runWithDetachedCacheObservations,
-  shouldServeStaleUnstableCacheEntry,
+  shouldServeStaleCacheEntry,
   type CacheLifeConfig,
 } from "./cache-request-state.js";
 import { VINEXT_RSC_MARKER_HEADER } from "../server/headers.js";
@@ -1204,7 +1204,7 @@ function isServableCacheState(cacheState: string | undefined): boolean {
   if (cacheState === "expired") return false;
   if (cacheState !== "stale") return true;
   return (
-    shouldServeStaleUnstableCacheEntry() &&
+    shouldServeStaleCacheEntry() &&
     process.env.VINEXT_PRERENDER !== "1" &&
     !isRouteCacheabilityProbe()
   );

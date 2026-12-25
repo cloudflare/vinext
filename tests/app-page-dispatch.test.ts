@@ -7508,6 +7508,82 @@ describe("app page dispatch", () => {
     },
   );
 
+  // Next.js patch-fetch: "when stale and is revalidating we wait for fresh
+  // data so the revalidated entry has the updated data"
+  // (`workStore.isStaticGeneration && entry.isStale` → foreground refetch).
+  // Runtime ISR regeneration is static generation, so a stale fetch must be
+  // refreshed in the foreground, not only during `vinext build` (#2685).
+  it("runtime ISR regeneration refetches stale fetch entries in the foreground (#2685)", async () => {
+    vi.stubEnv("VINEXT_PRERENDER", "");
+    let hits = 0;
+    const server = createServer((_request, response) => {
+      hits += 1;
+      response.end(`fresh-${hits}`);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/data`;
+    const { getDataCacheHandler, setCacheHandler } =
+      await import("../packages/vinext/src/shims/cache-handler.js");
+    const previousHandler = getDataCacheHandler();
+    setCacheHandler({
+      async get(_key, ctx) {
+        if (ctx?.kind !== "FETCH") return null;
+        return {
+          lastModified: Date.now() - 120_000,
+          cacheState: "stale",
+          value: {
+            kind: "FETCH",
+            data: { headers: {}, body: Buffer.from("stale-data").toString("base64"), url },
+            revalidate: 60,
+          },
+        };
+      },
+      async set() {},
+      async revalidateTag() {},
+    });
+    try {
+      let scheduledRender: (() => Promise<void>) | null = null;
+      let fetchedInRegeneration: string | null = null;
+      const { options } = createDispatchOptions({
+        async buildPageElement() {
+          fetchedInRegeneration = await (await fetch(url, { next: { revalidate: 60 } })).text();
+          return React.createElement("main", null, fetchedInRegeneration);
+        },
+        isProduction: true,
+        isrGet: vi.fn(async () =>
+          buildISRCacheEntry(buildCachedAppPageValue("<html>stale</html>"), true),
+        ),
+        loadSsrHandler: async () => ({
+          async handleSsr(_rscStream, _navigationContext, _fontData, captureOptions) {
+            if (captureOptions?.capturedRscDataRef) {
+              captureOptions.capturedRscDataRef.value = Promise.resolve(
+                new TextEncoder().encode("fresh-flight").buffer,
+              );
+            }
+            void captureOptions?.sideStream?.cancel().catch(() => {});
+            return createStream(["<html>fresh</html>"]);
+          },
+        }),
+        revalidateSeconds: 60,
+        scheduleBackgroundRegeneration(_key, renderFn) {
+          scheduledRender = renderFn;
+        },
+      });
+
+      const response = await dispatchAppPage(options);
+      await response.text();
+      expect(response.headers.get("x-vinext-cache")).toBe("STALE");
+      expect(scheduledRender).not.toBeNull();
+      await scheduledRender!();
+
+      // The regenerated artifact must embed the fresh response, as in Next.js.
+      expect(fetchedInRegeneration).toBe("fresh-1");
+    } finally {
+      setCacheHandler(previousHandler);
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
   it("regenerates stale HTML cache entries with waitForAllReady so suspense fallbacks never leak into the cache", async () => {
     // Stale-while-revalidate regeneration must await React's `allReady` before
     // transforming/buffering the HTML stream — same guarantee as the prerender

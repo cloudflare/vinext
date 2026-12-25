@@ -45,7 +45,6 @@ import {
   setCurrentFetchRevalidate,
   setCurrentForceDynamicFetchDefault,
   setCurrentFetchSoftTags,
-  setRefreshStaleFetchesInForeground,
 } from "vinext/shims/fetch-cache";
 import type { AppOutgoingElements } from "./app-elements.js";
 import type { AppPagePprFallbackCacheShell } from "./app-ppr-fallback-shell.js";
@@ -677,14 +676,13 @@ async function runAppPageRevalidationContext<
     currentForceDynamicFetchDefault: options.dynamicConfig === "force-dynamic",
     executionContext: getRequestExecutionContext(),
     rootParams: options.rootParams ?? null,
-    unstableCacheRevalidation: "foreground",
+    cacheRevalidationMode: "foreground",
   });
 
   const revalidation = runWithRequestContext(requestContext, () =>
     runInPageRenderScope(options.renderRoute, () =>
       runInWorkStoreScope(async () => {
         ensureFetchPatch();
-        setRefreshStaleFetchesInForeground(process.env.VINEXT_PRERENDER === "1");
         setCurrentFetchSoftTags(buildAppPageTags(options.cleanPathname, [], options.routeSegments));
         options.setNavigationContext({
           pathname: options.displayPathname ?? options.cleanPathname,

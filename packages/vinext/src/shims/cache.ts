@@ -61,7 +61,7 @@ import {
   getRegisteredCacheContext,
   markActionRevalidation,
   runWithDetachedCacheObservations,
-  shouldServeStaleUnstableCacheEntry,
+  shouldServeStaleCacheEntry,
   type CacheLifeConfig,
 } from "./cache-request-state.js";
 
@@ -1011,7 +1011,7 @@ export function unstable_cache<T extends (...args: any[]) => Promise<any>>(
         if (existing.cacheState === "stale") staleEntry = existing;
         if (cached.ok) {
           if (existing.cacheState === "stale") {
-            if (shouldServeStaleUnstableCacheEntry()) {
+            if (shouldServeStaleCacheEntry()) {
               scheduleUnstableCacheBackgroundRevalidation(cacheKey, cached.value, () =>
                 refreshUnstableCacheResult(
                   fn,

@@ -329,7 +329,7 @@ describe("render dynamic latch", () => {
           const refreshes: Promise<unknown>[] = [];
           const context = createRequestContext({
             executionContext: { waitUntil: (promise) => refreshes.push(promise) },
-            unstableCacheRevalidation: "background",
+            cacheRevalidationMode: "background",
           });
           await runWithRequestContext(context, () => scenario(refreshes));
           // The refresh ran to completion and stored its result.
