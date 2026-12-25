@@ -194,15 +194,10 @@ function deferAppRouteHandlerCleanup(response: Response, cleanup: () => Promise<
   }
 
   const recordEnd = routeCacheabilityResponseBodyEndRecorder();
-  const workUnit = workUnitAsyncStorage.getStore();
-  const markPrerenderBodyEnded =
-    workUnit?.type === "prerender" ? workUnit.markPrerenderBodyEnded : undefined;
   // Only the handler's own end counts, not one a consumer's cancel caused.
   let cancelled = false;
   const recordBodyEnd = () => {
-    if (cancelled) return;
-    recordEnd();
-    markPrerenderBodyEnded?.();
+    if (!cancelled) recordEnd();
   };
   const reader = response.body.getReader();
   let cleaned = false;

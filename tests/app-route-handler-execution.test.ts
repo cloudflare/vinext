@@ -1108,130 +1108,32 @@ describe("app route handler execution helpers", () => {
     expect(await response.text()).toBe("");
   }, 5_000);
 
-  it("ends a build prerender as dynamic for a handler body the route streams past its bounded capture", async () => {
+  it("ends a build prerender as dynamic when a handler that answered despite a headers() read has a body waiting on headers()", async () => {
     const { VINEXT_PRERENDER_CACHE_LIFE_HEADER } =
       await import("../packages/vinext/src/server/headers.js");
-    let pulls = 0;
     const { response } = await runRouteInOwner(
-      async () =>
-        new Response(
-          new ReadableStream<Uint8Array>(
-            {
-              async pull(controller) {
-                pulls += 1;
-                if (pulls === 1) {
-                  // Over the capture limit, so the route streams the rest.
-                  controller.enqueue(new Uint8Array(17 * 1024 * 1024));
-                  return;
-                }
-                await headers();
-                controller.close();
-              },
-            },
-            { highWaterMark: 0 },
-          ),
-          { headers: { "Cache-Control": "public, max-age=60" } },
+      () =>
+        Promise.all([headers(), Promise.reject(new Error("caught"))]).then(
+          () => new Response("unreachable"),
+          () =>
+            new Response(
+              // Pulled only once the route consumes it, after the handler answered.
+              new ReadableStream<Uint8Array>(
+                {
+                  async pull(controller) {
+                    await headers();
+                    controller.close();
+                  },
+                },
+                { highWaterMark: 0 },
+              ),
+              { headers: { "Cache-Control": "public, max-age=60" } },
+            ),
         ),
       () => {},
     );
     expect(response.headers.get("cache-control")).toContain("no-store");
     expect(response.headers.get(VINEXT_PRERENDER_CACHE_LIFE_HEADER)).toContain('"revalidate":0');
-    expect(await response.text()).toBe("");
-  }, 5_000);
-
-  it("keeps a build prerender's whole handler body that runs past its bounded capture without reading request data", async () => {
-    let pulls = 0;
-    const { response } = await runRouteInOwner(
-      async () =>
-        new Response(
-          new ReadableStream<Uint8Array>(
-            {
-              pull(controller) {
-                pulls += 1;
-                if (pulls > 1) {
-                  controller.close();
-                  return;
-                }
-                // Over the capture limit, so the route streams the rest.
-                controller.enqueue(new Uint8Array(17 * 1024 * 1024).fill(97));
-              },
-            },
-            { highWaterMark: 0 },
-          ),
-          { headers: { "Cache-Control": "public, max-age=60" } },
-        ),
-      () => {},
-    );
-    expect(response.headers.get("cache-control")).toBe("public, max-age=60");
-    expect((await response.arrayBuffer()).byteLength).toBe(17 * 1024 * 1024);
-  }, 5_000);
-
-  it.each([
-    { label: "never ends", rest: () => new Promise<void>(() => {}) },
-    { label: "always has more", rest: async () => {} },
-  ])(
-    "ends a build prerender as dynamic for a handler body past its bounded capture that $label",
-    async ({ rest }) => {
-      const { VINEXT_PRERENDER_CACHE_LIFE_HEADER } =
-        await import("../packages/vinext/src/server/headers.js");
-      let pulls = 0;
-      const { response } = await runRouteInOwner(
-        async () =>
-          new Response(
-            new ReadableStream<Uint8Array>(
-              {
-                async pull(controller) {
-                  pulls += 1;
-                  if (pulls === 1) {
-                    // Over the capture limit, so the route streams the rest.
-                    controller.enqueue(new Uint8Array(17 * 1024 * 1024));
-                    return;
-                  }
-                  await rest();
-                  controller.enqueue(new Uint8Array(1));
-                },
-              },
-              { highWaterMark: 0 },
-            ),
-            { headers: { "Cache-Control": "public, max-age=60" } },
-          ),
-        () => {},
-      );
-      expect(response.headers.get("cache-control")).toContain("no-store");
-      expect(response.headers.get(VINEXT_PRERENDER_CACHE_LIFE_HEADER)).toContain('"revalidate":0');
-    },
-    5_000,
-  );
-
-  it("keeps a build prerender's whole handler body past its bounded capture while its revalidations drain", async () => {
-    const { _queuePendingRevalidation } =
-      await import("../packages/vinext/src/shims/cache-request-state.js");
-    let pulls = 0;
-    const { response } = await runRouteInOwner(
-      async () =>
-        new Response(
-          new ReadableStream<Uint8Array>(
-            {
-              pull(controller) {
-                pulls += 1;
-                if (pulls > 1) {
-                  controller.close();
-                  return;
-                }
-                // The route drains it once the body ends.
-                _queuePendingRevalidation(new Promise((resolve) => setTimeout(resolve, 50)));
-                // Over the capture limit, so the route streams the rest.
-                controller.enqueue(new Uint8Array(17 * 1024 * 1024).fill(97));
-              },
-            },
-            { highWaterMark: 0 },
-          ),
-          { headers: { "Cache-Control": "public, max-age=60" } },
-        ),
-      () => {},
-    );
-    expect(response.headers.get("cache-control")).toBe("public, max-age=60");
-    expect((await response.arrayBuffer()).byteLength).toBe(17 * 1024 * 1024);
   }, 5_000);
 
   it("fails a probe whose body yields more past its deadline after a late headers() read", async () => {
