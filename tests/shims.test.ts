@@ -15478,9 +15478,7 @@ describe("NextRequest API", () => {
     const withBasePath = new NextURL(
       "http://localhost/docs/_next/data/abc123/index.json",
       undefined,
-      {
-        basePath: "/docs",
-      },
+      { nextConfig: { basePath: "/docs" } },
     );
     expect(withBasePath.buildId).toBe("abc123");
 
@@ -15582,7 +15580,7 @@ describe("NextURL basePath and locale properties", () => {
     // receiving a request without the basePath prefix should see basePath === "".
     const { NextURL } = await import("../packages/vinext/src/shims/server.js");
     const url = new NextURL("http://localhost/dashboard", undefined, {
-      basePath: "/app",
+      nextConfig: { basePath: "/app" },
     });
     expect(url.basePath).toBe("");
   });
@@ -15590,7 +15588,7 @@ describe("NextURL basePath and locale properties", () => {
   it("basePath is set when URL starts with the configured prefix", async () => {
     const { NextURL } = await import("../packages/vinext/src/shims/server.js");
     const url = new NextURL("http://localhost/app/dashboard", undefined, {
-      basePath: "/app",
+      nextConfig: { basePath: "/app" },
     });
     expect(url.basePath).toBe("/app");
     // pathname is stripped of the basePath prefix
@@ -15610,7 +15608,7 @@ describe("NextURL basePath and locale properties", () => {
     // configured prefix.
     const { NextURL } = await import("../packages/vinext/src/shims/server.js");
     const url = new NextURL("http://localhost/dashboard", undefined, {
-      basePath: "/app",
+      nextConfig: { basePath: "/app" },
     });
     expect(url.basePath).toBe("");
 
@@ -15630,7 +15628,7 @@ describe("NextURL basePath and locale properties", () => {
     // construction, and the clone reflects that empty basePath.
     const { NextURL } = await import("../packages/vinext/src/shims/server.js");
     const url = new NextURL("http://localhost/dashboard", undefined, {
-      basePath: "/docs",
+      nextConfig: { basePath: "/docs" },
     });
     const cloned = url.clone();
     expect(cloned.basePath).toBe("");
@@ -15642,7 +15640,7 @@ describe("NextURL basePath and locale properties", () => {
     // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/web/next-url.ts
     const { NextURL } = await import("../packages/vinext/src/shims/server.js");
     const url = new NextURL("http://localhost/dashboard", undefined, {
-      basePath: "/docs",
+      nextConfig: { basePath: "/docs" },
     });
     const cloned = url.clone();
 
@@ -15655,7 +15653,7 @@ describe("NextURL basePath and locale properties", () => {
   it("basePath is preserved through clone() when URL has the prefix", async () => {
     const { NextURL } = await import("../packages/vinext/src/shims/server.js");
     const url = new NextURL("http://localhost/docs/page", undefined, {
-      basePath: "/docs",
+      nextConfig: { basePath: "/docs" },
     });
     const cloned = url.clone();
     expect(cloned.basePath).toBe("/docs");
@@ -15895,7 +15893,7 @@ describe("NextURL basePath and locale properties", () => {
   it("href includes basePath prefix", async () => {
     const { NextURL } = await import("../packages/vinext/src/shims/server.js");
     const url = new NextURL("http://localhost/app/dashboard", undefined, {
-      basePath: "/app",
+      nextConfig: { basePath: "/app" },
     });
     expect(url.pathname).toBe("/dashboard");
     expect(url.href).toBe("http://localhost/app/dashboard");
@@ -15904,8 +15902,7 @@ describe("NextURL basePath and locale properties", () => {
   it("href includes both basePath and locale prefix", async () => {
     const { NextURL } = await import("../packages/vinext/src/shims/server.js");
     const url = new NextURL("http://localhost/app/fr/about", undefined, {
-      basePath: "/app",
-      ...i18nConfig,
+      nextConfig: { ...i18nConfig.nextConfig, basePath: "/app" },
     });
     expect(url.pathname).toBe("/about");
     expect(url.href).toBe("http://localhost/app/fr/about");
@@ -15914,7 +15911,7 @@ describe("NextURL basePath and locale properties", () => {
   it("href preserves port, search, and hash when basePath is active", async () => {
     const { NextURL } = await import("../packages/vinext/src/shims/server.js");
     const url = new NextURL("http://localhost:3000/app/dashboard?q=1#top", undefined, {
-      basePath: "/app",
+      nextConfig: { basePath: "/app" },
     });
     expect(url.pathname).toBe("/dashboard");
     expect(url.href).toBe("http://localhost:3000/app/dashboard?q=1#top");
@@ -15940,8 +15937,7 @@ describe("NextURL basePath and locale properties", () => {
   it("href setter re-strips basePath before locale analysis", async () => {
     const { NextURL } = await import("../packages/vinext/src/shims/server.js");
     const url = new NextURL("http://localhost/app/fr/about", undefined, {
-      basePath: "/app",
-      ...i18nConfig,
+      nextConfig: { ...i18nConfig.nextConfig, basePath: "/app" },
     });
     url.href = "http://localhost/app/de/contact";
     expect(url.locale).toBe("de");
@@ -15952,7 +15948,7 @@ describe("NextURL basePath and locale properties", () => {
   it("basePath setter to empty string clears basePath", async () => {
     const { NextURL } = await import("../packages/vinext/src/shims/server.js");
     const url = new NextURL("http://localhost/app/dashboard", undefined, {
-      basePath: "/app",
+      nextConfig: { basePath: "/app" },
     });
     expect(url.basePath).toBe("/app");
     url.basePath = "";
@@ -15963,7 +15959,7 @@ describe("NextURL basePath and locale properties", () => {
   it("basePath root path has no trailing slash", async () => {
     const { NextURL } = await import("../packages/vinext/src/shims/server.js");
     const url = new NextURL("http://localhost/app", undefined, {
-      basePath: "/app",
+      nextConfig: { basePath: "/app" },
     });
     expect(url.pathname).toBe("/");
     expect(url.href).toBe("http://localhost/app");
@@ -15972,7 +15968,7 @@ describe("NextURL basePath and locale properties", () => {
   it("basePath is stripped from input URL (basePath-only, no i18n)", async () => {
     const { NextURL } = await import("../packages/vinext/src/shims/server.js");
     const url = new NextURL("http://localhost/app/dashboard", undefined, {
-      basePath: "/app",
+      nextConfig: { basePath: "/app" },
     });
     expect(url.pathname).toBe("/dashboard");
     expect(url.basePath).toBe("/app");
@@ -15991,8 +15987,7 @@ describe("NextURL basePath and locale properties", () => {
   it("basePath root path with default locale has no trailing slash", async () => {
     const { NextURL } = await import("../packages/vinext/src/shims/server.js");
     const url = new NextURL("http://localhost/app", undefined, {
-      basePath: "/app",
-      ...i18nConfig,
+      nextConfig: { ...i18nConfig.nextConfig, basePath: "/app" },
     });
     expect(url.locale).toBe("en"); // default locale, no prefix in output
     expect(url.pathname).toBe("/");
@@ -16026,8 +16021,7 @@ describe("NextURL basePath and locale properties", () => {
   it("searchParams mutations are reflected in href with basePath and locale", async () => {
     const { NextURL } = await import("../packages/vinext/src/shims/server.js");
     const url = new NextURL("http://localhost/app/fr/about", undefined, {
-      basePath: "/app",
-      ...i18nConfig,
+      nextConfig: { ...i18nConfig.nextConfig, basePath: "/app" },
     });
     url.searchParams.set("q", "2");
     expect(url.href).toBe("http://localhost/app/fr/about?q=2");
@@ -16038,8 +16032,7 @@ describe("NextURL basePath and locale properties", () => {
   it("clone() preserves locale, basePath, and config through constructor", async () => {
     const { NextURL } = await import("../packages/vinext/src/shims/server.js");
     const url = new NextURL("http://localhost/app/fr/about", undefined, {
-      basePath: "/app",
-      ...i18nConfig,
+      nextConfig: { ...i18nConfig.nextConfig, basePath: "/app" },
     });
     const cloned = url.clone();
     expect(cloned.basePath).toBe("/app");
@@ -16050,6 +16043,22 @@ describe("NextURL basePath and locale properties", () => {
     // Mutations on clone don't affect original
     cloned.locale = "de";
     expect(url.locale).toBe("fr");
+  });
+
+  // Next.js's clone() passes the original options on, forceLocale included:
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/web/next-url.ts
+  it("clone() keeps forceLocale and accepts options as the second argument", async () => {
+    const { NextURL } = await import("../packages/vinext/src/shims/server.js");
+    const url = new NextURL("http://localhost/about", {
+      forceLocale: true,
+      nextConfig: i18nConfig.nextConfig,
+    });
+    expect(url.locale).toBe("en");
+    expect(url.href).toBe("http://localhost/en/about");
+    const cloned = url.clone();
+    expect(cloned.href).toBe("http://localhost/en/about");
+    cloned.pathname = "/contact";
+    expect(cloned.href).toBe("http://localhost/en/contact");
   });
 
   it("matches domain locale from the detected pathname locale", async () => {
@@ -16219,8 +16228,7 @@ describe("NextURL trailingSlash policy", () => {
   it("applies trailingSlash with basePath", async () => {
     const { NextURL } = await import("../packages/vinext/src/shims/server.js");
     const url = new NextURL("http://localhost/app/dashboard", undefined, {
-      basePath: "/app",
-      nextConfig: { trailingSlash: true },
+      nextConfig: { basePath: "/app", trailingSlash: true },
     });
     expect(url.pathname).toBe("/dashboard");
     expect(url.href).toBe("http://localhost/app/dashboard/");

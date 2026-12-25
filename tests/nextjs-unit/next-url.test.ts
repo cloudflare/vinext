@@ -1,6 +1,17 @@
 /**
  * Ported from Next.js: test/unit/web-runtime/next-url.test.ts
  * https://github.com/vercel/next.js/blob/canary/test/unit/web-runtime/next-url.test.ts
+ *
+ * Not yet ported, because vinext's NextURL differs on purpose for now:
+ * - The `_next/data` cases ("correctly parses a prefetch url", the three
+ *   "correctly handles trailing slash in _next/data" cases, "correctly parses
+ *   a prefetch index url", "correctly parses a prefetch url with i18n" and the
+ *   two "allows to update the pathname … for a prefetch url" cases). vinext
+ *   normalizes data URLs before middleware, and its NextURL keeps a raw data
+ *   pathname and has no `buildId` setter.
+ * - "preserves the trailingSlash" and "keeps the trailingSlash format for non
+ *   root pages". vinext applies `trailingSlash` as a policy unless
+ *   `skipTrailingSlashRedirect` is set.
  */
 import { expect, it } from "vite-plus/test";
 import { NextURL } from "../../packages/vinext/src/shims/server.js";
@@ -65,6 +76,41 @@ it("allows to update search params", () => {
   expect(url.toString()).toEqual("http://localhost.com/example?foo=bar");
 });
 
+it("parses and formats the basePath", () => {
+  const url = new NextURL("/root/example", {
+    base: "http://127.0.0.1",
+    nextConfig: { basePath: "/root" },
+  });
+
+  expect(url.basePath).toEqual("/root");
+  expect(url.pathname).toEqual("/example");
+  expect(url.toString()).toEqual("http://localhost/root/example");
+
+  const url2 = new NextURL("https://foo.com/root/bar", {
+    nextConfig: { basePath: "/root" },
+  });
+
+  expect(url2.basePath).toEqual("/root");
+  expect(url2.pathname).toEqual("/bar");
+  expect(url2.toString()).toEqual("https://foo.com/root/bar");
+
+  url2.basePath = "/test";
+  expect(url2.basePath).toEqual("/test");
+  expect(url2.pathname).toEqual("/bar");
+  expect(url2.toString()).toEqual("https://foo.com/test/bar");
+
+  const url3 = new NextURL("https://foo.com/example", {
+    nextConfig: { basePath: "/root" },
+  });
+
+  expect(url3.basePath).toEqual("");
+
+  url3.href = "http://localhost.com/root/example";
+  expect(url3.basePath).toEqual("/root");
+  expect(url3.pathname).toEqual("/example");
+  expect(url3.toString()).toEqual("http://localhost.com/root/example");
+});
+
 it("allows to get empty locale when there is no locale", () => {
   const url = new NextURL("https://localhost:3000/foo");
   expect(url.locale).toEqual("");
@@ -81,6 +127,77 @@ it("doesnt allow to set an unexisting locale", () => {
 
   expect(error).toBeInstanceOf(TypeError);
   expect(error.message).toEqual('The NextURL configuration includes no locale "foo"');
+});
+
+it("always get a default locale", () => {
+  const url = new NextURL("/bar", {
+    base: "http://127.0.0.1",
+    nextConfig: {
+      i18n: {
+        defaultLocale: "en",
+        locales: ["en", "es", "fr"],
+      },
+    },
+  });
+
+  expect(url.locale).toEqual("en");
+});
+
+it("parses and formats the default locale", () => {
+  const url = new NextURL("/es/bar", {
+    base: "http://127.0.0.1",
+    nextConfig: {
+      basePath: "/root",
+      i18n: {
+        defaultLocale: "en",
+        locales: ["en", "es", "fr"],
+      },
+    },
+  });
+
+  expect(url.locale).toEqual("es");
+  expect(url.toString()).toEqual("http://localhost/es/bar");
+
+  url.basePath = "/root";
+  expect(url.locale).toEqual("es");
+  expect(url.toString()).toEqual("http://localhost/root/es/bar");
+
+  url.locale = "en";
+  expect(url.locale).toEqual("en");
+  expect(url.toString()).toEqual("http://localhost/root/bar");
+
+  url.locale = "fr";
+  expect(url.locale).toEqual("fr");
+  expect(url.toString()).toEqual("http://localhost/root/fr/bar");
+});
+
+it("parses and formats the default locale with forceLocale", () => {
+  const url = new NextURL("/es/bar", {
+    base: "http://127.0.0.1",
+    forceLocale: true,
+    nextConfig: {
+      basePath: "/root",
+      i18n: {
+        defaultLocale: "en",
+        locales: ["en", "es", "fr"],
+      },
+    },
+  });
+
+  expect(url.locale).toEqual("es");
+  expect(url.toString()).toEqual("http://localhost/es/bar");
+
+  url.basePath = "/root";
+  expect(url.locale).toEqual("es");
+  expect(url.toString()).toEqual("http://localhost/root/es/bar");
+
+  url.locale = "en";
+  expect(url.locale).toEqual("en");
+  expect(url.toString()).toEqual("http://localhost/root/en/bar");
+
+  url.locale = "fr";
+  expect(url.locale).toEqual("fr");
+  expect(url.toString()).toEqual("http://localhost/root/fr/bar");
 });
 
 it("consider 127.0.0.1 and variations as localhost", () => {
@@ -114,4 +231,82 @@ it("allows to change the port", () => {
   expect(url.href).toEqual("https://localhost:80/foo");
   url.port = "";
   expect(url.href).toEqual("https://localhost/foo");
+});
+
+it("allows to clone a new copy", () => {
+  const url = new NextURL("/root/es/bar", {
+    base: "http://127.0.0.1",
+    nextConfig: {
+      basePath: "/root",
+      i18n: {
+        defaultLocale: "en",
+        locales: ["en", "es", "fr"],
+      },
+    },
+  });
+
+  const clone = url.clone();
+  clone.pathname = "/test";
+  clone.basePath = "/root-test";
+
+  expect(url.toString()).toEqual("http://localhost/root/es/bar");
+  expect(clone.toString()).toEqual("http://localhost/root-test/es/test");
+});
+
+it("does not add locale for api route", () => {
+  const url = new NextURL("http:///localhost:3000/api", {
+    nextConfig: {
+      i18n: {
+        defaultLocale: "en",
+        locales: ["en", "es", "fr"],
+      },
+    },
+  });
+  url.locale = "fr";
+
+  let expected = "http://localhost:3000/api";
+  expect(url.href).toEqual(expected);
+  expect(url.toString()).toEqual(expected);
+  expect(url.toJSON()).toEqual(expected);
+
+  url.pathname = "/api/hello";
+
+  expected = "http://localhost:3000/api/hello";
+  expect(url.href).toEqual(expected);
+  expect(url.toString()).toEqual(expected);
+  expect(url.toJSON()).toEqual(expected);
+});
+
+it("formats correctly the trailingSlash for root pages", async () => {
+  const url = new NextURL("/", {
+    base: "http://127.0.0.1:3000",
+    nextConfig: {
+      trailingSlash: true,
+      i18n: {
+        defaultLocale: "en",
+        locales: ["en", "es", "fr"],
+      },
+    },
+  });
+
+  url.locale = "es";
+  expect(String(url)).toEqual("http://localhost:3000/es/");
+});
+
+it("allows to preserve a json request", async () => {
+  const url = new NextURL(
+    "http://localhost:3000/_next/static/development/_devMiddlewareManifest.json",
+    {
+      nextConfig: {
+        i18n: {
+          defaultLocale: "en",
+          locales: ["en", "es", "fr"],
+        },
+      },
+    },
+  );
+
+  expect(String(url)).toEqual(
+    "http://localhost:3000/_next/static/development/_devMiddlewareManifest.json",
+  );
 });
