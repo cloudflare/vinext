@@ -1864,6 +1864,42 @@ describe("Pages Worker request stage", () => {
     expect(response.body).toBeNull();
   });
 
+  // Ported from Next.js: test/e2e/app-dir/head-stream-cancel/head-stream-cancel.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/head-stream-cancel/head-stream-cancel.test.ts
+  // A HEAD response discards the body, so its stream is cancelled; a
+  // cancellation that rejects or never settles must not fail or delay HEAD.
+  it.each(["rejects", "never settles"] as const)(
+    "does not fail or delay a Pages HEAD response when body cancellation %s",
+    async (mode) => {
+      const cancel = vi.fn(() =>
+        mode === "rejects"
+          ? Promise.reject(new Error("cancel failed"))
+          : new Promise<void>(() => {}),
+      );
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array(16).fill(65));
+        },
+        cancel,
+      });
+      const dispatch = vi.fn<DispatchWorkerResponseStage>(
+        async () => new Response(body, { headers: { "x-generation": "one" } }),
+      );
+
+      const response = await handleRequestStage(
+        new Request("https://example.com/page", { method: "HEAD" }),
+        undefined,
+        undefined,
+        dispatch,
+      );
+
+      expect(cancel).toHaveBeenCalledTimes(1);
+      expect(response.status).toBe(200);
+      expect(response.headers.get("x-generation")).toBe("one");
+      expect(response.body).toBeNull();
+    },
+  );
+
   it("preserves request-stage URL normalization for data requests", async () => {
     mocks.normalizeDataRequest.mockImplementation((request: Request) => {
       const url = new URL(request.url);
