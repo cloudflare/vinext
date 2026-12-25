@@ -35,6 +35,7 @@ import { getOrCreateAls } from "./internal/als-registry.js";
 import { makeHangingPromise } from "./internal/make-hanging-promise.js";
 import { trackPromiseUse } from "./internal/track-promise-use.js";
 import { isInsideAnyCacheScope } from "./internal/headers-state.js";
+import { getStaticPageGenerationTimeoutSeconds } from "./internal/static-page-generation-timeout.js";
 
 /** The digest of the abort's error as it crosses from Flight to SSR. */
 const HOLE_DIGEST = "VINEXT_PRERENDER_STATIC_SHELL_HOLE";
@@ -69,6 +70,10 @@ export type PrerenderStaticShellRender = {
    * which end with this render's request.
    */
   readonly htmlRenders: PrerenderStaticShellRender[];
+  /** Fails the owning prerender (see `PrerenderStaticShellOwner.fail`). */
+  readonly fail: (error: Error) => void;
+  /** Bounds the wait for tracked work once the render waits to abort. */
+  deadlineTimer: ReturnType<typeof setTimeout> | null;
 };
 
 export type PrerenderStaticShellOwner = {
@@ -145,6 +150,7 @@ function endRender(render: PrerenderStaticShellRender): void {
     clearTimeout(render.abortTimer);
     render.abortTimer = null;
   }
+  clearDeadline(render);
   if (render.ended) return;
   if (render.hasHole && isRenderValidating(render)) {
     render.abortController.abort(new PrerenderStaticShellAbort());
@@ -161,14 +167,16 @@ export function beginPrerenderStaticShellRender(route: string): PrerenderStaticS
   const owner = ownerAls.getStore();
   if (!owner) return null;
   if (owner.render) disposePrerenderStaticShellOwner(owner);
-  const render = createRender(route);
+  const render = createRender(route, owner.fail);
   owner.render = render;
   return render;
 }
 
-function createRender(route: string): PrerenderStaticShellRender {
+function createRender(route: string, fail: (error: Error) => void): PrerenderStaticShellRender {
   return {
     route,
+    fail,
+    deadlineTimer: null,
     abortController: new AbortController(),
     ended: false,
     lifetime: new AbortController(),
@@ -263,10 +271,60 @@ function scheduleAbortCheck(render: PrerenderStaticShellRender): void {
       scheduleAbortCheck(render);
       return;
     }
+    clearDeadline(render);
     // Like Next.js's prerender, which stops at its abort signal, the render
     // ends here in one step: React marks every waiting task aborted at once.
     render.abortController.abort(new PrerenderStaticShellAbort());
   }, QUIET_WINDOW_MS);
+}
+
+/**
+ * Bounds the render's wait for the tracked work it started (a fetch, an
+ * `unstable_cache()` call, a client module load) once it waits to abort. A
+ * call that never settles would otherwise keep it from aborting forever. Like
+ * Next.js, which bounds each page's prerender by `staticPageGenerationTimeout`
+ * (`export/worker.ts`), the route then fails. vinext bounds nothing else in a
+ * prerender, so only this wait, which would hang the build, is timed.
+ */
+function startDeadline(render: PrerenderStaticShellRender): void {
+  if (render.deadlineTimer !== null || !isRenderValidating(render)) return;
+  const seconds = getStaticPageGenerationTimeoutSeconds();
+  const ms = seconds * 1000;
+  // `setTimeout` fires at once for a delay it can't hold, such as Infinity.
+  if (!(ms >= 0 && ms <= 2_147_483_647)) return;
+  render.deadlineTimer = setTimeout(() => {
+    render.deadlineTimer = null;
+    if (!isRenderValidating(render)) return;
+    // Still making progress: keep bounding the wait.
+    if (render.pendingTasks === 0) {
+      startDeadline(render);
+      return;
+    }
+    render.fail(createStaticShellTimeoutError(render.route, seconds));
+    render.abortController.abort(new PrerenderStaticShellAbort());
+  }, ms);
+}
+
+function clearDeadline(render: PrerenderStaticShellRender): void {
+  if (render.deadlineTimer === null) return;
+  clearTimeout(render.deadlineTimer);
+  render.deadlineTimer = null;
+}
+
+function createStaticShellTimeoutError(route: string, seconds: number): Error {
+  return new Error(
+    `Failed to build ${route} because it took more than ${seconds} seconds: the prerender was still waiting for work it started, such as a fetch or an \`unstable_cache()\` call, to settle.`,
+  );
+}
+
+/**
+ * Whether the current build prerender request's page render still validates
+ * its static shell, wherever the caller runs in the request (such as in
+ * `generateMetadata()`, outside the render).
+ */
+export function isPrerenderStaticShellValidating(): boolean {
+  const render = ownerAls.getStore()?.render;
+  return render !== null && render !== undefined && isRenderValidating(render);
 }
 
 /** Whether the caller runs in a page render that validates its static shell. */
@@ -315,6 +373,7 @@ export type PrerenderStaticShellHole<T> = {
 function openHole(render: PrerenderStaticShellRender): void {
   if (!isRenderValidating(render)) return;
   render.hasHole = true;
+  startDeadline(render);
   scheduleAbortCheck(render);
 }
 
@@ -471,7 +530,7 @@ export function beginPrerenderStaticShellHtml(): PrerenderStaticShellHtml | null
       } else {
         // The HTML render, or a caught not-found document's re-render, after
         // the Flight render was aborted: a fresh validation of its own.
-        render = createRender(flight.route);
+        render = createRender(flight.route, flight.fail);
         flight.htmlRenders.push(render);
       }
       scheduleAbortCheck(render);

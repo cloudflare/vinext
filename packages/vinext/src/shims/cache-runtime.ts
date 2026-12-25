@@ -51,6 +51,10 @@ import {
   runWithDetachedFetchObservations,
 } from "./fetch-cache.js";
 import { getOrCreateAls } from "./internal/als-registry.js";
+import {
+  getStaticPageGenerationTimeoutSeconds,
+  readSecondsDefine,
+} from "./internal/static-page-generation-timeout.js";
 import { isWellKnownProperty } from "./internal/thenable-well-known-properties.js";
 import {
   createUseCacheAccessError,
@@ -318,26 +322,6 @@ export class UseCacheTimeoutError extends Error {
       `Route "${route}": ` +
         'A `"use cache"` function took too long during prerendering. The most common cause is passing unresolved request-specific arguments, such as `params` or `searchParams`, into the cached function. Resolve the data before calling the function and pass only the values you need.\nLearn more: https://nextjs.org/docs/messages/next-request-in-use-cache',
     );
-  }
-}
-
-// The define holds the resolved config value as a string, which may be
-// `"Infinity"`: like Next.js, any configured number is used as is.
-function readSecondsDefine(value: string | undefined): number | undefined {
-  if (value === undefined || value === "") return undefined;
-  // The plugin writes the resolved config value, which may be NaN, as
-  // Next.js keeps a configured NaN.
-  return Number(value);
-}
-
-function getStaticPageGenerationTimeoutSeconds(): number {
-  try {
-    // Keep this direct reference so Vite's define transform can inline it for
-    // Worker bundles where the process global might not exist at runtime.
-    return readSecondsDefine(process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT) ?? 60;
-  } catch (error) {
-    if (error instanceof ReferenceError) return 60;
-    throw error;
   }
 }
 

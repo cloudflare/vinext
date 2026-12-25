@@ -203,12 +203,17 @@ describe("instant validation", () => {
     expect(output).toContain(
       'Route "/short-lived-cache-rejected": Next.js encountered uncached or runtime data during prerendering.',
     );
+    // Dynamic metadata doesn't hide the body's hole (Next.js's
+    // `dynamic-metadata-error-route`).
+    expect(output).toContain(
+      'Route "/dynamic-metadata-hole": Next.js encountered uncached or runtime data during prerendering.',
+    );
     // A dynamic route is named as Next.js names it, not by vinext's matcher.
     expect(output).toContain(
       'Route "/dynamic-connection/[id]": Next.js encountered uncached or runtime data during prerendering.',
     );
     expect(output).not.toContain('Route "/dynamic-connection/:id"');
-    expect(output).toContain("Prerender failed: 23 routes errored during static generation.");
+    expect(output).toContain("Prerender failed: 24 routes errored during static generation.");
   }, 240_000);
 });
 

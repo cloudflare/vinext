@@ -446,6 +446,39 @@ describe("prerender static shell validation", () => {
     disposePrerenderStaticShellOwner(owner);
   });
 
+  // Like Next.js, which bounds each page's prerender by
+  // `staticPageGenerationTimeout` (export/worker.ts): a tracked call that
+  // never settles fails the route instead of keeping the render from aborting.
+  it("fails the route once tracked work outlives staticPageGenerationTimeout", async () => {
+    const previous = process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT;
+    process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT = "0.2";
+    try {
+      const failures: Error[] = [];
+      const owner: PrerenderStaticShellOwner = {
+        render: null,
+        fail: (error) => failures.push(error),
+      };
+      const render = runWithPrerenderStaticShellOwner(owner, () =>
+        beginPrerenderStaticShellRender("/page"),
+      );
+      if (!render) throw new Error("expected a static shell render");
+      runInPrerenderStaticShellRender(render, () => {
+        // An unawaited call that never settles, then a hole outside Suspense.
+        void trackPrerenderStaticShellTask(() => new Promise<void>(() => {}));
+        void suspendForPrerenderStaticShell<void>("connection()")?.catch(() => {});
+      });
+      expect(await aborted(render, 120)).toBe(false);
+      expect(await aborted(render, 2_000)).toBe(true);
+      expect(failures.map((error) => error.message)).toEqual([
+        expect.stringContaining("Failed to build /page because it took more than 0.2 seconds"),
+      ]);
+      disposePrerenderStaticShellOwner(owner);
+    } finally {
+      if (previous === undefined) delete process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT;
+      else process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT = previous;
+    }
+  });
+
   // Next.js runs an unstable_cache callback in an `unstable-cache` work unit,
   // where `getCacheSignal()` is null and none of the `prerender` cases of
   // use-cache-wrapper.ts apply: a `"use cache"` call made there neither holds

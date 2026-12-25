@@ -27,7 +27,10 @@ import {
   createPprFallbackShellSuspensePromise,
   getPprFallbackShellState,
 } from "./ppr-fallback-shell.js";
-import { createPrerenderStaticShellHole } from "./prerender-static-shell.js";
+import {
+  createPrerenderStaticShellHole,
+  isPrerenderStaticShellValidating,
+} from "./prerender-static-shell.js";
 import { getMiddlewareRequestHeaders } from "./internal/middleware-request-headers-scope.js";
 import { workUnitAsyncStorage } from "./internal/work-unit-async-storage.js";
 import { suppressHangingPromiseAbortRejections } from "./internal/make-hanging-promise.js";
@@ -362,12 +365,19 @@ export function preparePrerenderRequestApiBailout(
   // leave the build without `404.html`, or waiting on a Suspense boundary
   // that never completes. The marker header alone doesn't count, as a
   // subrequest can forward it to a route that matches.
+  // A read outside the page render while it validates its static shell, such
+  // as `headers()` in `generateMetadata()`, reads the request and only marks
+  // the route dynamic: ending the prerender here would skip the route before
+  // the validation finds a hole the page leaves outside <Suspense>, which
+  // Next.js still reports beside dynamic metadata (`dynamic-metadata-error-route`
+  // in test/e2e/app-dir/cache-components-errors).
   if (
     !hangs ||
     headersContext?.forceStatic ||
     headersContext?.prerenderNotFound ||
     getMiddlewareRequestHeaders() !== undefined ||
-    getPprFallbackShellState() !== null
+    getPprFallbackShellState() !== null ||
+    isPrerenderStaticShellValidating()
   ) {
     return null;
   }
