@@ -532,6 +532,21 @@ describe("App Router prefetch segment config", () => {
     expect(body).toContain(PLUGIN_MARKER);
   });
 
+  // An intercepting route's layout can own slots of its own, which render
+  // with the intercepting page, so their pages are analysed too.
+  it("checks the page of an intercepting route's nested slot", async () => {
+    const baseUrl = await start(INVALID_FIXTURE_DIR, true);
+
+    const response = await fetch(`${baseUrl}/intercept-nested/item`, {
+      headers: { RSC: "1", "X-Vinext-Interception-Context": "/intercept-nested" },
+    });
+    expect(response.status).toBe(500);
+    const body = await response.text();
+    expect(body).toContain("Invalid prefetch value");
+    expect(body).toContain("intercept-nested/@modal/(.)item/@info/page.tsx");
+    expect(body).toContain(PLUGIN_MARKER);
+  });
+
   // A slot sub-route's children render the parent's default.tsx, which Next.js
   // never analyses as a page entry.
   it("ignores prefetch in the default a slot sub-route renders as its children", async () => {
@@ -654,6 +669,28 @@ describe("App Router prefetch segment config", () => {
       expect(body).toContain(PLUGIN_MARKER);
     },
   );
+
+  // An intercepting route is its own route: a default its layout's slot
+  // selects is checked in dev when that route is dynamic, though the route
+  // owning the interception is static, and the error names it.
+  it("rejects an invalid prefetch value in a dynamic intercepting route's nested slot default in dev", async () => {
+    const started = await startFixtureServer(INVALID_FIXTURE_DIR, {
+      nextConfig: { cacheComponents: true },
+    });
+    server = started.server;
+
+    const response = await fetch(`${started.baseUrl}/intercept-dynamic-default/pic/1`, {
+      headers: { RSC: "1", "X-Vinext-Interception-Context": "/intercept-dynamic-default" },
+    });
+    expect(response.status).toBe(500);
+    const body = await response.text();
+    expect(body).toContain(
+      escaped(
+        'Invalid prefetch value "allow-runtime" on "/intercept-dynamic-default/(.)pic/[id]", must be "auto", "partial", or "force-disabled". at "prefetch"',
+      ),
+    );
+    expect(body).toContain(PLUGIN_MARKER);
+  });
 
   // A transform runs once, whatever route loaded the module, so a default
   // that a static route also renders isn't checked in dev, where Next checks

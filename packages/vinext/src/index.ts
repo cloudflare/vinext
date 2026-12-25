@@ -143,6 +143,7 @@ import {
   createRscFizzResolvePlugin,
 } from "./plugins/rsc-react-dom-server.js";
 import {
+  isInvisibleSegment,
   normalizePathnameForRouteMatch,
   normalizePathnameForRouteMatchStrict,
 } from "./routing/utils.js";
@@ -2744,7 +2745,14 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     };
     add(findFileWithExts(appDir, "not-found", fileMatcher), "/_not-found/page");
     for (const route of metadataRoutes) if (route.isDynamic) addEntry(route.filePath, true);
-    const addIntercept = (intercept: { pagePath: string }) => addPage(intercept.pagePath);
+    // An intercepting route's own layouts' nested slots render with it.
+    const addIntercept = (intercept: {
+      pagePath: string;
+      branchSlots?: { nestedSlots: readonly NestedParallelSlot[] };
+    }) => {
+      addPage(intercept.pagePath);
+      addNestedSlotPages(intercept.branchSlots?.nestedSlots);
+    };
     // A slot's nested slots render their pages, with the layouts above them,
     // and their defaults, as Next.js's loader tree holds them, so their files
     // are checked as a slot's are.
@@ -2791,6 +2799,24 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       for (const slot of route.parallelSlots) {
         if (!slot.pagePath) add(slot.defaultPath, pathname, valueOnly);
         addNestedSlotDefaults(slot.nestedSlots, pathname, valueOnly);
+      }
+      for (const intercept of [
+        ...route.siblingIntercepts,
+        ...route.parallelSlots.flatMap((slot) => slot.interceptingRoutes),
+      ]) {
+        // An interception is its own route, named by normalizeAppPath from
+        // its page's folders (`app/feed/@modal/(.)photos/[id]` is
+        // `/feed/(.)photos/[id]`), and dynamic by its own segments.
+        const interceptPathname = intercept.sourcePageSegments
+          ? `/${intercept.sourcePageSegments.filter((segment) => !isInvisibleSegment(segment)).join("/")}`.replace(
+              /%5F/g,
+              "_",
+            )
+          : pathname;
+        addNestedSlotDefaults(intercept.branchSlots?.nestedSlots, interceptPathname, {
+          dynamic: isDynamicPage(interceptPathname),
+          valueOnly: true,
+        });
       }
     }
     appSegmentConfigFilesCache = { metadataRoutes, routes, files };

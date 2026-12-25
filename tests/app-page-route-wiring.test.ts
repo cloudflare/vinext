@@ -5007,6 +5007,294 @@ describe("app page route wiring helpers", () => {
     expect(innerLayoutPos).toBeLessThan(pagePos);
   });
 
+  it("keeps an intercepting page that fills its layout's named slot out of that segment's not-found boundary", () => {
+    // Next.js's createComponentTree gives a segment's not-found file only to
+    // its layout's `children`, and the page here is the layout's `info`.
+    function BranchLayout(props: Record<string, unknown>) {
+      return createElement("div", null, props.children as ReactNode, props.info as ReactNode);
+    }
+    function BranchNotFound() {
+      return createElement("p", null, "branch not found");
+    }
+    const pageElements: { component: unknown; slotNotFoundBoundary?: string }[] = [];
+    const elements = buildAppPageElements({
+      createPageElement(component, props, _slotLayoutIndex, slotNotFoundBoundary) {
+        pageElements.push({ component, slotNotFoundBoundary });
+        return createElement(component, props);
+      },
+      element: createElement(PageProbe),
+      makeThenableParams(params) {
+        return Promise.resolve(params);
+      },
+      matchedParams: {},
+      route: {
+        error: null,
+        errors: [null],
+        layoutTreePositions: [],
+        layouts: [],
+        loading: null,
+        notFound: null,
+        notFounds: [null],
+        routeSegments: [],
+        slots: {
+          modal: {
+            default: null,
+            error: null,
+            layout: null,
+            layoutIndex: -1,
+            loading: null,
+            name: "modal",
+            page: null,
+            routeSegments: [],
+          },
+        },
+        templateTreePositions: [],
+        templates: [],
+      },
+      routePath: "/photo",
+      rootNotFoundModule: null,
+      slotOverrides: {
+        modal: {
+          branchSegments: ["(.)photo"],
+          branchSlots: { pageSlots: [{ name: "info", ownerTreePosition: 1 }], nestedSlots: [] },
+          layoutModules: [{ default: BranchLayout }],
+          layoutSegments: [["(.)photo"]],
+          notFoundModules: [{ default: BranchNotFound }],
+          notFoundTreePositions: [1],
+          pageModule: { default: SlotPage },
+        },
+      },
+    });
+
+    const slot = elements[AppElementsWire.encodeSlotId("modal", "/")];
+    const layout = findElement(slot, (element) => element.type === BranchLayout);
+    if (!layout) throw new Error("expected the intercepting layout");
+    expect(findElement(layout.props.info, (element) => element.type === SlotPage)).not.toBeNull();
+    expect(findBoundaryWithFallback(slot, "NotFoundBoundary", "BranchNotFound")).toBeNull();
+    expect(pageElements.find(({ component }) => component === SlotPage)?.slotNotFoundBoundary).toBe(
+      undefined,
+    );
+  });
+
+  it("stops an intercepting layout's children segments at a deeper layout's page slot", () => {
+    // (.)target/layout owns @aux; (.)target/child/layout owns @info, where
+    // the page lives. `@info` is a slot of the inner layout, not a child
+    // segment of the outer one.
+    function OuterLayout(props: Record<string, unknown>) {
+      return createElement("div", null, props.children as ReactNode, props.aux as ReactNode);
+    }
+    function ChildLayout(props: Record<string, unknown>) {
+      return createElement("div", null, props.children as ReactNode, props.info as ReactNode);
+    }
+    function AuxDefault() {
+      return createElement("p", null, "aux default");
+    }
+    const elements = buildAppPageElements({
+      element: createElement(PageProbe),
+      makeThenableParams(params) {
+        return Promise.resolve(params);
+      },
+      matchedParams: {},
+      route: {
+        error: null,
+        errors: [null],
+        layoutTreePositions: [],
+        layouts: [],
+        loading: null,
+        notFound: null,
+        notFounds: [null],
+        routeSegments: [],
+        slots: {
+          modal: {
+            default: null,
+            error: null,
+            layout: null,
+            layoutIndex: -1,
+            loading: null,
+            name: "modal",
+            page: null,
+            routeSegments: [],
+          },
+        },
+        templateTreePositions: [],
+        templates: [],
+      },
+      routePath: "/target/child",
+      rootNotFoundModule: null,
+      slotOverrides: {
+        modal: {
+          branchSegments: ["(.)target", "child", "@info"],
+          branchSlots: {
+            pageSlots: [{ name: "info", ownerTreePosition: 2 }],
+            nestedSlots: [{ name: "aux", ownerTreePosition: 1, default: { default: AuxDefault } }],
+          },
+          layoutModules: [{ default: OuterLayout }, { default: ChildLayout }],
+          layoutSegments: [["(.)target"], ["(.)target", "child"]],
+          pageModule: { default: SlotPage },
+        },
+      },
+    });
+
+    const slot = elements[AppElementsWire.encodeSlotId("modal", "/")];
+    const segmentMaps: Record<string, unknown>[] = [];
+    findElement(slot, (element) => {
+      if (getElementTypeName(element.type) === "LayoutSegmentProvider") {
+        segmentMaps.push(element.props.segmentMap as Record<string, unknown>);
+      }
+      return false;
+    });
+    expect(segmentMaps.filter((segmentMap) => "aux" in segmentMap || "info" in segmentMap)).toEqual(
+      [
+        { children: ["child"], aux: [] },
+        { children: [], info: [] },
+      ],
+    );
+  });
+
+  it("puts a loading-shell prefetch's branch fallback in the slot the intercepting page fills", () => {
+    // (.)target/layout renders only `sidebar` and `panel`; the page is
+    // (.)target/@sidebar, @panel shows its default, and (.)target/loading.tsx
+    // wraps each of the layout's parallel routes.
+    function BranchLayout(props: Record<string, unknown>) {
+      return createElement("div", null, props.sidebar as ReactNode, props.panel as ReactNode);
+    }
+    function PanelDefault() {
+      return createElement("p", null, "panel default");
+    }
+    function BranchLoading() {
+      return createElement("p", null, "branch loading");
+    }
+    const elements = buildAppPageElements({
+      element: createElement(PageProbe),
+      makeThenableParams(params) {
+        return Promise.resolve(params);
+      },
+      matchedParams: {},
+      route: {
+        error: null,
+        errors: [null],
+        layoutTreePositions: [],
+        layouts: [],
+        loading: null,
+        notFound: null,
+        notFounds: [null],
+        routeSegments: [],
+        slots: {
+          modal: {
+            default: null,
+            error: null,
+            layout: null,
+            layoutIndex: -1,
+            loading: null,
+            name: "modal",
+            page: null,
+            routeSegments: [],
+          },
+        },
+        templateTreePositions: [],
+        templates: [],
+      },
+      routePath: "/target",
+      rootNotFoundModule: null,
+      renderMode: APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+      slotOverrides: {
+        modal: {
+          branchSegments: ["(.)target", "@sidebar"],
+          branchSlots: {
+            pageSlots: [{ name: "sidebar", ownerTreePosition: 1 }],
+            nestedSlots: [
+              { name: "panel", ownerTreePosition: 1, default: { default: PanelDefault } },
+            ],
+          },
+          layoutModules: [{ default: BranchLayout }],
+          layoutSegments: [["(.)target"]],
+          loadingModules: [{ default: BranchLoading }],
+          loadingTreePositions: [1],
+          pageModule: { default: SlotPage },
+        },
+      },
+    });
+
+    const slot = elements[AppElementsWire.encodeSlotId("modal", "/")];
+    const layout = findElement(slot, (element) => element.type === BranchLayout);
+    if (!layout) throw new Error("expected the intercepting layout");
+    for (const prop of ["sidebar", "panel"]) {
+      expect(
+        findElement(layout.props[prop], (element) => element.type === BranchLoading),
+      ).not.toBeNull();
+    }
+    expect(layout.props.children).toBeNull();
+    expect(findElement(slot, (element) => element.type === SlotPage)).toBeNull();
+    expect(findElement(slot, (element) => element.type === PanelDefault)).toBeNull();
+  });
+
+  it("names an intercepting branch's @children folder as its (__SLOT__) segment", () => {
+    // (.)target/layout owns @aux; the page is (.)target/@children/deeper.
+    function BranchLayout(props: Record<string, unknown>) {
+      return createElement("div", null, props.children as ReactNode, props.aux as ReactNode);
+    }
+    function AuxDefault() {
+      return createElement("p", null, "aux default");
+    }
+    const elements = buildAppPageElements({
+      element: createElement(PageProbe),
+      makeThenableParams(params) {
+        return Promise.resolve(params);
+      },
+      matchedParams: {},
+      route: {
+        error: null,
+        errors: [null],
+        layoutTreePositions: [],
+        layouts: [],
+        loading: null,
+        notFound: null,
+        notFounds: [null],
+        routeSegments: [],
+        slots: {
+          modal: {
+            default: null,
+            error: null,
+            layout: null,
+            layoutIndex: -1,
+            loading: null,
+            name: "modal",
+            page: null,
+            routeSegments: [],
+          },
+        },
+        templateTreePositions: [],
+        templates: [],
+      },
+      routePath: "/target/deeper",
+      rootNotFoundModule: null,
+      slotOverrides: {
+        modal: {
+          branchSegments: ["(.)target", "@children", "deeper"],
+          branchSlots: {
+            pageSlots: [],
+            nestedSlots: [{ name: "aux", ownerTreePosition: 1, default: { default: AuxDefault } }],
+          },
+          layoutModules: [{ default: BranchLayout }],
+          layoutSegments: [["(.)target"]],
+          pageModule: { default: SlotPage },
+        },
+      },
+    });
+
+    const slot = elements[AppElementsWire.encodeSlotId("modal", "/")];
+    const segmentMaps: Record<string, unknown>[] = [];
+    findElement(slot, (element) => {
+      if (getElementTypeName(element.type) === "LayoutSegmentProvider") {
+        segmentMaps.push(element.props.segmentMap as Record<string, unknown>);
+      }
+      return false;
+    });
+    expect(segmentMaps.filter((segmentMap) => "aux" in segmentMap)).toEqual([
+      { children: ["(__SLOT__)", "deeper"], aux: [] },
+    ]);
+  });
+
   it("retains slot-root loading outside intercepted branch loading", () => {
     function SlotRootLoading() {
       return createElement("p", null, "Slot root loading");

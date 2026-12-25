@@ -64,6 +64,114 @@ function defineNestedSlotTests(getBaseUrl: () => string): void {
     expect(html).toMatch(/inner segment: (?:<!-- -->)?specific/);
   });
 
+  // A soft navigation from / to /test-nested is intercepted by
+  // @modal/(.)test-nested, whose layout renders only its `sidebar` and `panel`
+  // props. The browser sends the source route as the interception context.
+  it("passes an intercepting layout's @sidebar page and @panel default as props", async () => {
+    const res = await fetchRsc(getBaseUrl(), "/test-nested", {
+      headers: { "X-Vinext-Interception-Context": "/" },
+    });
+    expect(res.status).toBe(200);
+    const payload = await res.text();
+    expect(payload).toContain("intercepting-layout");
+    expect(payload).not.toContain("Actual test-nested page");
+    expect(payload).toContain("Intercepted test-nested sidebar");
+    expect(payload).toContain("Intercepted panel default");
+    // @modal's root layout renders around the intercepting route, with its
+    // own @aside slot's default.
+    expect(payload).toContain("modal-root-layout");
+    expect(payload).toContain("Modal aside default");
+  });
+
+  it("matches each of an intercepting layout's slots for a deeper URL", async () => {
+    const res = await fetchRsc(getBaseUrl(), "/test-nested/deeper", {
+      headers: { "X-Vinext-Interception-Context": "/" },
+    });
+    expect(res.status).toBe(200);
+    const payload = await res.text();
+    expect(payload).toContain("intercepting-layout");
+    expect(payload).not.toContain("Actual test-nested deeper page");
+    expect(payload).toContain("Intercepted test-nested sidebar/deeper");
+    expect(payload).toContain("Panel at deeper level (deeper than marker)");
+  });
+
+  it("passes a sibling intercepting layout's own slots as props", async () => {
+    const res = await fetchRsc(getBaseUrl(), "/photo", {
+      headers: { "X-Vinext-Interception-Context": "/gallery" },
+    });
+    expect(res.status).toBe(200);
+    const payload = await res.text();
+    expect(payload).toContain("intercepting-photo-layout");
+    expect(payload).not.toContain("Actual photo page");
+    expect(payload).toContain("Intercepted photo info");
+    expect(payload).toContain("Intercepted photo extra default");
+    // (..)photo/loading.tsx wraps each of its layout's parallel routes: the
+    // page in `info` and the nested slot in `extra`.
+    expect(payload.split('["$","p",null,{"children":"Intercepted photo loading"}').length - 1).toBe(
+      2,
+    );
+  });
+
+  // (..)photo has both more/page.tsx and @info/more/page.tsx: one intercepting
+  // route, with the first as the layout's children and the second as `info`.
+  it("renders an intercepting branch's ordinary page and its slot page for the same URL", async () => {
+    const res = await fetchRsc(getBaseUrl(), "/photo/more", {
+      headers: { "X-Vinext-Interception-Context": "/gallery" },
+    });
+    expect(res.status).toBe(200);
+    const payload = await res.text();
+    expect(payload).toContain("intercepting-photo-layout");
+    expect(payload).not.toContain("Actual photo more page");
+    expect(payload).toContain("Intercepted photo more page");
+    expect(payload).toContain("Intercepted photo info more");
+    expect(payload).toContain("Intercepted photo extra default");
+  });
+
+  // (..)album/@outer has both more/page.tsx and @info/more/page.tsx: the
+  // first fills `outer`, and @outer/layout gets the second as `info`.
+  it("renders a slot page and its layout's nested slot page for the same intercepted URL", async () => {
+    const res = await fetchRsc(getBaseUrl(), "/album/more", {
+      headers: { "X-Vinext-Interception-Context": "/gallery" },
+    });
+    expect(res.status).toBe(200);
+    const payload = await res.text();
+    expect(payload).toContain("intercepting-album-outer-layout");
+    expect(payload).not.toContain("Actual album more page");
+    expect(payload).toContain("Intercepted album outer more");
+    expect(payload).toContain("Intercepted album outer info more");
+  });
+
+  it("still renders the intercepted routes themselves on a document request", async () => {
+    const testNested = await fetchHtml(getBaseUrl(), "/test-nested");
+    expect(testNested.res.status).toBe(200);
+    expect(testNested.html).toContain("Actual test-nested page");
+    expect(testNested.html).toContain("Actual test-nested sidebar");
+    expect(testNested.html).not.toContain("intercepting-layout");
+    const photo = await fetchHtml(getBaseUrl(), "/photo");
+    expect(photo.res.status).toBe(200);
+    expect(photo.html).toContain("Actual photo page");
+  });
+
+  // Next.js's createComponentTree reports a page module without a default
+  // export as an error, never the slot's default, inside an intercepting
+  // branch too.
+  it("answers an intercepting layout's matched slot page without a default export as a page without one", async () => {
+    const sibling = await fetchRsc(getBaseUrl(), "/broken", {
+      headers: { "X-Vinext-Interception-Context": "/gallery" },
+    });
+    expect(sibling.status).toBe(500);
+    expect(await sibling.text()).not.toContain("Intercepted broken info default");
+    const slot = await fetchRsc(getBaseUrl(), "/modal-broken", {
+      headers: { "X-Vinext-Interception-Context": "/" },
+    });
+    expect(slot.status).toBe(500);
+    expect(await slot.text()).not.toContain("Intercepted modal-broken sidebar default");
+    // The intercepted routes themselves still render.
+    const actual = await fetchHtml(getBaseUrl(), "/broken");
+    expect(actual.res.status).toBe(200);
+    expect(actual.html).toContain("Actual broken page");
+  });
+
   it("renders @outer's layout around its default when only @outer/@inner matches (/nested-parallel/other)", async () => {
     const { res, html } = await fetchHtml(getBaseUrl(), "/nested-parallel/other");
     expect(res.status).toBe(200);
@@ -259,6 +367,81 @@ describe("nested parallel slots below a slot: route graph", () => {
       patternParts: [":slug+"],
       ownerUrlParts: ["deep"],
     });
+  });
+
+  it("gives an intercepting layout its own slots, and its page the slot it lives in", async () => {
+    invalidateAppRouteCache();
+    const routes = await appRouter(path.join(FIXTURE_DIR, "app"));
+    const intercept = routes
+      .find((route) => route.pattern === "/")
+      ?.parallelSlots.find((slot) => slot.name === "modal")
+      ?.interceptingRoutes.find((entry) => entry.targetPattern === "/test-nested");
+    expect(intercept && path.relative(FIXTURE_DIR, intercept.pagePath)).toBe(
+      "app/@modal/(.)test-nested/@sidebar/page.tsx",
+    );
+    expect(intercept?.branchSlots?.pageSlots).toEqual([{ name: "sidebar", ownerTreePosition: 1 }]);
+    expect(
+      intercept?.branchSlots?.nestedSlots.map((nested) => ({
+        name: nested.name,
+        ownerTreePosition: nested.ownerTreePosition,
+        page: nested.pagePath,
+        default: nested.defaultPath && path.relative(FIXTURE_DIR, nested.defaultPath),
+      })),
+    ).toEqual([
+      // @modal's root layout renders around the intercepting route too.
+      {
+        name: "aside",
+        ownerTreePosition: 0,
+        page: null,
+        default: "app/@modal/@aside/default.tsx",
+      },
+      {
+        name: "panel",
+        ownerTreePosition: 1,
+        page: null,
+        default: "app/@modal/(.)test-nested/@panel/default.tsx",
+      },
+    ]);
+  });
+
+  it("keeps one intercept for a URL that an ordinary page and a slot page of its branch share", async () => {
+    invalidateAppRouteCache();
+    const routes = await appRouter(path.join(FIXTURE_DIR, "app"));
+    const intercepts = routes
+      .find((route) => route.pattern === "/gallery")
+      ?.siblingIntercepts.filter((entry) => entry.targetPattern === "/photo/more");
+    expect(intercepts?.map((entry) => path.relative(FIXTURE_DIR, entry.pagePath))).toEqual([
+      "app/gallery/(..)photo/more/page.tsx",
+    ]);
+    expect(
+      intercepts?.[0]?.branchSlots?.nestedSlots.map((nested) => ({
+        name: nested.name,
+        page: nested.pagePath && path.relative(FIXTURE_DIR, nested.pagePath),
+      })),
+    ).toEqual([
+      { name: "extra", page: null },
+      { name: "info", page: "app/gallery/(..)photo/@info/more/page.tsx" },
+    ]);
+  });
+
+  it("keeps the intercept filling fewer slots when a deeper slot page shares its URL", async () => {
+    invalidateAppRouteCache();
+    const routes = await appRouter(path.join(FIXTURE_DIR, "app"));
+    const intercepts = routes
+      .find((route) => route.pattern === "/gallery")
+      ?.siblingIntercepts.filter((entry) => entry.targetPattern === "/album/more");
+    expect(intercepts?.map((entry) => path.relative(FIXTURE_DIR, entry.pagePath))).toEqual([
+      "app/gallery/(..)album/@outer/more/page.tsx",
+    ]);
+    expect(intercepts?.[0]?.branchSlots?.pageSlots).toEqual([
+      { name: "outer", ownerTreePosition: 1 },
+    ]);
+    expect(
+      intercepts?.[0]?.branchSlots?.nestedSlots.map((nested) => ({
+        name: nested.name,
+        page: nested.pagePath && path.relative(FIXTURE_DIR, nested.pagePath),
+      })),
+    ).toEqual([{ name: "info", page: "app/gallery/(..)album/@outer/@info/more/page.tsx" }]);
   });
 
   it("doesn't let a nested slot's generator, which isn't run, keep a route from every-param", async () => {

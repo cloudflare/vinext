@@ -11,6 +11,7 @@ import {
   lastDynamicSegmentHasGenerateStaticParams,
   resolveAppPageSegmentConfig,
   resolveAppPageStaticGenerationRuntime,
+  toInterceptNestedSlotBranches,
   type NestedSlotSegmentModules,
 } from "../server/app-segment-config.js";
 import {
@@ -56,6 +57,24 @@ function createSegmentConfigReader(readMdxEsm: ((source: string) => string) | nu
   return { isUnreadable: () => unreadable, read };
 }
 
+/** The segment config of nested slots, as dispatch hands their loaded modules. */
+function readNestedSlotSegmentConfigs(
+  nestedSlots: readonly NestedParallelSlot[] | undefined,
+  read: ReturnType<typeof createSegmentConfigReader>["read"],
+): NestedSlotSegmentModules[] {
+  return (nestedSlots ?? []).map((nestedSlot) => ({
+    default: read(nestedSlot.defaultPath),
+    layouts: nestedSlot.layoutPaths.map(read),
+    layoutTreePositions: nestedSlot.layoutTreePositions,
+    name: nestedSlot.name,
+    nestedSlots: readNestedSlotSegmentConfigs(nestedSlot.nestedSlots, read),
+    ownerTreePosition: nestedSlot.ownerTreePosition,
+    page: read(nestedSlot.pagePath),
+    pageTreePosition: nestedSlot.pageTreePosition,
+    routeSegments: nestedSlot.routeSegments,
+  }));
+}
+
 /**
  * Whether Next.js classifies an App page route as static or SSG, read from its
  * layout, page and parallel-slot sources with the helpers dispatch applies to
@@ -81,20 +100,8 @@ export function classifyAppPageRouteStaticEligibility(
   const { isUnreadable, read: readSegmentConfig } = createSegmentConfigReader(readMdxEsm);
   const layouts = route.layouts.map(readSegmentConfig);
   const page = readSegmentConfig(route.pagePath);
-  const readNestedSlots = (
-    nestedSlots: readonly NestedParallelSlot[] | undefined,
-  ): NestedSlotSegmentModules[] =>
-    (nestedSlots ?? []).map((nestedSlot) => ({
-      default: readSegmentConfig(nestedSlot.defaultPath),
-      layouts: nestedSlot.layoutPaths.map(readSegmentConfig),
-      layoutTreePositions: nestedSlot.layoutTreePositions,
-      name: nestedSlot.name,
-      nestedSlots: readNestedSlots(nestedSlot.nestedSlots),
-      ownerTreePosition: nestedSlot.ownerTreePosition,
-      page: readSegmentConfig(nestedSlot.pagePath),
-      pageTreePosition: nestedSlot.pageTreePosition,
-      routeSegments: nestedSlot.routeSegments,
-    }));
+  const readNestedSlots = (nestedSlots: readonly NestedParallelSlot[] | undefined) =>
+    readNestedSlotSegmentConfigs(nestedSlots, readSegmentConfig);
   const parallelBranches = route.parallelSlots.map((slot) => ({
     configLayouts: (slot.configLayoutPaths ?? []).map(readSegmentConfig),
     configLayoutTreePositions: slot.configLayoutTreePositions ?? [],
@@ -223,11 +230,19 @@ export function isAppInterceptRenderedDynamically(
     if (intercept.ownerDefaultPath) {
       defaults.push(["", path.dirname(intercept.ownerDefaultPath), intercept.ownerDefaultPath]);
     }
-    const parallelBranches = defaults.flatMap(([name, ownerDir, defaultPath]) => {
+    const defaultBranches = defaults.flatMap(([name, ownerDir, defaultPath]) => {
       const ownerTreePosition = treePositionOf(ownerDir);
       if (ownerTreePosition === null) return [];
       return [{ isDefault: true, name, ownerTreePosition, page: read(defaultPath) }];
     });
+    // The intercepting route's own layouts render their slots. Their owner
+    // positions are in the branch's coordinates, which end at the page's
+    // folder as `branchSegments` do.
+    const nestedSlotBranches = toInterceptNestedSlotBranches(
+      readNestedSlotSegmentConfigs(intercept.branchSlots?.nestedSlots, read),
+      routeSegments.length - (intercept.branchSegments?.length ?? 0),
+    );
+    const parallelBranches = [...defaultBranches, ...nestedSlotBranches];
     if (isUnreadable()) return false;
     const tree = { layouts, layoutTreePositions, page, parallelBranches, routeSegments };
     const segmentConfig = resolveAppPageSegmentConfig(tree);

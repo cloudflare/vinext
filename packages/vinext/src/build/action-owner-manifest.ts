@@ -84,6 +84,7 @@ export function actionOwnerRouteEntryIds(route: ActionOwnerRoute): string[] {
         ...(intercept.forbiddenPaths ?? []),
         ...(intercept.unauthorizedPaths ?? []),
         ...(intercept.errorPaths ?? []),
+        ...collectNestedParallelSlotFiles(intercept.branchSlots?.nestedSlots),
       ]),
     ]),
     ...route.siblingIntercepts.flatMap((intercept) => [
@@ -97,6 +98,7 @@ export function actionOwnerRouteEntryIds(route: ActionOwnerRoute): string[] {
       ...(intercept.forbiddenPaths ?? []),
       ...(intercept.unauthorizedPaths ?? []),
       ...(intercept.errorPaths ?? []),
+      ...collectNestedParallelSlotFiles(intercept.branchSlots?.nestedSlots),
     ]),
   ].filter((value): value is string => typeof value === "string");
 }

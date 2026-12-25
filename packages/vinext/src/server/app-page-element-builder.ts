@@ -5,6 +5,7 @@ import {
   withUseCacheLayoutMarker,
 } from "vinext/shims/internal/app-page-props-cache-key";
 import { ClientPageRoot } from "vinext/shims/client-page-root";
+import { LayoutSegmentProvider } from "vinext/shims/layout-segment-context";
 import {
   ErrorBoundary,
   ForbiddenBoundary,
@@ -36,8 +37,12 @@ import {
   buildAppPageElements,
   createAppPageSourcePage,
   createAppPageTreePath,
+  createNestedSlotLayoutProps,
+  recordNestedSlotFiles,
+  resolveInterceptBranchSegmentProviderSegments,
   resolveAppPageLoadingModuleAtOrAbove,
   type AppPageErrorModule,
+  type AppPageInterceptBranchSlots,
   type AppPageModule,
   type AppPageRouteHead,
   type AppPageRouteWiringRoute,
@@ -245,6 +250,7 @@ export type AppPageInterceptOptions<TModule extends AppPageModule = AppPageModul
   interceptLayouts?: readonly (TModule | null | undefined)[] | null;
   interceptLayoutSegments?: readonly (readonly string[])[] | null;
   interceptBranchSegments?: readonly string[] | null;
+  interceptBranchSlots?: AppPageInterceptBranchSlots<TModule> | null;
   interceptLoadings?: readonly (TModule | null | undefined)[] | null;
   interceptLoadingTreePositions?: readonly number[] | null;
   interceptNotFoundBranchSegments?: readonly string[] | null;
@@ -1126,39 +1132,62 @@ export async function buildPageElements<
       ]),
     ).sort((left, right) => left - right);
 
-    for (let index = treePositions.length - 1; index >= 0; index--) {
-      const treePosition = treePositions[index];
+    // The boundaries of the segment at `treePosition`, around one of its
+    // layout's parallel routes. Next.js's createComponentTree hands the
+    // segment's loading and error files to the LayoutRouter of every parallel
+    // route, but its not-found, forbidden and unauthorized files only to
+    // `children`'s, so a named slot (a nested one, or the one the
+    // intercepting page fills) gets the first two alone.
+    // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/server/app-render/create-component-tree.tsx
+    const wrapInSegmentBoundaries = <TNode extends React.ReactNode>(
+      node: TNode,
+      treePosition: number,
+      isChildren = true,
+    ): TNode | ReturnType<typeof createElement> => {
+      let wrapped: TNode | ReturnType<typeof createElement> = node;
       const loadingIndex = loadingIndexesByTreePosition.get(treePosition);
       const LoadingComponent =
         loadingIndex === undefined ? null : opts?.interceptLoadings?.[loadingIndex]?.default;
       if (LoadingComponent) {
-        element = createElement(Suspense, { fallback: createElement(LoadingComponent) }, element);
+        wrapped = createElement(Suspense, { fallback: createElement(LoadingComponent) }, wrapped);
       }
-      const NotFoundComponent = notFoundsByTreePosition.get(treePosition);
+      const NotFoundComponent = isChildren ? notFoundsByTreePosition.get(treePosition) : undefined;
       if (NotFoundComponent) {
-        element = createElement(NotFoundBoundary, {
+        wrapped = createElement(NotFoundBoundary, {
           fallback: createElement(NotFoundComponent),
           // oxlint-disable-next-line react/no-children-prop
-          children: element,
+          children: wrapped,
         });
       }
       for (const [module, boundaryTreePosition, AccessBoundary] of accessBoundaries) {
         const FallbackComponent = module?.default;
-        if (!FallbackComponent || boundaryTreePosition !== treePosition) continue;
-        element = createElement(AccessBoundary, {
+        if (!isChildren || !FallbackComponent || boundaryTreePosition !== treePosition) continue;
+        wrapped = createElement(AccessBoundary, {
           fallback: createElement(FallbackComponent),
           // oxlint-disable-next-line react/no-children-prop
-          children: element,
+          children: wrapped,
         });
       }
       const ErrorComponent = errorsByTreePosition.get(treePosition);
       if (ErrorComponent) {
-        element = createElement(ErrorBoundary, {
+        wrapped = createElement(ErrorBoundary, {
           fallback: ErrorComponent,
           // oxlint-disable-next-line react/no-children-prop
-          children: element,
+          children: wrapped,
         });
       }
+      return wrapped;
+    };
+
+    for (let index = treePositions.length - 1; index >= 0; index--) {
+      const treePosition = treePositions[index];
+      // Where the intercepting page fills one of its layout's named slots,
+      // it is that slot's route rather than the layout's children.
+      const fillsNamedSlot =
+        opts?.interceptBranchSlots?.pageSlots.some(
+          (branchPageSlot) => branchPageSlot.ownerTreePosition === treePosition,
+        ) ?? false;
+      element = wrapInSegmentBoundaries(element, treePosition, !fillsNamedSlot);
 
       const layoutIndexes = layoutIndexesByTreePosition.get(treePosition) ?? [];
       for (let layoutOffset = layoutIndexes.length - 1; layoutOffset >= 0; layoutOffset--) {
@@ -1179,13 +1208,78 @@ export async function buildPageElements<
           interceptLayoutSegments,
           effectiveParams,
         );
+        // The intercepting route's layouts get its own slots as props, and the
+        // intercepting page fills the slot it lives in (see
+        // app-page-route-wiring.tsx).
+        const ownsBranchSlots = layoutOffset === 0;
+        const branchSegments = opts?.interceptBranchSegments ?? interceptLayoutSegments;
+        const branchPageSlotName = ownsBranchSlots
+          ? opts?.interceptBranchSlots?.pageSlots.find(
+              (branchPageSlot) => branchPageSlot.ownerTreePosition === treePosition,
+            )?.name
+          : undefined;
+        const nestedSlotLayoutProps = ownsBranchSlots
+          ? createNestedSlotLayoutProps({
+              nestedSlots: opts?.interceptBranchSlots?.nestedSlots,
+              ownerTreePosition: treePosition,
+              ownerSegments: branchSegments.slice(0, treePosition),
+              branchParams: effectiveParams,
+              // The params bound above the intercepting branch.
+              rootParams: resolveAppPageBranchParams(branchSegments, 0, effectiveParams),
+              providerId: `${SIBLING_PAGE_INTERCEPT_SLOT_KEY}:${treePosition}`,
+              makeThenableParams,
+              renderPage: (component, props) => createPageElement(component, props, null),
+              renderLayout: (component, props) =>
+                createElement(component, withUseCacheLayoutMarker(component, props)),
+              searchParams: pageProps.searchParams,
+            })
+          : null;
+        if (nestedSlotLayoutProps) {
+          for (const [slotName, slotElement] of Object.entries(nestedSlotLayoutProps.props)) {
+            nestedSlotLayoutProps.props[slotName] = wrapInSegmentBoundaries(
+              slotElement,
+              treePosition,
+              false,
+            );
+          }
+        }
         element = createElement(
           LayoutComponent,
           withUseCacheLayoutMarker(LayoutComponent, {
+            ...nestedSlotLayoutProps?.props,
+            ...(branchPageSlotName ? { [branchPageSlotName]: element } : null),
             params: makeThenableParams(interceptLayoutParams),
           }),
-          element,
+          // With no ordinary children, Next.js renders an interception
+          // route's children as its built-in default, which renders nothing.
+          branchPageSlotName ? null : element,
         );
+        if (nestedSlotLayoutProps || branchPageSlotName) {
+          element = createElement(LayoutSegmentProvider, {
+            providerId: `${SIBLING_PAGE_INTERCEPT_SLOT_KEY}:${treePosition}`,
+            segmentMap: {
+              children: branchPageSlotName
+                ? []
+                : resolveInterceptBranchSegmentProviderSegments(
+                    branchSegments,
+                    treePosition,
+                    effectiveParams,
+                  ),
+              ...(branchPageSlotName
+                ? {
+                    [branchPageSlotName]: resolveInterceptBranchSegmentProviderSegments(
+                      branchSegments,
+                      treePosition + 1,
+                      effectiveParams,
+                    ),
+                  }
+                : null),
+              ...nestedSlotLayoutProps?.segmentMap,
+            },
+            // oxlint-disable-next-line react/no-children-prop
+            children: element,
+          });
+        }
       }
     }
     return pageSlot
@@ -1222,6 +1316,12 @@ export async function buildPageElements<
         );
       }
       recordSegmentModule(opts?.interceptPage, "page", interceptLeaf + 1);
+      // The intercepting route's layouts render its own slots.
+      recordNestedSlotFiles(
+        opts?.interceptBranchSlots?.nestedSlots,
+        interceptBase,
+        recordSegmentModule,
+      );
       for (const [modules, treePositions, convention] of [
         [opts?.interceptErrors, opts?.interceptErrorTreePositions, "error"],
         [opts?.interceptLoadings, opts?.interceptLoadingTreePositions, "loading"],
@@ -1404,6 +1504,7 @@ function buildSlotOverrides<TModule extends AppPageModule, TErrorModule extends 
   ) {
     overrides[opts.interceptSlotKey] = {
       branchSegments: opts.interceptBranchSegments ?? null,
+      branchSlots: opts.interceptBranchSlots ?? null,
       identitySegments: resolveInterceptedSlotIdentitySegments(
         opts.interceptSourcePageSegments,
         opts.interceptSlotKey,

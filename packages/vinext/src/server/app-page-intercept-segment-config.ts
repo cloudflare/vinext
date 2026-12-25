@@ -10,6 +10,7 @@ import {
   resolveAppPageDynamicParamsConfig,
   resolveAppPageSegmentConfig,
   resolveAppPageStaticGenerationRuntime,
+  toInterceptNestedSlotBranches,
 } from "./app-segment-config.js";
 import { SIBLING_PAGE_INTERCEPT_SLOT_KEY } from "./app-rsc-route-matching.js";
 import { withoutInterceptionMarker } from "../routing/route-pattern.js";
@@ -47,6 +48,11 @@ export type AppPageInterceptSegmentConfigRoute = {
 /** The parts of the interception's options its config reads. */
 export type AppPageInterceptSegmentConfigOptions = {
   interceptBranchSegments?: readonly string[] | null;
+  /**
+   * The slots of the intercepting route's own layouts (an
+   * `AppPageInterceptBranchSlots`, see app-page-route-wiring.tsx).
+   */
+  interceptBranchSlots?: unknown;
   interceptLayoutSegments?: readonly (readonly string[])[] | null;
   interceptLayouts?: readonly unknown[] | null;
   interceptOwnerDefault?: unknown;
@@ -202,15 +208,29 @@ export function resolveAppPageInterceptSegmentConfig(
       routeSegments: [],
     });
   }
+  const interceptNestedSlots = (
+    interceptOpts.interceptBranchSlots as
+      | { nestedSlots?: readonly NestedSlotSegmentModules[] | null }
+      | null
+      | undefined
+  )?.nestedSlots;
   const interceptBranch = {
     configLayouts: interceptLayouts,
     configLayoutTreePositions: interceptLayoutPositions,
     layout: interceptedSlot?.layout,
     name: interceptedSlot?.name,
+    nestedSlots: interceptNestedSlots,
     ownerTreePosition: ownerPosition,
     page,
     routeSegments: branchSegments,
   };
+  // The intercepting route's own layouts render their slots too. A sibling
+  // interception's layouts sit on the main chain, from the owner's folder;
+  // a slot interception's, inside its slot, a level below.
+  const interceptNestedSlotBranches = toInterceptNestedSlotBranches(
+    interceptNestedSlots,
+    ownerPosition + (isSiblingIntercept ? 0 : 1),
+  );
   const siblingTree = {
     layouts: [...ownerLayouts, ...interceptLayouts],
     layoutTreePositions: [
@@ -297,7 +317,11 @@ export function resolveAppPageInterceptSegmentConfig(
   const dynamicParamsTree = {
     layouts: layoutChain.map((entry) => entry.module),
     page,
-    parallelBranches: defaults.map(({ module }) => ({ isDefault: true, page: module })),
+    parallelBranches: [
+      ...defaults.map(({ module }) => ({ isDefault: true, page: module })),
+      // The intercepting route's own slots are part of its loader tree.
+      ...interceptNestedSlotBranches,
+    ],
   };
   // The intercepting page and its layouts are the route's own segments, so
   // their `dynamic` applies as a page's would, in a slot as well.
@@ -306,11 +330,12 @@ export function resolveAppPageInterceptSegmentConfig(
     ...(isSiblingIntercept ? [] : [interceptedSlot?.layout]),
     ...interceptLayouts,
   ];
+  const configBranches = [...retainedBranches, ...interceptNestedSlotBranches];
   const config = resolveAppPageSegmentConfig({
     layouts: configLayouts,
     page,
-    parallelBranches: retainedBranches,
-    parallelPages: retainedBranches.flatMap((branch) => [
+    parallelBranches: configBranches,
+    parallelPages: configBranches.flatMap((branch) => [
       branch.page,
       ...collectNestedSlotLeafModules(branch.nestedSlots),
     ]),
@@ -323,7 +348,7 @@ export function resolveAppPageInterceptSegmentConfig(
     page: slot.default,
   }));
   const staticGenerationTree = isSiblingIntercept
-    ? { ...siblingTree, parallelBranches: defaultBranches }
+    ? { ...siblingTree, parallelBranches: [...defaultBranches, ...interceptNestedSlotBranches] }
     : {
         ...slotTree,
         childrenSlot: { ownerTreePath: ownerSegments.join("/"), state: "default" as const },
@@ -348,7 +373,7 @@ export function resolveAppPageInterceptSegmentConfig(
   const staticParamsTreeConfig = {
     layouts: configLayouts,
     page,
-    parallelBranches: staticParamsBranches,
+    parallelBranches: [...staticParamsBranches, ...interceptNestedSlotBranches],
   };
   const staticParamsConfig = resolveAppPageSegmentConfig(staticParamsTreeConfig);
   const walkSegments = collectAppPageStaticParamsWalkSegments(staticGenerationTree);
