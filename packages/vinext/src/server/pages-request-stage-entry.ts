@@ -582,6 +582,7 @@ async function handleRequestImpl(
       basePath,
       trailingSlash,
       skipTrailingSlashRedirect,
+      skipProxyUrlNormalize: vinextConfig?.skipProxyUrlNormalize ?? false,
       i18nConfig,
       configRedirects,
       configRewrites,

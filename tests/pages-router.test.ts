@@ -3672,6 +3672,21 @@ export const config = { matcher: "${matcher}" };
     expect(html).toContain('id="middleware-header">hello-from-middleware<');
   });
 
+  // Next.js re-adds the request's flight headers after middleware's
+  // request-header override (server/web/adapter.ts: "Flight headers are not
+  // overridable / removable so they are applied at the end").
+  it("middleware request header overrides keep the request's flight headers", async () => {
+    const res = await fetch(`${baseUrl}/flight-header-override`, {
+      headers: { RSC: "1", "Next-Router-Prefetch": "1" },
+    });
+
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain('id="rsc">1<');
+    expect(html).toContain('id="prefetch">1<');
+    expect(html).toContain('id="middleware-header">rebuilt<');
+  });
+
   // --- Hydration ---
 
   it("hydration proxy script is fetchable", async () => {
@@ -9616,6 +9631,21 @@ describe("Production server middleware (Pages Router)", () => {
     expect(html).toContain('id="authorization">null<');
     expect(html).toContain('id="cookie">null<');
     expect(html).toContain('id="middleware-header">hello-from-middleware<');
+  });
+
+  // Next.js re-adds the request's flight headers after middleware's
+  // request-header override (server/web/adapter.ts: "Flight headers are not
+  // overridable / removable so they are applied at the end").
+  it("middleware request header overrides keep the request's flight headers", async () => {
+    const res = await fetch(`${prodUrl}/flight-header-override`, {
+      headers: { RSC: "1", "Next-Router-Prefetch": "1" },
+    });
+
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain('id="rsc">1<');
+    expect(html).toContain('id="prefetch">1<');
+    expect(html).toContain('id="middleware-header">rebuilt<');
   });
 
   it("does not run middleware on /api routes", async () => {
