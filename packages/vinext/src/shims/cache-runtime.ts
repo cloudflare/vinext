@@ -1842,6 +1842,12 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
             if (!(excludesShortStale && isOmittedFromRender(cacheControl.stale))) {
               recordRequestScopedCacheControl(cacheControl);
             }
+            // As the leader's `excludeUnprefetchableRejection` does, the build's
+            // static shell validation suspends on a short-lived entry.
+            if (rejected && excludesShortStale) {
+              const staticShellHole = suspendDynamicEntryInStaticShell<TResult>(cacheControl);
+              if (staticShellHole) return staticShellHole;
+            }
             if (rejected && excludesShortStale && isUnprefetchableInRender(cacheControl.stale)) {
               markDynamicUsage();
               const suspended = suspendInPprFallbackShell<TResult>('dynamic "use cache"');

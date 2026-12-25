@@ -354,4 +354,58 @@ describe("prerender static shell validation", () => {
     expect(await aborted(render, 2_000)).toBe(true);
     disposePrerenderStaticShellOwner(owner);
   });
+
+  // Next.js's prerender leaves a short-lived entry out of the static shell
+  // whichever caller reads it (use-cache-wrapper.ts): one that joins a fill
+  // whose function rejects can't complete the shell by catching the error
+  // either.
+  it("suspends a caller that joins a short-lived fill that rejects, like the fill's leader", async () => {
+    const { registerCachedFunction } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
+    const { setCacheHandler, MemoryCacheHandler, cacheLife } =
+      await import("../packages/vinext/src/shims/cache.js");
+    const { workUnitAsyncStorage } =
+      await import("../packages/vinext/src/shims/internal/work-unit-async-storage.js");
+    setCacheHandler(new MemoryCacheHandler());
+
+    let calls = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const failing = registerCachedFunction(async () => {
+      calls++;
+      cacheLife("seconds");
+      await gate;
+      throw new Error("failed to load");
+    }, "test:static-shell-shared-short-lived-rejection");
+
+    const renders = [startRender(), startRender()];
+    const outcomes: string[] = [];
+    // Two prerenders, as two routes of one build: the first leads the fill,
+    // the second joins it, and each page catches the error.
+    for (const [index, { render }] of renders.entries()) {
+      const controller = new AbortController();
+      void workUnitAsyncStorage.run(
+        { type: "prerender", renderSignal: controller.signal, route: "/page" },
+        () =>
+          runInPrerenderStaticShellRender(render, async () => {
+            try {
+              await failing();
+              outcomes[index] = "value";
+            } catch {
+              outcomes[index] = "caught";
+            }
+          }),
+      );
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    release();
+
+    for (const { render } of renders) {
+      expect(await aborted(render, 2_000)).toBe(true);
+      expect(render.hasHole).toBe(true);
+    }
+    expect(outcomes).toEqual([]);
+    expect(calls).toBe(1);
+    for (const { owner } of renders) disposePrerenderStaticShellOwner(owner);
+  });
 });
