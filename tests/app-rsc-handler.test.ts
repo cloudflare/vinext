@@ -2766,6 +2766,55 @@ describe("createAppRscHandler", () => {
     expect(response.body).toBeNull();
   });
 
+  it.each([
+    ["rejects", () => Promise.reject(new Error("cancel failed"))],
+    [
+      "throws",
+      () => {
+        throw new Error("cancel failed");
+      },
+    ],
+    ["never settles", () => new Promise<void>(() => {})],
+  ])(
+    "answers HEAD for App route handlers when cancelling the discarded body %s",
+    async (_case, cancel) => {
+      const route = createPageRoute({
+        __loadPage: undefined,
+        __loadRouteHandler() {},
+        page: null,
+        pattern: "/route",
+        routeHandler: { GET: () => new Response("get") },
+        routeSegments: ["route"],
+      });
+      const cancelSpy = vi.fn(cancel);
+      const body = new ReadableStream<Uint8Array>({ cancel: cancelSpy });
+      const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>(async () =>
+        Promise.resolve(new Response(body, { headers: { "x-handler": "head" } })),
+      );
+      const handler = createHandler({
+        configHeaders: [],
+        matchRoute: (pathname) => (pathname === "/route" ? { params: {}, route } : null),
+      });
+
+      const response = await Promise.race([
+        handler(
+          new Request("https://example.test/docs/route", { method: "HEAD" }),
+          null,
+          false,
+          dispatchResponseStage,
+        ),
+        new Promise<never>((_resolve, reject) =>
+          setTimeout(() => reject(new Error("HEAD response waited on body cancellation")), 1000),
+        ),
+      ]);
+
+      expect(cancelSpy).toHaveBeenCalledOnce();
+      expect(response.status).toBe(200);
+      expect(response.headers.get("x-handler")).toBe("head");
+      expect(response.body).toBeNull();
+    },
+  );
+
   it("bypasses the shared response stage for valid draft mode requests", async () => {
     const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>(async () =>
       Promise.resolve(new Response("draft")),
