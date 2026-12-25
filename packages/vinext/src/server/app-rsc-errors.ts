@@ -188,9 +188,6 @@ export function createRscOnErrorHandler(
   };
   // A Cache Components prerender renders a page again when its first render
   // errors, in RSC or SSR, as Next.js ignores both prospective renders' errors.
-  // A failing RSC render reaches SSR too, so only RSC notes its malformed
-  // navigation signals, which print once in debug builds.
-  const isRscRender = options.errorContext?.renderSource !== "server-rendering";
   // Prerender uses production bundles, but failures must reach the build
   // terminal even when speculative rendering skips the route. Instrumentation
   // alone is a no-op without a user hook. A digest may come from sanitization
@@ -255,8 +252,8 @@ export function createRscOnErrorHandler(
       getDigestForWellKnownError(error) ?? getDigestForWellKnownError(reportableError);
     if (wellKnownDigest !== undefined) {
       // A malformed navigation digest still fails the render, as the RSC
-      // error tracker classifies it.
-      if (isRscRender && isNavigationSignalError(error) && !isValidNavigationSignalError(error)) {
+      // error tracker classifies it, whether RSC or SSR reports it.
+      if (isNavigationSignalError(error) && !isValidNavigationSignalError(error)) {
         notePrerenderAttemptRenderError();
         deferPrerenderAttemptDebugError(reportableError);
       }

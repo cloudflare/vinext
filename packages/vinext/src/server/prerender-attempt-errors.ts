@@ -5,7 +5,7 @@ import { getOrCreateAls } from "vinext/shims/internal/als-registry";
  * held back until it is known whether the attempt is kept or rendered again.
  */
 export type PrerenderAttemptErrors = {
-  /** Whether the attempt's RSC render reported an error. */
+  /** Whether the attempt's RSC or SSR render reported an error. */
   hasRenderError: boolean;
   deferredLogs: Array<{
     error: unknown;
@@ -28,7 +28,7 @@ export function runWithPrerenderAttemptErrors<T>(state: PrerenderAttemptErrors, 
   return prerenderAttemptErrorsAls.run(state, fn);
 }
 
-/** Records that the current prerender attempt's RSC render reported an error. */
+/** Records that the current prerender attempt's RSC or SSR render reported an error. */
 export function notePrerenderAttemptRenderError(): void {
   const state = prerenderAttemptErrorsAls.getStore();
   if (state) state.hasRenderError = true;
@@ -36,10 +36,13 @@ export function notePrerenderAttemptRenderError(): void {
 
 /**
  * Holds back an error the current prerender attempt never logs, so that a
- * discarded attempt can still print it when build debugging is on.
+ * discarded attempt can still print it when build debugging is on. An error
+ * that reaches both the RSC and the SSR render is held back once.
  */
 export function deferPrerenderAttemptDebugError(error: unknown): void {
-  prerenderAttemptErrorsAls.getStore()?.deferredLogs.push({ error, log() {} });
+  const state = prerenderAttemptErrorsAls.getStore();
+  if (!state || state.deferredLogs.some((entry) => entry.error === error)) return;
+  state.deferredLogs.push({ error, log() {} });
 }
 
 /**

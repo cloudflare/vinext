@@ -3611,6 +3611,8 @@ describe("app page dispatch", () => {
       onRender?: (render: number) => void;
       /** Extra values a render reports to onError, after its own error. */
       extraErrors?: (render: number) => unknown[];
+      /** Values a render's SSR pass reports to its own onError handler. */
+      ssrErrors?: (render: number) => unknown[];
       /** Renders whose RSC stream fails. */
       failingStreams?: (render: number) => boolean;
       /** The request's execution context, as the prerender server installs it. */
@@ -3622,19 +3624,28 @@ describe("app page dispatch", () => {
       const reportedErrors: unknown[] = [];
       let renders = 0;
       const { options: dispatchOptions } = createDispatchOptions({
-        createRscOnErrorHandler: (pathname, routePath) =>
+        createRscOnErrorHandler: (pathname, routePath, overrides) =>
           createRscOnErrorHandler({
             errorContext: {
               routerKind: "App Router",
               routePath,
               routeType: "render",
               revalidateReason: undefined,
+              ...overrides,
             },
             reportRequestError(error) {
               reportedErrors.push(error);
             },
             requestInfo: { path: pathname, method: "GET", headers: {} },
           }),
+        loadSsrHandler: async () => ({
+          async handleSsr(_rscStream, _navigationContext, _fontData, captureOptions) {
+            for (const error of options.ssrErrors?.(renders) ?? []) {
+              captureOptions?.onSsrError?.(error);
+            }
+            return createStream(["<html>page</html>"]);
+          },
+        }),
         pprFallbackShell: options.pprFallbackShell,
         pprRuntime: "pprRuntime" in options ? options.pprRuntime : appPagePprRuntime,
         renderToReadableStream(_element, renderOptions) {
@@ -3908,6 +3919,34 @@ describe("app page dispatch", () => {
       });
 
       expect(result.renders).toBe(2);
+    });
+
+    it("renders a page again when its first SSR render throws a malformed navigation signal", async () => {
+      const result = await prerender({
+        failingRenders: () => false,
+        ssrErrors: (render) =>
+          render === 1
+            ? [Object.assign(new Error("broken"), { digest: "NEXT_REDIRECT;broken" })]
+            : [],
+      });
+
+      expect(result.renders).toBe(2);
+      expect(result.loggedErrors).toEqual([]);
+    });
+
+    it("prints a malformed navigation signal that RSC and SSR both report once when build debugging is on", async () => {
+      vi.stubEnv("NEXT_DEBUG_BUILD", "1");
+      const broken = Object.assign(new Error("broken"), { digest: "NEXT_REDIRECT;broken" });
+      const result = await prerender({
+        extraErrors: (render) => (render === 1 ? [broken] : []),
+        failingRenders: () => false,
+        ssrErrors: (render) => (render === 1 ? [broken] : []),
+      });
+
+      expect(result.renders).toBe(2);
+      expect(result.loggedErrors.map((error) => error.message)).toEqual([
+        expect.stringContaining("Route /posts/[slug] errored during the prospective render."),
+      ]);
     });
 
     it("renders a page again with the fetch revalidate seeded for it", async () => {
