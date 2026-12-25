@@ -3622,7 +3622,7 @@ describe("app page dispatch", () => {
       failingStreams?: (render: number) => boolean;
       /** The request's execution context, as the prerender server installs it. */
       executionContext?: ExecutionContextLike;
-      /** Renders whose RSC stream never ends, as one a request API read holds. */
+      /** Renders whose RSC stream and document never end, as one a request API read holds. */
       hangingStreams?: (render: number) => boolean;
       /** Runs the dispatch in the prerender's work unit, as the prerender server does. */
       inPrerenderWorkUnit?: boolean;
@@ -3652,6 +3652,7 @@ describe("app page dispatch", () => {
             for (const error of options.ssrErrors?.(renders) ?? []) {
               captureOptions?.onSsrError?.(error);
             }
+            if (options.hangingStreams?.(renders)) return new ReadableStream<Uint8Array>();
             return createStream(["<html>page</html>"]);
           },
         }),
@@ -3839,7 +3840,9 @@ describe("app page dispatch", () => {
       expect(result.body).toBe("<html>page</html>");
     });
 
-    it("renders again when a request API read holds an attempt that errored", async () => {
+    it("keeps an attempt that errored while a request API read still holds it", async () => {
+      // The held attempt can't be cancelled, so rendering again would run
+      // beside it. It ends the prerender as dynamic, as a single render did.
       const result = await prerender({
         failingRenders: (render) => render === 1,
         hangingStreams: (render) => render === 1,
@@ -3849,10 +3852,10 @@ describe("app page dispatch", () => {
         },
       });
 
-      expect(result.renders).toBe(2);
-      expect(result.status).toBe(200);
-      expect(result.body).toBe("<html>page</html>");
-      expect(result.loggedErrors).toEqual([]);
+      expect(result.renders).toBe(1);
+      expect(result.body).toBe("");
+      expect(result.headers.get("cache-control")).toBe("no-store, must-revalidate");
+      expect(result.loggedErrors).toEqual([result.renderedErrors[0]]);
     });
 
     it("ends the prerender for a request API read of an attempt it keeps", async () => {

@@ -64,7 +64,8 @@ async function readResponse(
  * whole body never waits on them. A request API read in the attempt ends the
  * attempt, not the owner's prerender, as Next.js's prospective render tracks
  * no dynamic usage: the read is recorded in `bailout`, and the owner hears of
- * it only if the attempt is kept.
+ * it only if the attempt is kept. An attempt the read still holds a task later
+ * ends with a `bailout` result, while its read goes on.
  */
 async function readAttempt(
   store: PrerenderStore | undefined,
@@ -165,7 +166,10 @@ export async function renderAppPagePrerenderWithRetry(
     restoreMarker();
   }
 
-  if (!attempt.hasRenderError) {
+  // Only an attempt that settled is rendered again. One a request API read
+  // still holds can't be cancelled (React's render takes no signal), so it is
+  // kept rather than left to change the request's state under the next render.
+  if (!attempt.hasRenderError || result.kind === "bailout") {
     for (const effect of attempt.keptEffects) effect();
     for (const entry of attempt.deferredLogs) entry.log();
     // The kept attempt's request API read ends the prerender, as a single
