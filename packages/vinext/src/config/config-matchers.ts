@@ -421,6 +421,8 @@ function _matchConditionValue(
   return actualValue === expectedValue ? _emptyParams() : null;
 }
 
+export type QueryMatchMode = "first-value" | "every-value";
+
 /**
  * Check a single has/missing condition against request context.
  * Returns captured params when the condition is satisfied, or null otherwise.
@@ -428,6 +430,8 @@ function _matchConditionValue(
 function matchSingleCondition(
   condition: HasCondition,
   ctx: RequestContext,
+  mode: "has" | "missing" = "has",
+  queryMatchMode: QueryMatchMode = "first-value",
 ): Record<string, string> | null {
   switch (condition.type) {
     case "header": {
@@ -443,6 +447,24 @@ function matchSingleCondition(
     case "query": {
       const queryValues = ctx.query.getAll(condition.key);
       if (queryValues.length === 0) return null;
+      if (queryMatchMode === "every-value") {
+        if (mode === "missing") {
+          return queryValues.every(
+            (value) =>
+              value !== "" &&
+              (!condition.value || _matchConditionValue(value, condition.value) !== null),
+          )
+            ? _emptyParams()
+            : null;
+        }
+        for (const value of queryValues) {
+          if (!value) continue;
+          if (!condition.value) return _emptyParams();
+          const matched = _matchConditionValue(value, condition.value);
+          if (matched) return matched;
+        }
+        return null;
+      }
       // Next.js checks presence against the parsed value, and a duplicate key
       // is a truthy array even when its values are empty.
       if (!condition.value && queryValues.length > 1) return _emptyParams();
@@ -487,12 +509,13 @@ function collectConditionParams(
   has: HasCondition[] | undefined,
   missing: HasCondition[] | undefined,
   ctx: RequestContext,
+  queryMatchMode: QueryMatchMode = "first-value",
 ): Record<string, string> | null {
   const params = _emptyParams();
 
   if (has) {
     for (const condition of has) {
-      const conditionParams = matchSingleCondition(condition, ctx);
+      const conditionParams = matchSingleCondition(condition, ctx, "has", queryMatchMode);
       if (!conditionParams) return null;
       Object.assign(params, conditionParams);
     }
@@ -500,7 +523,7 @@ function collectConditionParams(
 
   if (missing) {
     for (const condition of missing) {
-      if (matchSingleCondition(condition, ctx)) return null;
+      if (matchSingleCondition(condition, ctx, "missing", queryMatchMode)) return null;
     }
   }
 
@@ -511,8 +534,9 @@ export function checkHasConditions(
   has: HasCondition[] | undefined,
   missing: HasCondition[] | undefined,
   ctx: RequestContext,
+  queryMatchMode: QueryMatchMode = "first-value",
 ): boolean {
-  return collectConditionParams(has, missing, ctx) !== null;
+  return collectConditionParams(has, missing, ctx, queryMatchMode) !== null;
 }
 
 /**
