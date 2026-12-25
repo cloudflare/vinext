@@ -863,7 +863,7 @@ type PendingUncachedFetch = { url?: string };
  */
 class ConsumptionTrackedPromise<T> extends Promise<T> {
   pending: PendingUncachedFetch | undefined;
-  /** A fetch the static shell validation left unissued; consuming it opens a hole. */
+  /** A fetch the static shell validation left unissued; consuming it opens a hole until it settles. */
   opensStaticShellHole = false;
 
   static track<T>(source: PromiseLike<T>, pending: PendingUncachedFetch): Promise<T> {
@@ -958,8 +958,14 @@ function carryPendingFetch<T>(
     if (pending) promise.pending = pending;
     if (opensStaticShellHole) {
       promise.opensStaticShellHole = true;
-      // The native `then`: consuming it here mustn't record the fetch or open a hole.
-      void Promise.prototype.then.call(promise, undefined, () => {});
+      // Once it settles (its render's request is done, or a `catch()` handler
+      // gave a value), it's a normal promise for later consumers, as Next.js's
+      // hanging promise is. The native `then`: consuming it here mustn't
+      // record the fetch or open a hole.
+      const settled = () => {
+        promise.opensStaticShellHole = false;
+      };
+      void Promise.prototype.then.call(promise, settled, settled);
     }
   }
   return promise;
