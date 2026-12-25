@@ -16,6 +16,8 @@ import {
   runInPrerenderStaticShellRender,
   runWithPrerenderStaticShellOwner,
   suspendForPrerenderStaticShell,
+  suspendForPrerenderStaticShellOnCallerRead,
+  trackPrerenderStaticShellCallerRead,
   trackPrerenderStaticShellModuleLoad,
   trackPrerenderStaticShellTask,
   type PrerenderStaticShellHtml,
@@ -102,6 +104,69 @@ describe("prerender static shell validation", () => {
       "Route /page used connection() during prerendering but the render was aborted.",
     );
     expect(settled).toEqual(["rejected"]);
+  });
+
+  // Like Next.js, which tracks a hanging promise's use (`trackPromiseUsed` in
+  // server/dynamic-rendering-utils.ts): a request data access nobody reads
+  // holds no part of the shell up.
+  it("opens a hole only once the application reads it", async () => {
+    const { owner, render } = startRender();
+    const hole = runInPrerenderStaticShellRender(render, () =>
+      suspendForPrerenderStaticShell<void>("headers()"),
+    );
+    if (!hole) throw new Error("expected a hole");
+
+    // Well past the quiet window.
+    expect(await aborted(render, 120)).toBe(false);
+    expect(render.hasHole).toBe(false);
+
+    // `await` reaches the hole's own `then`.
+    void (async () => {
+      await hole;
+    })().catch(() => {});
+    expect(await aborted(render, 2_000)).toBe(true);
+    expect(render.hasHole).toBe(true);
+    disposePrerenderStaticShellOwner(owner);
+  });
+
+  it("opens a hole an API's own code returns only once its caller reads the API's promise", async () => {
+    const { owner, render } = startRender();
+    // An explicit `no-store` fetch: the fetch's own async code returns the
+    // hole from inside a tracked task, which the hole releases.
+    const fetched = runInPrerenderStaticShellRender(render, () =>
+      trackPrerenderStaticShellCallerRead(() =>
+        trackPrerenderStaticShellTask(async () => {
+          await Promise.resolve();
+          return suspendForPrerenderStaticShellOnCallerRead<string>("fetch()") ?? "issued";
+        }),
+      ),
+    );
+
+    expect(await aborted(render, 120)).toBe(false);
+    expect(render.hasHole).toBe(false);
+    expect(render.pendingTasks).toBe(0);
+
+    void fetched.catch(() => {});
+    expect(await aborted(render, 2_000)).toBe(true);
+    expect(render.hasHole).toBe(true);
+    disposePrerenderStaticShellOwner(owner);
+  });
+
+  it("opens a hole an API's own code returns after its caller already read the API's promise", async () => {
+    const { owner, render } = startRender();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const fetched = runInPrerenderStaticShellRender(render, () =>
+      trackPrerenderStaticShellCallerRead(async () => {
+        await gate;
+        return suspendForPrerenderStaticShellOnCallerRead<string>("fetch()") ?? "issued";
+      }),
+    );
+    void fetched.catch(() => {});
+    release();
+    expect(await aborted(render, 2_000)).toBe(true);
+    expect(render.hasHole).toBe(true);
+    disposePrerenderStaticShellOwner(owner);
   });
 
   it("aborts a render still waiting on a hole before the hole rejects", async () => {
@@ -335,7 +400,7 @@ describe("prerender static shell validation", () => {
       finishFill = resolve;
     });
     const call = runInPrerenderStaticShellRender(render, () => {
-      void suspendForPrerenderStaticShell("connection()");
+      void suspendForPrerenderStaticShell("connection()")?.catch(() => {});
       return trackPrerenderStaticShellTask(
         async (inputReady) => {
           inputReady();

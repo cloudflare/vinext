@@ -5064,7 +5064,10 @@ describe("fetch cache shim", () => {
         });
         // Its own render suspends on it.
         runInPrerenderStaticShellRender(first.render, () => {
-          void caught.then(() => {});
+          void caught.then(
+            () => {},
+            () => {},
+          );
         });
         expect(first.render.hasHole).toBe(true);
 
@@ -5104,7 +5107,10 @@ describe("fetch cache shim", () => {
         expect(second.render.hasHole).toBe(false);
 
         runInPrerenderStaticShellRender(first.render, () => {
-          void derived.then(() => {});
+          void derived.then(
+            () => {},
+            () => {},
+          );
         });
         expect(first.render.hasHole).toBe(true);
         expect(second.render.hasHole).toBe(false);
@@ -5124,6 +5130,26 @@ describe("fetch cache shim", () => {
       await expect(pending).rejects.toThrow(
         "Route /page used fetch() during prerendering but the render was aborted.",
       );
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    // Like Next.js's hanging promise, which holds a prerender up only where
+    // something awaits it: the fetch's own code returning the hole isn't a read.
+    it("opens the hole of an explicit no-store fetch only once the caller reads it", async () => {
+      const { owner, render } = startStaticShellRender();
+      try {
+        const pending = runInPrerenderStaticShellRender(render, () =>
+          fetch("https://api.example.com/static-shell-no-store-unread", { cache: "no-store" }),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        expect(render.hasHole).toBe(false);
+        expect(render.pendingTasks).toBe(0);
+
+        void pending.catch(() => {});
+        expect(render.hasHole).toBe(true);
+      } finally {
+        disposePrerenderStaticShellOwner(owner);
+      }
       expect(fetchMock).not.toHaveBeenCalled();
     });
 

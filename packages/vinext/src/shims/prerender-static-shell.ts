@@ -10,7 +10,9 @@
  * `isAppPageAllowedToBlock`).
  *
  * Like Next.js's prerender, the build's page render suspends at each such
- * access (a "hole") instead of reading request data. Once the render has gone
+ * access (a "hole") instead of reading request data. A hole counts once the
+ * application reads its promise: an access nobody awaits holds nothing up, as
+ * a hanging promise nothing awaits doesn't in Next.js. Once the render has gone
  * quiet (no tracked `"use cache"` or `fetch` work in flight, and no new Flight
  * output for a short window), the page's Flight render is aborted in one step,
  * as Next.js's prerender stops at its abort signal. Holes inside a
@@ -31,6 +33,7 @@
  */
 import { getOrCreateAls } from "./internal/als-registry.js";
 import { makeHangingPromise } from "./internal/make-hanging-promise.js";
+import { trackPromiseUse } from "./internal/track-promise-use.js";
 
 /** The digest of the abort's error as it crosses from Flight to SSR. */
 const HOLE_DIGEST = "VINEXT_PRERENDER_STATIC_SHELL_HOLE";
@@ -289,9 +292,35 @@ export function makePrerenderStaticShellHangingPromise<T>(expression: string): P
 }
 
 /**
- * Suspends a request data access in the page render of a build prerender that
- * validates its static shell, as Next.js's prerender does. Returns null
- * anywhere else, where the caller reads the request as usual.
+ * A request data access that suspends the page render of a build prerender
+ * validating its static shell.
+ */
+export type PrerenderStaticShellHole<T> = {
+  /**
+   * Pending while the render validates, rejected once its request is done.
+   * Reading it opens nothing: whoever hands it to the application opens the
+   * hole once the application reads it.
+   */
+  readonly promise: Promise<T>;
+  /**
+   * The render now waits on the hole: once it goes quiet, it is aborted.
+   * Like Next.js's prerender, where a hanging promise nothing awaits holds
+   * no part of the shell up, an access the application never reads leaves
+   * the render as it was.
+   */
+  readonly open: () => void;
+};
+
+function openHole(render: PrerenderStaticShellRender): void {
+  if (!isRenderValidating(render)) return;
+  render.hasHole = true;
+  scheduleAbortCheck(render);
+}
+
+/**
+ * Creates the hole a request data access leaves in the page render of a build
+ * prerender that validates its static shell, as Next.js's prerender does.
+ * Returns null anywhere else, where the caller reads the request as usual.
  *
  * The hole stays pending while the render validates, so no application code
  * can catch it and complete the shell. Like Next.js's hanging promises on
@@ -299,13 +328,94 @@ export function makePrerenderStaticShellHangingPromise<T>(expression: string): P
  * after the Flight render was aborted: a promise kept past the render, such
  * as one a later request awaits through module scope, doesn't hang forever.
  */
-export function suspendForPrerenderStaticShell<T>(expression: string): Promise<T> | null {
+export function createPrerenderStaticShellHole<T>(
+  expression: string,
+): PrerenderStaticShellHole<T> | null {
   const render = activeRender();
   if (!render) return null;
-  render.hasHole = true;
+  // The tracked tasks the hole is created in (a no-store fetch) return it and
+  // never settle, read or not: they hold nothing off.
   for (const task of taskStackAls.getStore() ?? []) task.settle();
-  scheduleAbortCheck(render);
-  return makeHangingPromise<T>(render.lifetime.signal, render.route, expression);
+  return {
+    promise: makeHangingPromise<T>(render.lifetime.signal, render.route, expression),
+    open: () => openHole(render),
+  };
+}
+
+/**
+ * Suspends a request data access in the page render of a build prerender that
+ * validates its static shell (see `createPrerenderStaticShellHole`). The hole
+ * opens once the application reads the returned promise (`await`, `then`,
+ * `catch`, `finally`, or React's `use()` and Flight serialization, which go
+ * through `then`), as Next.js tracks a hanging promise's use
+ * (`trackPromiseUsed` in server/dynamic-rendering-utils.ts). Returns null
+ * outside such a render.
+ */
+export function suspendForPrerenderStaticShell<T>(expression: string): Promise<T> | null {
+  const hole = createPrerenderStaticShellHole<T>(expression);
+  return hole ? trackPromiseUse(hole.promise, hole.open) : null;
+}
+
+/**
+ * The application's read of the promise a request data API hands it, when
+ * the API leaves its hole on the way, after work of its own (an explicit
+ * `no-store` fetch, a `"use cache"` call): the API's own code waits on the
+ * hole, which mustn't count as the application reading it.
+ */
+type PrerenderStaticShellCallerRead = { read: boolean; readonly holes: (() => void)[] };
+
+const callerReadAls = getOrCreateAls<PrerenderStaticShellCallerRead>(
+  "vinext.prerenderStaticShell.callerRead.als",
+);
+
+/**
+ * Runs a request data API's work for its caller. A hole the work leaves with
+ * `suspendForPrerenderStaticShellOnCallerRead` opens only once `read` is
+ * called, when the application reads the promise the API returns. Returns
+ * null for `read` outside a render that validates its static shell.
+ */
+export function runForPrerenderStaticShellCaller<T>(fn: () => T): {
+  result: T;
+  read: (() => void) | null;
+} {
+  if (!activeRender()) return { result: fn(), read: null };
+  const caller: PrerenderStaticShellCallerRead = { read: false, holes: [] };
+  const result = callerReadAls.run(caller, fn);
+  return {
+    result,
+    read: () => {
+      if (caller.read) return;
+      caller.read = true;
+      for (const open of caller.holes.splice(0)) open();
+    },
+  };
+}
+
+/**
+ * `runForPrerenderStaticShellCaller` for an API that returns its promise as
+ * is: the hole opens once the application reads the returned promise.
+ */
+export function trackPrerenderStaticShellCallerRead<T>(fn: () => Promise<T>): Promise<T> {
+  const { result, read } = runForPrerenderStaticShellCaller(fn);
+  return read ? trackPromiseUse(result, read) : result;
+}
+
+/**
+ * Suspends a request data access that a request data API's own code returns
+ * through its caller's promise (see `runForPrerenderStaticShellCaller`): the
+ * hole opens once the application reads that promise. Without a caller, it
+ * opens at once. Returns null outside a render that validates its static
+ * shell.
+ */
+export function suspendForPrerenderStaticShellOnCallerRead<T>(
+  expression: string,
+): Promise<T> | null {
+  const hole = createPrerenderStaticShellHole<T>(expression);
+  if (!hole) return null;
+  const caller = callerReadAls.getStore();
+  if (caller && !caller.read) caller.holes.push(hole.open);
+  else hole.open();
+  return hole.promise;
 }
 
 export type PrerenderStaticShellHtml = {

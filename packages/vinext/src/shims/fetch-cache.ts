@@ -56,9 +56,12 @@ import {
   isInPrerenderStaticShellRender,
   makePrerenderStaticShellHangingPromise,
   type PrerenderStaticShellRender,
+  runForPrerenderStaticShellCaller,
   suspendForPrerenderStaticShell,
+  suspendForPrerenderStaticShellOnCallerRead,
   trackPrerenderStaticShellTask,
 } from "./prerender-static-shell.js";
+import { trackPromiseUse } from "./internal/track-promise-use.js";
 import {
   getRequestContext,
   isInsideUnifiedScope,
@@ -871,6 +874,12 @@ class ConsumptionTrackedPromise<T> extends Promise<T> {
    * render's lifetime, as Next.js's hanging promise is.
    */
   staticShellRender: PrerenderStaticShellRender | undefined;
+  /**
+   * Opens a hole the fetch's own code left in the validating render (an
+   * explicit `no-store`) once the caller reads this promise: `then`, `catch`
+   * or `finally`.
+   */
+  staticShellCallerRead: (() => void) | undefined;
 
   static track<T>(source: PromiseLike<T>, pending: PendingUncachedFetch): Promise<T> {
     const tracked = new ConsumptionTrackedPromise<T>((resolve, reject) => {
@@ -898,6 +907,7 @@ class ConsumptionTrackedPromise<T> extends Promise<T> {
     onfulfilled?: ((value: T) => TResult1 | PromiseLike<TResult1>) | null,
     onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null,
   ): Promise<TResult1 | TResult2> {
+    this.staticShellCallerRead?.();
     recordPendingFetch(this.pending);
     const pending = this.pending;
     if (this.staticShellRender && this.staticShellRender === getPrerenderStaticShellRender()) {
@@ -921,6 +931,7 @@ class ConsumptionTrackedPromise<T> extends Promise<T> {
   override catch<TResult = never>(
     onrejected?: ((reason: unknown) => TResult | PromiseLike<TResult>) | null,
   ): Promise<T | TResult> {
+    this.staticShellCallerRead?.();
     const pending = this.pending;
     const result = super.then(
       undefined,
@@ -935,6 +946,7 @@ class ConsumptionTrackedPromise<T> extends Promise<T> {
   }
 
   override finally(onfinally?: (() => void) | null): Promise<T> {
+    this.staticShellCallerRead?.();
     const pending = this.pending;
     const run =
       typeof onfinally === "function"
@@ -1015,7 +1027,9 @@ function recordAutoNoCacheFetchObservation(
  */
 function suspendUncachedPageFetch(): Promise<Response> | null {
   if (isInsideAnyCacheScope()) return null;
-  return suspendForPrerenderStaticShell<Response>("fetch()");
+  // The fetch's own code returns the hole: it opens once the caller reads the
+  // promise `fetch()` returned (see the fetch wrapper below).
+  return suspendForPrerenderStaticShellOnCallerRead<Response>("fetch()");
 }
 
 function markUncachedFetchForPageOutput(input: string | URL | Request): void {
@@ -1966,12 +1980,22 @@ function createPatchedFetch(): typeof globalThis.fetch {
         );
       }
     }
-    // The build's static shell validation waits for the fetch.
+    // The build's static shell validation waits for the fetch. A fetch it
+    // leaves hanging (an explicit `no-store`) opens its hole once the caller
+    // reads the returned promise, not when the fetch's own code returns it.
     const run = () =>
       trackPrerenderStaticShellTask(() =>
         traceAppFetch(input, init, (span) => patchedFetch(input, init, span)),
       );
-    return tracksUncachedFetches ? recordUncachedFetchWhenConsumed(run) : run();
+    const { result, read } = runForPrerenderStaticShellCaller(() =>
+      tracksUncachedFetches ? recordUncachedFetchWhenConsumed(run) : run(),
+    );
+    if (!read) return result;
+    if (result instanceof ConsumptionTrackedPromise) {
+      result.staticShellCallerRead = read;
+      return result;
+    }
+    return trackPromiseUse(result, read);
   }) as typeof globalThis.fetch;
 }
 

@@ -86,7 +86,8 @@ import { workUnitAsyncStorage } from "./internal/work-unit-async-storage.js";
 import { suppressHangingPromiseAbortRejections } from "./internal/make-hanging-promise.js";
 import {
   isInPrerenderStaticShellRender,
-  suspendForPrerenderStaticShell,
+  suspendForPrerenderStaticShellOnCallerRead,
+  trackPrerenderStaticShellCallerRead,
   trackPrerenderStaticShellTask,
 } from "./prerender-static-shell.js";
 import type { VinextCacheFunctionInvocation } from "../server/multi-stage.js";
@@ -166,7 +167,9 @@ function suspendDynamicEntryInStaticShell<T>(life: CacheEntryLife | undefined): 
     (life.stale !== undefined && life.stale < MIN_PREFETCHABLE_STALE);
   if (!excluded || !isInPrerenderStaticShellRender()) return null;
   markDynamicUsage();
-  const hole = suspendForPrerenderStaticShell<T>('dynamic "use cache"');
+  // The call returns the hole through its caller's promise: it opens once the
+  // caller reads it (see `invoke` in `registerCachedFunction`).
+  const hole = suspendForPrerenderStaticShellOnCallerRead<T>('dynamic "use cache"');
   // Like Next.js, which ends the call's cache read before it returns the
   // hanging promise, the call stops holding the owning prerender open.
   if (hole) useCacheFillTimeoutStorage.getStore()?.endRead?.();
@@ -1434,7 +1437,18 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
   const isDevPrivate = isDev && cacheVariant === "private";
   const devRegistrationKey = isDevPrivate ? `:dev-registration:${nextDevRegistrationId()}` : "";
 
+  // In the build's render that validates its static shell, a hole the call
+  // leaves (a private cache, a short-lived entry) opens once the caller reads
+  // the call's promise, as Next.js's hanging promise holds the shell up only
+  // where something awaits it: a call nobody reads holds nothing up.
   const invoke = (
+    args: TArgs,
+    caller: (...args: never[]) => unknown,
+    replay?: CacheFlightArguments,
+  ): Promise<TResult> =>
+    trackPrerenderStaticShellCallerRead(() => invokeForCaller(args, caller, replay));
+
+  const invokeForCaller = (
     args: TArgs,
     // The function the call came through, where the timeout error's stack starts.
     caller: (...args: never[]) => unknown,
@@ -1459,7 +1473,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       // `makeUnknownRuntimeDataHangingPromise` for a private cache, the build's
       // render that validates its static shell suspends here: outside
       // `<Suspense>` it fails the route.
-      const staticShellHole = suspendForPrerenderStaticShell<TResult>(expression);
+      const staticShellHole = suspendForPrerenderStaticShellOnCallerRead<TResult>(expression);
       if (staticShellHole) return staticShellHole;
       const workUnit = workUnitAsyncStorage.getStore();
       const isPrerenderWorkUnit =
