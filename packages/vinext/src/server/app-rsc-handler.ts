@@ -3446,9 +3446,11 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         return withUnmatchedRouteCacheControl(await composeResponseStageResponse(response));
       }
 
-      if (isUnrewrittenPrerenderNotFound()) {
-        // The build's 404 page: vinext stores no partial shell for it, so its
-        // request APIs read the build request (see `preparePrerenderRequestApiBailout`).
+      // Routing ended in a miss, so the build's 404 request is rendering its
+      // 404 page even if a rewrite took it to another unmatched path. vinext
+      // stores no partial shell for it, so its request APIs read the build
+      // request (see `preparePrerenderRequestApiBailout`).
+      if (isPrerenderNotFoundRequest(request) && isPrerenderNotFoundPathname(pathname)) {
         const headersContext = getHeadersContext();
         if (headersContext) headersContext.prerenderNotFound = true;
       }
