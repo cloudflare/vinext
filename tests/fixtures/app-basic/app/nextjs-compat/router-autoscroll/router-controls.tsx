@@ -8,6 +8,7 @@ type RouterAutoscrollControls = {
   pushThenRefresh: (href: string) => void;
   pushNoScroll: (href: string) => void;
   refresh: () => void;
+  replace: (href: string) => void;
 };
 
 declare global {
@@ -30,6 +31,7 @@ export function RouterAutoscrollControls() {
       },
       pushNoScroll: (href) => router.push(href, { scroll: false }),
       refresh: () => router.refresh(),
+      replace: (href) => router.replace(href),
     };
     window.__vinextRouterAutoscroll = controls;
 

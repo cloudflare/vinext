@@ -84,6 +84,7 @@ import { retryScrollTo, scrollToHashTargetOnNextFrame } from "vinext/shims/hash-
 import { AppRouterScrollCommitProvider } from "vinext/shims/app-router-scroll";
 import {
   beginAppRouterScrollIntent,
+  clearAppRouterScrollIntent,
   consumeAppRouterScrollIntent,
   type AppRouterScrollIntent,
 } from "vinext/shims/app-router-scroll-state";
@@ -3813,6 +3814,12 @@ function bootstrapHydration(
       restorePopstateScrollPosition(historyState);
       return;
     }
+    // The traversal leaves the page an earlier navigation was scrolling to,
+    // whether or not that navigation has committed. Like Next.js, which puts
+    // the scroll on the segments a navigation creates and none on a
+    // traversal's, drop it: the fallback navigateClientSide schedules once the
+    // response ends would scroll the restored page to the top.
+    clearAppRouterScrollIntent();
     if (canRestoreSnapshot) {
       const snapshotNavigationId = browserNavigationController.beginNavigation();
       // A traversal discards the Server Action in flight, as any navigation
