@@ -39,15 +39,18 @@ type PrerenderAttemptWork = {
   bailout?: { expression: string; onBailout?: (ended: boolean) => void };
   /** Its `"use cache"` reads that haven't settled yet. */
   cacheReads: Set<Promise<void>>;
+  /** Set once the attempt is discarded, for its work unit to report. */
+  discarded: boolean;
 };
 
 /**
  * Waits for a discarded attempt's `"use cache"` reads, such as one its page
  * didn't wait on, as Next.js awaits `cacheSignal.cacheReady()` before its
- * final render: a fill that settles later would add its tags and cache life
- * to the next render's. Like the owner's wait, a read started by work a
- * settled one resumes still counts. Each fill settles by its timeout at the
- * latest.
+ * final render, so the next render finds what they fill. Like the owner's
+ * wait, a read started by work a settled one resumes still counts. Each fill
+ * settles by its timeout at the latest. A read the attempt starts later, such
+ * as by work React chains across immediates, can't reach the next render:
+ * the attempt's work unit reports it discarded.
  */
 async function waitForAttemptCacheReads(reads: Set<Promise<void>>): Promise<void> {
   for (;;) {
@@ -116,6 +119,7 @@ async function readAttempt(
       void settled.then(() => work.cacheReads.delete(settled));
       store.trackPrerenderCacheRead?.(settled);
     },
+    isPrerenderAttemptDiscarded: () => work.discarded,
   };
   const read = workUnitAsyncStorage.run(attemptStore, () =>
     readResponse(render, () => controller.abort()),
@@ -183,7 +187,7 @@ export async function renderAppPagePrerenderWithRetry(
   };
   const workUnit = workUnitAsyncStorage.getStore();
   const store = workUnit?.type === "prerender" ? workUnit : undefined;
-  const work: PrerenderAttemptWork = { cacheReads: new Set() };
+  const work: PrerenderAttemptWork = { cacheReads: new Set(), discarded: false };
   const restoreMarker = deferPrerenderSpecialErrorMarker(attempt);
   let result: PrerenderAttemptResult;
   try {
@@ -202,6 +206,9 @@ export async function renderAppPagePrerenderWithRetry(
   // still holds can't be cancelled (React's render takes no signal), so it is
   // kept rather than left to change the request's state under the next render.
   if (result.kind === "bailout" || (!attempt.hasRenderError && !failure)) {
+    // What the attempt reports from here on, such as a sibling's error after
+    // a request API read ended it, is logged and reported at once.
+    attempt.kept = true;
     for (const effect of attempt.keptEffects) effect();
     for (const entry of attempt.deferredLogs) entry.log();
     // The kept attempt's request API read ends the prerender, as a single
@@ -213,6 +220,10 @@ export async function renderAppPagePrerenderWithRetry(
     return rebuildResponse(read);
   }
 
+  // Like Next.js's prospective render, which records its cache metadata on
+  // its own prerender store, a `"use cache"` call of the attempt that settles
+  // from here on leaves the request's tags, cache life and dynamic usage alone.
+  work.discarded = true;
   const printsDiscardedErrors = isBuildDebugLoggingEnabled();
   for (const entry of attempt.deferredLogs) {
     entry.release?.();

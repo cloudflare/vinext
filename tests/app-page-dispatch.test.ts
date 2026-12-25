@@ -110,8 +110,10 @@ import {
   type NavigationContext,
 } from "../packages/vinext/src/shims/navigation.js";
 import { notFound } from "../packages/vinext/src/shims/navigation-errors.js";
+import { registerCachedFunction } from "../packages/vinext/src/shims/cache-runtime.js";
+import type { PrerenderStore } from "../packages/vinext/src/shims/internal/work-unit-async-storage.js";
 import { SIBLING_PAGE_INTERCEPT_SLOT_KEY } from "../packages/vinext/src/server/app-rsc-route-matching.js";
-import { cacheLife } from "../packages/vinext/src/shims/cache.js";
+import { cacheLife, cacheTag } from "../packages/vinext/src/shims/cache.js";
 import {
   setCurrentFetchCacheMode,
   setCurrentFetchRevalidate,
@@ -3951,6 +3953,130 @@ describe("app page dispatch", () => {
       expect(JSON.parse(result.headers.get(VINEXT_PRERENDER_CACHE_LIFE_HEADER) ?? "null")).toEqual(
         expect.objectContaining({ revalidate: 60 }),
       );
+    });
+
+    it("keeps a discarded attempt's cache read that work chained across immediates starts later out of the next render", async () => {
+      // Like React rendering outlined work across chained immediates, the
+      // attempt's work outlasts the cache-ready window and starts a read
+      // once the page renders again. Next.js's prospective render records
+      // that read's tags and cache life on its own prerender store.
+      const readLate = registerCachedFunction(async () => {
+        cacheLife({ stale: 300, revalidate: 5, expire: 3600 });
+        cacheTag("discarded-late-read");
+        return "late";
+      }, "test:prerender-attempt:late-read");
+      let secondRenderStarted = false;
+      let lateRead: Promise<unknown> | undefined;
+      let startedLateRead!: () => void;
+      const lateReadStarted = new Promise<void>((resolve) => {
+        startedLateRead = resolve;
+      });
+      const result = await prerender({
+        failingRenders: (render) => render === 1,
+        inPrerenderWorkUnit: true,
+        onRender(render) {
+          if (render !== 1) {
+            secondRenderStarted = true;
+            _setRequestScopedCacheLife({ revalidate: 60 });
+            addCollectedRequestTags(["kept-render"]);
+            return;
+          }
+          const step = () => {
+            if (!secondRenderStarted) {
+              setImmediate(step);
+              return;
+            }
+            lateRead = readLate();
+            startedLateRead();
+          };
+          setImmediate(step);
+        },
+        // The second render ends only once the late read settled.
+        rscStreamWaits: (render) =>
+          render === 2 ? lateReadStarted.then(() => lateRead).then(() => {}) : undefined,
+      });
+
+      expect(result.renders).toBe(2);
+      expect(result.status).toBe(200);
+      await expect(lateRead).resolves.toBe("late");
+      const tags = result.headers.get("x-next-cache-tags")?.split(",") ?? [];
+      expect(tags).toContain("kept-render");
+      expect(tags).not.toContain("discarded-late-read");
+      expect(JSON.parse(result.headers.get(VINEXT_PRERENDER_CACHE_LIFE_HEADER) ?? "null")).toEqual(
+        expect.objectContaining({ revalidate: 60 }),
+      );
+    });
+
+    it("logs and reports an error a kept attempt reports after a request API read ended it", async () => {
+      // A single render logs a slow sibling's error whenever it arrives.
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      const { renderAppPagePrerenderWithRetry } =
+        await import("../packages/vinext/src/server/app-page-prerender-retry.js");
+      const reportedErrors: unknown[] = [];
+      const onError = createRscOnErrorHandler({
+        errorContext: {
+          routerKind: "App Router",
+          routePath: "/late",
+          routeType: "render",
+          revalidateReason: undefined,
+        },
+        reportRequestError(error) {
+          reportedErrors.push(error);
+        },
+        requestInfo: { path: "/late", method: "GET", headers: {} },
+      });
+      let signalOwner!: () => void;
+      const ownerSignaled = new Promise<void>((resolve) => {
+        signalOwner = resolve;
+      });
+      const ownerBailouts: string[] = [];
+      const store: PrerenderStore = {
+        type: "prerender",
+        renderSignal: new AbortController().signal,
+        route: "/late",
+        signalPrerenderBailout(expression) {
+          ownerBailouts.push(expression);
+          signalOwner();
+        },
+      };
+      const late = new Error("late sibling");
+      let renders = 0;
+      try {
+        const response = await workUnitAsyncStorage.run(store, () =>
+          renderAppPagePrerenderWithRetry({
+            async render() {
+              renders += 1;
+              const workUnit = workUnitAsyncStorage.getStore();
+              if (workUnit?.type === "prerender") workUnit.signalPrerenderBailout?.("headers()");
+              return new Response(
+                new ReadableStream<Uint8Array>({
+                  async start(controller) {
+                    // The read ended the attempt, which is kept, before this.
+                    await ownerSignaled;
+                    onError(late);
+                    controller.enqueue(new TextEncoder().encode("<html>page</html>"));
+                    controller.close();
+                  },
+                }),
+              );
+            },
+            resetRenderState() {},
+            routePattern: "/late",
+          }),
+        );
+
+        expect(renders).toBe(1);
+        expect(ownerBailouts).toEqual(["headers()"]);
+        await expect(response.text()).resolves.toBe("<html>page</html>");
+        expect(
+          consoleError.mock.calls.map((call) => call[0]).filter((value) => value instanceof Error),
+        ).toEqual([late]);
+        expect(reportedErrors).toEqual([late]);
+        expect(late).toHaveProperty("digest");
+      } finally {
+        consoleError.mockRestore();
+      }
     });
 
     it("ends the prerender for a request API read of an attempt it keeps", async () => {

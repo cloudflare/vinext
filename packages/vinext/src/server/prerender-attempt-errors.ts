@@ -7,6 +7,12 @@ import { getOrCreateAls } from "vinext/shims/internal/als-registry";
 export type PrerenderAttemptErrors = {
   /** Whether the attempt's RSC or SSR render reported an error. */
   hasRenderError: boolean;
+  /**
+   * Set once the attempt is kept. What its render reports afterwards, such as
+   * a slow sibling's error once a request API read ended the attempt, is
+   * logged and reported at once, as a single render's would be.
+   */
+  kept?: boolean;
   deferredLogs: Array<{
     error: unknown;
     log: () => void;
@@ -47,7 +53,7 @@ export function notePrerenderAttemptRenderError(): void {
  */
 export function deferPrerenderAttemptDebugError(error: unknown, source: "rsc" | "ssr"): void {
   const state = prerenderAttemptErrorsAls.getStore();
-  if (!state) return;
+  if (!state || state.kept) return;
   if (state.deferredLogs.some((entry) => entry.error === error)) return;
   if (source === "ssr") {
     const digest = getStringDigest(error);
@@ -79,7 +85,7 @@ function getStringDigest(error: unknown): string | undefined {
  */
 export function logOrDeferRenderError(error: unknown, log: () => void, release?: () => void): void {
   const state = prerenderAttemptErrorsAls.getStore();
-  if (state) {
+  if (state && !state.kept) {
     state.deferredLogs.push({ error, log, release });
     return;
   }
@@ -93,7 +99,7 @@ export function logOrDeferRenderError(error: unknown, log: () => void, release?:
  */
 export function runWhenPrerenderAttemptKept(effect: () => void): void {
   const state = prerenderAttemptErrorsAls.getStore();
-  if (state) {
+  if (state && !state.kept) {
     state.keptEffects.push(effect);
     return;
   }
