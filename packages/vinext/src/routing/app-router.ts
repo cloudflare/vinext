@@ -93,10 +93,22 @@ export async function appRouter(
   return graph.routes;
 }
 
-/** Whether the route's ordinary main tree has a loading boundary unique to it. */
+/**
+ * Whether the route's ordinary main tree has a loading boundary unique to it.
+ *
+ * The root `app/loading` (tree position 0) wraps the root layout's children,
+ * so every route below the root layout shares it. That includes the root
+ * page, whose own `loadingPath` is that same file.
+ */
 export function appRouteHasMainTreeLoadingBoundary(route: AppRoute): boolean {
+  const loadingPath = route.loadingPath;
   return (
-    route.loadingPath != null ||
+    (loadingPath != null &&
+      !(
+        route.loadingPaths?.some(
+          (path, index) => path === loadingPath && (route.loadingTreePositions?.[index] ?? 0) === 0,
+        ) ?? false
+      )) ||
     (route.loadingPaths?.some(
       (_loadingPath, index) => (route.loadingTreePositions?.[index] ?? 0) > 0,
     ) ??

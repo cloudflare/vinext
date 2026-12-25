@@ -219,6 +219,20 @@ const projectServers = {
       timeout: 120_000,
     },
   },
+  // Port of Next.js's app-prefetch fixture with custom staleTimes. Production
+  // only: Next.js skips these tests in dev.
+  "app-prefetch-stale-times": {
+    testDir: "./tests/e2e/app-prefetch-stale-times",
+    use: { baseURL: "http://localhost:4239" },
+    server: {
+      command:
+        "node --no-warnings ../../e2e/link-node-modules.mts ../app-basic/node_modules && npx vp run vinext#build && node ../../../packages/vinext/dist/cli.js build && node ../../../packages/vinext/dist/cli.js start --port 4239",
+      cwd: "./tests/fixtures/app-prefetch-stale-times",
+      port: 4239,
+      reuseExistingServer: !process.env.CI,
+      timeout: 120_000,
+    },
+  },
   "catch-error": {
     testDir: "./tests/e2e/catch-error",
     use: { baseURL: "http://localhost:4185" },
