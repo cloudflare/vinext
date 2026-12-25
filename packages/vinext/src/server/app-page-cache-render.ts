@@ -33,6 +33,7 @@ import { readStreamAsText } from "../utils/text-stream.js";
 import { buildAppPageTags } from "./implicit-tags.js";
 import { recordAppPageRenderError, traceAppPageRender } from "./app-page-tracing.js";
 import type { FrameworkSpan } from "./framework-tracer.js";
+import { resolveAppSsrWorkUnit } from "./prerender-work-unit-setup.js";
 
 type AppPageRenderableElement = ReactNode | Record<string, ReactNode>;
 type AppPageCacheRoute = {
@@ -182,6 +183,7 @@ async function renderAppPageCacheArtifactsImpl(
         reactMaxHeadersLength: options.reactMaxHeadersLength,
         rootParams: options.rootParams,
         waitForAllReady: options.waitForAllReady,
+        workUnit: resolveAppSsrWorkUnit(),
         mirrorNextFlight: options.mirrorNextFlight,
         isStaticGeneration: true,
         isForceStatic: options.isForceStatic,
