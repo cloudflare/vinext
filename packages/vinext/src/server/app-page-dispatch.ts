@@ -36,6 +36,7 @@ import {
 import {
   ensureFetchPatch,
   type FetchCacheMode,
+  discardCollectedFetchTags,
   getCollectedFetchTags,
   peekDynamicFetchObservations,
   discardUncachedFetchObservation,
@@ -379,7 +380,8 @@ export type AppPagePprRuntime<TRoute extends AppPageDispatchRoute> = {
     isForceStatic: boolean,
     isForceDynamic: boolean,
   ): Promise<Response | null>;
-  warm(options: WarmPprFallbackShellCachesOptions): Promise<void>;
+  /** Resolves to whether the warm-up render's stream failed. */
+  warm(options: WarmPprFallbackShellCachesOptions): Promise<boolean>;
 };
 
 export type AppPagePprState = PprFallbackShellState;
@@ -1954,13 +1956,18 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     if (warmupBuildResult.response) {
       return warmupBuildResult.response;
     }
-    await options.pprRuntime!.warm({
+    const warmupStreamFailed = await options.pprRuntime!.warm({
       element: warmupBuildResult.element,
-      onError: options.createRscOnErrorHandler(options.cleanPathname, route.pattern),
       renderToReadableStream: options.renderToReadableStream,
       state: fallbackShellState,
     });
     discardAppPageRenderState();
+    if (warmupStreamFailed) {
+      // The final render runs after a failed warm-up too, so it records its
+      // own fetch tags and revalidate.
+      discardCollectedFetchTags();
+      setCurrentFetchRevalidate(currentRevalidateSeconds);
+    }
   }
 
   const navigationParams = resolveAppPageNavigationParams(
@@ -2148,6 +2155,32 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       options.request.method,
       renderResponse,
     );
+  }
+  // Next.js prerenders a Cache Components page after a prospective render
+  // whose errors it ignores. A fallback shell has had its warm-up render.
+  if (
+    options.pprRuntime !== undefined &&
+    isPrerender &&
+    !options.isRscRequest &&
+    activeFallbackShellState === null
+  ) {
+    const headersContext = getHeadersContext();
+    const { renderAppPagePrerenderWithRetry } = await import("./app-page-prerender-retry.js");
+    return renderAppPagePrerenderWithRetry({
+      render: renderResponse,
+      resetRenderState() {
+        discardAppPageRenderState();
+        // The page's tags and fetch revalidate are the kept render's alone.
+        discardCollectedFetchTags();
+        setCurrentFetchRevalidate(currentRevalidateSeconds);
+        // The discarded attempt may have cleared the request's context once
+        // its document was read. Setting it again also resets the render's
+        // dynamic usage.
+        if (headersContext) setHeadersContext(headersContext);
+        setRootParams(renderRootParams ?? null);
+      },
+      routePattern: route.pattern,
+    });
   }
   return renderResponse();
 }

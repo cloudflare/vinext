@@ -15,6 +15,7 @@ import { markFrameworkLinkHeaders } from "./app-response-header-provenance.js";
 import { getNextErrorDigest, parseNextHttpErrorDigest } from "./next-error-digest.js";
 import { isAppRenderAbortError } from "./app-render-abort-error.js";
 import { getDigestForWellKnownError } from "./app-rsc-errors.js";
+import { isReactLargeShellError } from "./react-large-shell-error.js";
 import { isInsideUnifiedScope } from "vinext/shims/unified-request-context";
 import { isStaticGenerationAccessError } from "vinext/shims/internal/headers-state";
 
@@ -573,19 +574,8 @@ export async function renderAppPageHtmlStreamWithRecovery<TSpecialError>(
  * `createReactServerErrorHandler` decides what goes into `renderErrorsByDigest`.
  * A navigation-like digest counts as control flow only when it is well formed,
  * as Next.js's `isRedirectError` and `isHTTPAccessFallbackError` require.
- * React's large-document diagnostic is a warning, not a failure
- * (packages/next/src/server/app-render/react-large-shell-error.ts).
+ * React's large-document diagnostic is a warning, not a failure.
  */
-function isReactLargeShellError(error: unknown): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "message" in error &&
-    typeof error.message === "string" &&
-    error.message.startsWith("This rendered a large document (>")
-  );
-}
-
 function isRenderFailure(error: unknown): boolean {
   if (isAppRenderAbortError(error)) return false;
   if (isReactLargeShellError(error)) return false;

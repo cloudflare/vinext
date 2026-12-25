@@ -85,6 +85,13 @@ export type PrerenderStore = {
    * after a microtask and a tick, like Next.js's `cacheSignal.inputReady()`.
    */
   readonly prerenderCacheInputReady?: () => Promise<void>;
+  /**
+   * For the first attempt of a page prerender that may render again: whether
+   * it was discarded. A `"use cache"` call of the attempt that settles
+   * afterwards leaves the request's tags, cache life and dynamic usage alone,
+   * as Next.js's prospective render records them on its own prerender store.
+   */
+  readonly isPrerenderAttemptDiscarded?: () => boolean;
 };
 
 export type CacheStore = {

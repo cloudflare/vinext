@@ -37,7 +37,7 @@ export function runWithPrerenderWorkUnit(
  * in cache-signal.ts, without an immediate tracker). A timer alone can run
  * before an immediate queued alongside it.
  */
-function waitForImmediateThenTimer(): Promise<void> {
+export function waitForImmediateThenTimer(): Promise<void> {
   return new Promise((resolve) => {
     const scheduleTimer = () => setTimeout(resolve, 0);
     if (typeof setImmediate === "function") setImmediate(scheduleTimer);

@@ -1,8 +1,18 @@
 import { resolveAppPageSpecialError } from "./app-page-execution.js";
-import { isNavigationSignalError } from "../utils/navigation-signal.js";
+import {
+  isNavigationSignalError,
+  isValidNavigationSignalError,
+} from "../utils/navigation-signal.js";
 import { isAppRenderAbortError } from "./app-render-abort-error.js";
 import { getProperError } from "./proper-error.js";
+import {
+  deferPrerenderAttemptDebugError,
+  logOrDeferRenderError,
+  notePrerenderAttemptRenderError,
+  runWhenPrerenderAttemptKept,
+} from "./prerender-attempt-errors.js";
 import { logPrerenderPageError } from "./prerender-error-log.js";
+import { isReactLargeShellError } from "./react-large-shell-error.js";
 import { logRequestError } from "./request-error-log.js";
 import { rewriteClientHookError } from "vinext/shims/client-hook-error";
 import { isStaticGenerationAccessError } from "vinext/shims/internal/headers-state";
@@ -176,6 +186,8 @@ export function createRscOnErrorHandler(
     loggedErrors.add(error);
     return false;
   };
+  // A Cache Components prerender renders a page again when its first render
+  // errors, in RSC or SSR, as Next.js ignores both prospective renders' errors.
   // Prerender uses production bundles, but failures must reach the build
   // terminal even when speculative rendering skips the route. Instrumentation
   // alone is a no-op without a user hook. A digest may come from sanitization
@@ -186,21 +198,32 @@ export function createRscOnErrorHandler(
   // handlers log it once; a primitive, which a WeakSet can't hold, in this
   // handler's own set.
   const logPrerenderError = (reportableError: unknown, properError: Error): void => {
+    let release: () => void;
     if (
       (typeof reportableError === "object" && reportableError !== null) ||
       typeof reportableError === "function"
     ) {
       if (wasLogged(reportableError)) return;
+      const key: object = reportableError;
+      release = () => loggedErrors.delete(key);
     } else {
       if (loggedPrerenderErrors?.has(reportableError)) return;
-      (loggedPrerenderErrors ??= new Set()).add(reportableError);
+      const logged = (loggedPrerenderErrors ??= new Set());
+      logged.add(reportableError);
+      release = () => logged.delete(reportableError);
     }
     const route = options.requestInfo?.path ?? options.errorContext?.routePath ?? "<unknown>";
-    logPrerenderPageError(route, properError, {
-      // A `dynamic = "error"` page's request API read: Next.js's
-      // StaticGenBailoutError, a framework signal printed without its stack.
-      staticGenBailout: isStaticGenerationAccessError(reportableError),
-    });
+    // A first prerender attempt that may be discarded holds its logs back.
+    logOrDeferRenderError(
+      reportableError,
+      () =>
+        logPrerenderPageError(route, properError, {
+          // A `dynamic = "error"` page's request API read: Next.js's
+          // StaticGenBailoutError, a framework signal printed without its stack.
+          staticGenBailout: isStaticGenerationAccessError(reportableError),
+        }),
+      release,
+    );
   };
   return (error) => {
     const nodeEnv = options.nodeEnv ?? process.env.NODE_ENV;
@@ -210,6 +233,7 @@ export function createRscOnErrorHandler(
     // Ported from Next.js: packages/next/src/server/app-render/create-error-handler.tsx
     // A thrown string is only hashed: not reported and not logged.
     if (typeof reportableError === "string") {
+      notePrerenderAttemptRenderError();
       if (isPrerender) logPrerenderError(reportableError, getProperError(reportableError));
       return hasDigest(error) ? String(error.digest) : errorDigest(reportableError);
     }
@@ -227,8 +251,19 @@ export function createRscOnErrorHandler(
     const wellKnownDigest =
       getDigestForWellKnownError(error) ?? getDigestForWellKnownError(reportableError);
     if (wellKnownDigest !== undefined) {
+      // A malformed navigation digest still fails the render, as the RSC
+      // error tracker classifies it, whether RSC or SSR reports it.
+      if (isNavigationSignalError(error) && !isValidNavigationSignalError(error)) {
+        notePrerenderAttemptRenderError();
+        deferPrerenderAttemptDebugError(
+          reportableError,
+          options.errorContext?.renderSource === "server-rendering" ? "ssr" : "rsc",
+        );
+      }
       return wellKnownDigest;
     }
+    // React's large-document diagnostic is a warning, not a render failure.
+    if (!isReactLargeShellError(reportableError)) notePrerenderAttemptRenderError();
 
     if (error instanceof Error && isClientSerializationError(error, nodeEnv)) {
       console.error(
@@ -262,20 +297,31 @@ export function createRscOnErrorHandler(
       !hasDigest(properError) &&
       (properError !== reportableError || options.attachDigest !== false)
     ) {
-      try {
-        Object.assign(properError, { digest });
-      } catch {
-        // Digest attachment is best-effort. User code can throw frozen or
-        // otherwise non-extensible Error instances, and the onError handler
-        // must not replace the original failure with a mutation TypeError.
-      }
+      const attachDigest = () => {
+        if (hasDigest(properError)) return;
+        try {
+          Object.assign(properError, { digest });
+        } catch {
+          // Digest attachment is best-effort. User code can throw frozen or
+          // otherwise non-extensible Error instances, and the onError handler
+          // must not replace the original failure with a mutation TypeError.
+        }
+      };
+      // The thrown error itself is left as it was while a prerender attempt
+      // that may be discarded runs, as concurrent renders can share it.
+      // Next.js's prospective render attaches no digest to a thrown error.
+      if (properError === reportableError) runWhenPrerenderAttemptKept(attachDigest);
+      else attachDigest();
     }
     // Like Next.js's formatServerError, before Flight serializes the error, so
     // the browser's error boundary and dev overlay get the actionable message.
     // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/create-error-handler.tsx
     if (nodeEnv !== "production") rewriteClientHookError(properError);
-    if (options.requestInfo && options.errorContext) {
-      options.reportRequestError(properError, options.requestInfo, options.errorContext);
+    const { errorContext, requestInfo } = options;
+    if (requestInfo && errorContext) {
+      runWhenPrerenderAttemptKept(() =>
+        options.reportRequestError(properError, requestInfo, errorContext),
+      );
     }
 
     if (isPrerender) {
@@ -287,7 +333,15 @@ export function createRscOnErrorHandler(
     ) {
       // Like Next.js, log in production too: without an onRequestError hook,
       // reportRequestError is a no-op and the failure would leave no trace.
-      logRequestError("[vinext] Server render error:", properError);
+      logOrDeferRenderError(
+        reportableError,
+        () => logRequestError("[vinext] Server render error:", properError),
+        () => {
+          if (typeof reportableError === "object" && reportableError !== null) {
+            loggedErrors.delete(reportableError);
+          }
+        },
+      );
     }
 
     return digest;
