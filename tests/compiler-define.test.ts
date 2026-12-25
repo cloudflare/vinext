@@ -173,6 +173,8 @@ describe("compiler.define forwarding to Vite", () => {
         "process.env.MY_MAGIC_SERVER_EXPR": '"serverbarbaz"',
         "process.env.NEXT_PHASE": "globalThis.__VINEXT_NEXT_PHASE",
         "process.env.NEXT_RUNTIME": '"nodejs"',
+        "process.env.__VINEXT_USE_CACHE_TIMEOUT": '"54"',
+        "process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT": '"60"',
         "process.env.__VINEXT_BUILD_ID": expect.stringMatching(/^"[0-9a-f-]{36}"$/),
         "process.env.__VINEXT_RSC_BUILD_IDENTITY": expect.stringMatching(/^"[0-9a-f]{32}"$/),
         "process.env.__VINEXT_RSC_COMPATIBILITY_ID": expect.stringMatching(/^"[0-9a-f-]{36}"$/),
@@ -186,6 +188,8 @@ describe("compiler.define forwarding to Vite", () => {
         "process.env.MY_MAGIC_SERVER_EXPR": '"serverbarbaz"',
         "process.env.NEXT_PHASE": "globalThis.__VINEXT_NEXT_PHASE",
         "process.env.NEXT_RUNTIME": '"nodejs"',
+        "process.env.__VINEXT_USE_CACHE_TIMEOUT": '"54"',
+        "process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT": '"60"',
         "process.env.__VINEXT_BUILD_ID": expect.stringMatching(/^"[0-9a-f-]{36}"$/),
         "process.env.__VINEXT_RSC_BUILD_IDENTITY": expect.stringMatching(/^"[0-9a-f]{32}"$/),
         "process.env.__VINEXT_RSC_COMPATIBILITY_ID": expect.stringMatching(/^"[0-9a-f-]{36}"$/),
@@ -316,9 +320,15 @@ describe("compiler.define forwarding to Vite", () => {
       import.meta.dirname,
       "fixtures/compiler-define-build-value-collisions",
     );
-    for (const [option, key] of [
-      ["define", "process.env.__VINEXT_DRAFT_MODE_SECRET"],
-      ["defineServer", "process.env.__VINEXT_PRERENDER_SECRET"],
+    for (const [fixture, option, key] of [
+      ["define", "define", "process.env.__VINEXT_DRAFT_MODE_SECRET"],
+      ["define-server", "defineServer", "process.env.__VINEXT_PRERENDER_SECRET"],
+      [
+        "define-static-page-generation-timeout",
+        "define",
+        "process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT",
+      ],
+      ["define-server-use-cache-timeout", "defineServer", "process.env.__VINEXT_USE_CACHE_TIMEOUT"],
     ] as const) {
       const plugins = vinext() as VinextPlugin[];
       const mainPlugin = plugins.find(
@@ -327,7 +337,7 @@ describe("compiler.define forwarding to Vite", () => {
       await expect(
         mainPlugin!.config!(
           {
-            root: path.join(fixtureDir, option === "define" ? "define" : "define-server"),
+            root: path.join(fixtureDir, fixture),
             build: {},
             plugins: [],
             optimizeDeps: {},
@@ -399,6 +409,8 @@ describe("compiler.define forwarding to Vite", () => {
       expect(Object.keys(rscResult!.define!)).toEqual([
         "process.env.NEXT_RUNTIME",
         "process.env.NEXT_PHASE",
+        "process.env.__VINEXT_USE_CACHE_TIMEOUT",
+        "process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT",
         "process.env.__VINEXT_BUILD_ID",
         "process.env.__VINEXT_RSC_COMPATIBILITY_ID",
         "process.env.__VINEXT_RSC_BUILD_IDENTITY",

@@ -6,7 +6,7 @@ import {
   type VinextResponseStageTransport,
 } from "./multi-stage.js";
 
-export const PAGES_RESPONSE_STAGE_PROTOCOL_VERSION = 7;
+export const PAGES_RESPONSE_STAGE_PROTOCOL_VERSION = 8;
 export const PAGES_RESPONSE_STAGE_POLICY_OWNER_HEADER =
   "x-vinext-pages-response-stage-policy-owner";
 export type PagesResponseStagePolicyOwner = "request-time" | "static";
@@ -159,6 +159,7 @@ export function isPagesResponseStageProps(value: unknown): value is WorkerRespon
       (Array.isArray(options.noFallbackRoutes) &&
         options.noFallbackRoutes.every((pattern) => typeof pattern === "string"))) &&
     (options.reportNoFallback === undefined || typeof options.reportNoFallback === "boolean") &&
-    (options.noFallbackRejected === undefined || typeof options.noFallbackRejected === "string")
+    (options.noFallbackRejected === undefined || typeof options.noFallbackRejected === "string") &&
+    (options.isRscRequest === undefined || typeof options.isRscRequest === "boolean")
   );
 }

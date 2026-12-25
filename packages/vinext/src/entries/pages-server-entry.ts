@@ -167,6 +167,7 @@ export async function generatePagesRequestEntry(
       contentSecurityPolicy: nextConfig?.images?.contentSecurityPolicy,
       minimumCacheTTL: nextConfig?.images?.minimumCacheTTL,
       maximumResponseBody: nextConfig?.images?.maximumResponseBody,
+      maximumRedirects: nextConfig?.images?.maximumRedirects,
     },
   });
   const instrumentationImportCode = instrumentationPath
@@ -455,6 +456,7 @@ export async function generateServerEntry(
       contentSecurityPolicy: nextConfig?.images?.contentSecurityPolicy,
       minimumCacheTTL: nextConfig?.images?.minimumCacheTTL,
       maximumResponseBody: nextConfig?.images?.maximumResponseBody,
+      maximumRedirects: nextConfig?.images?.maximumRedirects,
     },
   });
 
@@ -675,6 +677,11 @@ ${pageRouteEntries.join(",\n")}
 // static-paths endpoint, which decides whether next build prerenders a page.
 export function getPagesAppComponent() {
   return AppComponent;
+}
+// The _error page, which the build renders as the static 404 when there is no
+// custom /404. The prerender's static-paths endpoint checks its data methods.
+export function getPagesErrorPageRoute() {
+  return _errorPageRoute;
 }
 export const publicFiles = new Set(${JSON.stringify(publicFiles)});
 export const clientBuildFiles = new Set(__pagesClientAssets.clientBuildFiles ?? []);
