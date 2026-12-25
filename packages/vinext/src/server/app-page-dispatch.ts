@@ -800,7 +800,7 @@ export async function dispatchAppPage<TRoute extends AppPageDispatchRoute>(
           ? null
           : appPageInterceptRouteName(resolved.interceptState?.intercept.sourcePageSegments)) ??
         patternToNextRoute(resolved.route.pattern);
-      return runInPageRenderScope(route, () => dispatchAppPageInner(resolved));
+      return runInPageRenderScope(route, () => dispatchAppPageInner(resolved, route));
     });
   let response: Response;
   if (!options.pprFallbackShell || !options.pprRuntime) {
@@ -913,6 +913,8 @@ async function withResolvedIntercept<TRoute extends AppPageDispatchRoute>(
 
 async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   options: DispatchAppPageOptions<TRoute>,
+  /** The page's route, as Next.js names it in errors (`/blog/[slug]`). */
+  routeName: string,
 ): Promise<Response> {
   const route = options.route;
   beginRouteCacheability("app-page", route.pattern);
@@ -1984,7 +1986,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     activeFallbackShellState === null &&
     !options.isRscRequest &&
     !isAppPageAllowedToBlock(route)
-      ? beginPrerenderStaticShellRender(route.pattern)
+      ? beginPrerenderStaticShellRender(routeName)
       : null;
   const isSpeculativePrerender =
     isPrerender && options.request.headers.get(VINEXT_PRERENDER_SPECULATIVE_HEADER) === "1";

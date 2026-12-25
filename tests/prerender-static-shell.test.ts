@@ -446,6 +446,57 @@ describe("prerender static shell validation", () => {
     disposePrerenderStaticShellOwner(owner);
   });
 
+  // Next.js runs an unstable_cache callback in an `unstable-cache` work unit,
+  // where `getCacheSignal()` is null and none of the `prerender` cases of
+  // use-cache-wrapper.ts apply: a `"use cache"` call made there neither holds
+  // the prerender open nor leaves a short-lived entry out of the shell.
+  it("doesn't hold the prerender for a use cache call nested in an unstable_cache callback", async () => {
+    const { registerCachedFunction } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
+    const { setCacheHandler, MemoryCacheHandler, unstable_cache, cacheLife } =
+      await import("../packages/vinext/src/shims/cache.js");
+    const { workUnitAsyncStorage } =
+      await import("../packages/vinext/src/shims/internal/work-unit-async-storage.js");
+    setCacheHandler(new MemoryCacheHandler());
+
+    const never = registerCachedFunction(
+      () => new Promise<string>(() => {}),
+      "test:static-shell-unstable-cache-nested-never",
+    );
+    const shortLived = registerCachedFunction(async () => {
+      cacheLife("seconds");
+      return "short-lived";
+    }, "test:static-shell-unstable-cache-nested-short-lived");
+    const outer = unstable_cache(async () => {
+      void never();
+      return shortLived();
+    }, ["static-shell-unstable-cache-nested-use-cache"]);
+
+    const reads: Promise<void>[] = [];
+    const { owner, render } = startRender();
+    const controller = new AbortController();
+    const value = workUnitAsyncStorage.run(
+      {
+        type: "prerender",
+        renderSignal: controller.signal,
+        route: "/page",
+        trackPrerenderCacheRead: (settled) => reads.push(settled),
+      },
+      () =>
+        runInPrerenderStaticShellRender(render, () => {
+          // A hole inside <Suspense>.
+          void suspendForPrerenderStaticShell<void>("connection()")?.catch(() => {});
+          return outer();
+        }),
+    );
+    await expect(value).resolves.toBe("short-lived");
+    expect(await aborted(render, 2_000)).toBe(true);
+    expect(render.pendingTasks).toBe(0);
+    expect(reads).toEqual([]);
+    controller.abort();
+    disposePrerenderStaticShellOwner(owner);
+  });
+
   // Next.js's prerender leaves a short-lived entry out of the static shell
   // whichever caller reads it (use-cache-wrapper.ts): one that joins a fill
   // whose function rejects can't complete the shell by catching the error

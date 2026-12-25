@@ -54,6 +54,7 @@ import { getOrCreateAls } from "./internal/als-registry.js";
 import { isWellKnownProperty } from "./internal/thenable-well-known-properties.js";
 import {
   createUseCacheAccessError,
+  isInsideAnyCacheScope,
   isRenderDynamicLatched,
   recordInvalidDynamicUsageError,
 } from "./internal/headers-state.js";
@@ -156,11 +157,14 @@ type CacheEntryLife = { stale?: number; revalidate?: number | false; expire?: nu
  * under `MIN_PRERENDERABLE_EXPIRE`, and for one with a stale time under
  * `MIN_PREFETCHABLE_STALE`, the build's render that validates its static
  * shell suspends on such an entry: outside `<Suspense>` it fails the route.
- * An enclosing cache runs in a `cache` work unit, where nothing suspends.
- * vinext has no partial shell, so the entry makes the render dynamic too.
+ * An enclosing cache runs in a `cache` work unit, and an unstable_cache
+ * callback in an `unstable-cache` one, where nothing suspends (vinext runs the
+ * callback in the prerender's work unit, inside its own cache scope). vinext
+ * has no partial shell, so the entry makes the render dynamic too.
  */
 function suspendDynamicEntryInStaticShell<T>(life: CacheEntryLife | undefined): Promise<T> | null {
   if (!life || workUnitAsyncStorage.getStore()?.type !== "prerender") return null;
+  if (isInsideAnyCacheScope()) return null;
   const excluded =
     life.revalidate === 0 ||
     (life.expire !== undefined && life.expire < DYNAMIC_EXPIRE) ||
@@ -434,6 +438,15 @@ function prepareUseCacheFillTimeout(
       if (isRenderDynamicLatched() && !isInPrerenderStaticShellRender()) return undefined;
       route = workUnit.route;
       record = (error) => workUnit.signalPrerenderError?.(error);
+      // vinext runs an unstable_cache callback in the prerender's work unit.
+      // Next.js runs it in an `unstable-cache` one, whose `getCacheSignal()` is
+      // null: a call made there holds the prerender only through the
+      // unstable_cache call that awaits it, so a detached one that never
+      // settles can't hold it open. Next.js arms no fill timer there either,
+      // and bounds such a call by `staticPageGenerationTimeout` instead, which
+      // vinext doesn't have: the timer stays, so an awaited call still fails
+      // the page rather than hang the build.
+      if (isInsideAnyCacheScope()) break;
       track = workUnit.trackPrerenderCacheRead;
       trackLookup = workUnit.trackPrerenderCacheLookup;
       inputReady = workUnit.prerenderCacheInputReady;
