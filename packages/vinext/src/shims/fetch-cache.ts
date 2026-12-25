@@ -909,8 +909,10 @@ class ConsumptionTrackedPromise<T> extends Promise<T> {
       if (hole) return hole.then(onfulfilled, onrejected);
     }
     // A derived promise, such as a memoized `fetch(url).then(r => r.json())`,
-    // records again in whichever request awaits it later.
-    return carryPendingFetch(super.then(onfulfilled, onrejected), pending);
+    // records again in whichever request awaits it later. One derived in
+    // another render stays bound to the render that left the fetch unissued,
+    // which still suspends on it.
+    return carryPendingFetch(super.then(onfulfilled, onrejected), pending, this.staticShellRender);
   }
 
   // A detached handler still runs once the fetch settles, where Next.js's

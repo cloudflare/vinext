@@ -5090,6 +5090,31 @@ describe("fetch cache shim", () => {
       expect(fetchMock).not.toHaveBeenCalled();
     });
 
+    it("suspends the render that left a fetch unissued on a promise another render derived from it", async () => {
+      const first = startStaticShellRender();
+      const second = startStaticShellRender();
+      try {
+        const source = runInPrerenderStaticShellRender(first.render, () =>
+          fetch("https://api.example.com/static-shell-foreign-derived"),
+        );
+        const derived = runInPrerenderStaticShellRender(second.render, () =>
+          source.then((response) => response.status),
+        );
+        void derived.catch(() => {});
+        expect(second.render.hasHole).toBe(false);
+
+        runInPrerenderStaticShellRender(first.render, () => {
+          void derived.then(() => {});
+        });
+        expect(first.render.hasHole).toBe(true);
+        expect(second.render.hasHole).toBe(false);
+      } finally {
+        disposePrerenderStaticShellOwner(first.owner);
+        disposePrerenderStaticShellOwner(second.owner);
+      }
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
     it("leaves an explicit no-store fetch unissued, and rejects it once the render's request is done", async () => {
       const { owner, render } = startStaticShellRender();
       const pending = runInPrerenderStaticShellRender(render, () =>
