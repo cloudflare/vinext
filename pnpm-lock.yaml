@@ -1925,6 +1925,8 @@ importers:
 
   tests/fixtures/css-url-assets-pages: {}
 
+  tests/fixtures/deploy-harness-cjs-next-config: {}
+
   tests/fixtures/dotenv-dev-restart: {}
 
   tests/fixtures/ecosystem/better-auth:

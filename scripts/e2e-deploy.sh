@@ -746,7 +746,12 @@ fi
 #
 # vinext loads CJS next.config.js in `"type": "module"` packages via a temp
 # .cjs sibling (see config/next-config.ts), so we don't rewrite the user's
-# config file here.
+# config file here. Next's own loadConfig can't, and the Next.js test runner
+# still uses it on this directory for config-dependent `gate(...)` conditions,
+# so the original "type" is put back after the build (see
+# e2e-deploy-package-type.mjs).
+PACKAGE_TYPE_SCRIPT="${VINEXT_HARNESS_DIR}/scripts/e2e-deploy-package-type.mjs"
+ORIGINAL_PACKAGE_TYPE="$(node "${PACKAGE_TYPE_SCRIPT}" read)"
 if [ "${VINEXT_HARNESS_DIR}" != "${VINEXT_DIR}" ]; then
   "${VINEXT_BIN}" init --platform=node --skip-check --skip-css-modules --force >> "${BUILD_LOG}" 2>&1
   "${VINEXT_BIN}" build --prerender-all >> "${BUILD_LOG}" 2>&1
@@ -759,6 +764,7 @@ else
   "${VINEXT_BIN}" init --platform=node --skip-check --skip-css-modules --force --prerender >> "${BUILD_LOG}" 2>&1
   "${VITE_BIN}" build >> "${BUILD_LOG}" 2>&1
 fi
+node "${PACKAGE_TYPE_SCRIPT}" restore "${ORIGINAL_PACKAGE_TYPE}" dist >> "${BUILD_LOG}" 2>&1
 
 # Next.js emits large-page-data warnings during build. Specific deploy tests
 # (e.g. test/e2e/prerender) assert these strings appear in the build output,
