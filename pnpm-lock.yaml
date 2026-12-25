@@ -1566,6 +1566,8 @@ importers:
 
   tests/fixtures/app-dynamic-root-404-path: {}
 
+  tests/fixtures/app-explicit-parallel-children: {}
+
   tests/fixtures/app-isr-post-shell-error: {}
 
   tests/fixtures/app-layout-error: {}
