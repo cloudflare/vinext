@@ -3951,6 +3951,24 @@ describe("app page dispatch", () => {
       ]);
     });
 
+    it("prints each of two RSC malformed navigation signals with the same digest when build debugging is on", async () => {
+      vi.stubEnv("NEXT_DEBUG_BUILD", "1");
+      const malformedSignal = () =>
+        Object.assign(new Error("broken"), { digest: "NEXT_REDIRECT;broken" });
+      const result = await prerender({
+        extraErrors: (render) => (render === 1 ? [malformedSignal(), malformedSignal()] : []),
+        failingRenders: () => false,
+        // Each RSC error reaches SSR as its own decoded copy.
+        ssrErrors: (render) => (render === 1 ? [malformedSignal(), malformedSignal()] : []),
+      });
+
+      expect(result.renders).toBe(2);
+      expect(result.loggedErrors.map((error) => error.message)).toEqual([
+        expect.stringContaining("Route /posts/[slug] errored during the prospective render."),
+        expect.stringContaining("Route /posts/[slug] errored during the prospective render."),
+      ]);
+    });
+
     it("renders a page again with the fetch revalidate seeded for it", async () => {
       const revalidateAtRenderStart: Array<number | null> = [];
       const result = await prerender({

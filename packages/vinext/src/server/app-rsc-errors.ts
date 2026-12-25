@@ -255,7 +255,10 @@ export function createRscOnErrorHandler(
       // error tracker classifies it, whether RSC or SSR reports it.
       if (isNavigationSignalError(error) && !isValidNavigationSignalError(error)) {
         notePrerenderAttemptRenderError();
-        deferPrerenderAttemptDebugError(reportableError);
+        deferPrerenderAttemptDebugError(
+          reportableError,
+          options.errorContext?.renderSource === "server-rendering" ? "ssr" : "rsc",
+        );
       }
       return wellKnownDigest;
     }

@@ -12,6 +12,10 @@ export type PrerenderAttemptErrors = {
     log: () => void;
     /** Forgets that the error was logged, so the next attempt logs it again. */
     release?: () => void;
+    /** For an error only held back for debug builds: the render that reported it. */
+    debugSource?: "rsc" | "ssr";
+    /** Whether an RSC entry's SSR copy has already been matched to it. */
+    matchedSsrCopy?: boolean;
   }>;
   /**
    * What the attempt does only once it is kept: its request error reports,
@@ -38,17 +42,30 @@ export function notePrerenderAttemptRenderError(): void {
  * Holds back an error the current prerender attempt never logs, so that a
  * discarded attempt can still print it when build debugging is on. An error
  * that reaches both the RSC and the SSR render is held back once: SSR gets its
- * own copy, decoded from the Flight digest, so a digest matches it too.
+ * own copy, decoded from the Flight digest, which takes the place of one RSC
+ * entry with that digest. Distinct RSC errors are each held back.
  */
-export function deferPrerenderAttemptDebugError(error: unknown): void {
+export function deferPrerenderAttemptDebugError(error: unknown, source: "rsc" | "ssr"): void {
   const state = prerenderAttemptErrorsAls.getStore();
   if (!state) return;
-  const digest = getStringDigest(error);
-  const seen = state.deferredLogs.some(
-    (entry) =>
-      entry.error === error || (digest !== undefined && getStringDigest(entry.error) === digest),
-  );
-  if (!seen) state.deferredLogs.push({ error, log() {} });
+  if (state.deferredLogs.some((entry) => entry.error === error)) return;
+  if (source === "ssr") {
+    const digest = getStringDigest(error);
+    const original =
+      digest === undefined
+        ? undefined
+        : state.deferredLogs.find(
+            (entry) =>
+              entry.debugSource === "rsc" &&
+              !entry.matchedSsrCopy &&
+              getStringDigest(entry.error) === digest,
+          );
+    if (original) {
+      original.matchedSsrCopy = true;
+      return;
+    }
+  }
+  state.deferredLogs.push({ error, log() {}, debugSource: source });
 }
 
 function getStringDigest(error: unknown): string | undefined {
