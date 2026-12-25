@@ -34,6 +34,7 @@ import { hasCdnResponsePolicy } from "./cache-control.js";
 import { tracePagesApiHandler } from "./pages-execution-tracing.js";
 import { isWebSocketUpgradeResponse } from "./websocket-upgrade-response.js";
 import { isFetchForbiddenStandIn } from "./fetch-forbidden-method.js";
+import { loopbackRequestHost } from "../utils/localhost-url.js";
 
 type PagesApiRouteConfig = {
   runtime?: string;
@@ -201,10 +202,12 @@ async function _handlePagesApiRoute(options: HandlePagesApiRouteOptions): Promis
       // Next.js wraps the incoming Request in a NextRequest before invoking
       // edge API handlers, so handlers can use `req.nextUrl.searchParams`,
       // `req.cookies`, etc. (Cf. NextRequestHint in next/src/server/web/adapter.ts.)
+      const edgeRequest = createEdgeApiRequest(options.request, options.url, params);
       const nextRequest = new NextRequest(
-        createEdgeApiRequest(options.request, options.url, params),
+        edgeRequest,
         options.nextConfig
           ? {
+              requestHost: loopbackRequestHost(edgeRequest.url),
               nextConfig: {
                 basePath: options.nextConfig.basePath,
                 i18n: options.nextConfig.i18n ?? undefined,

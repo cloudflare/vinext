@@ -260,6 +260,49 @@ describe("compiler.define forwarding to Vite", () => {
     }
   }, 15000);
 
+  // Mirrors Next.js: packages/next/src/build/define-env.ts
+  // (`process.env.__NEXT_NO_MIDDLEWARE_URL_NORMALIZE`: config.skipProxyUrlNormalize,
+  // in the define map every compiler gets, checked for `compiler.define` collisions)
+  it("defines `__NEXT_NO_MIDDLEWARE_URL_NORMALIZE` from `skipProxyUrlNormalize` for every env", async () => {
+    const vinext = (await import("../packages/vinext/src/index.js")).default;
+    const root = path.resolve(import.meta.dirname, "fixtures/css-media-query-pages");
+    for (const skipProxyUrlNormalize of [false, true]) {
+      const plugins = vinext({ nextConfig: { skipProxyUrlNormalize } }) as VinextPlugin[];
+      const mainPlugin = plugins.find(
+        (p) => p.name === "vinext:config" && typeof p.config === "function",
+      );
+      const configResult = (await mainPlugin!.config!(
+        { root, build: {}, plugins: [], optimizeDeps: {} },
+        { command: "build" },
+      )) as { define?: Record<string, string> };
+      expect(configResult.define?.["process.env.__NEXT_NO_MIDDLEWARE_URL_NORMALIZE"]).toBe(
+        String(skipProxyUrlNormalize),
+      );
+      // Server environments inherit the top-level value rather than override it.
+      const serverDefinePlugin = serverDefinesWithBuildValues(plugins);
+      for (const env of ["rsc", "ssr"]) {
+        const result = serverDefinePlugin.configEnvironment!(env, {}, { command: "build" });
+        expect(result?.define).not.toHaveProperty("process.env.__NEXT_NO_MIDDLEWARE_URL_NORMALIZE");
+      }
+    }
+  }, 15000);
+
+  it("throws when `compiler.define` sets `__NEXT_NO_MIDDLEWARE_URL_NORMALIZE`", async () => {
+    const vinext = (await import("../packages/vinext/src/index.js")).default;
+    const root = path.resolve(import.meta.dirname, "fixtures/css-media-query-pages");
+    const plugins = vinext({
+      nextConfig: {
+        compiler: { define: { "process.env.__NEXT_NO_MIDDLEWARE_URL_NORMALIZE": "true" } },
+      },
+    }) as VinextPlugin[];
+    const mainPlugin = plugins.find(
+      (p) => p.name === "vinext:config" && typeof p.config === "function",
+    );
+    await expect(
+      mainPlugin!.config!({ root, build: {}, plugins: [], optimizeDeps: {} }, { command: "build" }),
+    ).rejects.toThrow(/compiler\.define.*__NEXT_NO_MIDDLEWARE_URL_NORMALIZE/);
+  }, 15000);
+
   // Mirrors Next.js: packages/next/src/build/define-env.ts (collision check)
   it("throws when `compiler.define` collides with a vinext built-in", async () => {
     const vinext = (await import("../packages/vinext/src/index.js")).default;

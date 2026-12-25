@@ -4576,6 +4576,12 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         defines["process.env.__NEXT_EXPERIMENTAL_CACHED_NAVIGATIONS"] = JSON.stringify(
           nextConfig.cachedNavigations,
         );
+        // Like Next.js's define-env, `skipProxyUrlNormalize` reaches every
+        // bundle as `__NEXT_NO_MIDDLEWARE_URL_NORMALIZE`: NextRequest keeps the
+        // raw request URL, and middleware redirects keep their Location.
+        defines["process.env.__NEXT_NO_MIDDLEWARE_URL_NORMALIZE"] = JSON.stringify(
+          nextConfig.skipProxyUrlNormalize,
+        );
 
         // User-defined compile-time constants from `compiler.define` in
         // next.config. Applied to BOTH client and server bundles via Vite's
@@ -8923,6 +8929,7 @@ export const loadServerActionClient = ${
                         opts.isStaleDataRequest,
                         nextConfig?.skipTrailingSlashRedirect,
                         opts.restoreLocaleRootTrailingSlash,
+                        nextConfig?.skipProxyUrlNormalize,
                       );
 
                       // Forward middleware context to the RSC entry so it can

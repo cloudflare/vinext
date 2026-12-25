@@ -9508,7 +9508,12 @@ describe("Production server middleware (Pages Router)", () => {
         })
         .on("error", reject);
     });
-    expect(JSON.parse(body)).toEqual({ url: `${prodUrl}/mw-request-url?q=1`, hash: "" });
+    // NextRequest reports a loopback host as `localhost`, as Next.js's NextURL
+    // does (packages/next/src/server/web/next-url.ts, `parseURL`).
+    expect(JSON.parse(body)).toEqual({
+      url: `http://localhost:${port}/mw-request-url?q=1`,
+      hash: "",
+    });
   });
 
   it("middleware rewrite to a dynamic route merges original query with route params in production", async () => {
