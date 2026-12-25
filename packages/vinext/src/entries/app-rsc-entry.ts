@@ -27,6 +27,7 @@ import type {
 } from "../config/next-config.js";
 import type { ImageConfig } from "../server/image-optimization.js";
 import { appRouteHasMainTreeLoadingBoundary, type AppRoute } from "../routing/app-router.js";
+import { collectNestedParallelSlotFiles } from "../routing/app-route-graph.js";
 import { routePatternParts } from "../routing/route-pattern.js";
 import { generateDevOriginCheckCode } from "../server/dev-origin-check.js";
 import { safeJsonStringify } from "../server/html.js";
@@ -292,6 +293,7 @@ function appPageSegmentConfigPaths(route: AppRoute): (string | null | undefined)
       slot.layoutPath,
       ...(slot.configLayoutPaths ?? []),
       slot.pagePath ?? slot.defaultPath,
+      ...collectNestedParallelSlotFiles(slot.nestedSlots),
     ]),
   ];
 }
@@ -366,13 +368,16 @@ type AppRouteIntercept = AppRoute["siblingIntercepts"][number];
  * and the other slots of the owner's layouts. The source route's page is not
  * among them. The owner's `default` and the other slots' defaults only take
  * part when the request renders the intercepting route whole; they are read
- * either way.
+ * either way. The other slots' nested slots render only when it isn't
+ * rendered whole (see resolveAppPageInterceptSegmentConfig), so
+ * `withNestedSlots: false` gives the flag for a whole render.
  */
 function interceptForcesDynamic(
   route: AppRoute,
   intercept: AppRouteIntercept,
   slot: AppRouteSlot | null,
   forcesDynamic: ForcesDynamic,
+  withNestedSlots = true,
 ): boolean {
   const ownerPosition = slot
     ? (slot.ownerTreePosition ??
@@ -396,12 +401,18 @@ function interceptForcesDynamic(
     ...intercept.layoutPaths,
     intercept.pagePath,
     ...(slot ? [intercept.ownerDefaultPath] : []),
-    ...otherSlots.flatMap((other) => [
-      ...(other.pagePath
-        ? [other.layoutPath, ...(other.configLayoutPaths ?? []), other.pagePath]
-        : []),
-      other.defaultPath,
-    ]),
+    ...otherSlots.flatMap((other) => {
+      const nestedSlots = withNestedSlots ? other.nestedSlots : undefined;
+      return [
+        ...(other.pagePath
+          ? [other.layoutPath, ...(other.configLayoutPaths ?? []), other.pagePath]
+          : nestedSlots?.length
+            ? [other.layoutPath]
+            : []),
+        other.defaultPath,
+        ...collectNestedParallelSlotFiles(nestedSlots),
+      ];
+    }),
   ].some(forcesDynamic);
 }
 
@@ -415,8 +426,13 @@ function layoutTreeForcesDynamic(route: AppRoute, forcesDynamic: ForcesDynamic):
   return [
     ...route.layouts,
     ...route.parallelSlots.flatMap((slot) => [
-      ...(slot.pagePath ? [slot.layoutPath, ...(slot.configLayoutPaths ?? []), slot.pagePath] : []),
+      ...(slot.pagePath
+        ? [slot.layoutPath, ...(slot.configLayoutPaths ?? []), slot.pagePath]
+        : slot.nestedSlots?.length
+          ? [slot.layoutPath]
+          : []),
       slot.defaultPath,
+      ...collectNestedParallelSlotFiles(slot.nestedSlots),
     ]),
   ].some(forcesDynamic);
 }
@@ -470,6 +486,13 @@ function buildAppRequestRouteMetadata(routes: AppRoute[]): unknown[] {
           slotParamNames: slot.slotParamNames ?? null,
           intercepts: slot.interceptingRoutes.map((intercept) => ({
             forceDynamic: interceptForcesDynamic(route, intercept, slot, forcesDynamic),
+            wholeRouteForceDynamic: interceptForcesDynamic(
+              route,
+              intercept,
+              slot,
+              forcesDynamic,
+              false,
+            ),
             id: intercept.id ?? null,
             targetPattern: intercept.targetPattern,
             sourceMatchPattern: intercept.sourceMatchPattern,
@@ -1136,6 +1159,7 @@ import {
 } from ${JSON.stringify(appPageRequestPath)};
 import {
   collectAppPageStaticGenerationRuntimes as __collectAppPageStaticGenerationRuntimes,
+  collectNestedSlotLeafModules as __collectNestedSlotLeafModules,
   collectAppPageStaticParamsWalkSegments as __collectAppPageStaticParamsWalkSegments,
   isAppPageStaticEligible as __isAppPageStaticEligible,
   isEdgeRuntime as __isEdgeRuntime,
@@ -1281,11 +1305,7 @@ function __resolveRouteFetchCacheMode(route) {
   return __resolveAppPageFetchCacheMode({
     layouts: route.layouts,
     page: route.page,
-    parallelSegments: Object.values(route.slots ?? {}).flatMap((slot) => [
-      slot.layout,
-      ...(slot.configLayouts ?? []),
-      slot.page ?? slot.default,
-    ]),
+    parallelBranches: __resolveRouteSegmentConfigBranches(route),
   });
 }
 
@@ -1293,11 +1313,7 @@ function __resolveRouteDynamicConfig(route) {
   return __resolveAppPageSegmentConfig({
     layouts: route.layouts,
     page: route.page,
-    parallelSegments: Object.values(route.slots ?? {}).flatMap((slot) => [
-      slot.layout,
-      ...(slot.configLayouts ?? []),
-      slot.page ?? slot.default,
-    ]),
+    parallelBranches: __resolveRouteSegmentConfigBranches(route),
   }).dynamicConfig ?? null;
 }
 
@@ -1305,11 +1321,7 @@ function __resolveRouteRevalidateSeconds(route) {
   return __resolveAppPageSegmentConfig({
     layouts: route.layouts,
     page: route.page,
-    parallelSegments: Object.values(route.slots ?? {}).flatMap((slot) => [
-      slot.layout,
-      ...(slot.configLayouts ?? []),
-      slot.page ?? slot.default,
-    ]),
+    parallelBranches: __resolveRouteSegmentConfigBranches(route),
   }).revalidateSeconds;
 }
 
@@ -1317,14 +1329,14 @@ function __resolveRouteRuntime(route) {
   return __resolveAppPageSegmentConfig({
     layouts: route.layouts,
     page: route.page,
-    parallelSegments: Object.values(route.slots ?? {}).flatMap((slot) => [
-      slot.layout,
-      ...(slot.configLayouts ?? []),
-      slot.page ?? slot.default,
-    ]),
+    parallelBranches: __resolveRouteSegmentConfigBranches(route),
   }).runtime ?? null;
 }
 
+// Each slot's modules, with those its nested slots render, as segment config
+// branches (see getParallelSegments in app-segment-config.ts), with the tree
+// positions a slot with nested slots orders its subtree by. Every resolver of
+// the route's config reads the same branches.
 function __resolveRouteSegmentConfigBranches(route) {
   return Object.values(route.slots ?? {}).map((slot) => ({
     layout: slot.layout,
@@ -1332,8 +1344,10 @@ function __resolveRouteSegmentConfigBranches(route) {
     configLayoutTreePositions: slot.configLayoutTreePositions,
     isDefault: !slot.page,
     name: slot.name,
+    nestedSlots: slot.nestedSlots,
     ownerTreePosition: slot.ownerTreePosition,
     page: slot.page ?? slot.default,
+    pageTreePosition: slot.page ? slot.pageTreePosition : null,
     routeSegments: slot.routeSegments,
   }));
 }
@@ -1344,7 +1358,10 @@ function __resolveRouteSegmentConfig(route, segmentConfigBranches) {
     layoutTreePositions: route.layoutTreePositions,
     page: route.page,
     parallelBranches: segmentConfigBranches,
-    parallelPages: Object.values(route.slots ?? {}).map((slot) => slot.page ?? slot.default),
+    parallelPages: Object.values(route.slots ?? {}).flatMap((slot) => [
+      slot.page ?? slot.default,
+      ...__collectNestedSlotLeafModules(slot.nestedSlots),
+    ]),
     routeSegments: route.routeSegments,
   });
 }

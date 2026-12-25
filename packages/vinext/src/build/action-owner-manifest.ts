@@ -1,6 +1,6 @@
 import type { RscPluginManager } from "@vitejs/plugin-rsc";
 import type { Rollup } from "vite";
-import type { AppRoute } from "../routing/app-route-graph.js";
+import { collectNestedParallelSlotFiles, type AppRoute } from "../routing/app-route-graph.js";
 
 type ActionOwnerRoute = Pick<
   AppRoute,
@@ -65,6 +65,7 @@ export function actionOwnerRouteEntryIds(route: ActionOwnerRoute): string[] {
       slot.defaultPath,
       slot.layoutPath,
       ...(slot.configLayoutPaths ?? []),
+      ...collectNestedParallelSlotFiles(slot.nestedSlots),
       slot.loadingPath,
       ...(slot.loadingPaths ?? []),
       slot.errorPath,

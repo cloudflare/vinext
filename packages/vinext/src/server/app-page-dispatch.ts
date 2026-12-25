@@ -156,6 +156,10 @@ import { SIBLING_PAGE_INTERCEPT_SLOT_KEY } from "./app-rsc-route-matching.js";
 import { isUnknownRecord } from "../utils/record.js";
 import { isRscErrorReported } from "./app-rsc-errors.js";
 import { toWholeInterceptingRouteRender } from "./app-page-whole-intercepting-route.js";
+import {
+  hasNestedSlotPageWithoutDefaultExport,
+  type AppPageRouteWiringNestedSlot,
+} from "./app-page-route-wiring.js";
 
 type AppPageParams = Record<string, string | string[]>;
 type AppPageElement = ReactNode | Readonly<Record<string, ReactNode>>;
@@ -764,6 +768,37 @@ function rendersInterceptPageWithoutDefaultExport(interceptOpts: unknown): boole
 }
 
 /**
+ * Whether the tree a render shows has a nested slot whose matched page module
+ * has no default export. Next.js's createComponentTree reports such a page as
+ * an error, never as the slot's default, so the route answers as a page
+ * without one. It reads the route the render shows, once interception is
+ * resolved: an interception's source route rather than the matched target,
+ * with a whole intercepting route's slots at their defaults, and without the
+ * slot an intercepting page replaces, whose nested slots don't render.
+ */
+function rendersNestedSlotPageWithoutDefaultExport(
+  route: AppPageDispatchRoute,
+  interceptOpts: unknown,
+): boolean {
+  const renderedRoute = resolveRenderedRoute(route, interceptOpts);
+  const replacedSlotKey =
+    isUnknownRecord(interceptOpts) &&
+    interceptOpts.interceptPage &&
+    interceptOpts.interceptSlotKey !== SIBLING_PAGE_INTERCEPT_SLOT_KEY
+      ? interceptOpts.interceptSlotKey
+      : null;
+  return hasNestedSlotPageWithoutDefaultExport(
+    Object.fromEntries(
+      Object.entries(renderedRoute.slots ?? {}).flatMap(([slotKey, slot]) =>
+        slotKey === replacedSlotKey
+          ? []
+          : [[slotKey, slot as { nestedSlots?: readonly AppPageRouteWiringNestedSlot[] | null }]],
+      ),
+    ),
+  );
+}
+
+/**
  * Workers Cache never admits a path its deploy manifest gives no state: a
  * listed path that used a dynamic API, or an unlisted path of a route without
  * on-demand ISR. Next.js serves those per request, so they render normally,
@@ -1052,6 +1087,15 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   // buildPageElements).
   const checksSegmentDefaultExports =
     (process.env.NODE_ENV === "development" || isPrerender) &&
+    options.renderMode !== APP_RSC_RENDER_MODE_PREFETCH_EMPTY &&
+    options.renderMode !== APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL;
+  // A nested slot's page renders only in a render that reaches pages: an
+  // empty prefetch renders none, and a loading-shell prefetch gives each
+  // nested slot at most its segment's loading fallback (see
+  // createNestedSlotLayoutProps), as Next.js's createComponentTree stops at
+  // the loading boundary without checking the page below it.
+  const checksNestedSlotPages =
+    !checksSegmentDefaultExports &&
     options.renderMode !== APP_RSC_RENDER_MODE_PREFETCH_EMPTY &&
     options.renderMode !== APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL;
   if (options.hasPageModule && !options.hasPageDefaultExport && !checksSegmentDefaultExports) {
@@ -1704,7 +1748,11 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     AppPageElement
   >({
     async buildPageElement(interceptRoute, interceptParams, interceptOpts, interceptSearchParams) {
-      if (!checksSegmentDefaultExports && rendersInterceptPageWithoutDefaultExport(interceptOpts)) {
+      if (
+        (!checksSegmentDefaultExports && rendersInterceptPageWithoutDefaultExport(interceptOpts)) ||
+        (checksNestedSlotPages &&
+          rendersNestedSlotPageWithoutDefaultExport(interceptRoute, interceptOpts))
+      ) {
         interceptPageHasNoDefaultExport = true;
         return null;
       }
@@ -1868,8 +1916,10 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     return interceptResult.response;
   }
   if (
-    !checksSegmentDefaultExports &&
-    rendersInterceptPageWithoutDefaultExport(interceptResult.interceptOpts)
+    (!checksSegmentDefaultExports &&
+      rendersInterceptPageWithoutDefaultExport(interceptResult.interceptOpts)) ||
+    (checksNestedSlotPages &&
+      rendersNestedSlotPageWithoutDefaultExport(route, interceptResult.interceptOpts))
   ) {
     return respondWithoutPageDefaultExport();
   }

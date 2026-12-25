@@ -31,9 +31,19 @@ type ParallelAppPageSegmentConfigBranch = {
   layout?: AppRouteSegmentConfigModule | null;
   /** The slot's name, which orders sibling slots in the loader tree. */
   name?: string;
+  /**
+   * The slot's nested slots (the `@slot`s of the layouts in its branch), each
+   * a parallel route of the loader tree at its owner's folder.
+   */
+  nestedSlots?: readonly NestedSlotSegmentModules[] | null;
   /** The main-tree position of the folder that owns the slot. */
   ownerTreePosition?: number | null;
   page?: AppRouteSegmentConfigModule | null;
+  /**
+   * Folders from the slot's root to its page's, route groups included, in
+   * the coordinates of configLayoutTreePositions.
+   */
+  pageTreePosition?: number | null;
   routeSegments?: readonly string[] | null;
 };
 
@@ -115,12 +125,233 @@ function isDynamicSegment(segment: string): boolean {
   return segment.startsWith("[") && segment.endsWith("]");
 }
 
+/**
+ * A nested slot's modules and loader-tree shape (see `NestedParallelSlot` in
+ * app-route-graph.ts): the page with the layouts around it, or the default,
+ * inside the slot's root layout only when one of its own slots matches.
+ */
+export type NestedSlotSegmentModules = {
+  default?: AppRouteSegmentConfigModule | null;
+  layouts?: readonly (AppRouteSegmentConfigModule | null | undefined)[] | null;
+  /** Tree positions of `layouts`, relative to the nested slot's root. */
+  layoutTreePositions?: readonly number[] | null;
+  name?: string;
+  nestedSlots?: readonly NestedSlotSegmentModules[] | null;
+  /** Tree position of the owning layout's folder, in the enclosing branch. */
+  ownerTreePosition?: number;
+  page?: AppRouteSegmentConfigModule | null;
+  /**
+   * Folders from the nested slot's root to its page's, route groups
+   * included, in the coordinates of layoutTreePositions.
+   */
+  pageTreePosition?: number | null;
+  routeSegments?: readonly string[] | null;
+};
+
+/**
+ * The modules a slot's nested slots render (the `@slot`s of the layouts in
+ * its branch): each page or default with its layouts, recursively. Next.js
+ * reads segment config from every segment of the loader tree.
+ */
+function collectNestedSlotSegmentModules(
+  nestedSlots: readonly NestedSlotSegmentModules[] | null | undefined,
+): (AppRouteSegmentConfigModule | null | undefined)[] {
+  return (nestedSlots ?? []).flatMap((nestedSlot) => [
+    ...(nestedSlot.layouts ?? []),
+    nestedSlot.page ?? nestedSlot.default,
+    ...collectNestedSlotSegmentModules(nestedSlot.nestedSlots),
+  ]);
+}
+
+/**
+ * The page or default module of each nested slot, recursively, the leaves
+ * whose `unstable_dynamicStaleTime` counts as a parallel page's.
+ */
+export function collectNestedSlotLeafModules(
+  nestedSlots: readonly NestedSlotSegmentModules[] | null | undefined,
+): (AppRouteSegmentConfigModule | null | undefined)[] {
+  return (nestedSlots ?? []).flatMap((nestedSlot) => [
+    nestedSlot.page ?? nestedSlot.default,
+    ...collectNestedSlotLeafModules(nestedSlot.nestedSlots),
+  ]);
+}
+
 function getParallelSegments(
   options: ResolveAppPageSegmentConfigOptions,
 ): readonly (AppRouteSegmentConfigModule | null | undefined)[] {
   if (!options.parallelBranches) return options.parallelSegments ?? [];
   return options.parallelBranches.flatMap((branch) =>
-    branch ? [branch.layout, ...(branch.configLayouts ?? []), branch.page] : [],
+    branch
+      ? [
+          branch.layout,
+          ...(branch.configLayouts ?? []),
+          branch.page,
+          ...collectNestedSlotSegmentModules(branch.nestedSlots),
+        ]
+      : [],
+  );
+}
+
+/**
+ * A chain's `dynamic`, outermost segment first: a descendant's value
+ * overrides its ancestors', and `force-dynamic` sticks.
+ */
+function resolveChainDynamicConfig(
+  chain: readonly (AppRouteSegmentConfigModule | null | undefined)[],
+): AppRouteSegmentDynamic | undefined {
+  let dynamicConfig: AppRouteSegmentDynamic | undefined;
+  for (const segment of chain) {
+    if (!isRouteSegmentDynamic(segment?.dynamic)) continue;
+    dynamicConfig = dynamicConfig === "force-dynamic" ? "force-dynamic" : segment.dynamic;
+  }
+  return dynamicConfig;
+}
+
+type ParallelOverrideConfig = Pick<AppRouteSegmentConfigModule, "dynamic" | "runtime">;
+
+/**
+ * The `dynamic` and `runtime` of a slot whose layouts have their own `@slot`s,
+ * one value reduced over the slot's whole subtree: its root layout, its other
+ * layouts, its page or default, and its nested slots, recursively. Next.js's
+ * collectAppPageSegments visits the loader tree breadth-first and
+ * reduceAppConfig overwrites both as it goes, so a deeper segment's value
+ * overrides its ancestors' (a nested page's over the slot layout that owns
+ * it, a slot's inside a nested layout over that layout's). `force-dynamic`
+ * sticks, as on the main chain. The slot then counts as one parallel value.
+ * https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/build/segment-config/app/app-segments.ts
+ * https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/build/utils.ts
+ */
+function reduceBranchWithNestedSlotsOverrideConfig(
+  branch: ParallelAppPageSegmentConfigBranch,
+): ParallelOverrideConfig {
+  const chain = collectBranchModulesByDepth(branch);
+  return {
+    dynamic: resolveChainDynamicConfig(chain),
+    runtime: resolveAppPageStaticGenerationRuntime(chain.map((segment) => segment?.runtime)),
+  };
+}
+
+/**
+ * A slot's modules in the order Next.js's collectAppPageSegments visits its
+ * loader tree: breadth-first from the slot's root, each segment's `children`
+ * before its parallel routes, and those by folder name. Its root layout, its
+ * other layouts, its page or default, and its nested slots, recursively.
+ */
+function collectBranchModulesByDepth(
+  branch: ParallelAppPageSegmentConfigBranch,
+): (AppRouteSegmentConfigModule | null | undefined)[] {
+  const queue = [
+    buildNestedSlotSegmentTree({
+      layouts: [branch.layout, ...(branch.configLayouts ?? [])],
+      layoutTreePositions: [0, ...(branch.configLayoutTreePositions ?? [])],
+      nestedSlots: branch.nestedSlots,
+      page: branch.page,
+      pageTreePosition: branch.pageTreePosition,
+      routeSegments: branch.routeSegments,
+    }),
+  ];
+  const modules: (AppRouteSegmentConfigModule | null | undefined)[] = [];
+  for (let index = 0; index < queue.length; index++) {
+    const node = queue[index];
+    modules.push(...node.modules);
+    queue.push(...node.children);
+  }
+  return modules;
+}
+
+type SegmentTreeNode = {
+  modules: (AppRouteSegmentConfigModule | null | undefined)[];
+  /** `children` first, then the segment's parallel routes. */
+  children: SegmentTreeNode[];
+};
+
+/**
+ * A nested slot's loader tree: a folder segment for each level from its root
+ * down to its page's folder (`pageTreePosition`, which counts route groups),
+ * holding that folder's layouts, with the page below the last one. Each
+ * folder's own slots follow its `children`, by folder name. A default is a
+ * lone segment, or, when its root layout's slots match, that layout's child.
+ */
+function buildNestedSlotSegmentTree(nestedSlot: NestedSlotSegmentModules): SegmentTreeNode {
+  const layouts = nestedSlot.layouts ?? [];
+  const layoutTreePositions = nestedSlot.layoutTreePositions ?? [];
+  const leaf: SegmentTreeNode = {
+    modules: [nestedSlot.page ?? nestedSlot.default],
+    children: [],
+  };
+  if (!nestedSlot.page && layouts.length === 0) return leaf;
+  const leafFolder = nestedSlot.page
+    ? (nestedSlot.pageTreePosition ??
+      Math.max((nestedSlot.routeSegments ?? []).length, ...layoutTreePositions))
+    : 0;
+  const ownedSlots = new Map<number, NestedSlotSegmentModules[]>();
+  for (const child of nestedSlot.nestedSlots ?? []) {
+    const owner = child.ownerTreePosition ?? 0;
+    ownedSlots.set(owner, [...(ownedSlots.get(owner) ?? []), child]);
+  }
+  let node = leaf;
+  for (let position = leafFolder; position >= 0; position--) {
+    node = {
+      modules: layouts.filter((_, index) => (layoutTreePositions[index] ?? 0) === position),
+      children: [
+        node,
+        ...[...(ownedSlots.get(position) ?? [])]
+          .sort((a, b) => compareFolderNames(a.name ?? "", b.name ?? ""))
+          .map(buildNestedSlotSegmentTree),
+      ],
+    };
+  }
+  return node;
+}
+
+type ParallelFetchCacheGroup = {
+  /** Whether a later plain value overrides an earlier one of the group. */
+  reducesInDepthOrder: boolean;
+  segments: readonly (AppRouteSegmentConfigModule | null | undefined)[];
+};
+
+/**
+ * The parallel segments `fetchCache` reads, by slot. A slot without nested
+ * slots keeps its first plain value (see resolveAppPageSegmentConfig). A slot
+ * with nested slots is its whole subtree in loader-tree depth order, where a
+ * deeper plain value overrides its ancestors', as reduceAppConfig overwrites
+ * `fetchCache` (see reduceBranchWithNestedSlotsOverrideConfig).
+ */
+function getParallelFetchCacheGroups(
+  options: Pick<ResolveAppPageSegmentConfigOptions, "parallelBranches" | "parallelSegments">,
+): readonly ParallelFetchCacheGroup[] {
+  if (!options.parallelBranches) {
+    return [{ reducesInDepthOrder: false, segments: options.parallelSegments ?? [] }];
+  }
+  return options.parallelBranches.flatMap((branch): ParallelFetchCacheGroup[] =>
+    branch
+      ? branch.nestedSlots?.length
+        ? [{ reducesInDepthOrder: true, segments: collectBranchModulesByDepth(branch) }]
+        : [
+            {
+              reducesInDepthOrder: false,
+              segments: [branch.layout, ...(branch.configLayouts ?? []), branch.page],
+            },
+          ]
+      : [],
+  );
+}
+
+/**
+ * The parallel values `dynamic` and `runtime` read, where the first one set
+ * wins (see resolveAppPageSegmentConfig): each slot module, or, for a slot
+ * with nested slots, its whole subtree's reduced value.
+ */
+function getParallelOverrideConfigs(
+  options: Pick<ResolveAppPageSegmentConfigOptions, "parallelBranches" | "parallelSegments">,
+): readonly (ParallelOverrideConfig | null | undefined)[] {
+  if (!options.parallelBranches) return options.parallelSegments ?? [];
+  return options.parallelBranches.flatMap((branch) =>
+    branch
+      ? branch.nestedSlots?.length
+        ? [reduceBranchWithNestedSlotsOverrideConfig(branch)]
+        : [branch.layout, ...(branch.configLayouts ?? []), branch.page]
+      : [],
   );
 }
 
@@ -131,20 +362,10 @@ export function resolveAppPageDynamicConfig(
     "layouts" | "page" | "parallelBranches" | "parallelSegments"
   >,
 ): AppRouteSegmentDynamic | undefined {
-  const segments = [...(options.layouts ?? []), options.page];
-  const parallelSegments = getParallelSegments(options);
-  let dynamicConfig: AppRouteSegmentDynamic | undefined;
-  let hasForceDynamic = false;
+  let dynamicConfig = resolveChainDynamicConfig([...(options.layouts ?? []), options.page]);
 
-  for (const segment of segments) {
-    if (!isRouteSegmentDynamic(segment?.dynamic)) continue;
-    if (segment.dynamic === "force-dynamic") hasForceDynamic = true;
-    dynamicConfig = hasForceDynamic ? "force-dynamic" : segment.dynamic;
-  }
-
-  for (const segment of parallelSegments) {
+  for (const segment of getParallelOverrideConfigs(options)) {
     if (segment?.dynamic === "force-dynamic") {
-      hasForceDynamic = true;
       dynamicConfig = "force-dynamic";
     } else if (dynamicConfig === undefined && isRouteSegmentDynamic(segment?.dynamic)) {
       dynamicConfig = segment.dynamic;
@@ -211,7 +432,6 @@ export function resolveAppPageSegmentConfig(
   options: ResolveAppPageSegmentConfigOptions,
 ): EffectiveAppPageSegmentConfig {
   const segments = [...(options.layouts ?? []), options.page];
-  const parallelSegments = getParallelSegments(options);
   // Reduction strategies differ by field:
   // - dynamic: child segments override parents.
   // - dynamicParams: false is sticky across the route tree.
@@ -227,12 +447,25 @@ export function resolveAppPageSegmentConfig(
   let hasForceNoStore = false;
   let hasOnlyCache = false;
   let hasOnlyNoStore = false;
+  // The value that first put `only-cache` and `only-no-store` in the route.
+  // A `force-*` mode anywhere in the route suppresses that conflict, so it is
+  // checked once every segment has been read.
+  let onlyModeConflict: FetchCacheMode | undefined;
   let hasParentDefaultNoStore = false;
 
   const primaryRuntime = resolveAppPageStaticGenerationRuntime(
     segments.map((segment) => segment?.runtime),
   );
   if (primaryRuntime !== undefined) config.runtime = primaryRuntime;
+  // Next.js traverses every parallel branch. Vinext's flattened route graph
+  // does not preserve the exact breadth-first overwrite order, so primary
+  // chain values remain authoritative when present, and otherwise the first
+  // parallel value sets the route's.
+  for (const segment of getParallelOverrideConfigs(options)) {
+    if (config.runtime !== undefined) break;
+    const runtime = segment?.runtime;
+    if (isRouteSegmentRuntime(runtime)) config.runtime = runtime;
+  }
 
   for (const segment of segments) {
     if (!segment) continue;
@@ -248,11 +481,9 @@ export function resolveAppPageSegmentConfig(
       if (fetchCache === "force-no-store") hasForceNoStore = true;
       if (fetchCache === "only-cache") hasOnlyCache = true;
       if (fetchCache === "only-no-store") hasOnlyNoStore = true;
+      onlyModeConflict ??= hasOnlyCache && hasOnlyNoStore ? fetchCache : undefined;
 
-      const hasConflictingForces = hasForceCache && hasForceNoStore;
-      const hasConflictingOnlyModes =
-        !hasForceCache && !hasForceNoStore && hasOnlyCache && hasOnlyNoStore;
-      if (hasConflictingForces || hasConflictingOnlyModes) {
+      if (hasForceCache && hasForceNoStore) {
         throw new Error(describeFetchCacheConflict(fetchCache));
       }
 
@@ -279,47 +510,57 @@ export function resolveAppPageSegmentConfig(
     );
   }
 
-  for (const segment of parallelSegments) {
-    if (!segment) continue;
+  // The slot whose plain value set the route's, when it reduces in depth order.
+  let plainFetchCacheGroup: ParallelFetchCacheGroup | undefined;
+  for (const group of getParallelFetchCacheGroups(options)) {
+    for (const segment of group.segments) {
+      if (!segment) continue;
 
-    // Next.js traverses every parallel branch. Vinext's flattened route graph
-    // does not preserve the exact breadth-first overwrite order, so primary
-    // chain values remain authoritative when present. Slot-only values still
-    // define the route, while sticky route-wide constraints aggregate across
-    // every active branch.
-    if (config.runtime === undefined && isRouteSegmentRuntime(segment.runtime)) {
-      config.runtime = segment.runtime;
+      // Sticky route-wide constraints aggregate across every active branch.
+      if (isRouteSegmentFetchCache(segment.fetchCache)) {
+        const fetchCache = segment.fetchCache;
+        if (
+          hasParentDefaultNoStore &&
+          (fetchCache === "auto" || isCacheFetchCacheMode(fetchCache))
+        ) {
+          throw new Error(describeFetchCacheConflict(fetchCache));
+        }
+        if (fetchCache === "force-cache") hasForceCache = true;
+        if (fetchCache === "force-no-store") hasForceNoStore = true;
+        if (fetchCache === "only-cache") hasOnlyCache = true;
+        if (fetchCache === "only-no-store") hasOnlyNoStore = true;
+        onlyModeConflict ??= hasOnlyCache && hasOnlyNoStore ? fetchCache : undefined;
+        if (hasForceCache && hasForceNoStore) {
+          throw new Error(describeFetchCacheConflict(fetchCache));
+        }
+        if (fetchCache === "default-no-store") {
+          hasParentDefaultNoStore = true;
+        }
+        if (hasForceCache) config.fetchCache = "force-cache";
+        else if (hasForceNoStore) config.fetchCache = "force-no-store";
+        else if (hasOnlyCache) config.fetchCache = "only-cache";
+        else if (hasOnlyNoStore) config.fetchCache = "only-no-store";
+        else if (
+          config.fetchCache === undefined ||
+          (group.reducesInDepthOrder && plainFetchCacheGroup === group)
+        ) {
+          // A primary chain's value stays authoritative, and a slot's first
+          // value sets the route's; a deeper value in the same nested
+          // subtree then overrides it.
+          config.fetchCache = fetchCache;
+          plainFetchCacheGroup = group;
+        }
+      }
+
+      config.revalidateSeconds = resolveRevalidateSeconds(
+        config.revalidateSeconds,
+        segment.revalidate,
+      );
     }
+  }
 
-    if (isRouteSegmentFetchCache(segment.fetchCache)) {
-      const fetchCache = segment.fetchCache;
-      if (hasParentDefaultNoStore && (fetchCache === "auto" || isCacheFetchCacheMode(fetchCache))) {
-        throw new Error(describeFetchCacheConflict(fetchCache));
-      }
-      if (fetchCache === "force-cache") hasForceCache = true;
-      if (fetchCache === "force-no-store") hasForceNoStore = true;
-      if (fetchCache === "only-cache") hasOnlyCache = true;
-      if (fetchCache === "only-no-store") hasOnlyNoStore = true;
-      const hasConflictingForces = hasForceCache && hasForceNoStore;
-      const hasConflictingOnlyModes =
-        !hasForceCache && !hasForceNoStore && hasOnlyCache && hasOnlyNoStore;
-      if (hasConflictingForces || hasConflictingOnlyModes) {
-        throw new Error(describeFetchCacheConflict(fetchCache));
-      }
-      if (fetchCache === "default-no-store") {
-        hasParentDefaultNoStore = true;
-      }
-      if (hasForceCache) config.fetchCache = "force-cache";
-      else if (hasForceNoStore) config.fetchCache = "force-no-store";
-      else if (hasOnlyCache) config.fetchCache = "only-cache";
-      else if (hasOnlyNoStore) config.fetchCache = "only-no-store";
-      else if (config.fetchCache === undefined) config.fetchCache = fetchCache;
-    }
-
-    config.revalidateSeconds = resolveRevalidateSeconds(
-      config.revalidateSeconds,
-      segment.revalidate,
-    );
+  if (onlyModeConflict !== undefined && !hasForceCache && !hasForceNoStore) {
+    throw new Error(describeFetchCacheConflict(onlyModeConflict));
   }
 
   for (const segment of [options.page, ...(options.parallelPages ?? [])]) {
@@ -597,7 +838,25 @@ export function collectAppPageStaticParamsWalkSegments(
     );
     slots.forEach((branch, index) => {
       const slotPath = [...treePath, index + 1];
-      if (branch.isDefault) {
+      if (branch.isDefault && branch.nestedSlots?.length) {
+        // A default renders inside the slot's root layout when one of that
+        // layout's own slots matches (see findNestedParallelSlots).
+        segments.push(
+          {
+            dynamic: false,
+            generateStaticParams: hasGenerateStaticParamsExport(branch.layout),
+            identity: [`@${branch.name ?? ""}`, branch.layout ?? undefined],
+            treePath: slotPath,
+          },
+          {
+            dynamic: false,
+            generateStaticParams: hasGenerateStaticParamsExport(branch.page),
+            identity: [DEFAULT_SEGMENT_NAME, branch.page ?? undefined],
+            treePath: [...slotPath, 0],
+          },
+          ...collectNestedSlotChildSegments(branch.nestedSlots, slotPath),
+        );
+      } else if (branch.isDefault) {
         segments.push({
           dynamic: false,
           generateStaticParams: hasGenerateStaticParamsExport(branch.page),
@@ -642,9 +901,14 @@ function collectActiveSlotSegments(
     },
   ];
   // Each folder inside the slot has one child: the next folder, then the page.
-  // A slot's root page inside a route group has no segments, but the group's
-  // layout still has a tree position.
-  const depth = Math.max(branchSegments.length, ...(branch.configLayoutTreePositions ?? []));
+  // Route groups are folders too, though `routeSegments` omits them: the
+  // page sits below its own folder (`pageTreePosition`), and a group's layout
+  // has a tree position.
+  const depth = Math.max(
+    branch.pageTreePosition ?? 0,
+    branchSegments.length,
+    ...(branch.configLayoutTreePositions ?? []),
+  );
   let treePath = [...slotPath];
   for (let index = 0; index < depth; index++) {
     treePath = [...treePath, 0];
@@ -663,6 +927,100 @@ function collectActiveSlotSegments(
     identity: [PAGE_SEGMENT_NAME, branch.page ?? undefined],
     treePath: [...treePath, 0],
   });
+  segments.push(...collectNestedSlotChildSegments(branch.nestedSlots, slotPath));
+  return segments;
+}
+
+/**
+ * The segments of a branch's nested slots, each a parallel route of the
+ * folder that owns it, after that folder's `children` (Next.js's
+ * collectAppPageSegments walks every parallel route of the loader tree).
+ * `branchPath` is the tree path of the branch's root; a folder `p` levels
+ * below it is its `p`-th `children` descendant.
+ */
+function collectNestedSlotChildSegments(
+  nestedSlots: readonly NestedSlotSegmentModules[] | null | undefined,
+  branchPath: readonly number[],
+): AppPageStaticParamsWalkSegment[] {
+  const byOwner = new Map<number, NestedSlotSegmentModules[]>();
+  for (const nestedSlot of nestedSlots ?? []) {
+    const owner = nestedSlot.ownerTreePosition ?? 0;
+    byOwner.set(owner, [...(byOwner.get(owner) ?? []), nestedSlot]);
+  }
+  const segments: AppPageStaticParamsWalkSegment[] = [];
+  for (const [owner, ownedSlots] of byOwner) {
+    const ownerPath = [...branchPath, ...Array.from({ length: owner }, () => 0)];
+    [...ownedSlots]
+      .sort((a, b) => compareFolderNames(a.name ?? "", b.name ?? ""))
+      .forEach((nestedSlot, index) => {
+        segments.push(...collectNestedSlotSegments(nestedSlot, [...ownerPath, index + 1]));
+      });
+  }
+  return segments;
+}
+
+/**
+ * A nested slot's segments. Its `generateStaticParams` aren't run, at build
+ * or in a `dynamicParams = false` check, so none counts as having one: a
+ * generator that never runs must not make the route SSG-eligible.
+ */
+function collectNestedSlotSegments(
+  nestedSlot: NestedSlotSegmentModules,
+  slotPath: readonly number[],
+): AppPageStaticParamsWalkSegment[] {
+  const layoutsByPosition = new Map<number, AppRouteSegmentConfigModule>();
+  nestedSlot.layouts?.forEach((layout, index) => {
+    if (layout) layoutsByPosition.set(nestedSlot.layoutTreePositions?.[index] ?? 0, layout);
+  });
+  const leafName = nestedSlot.page ? PAGE_SEGMENT_NAME : DEFAULT_SEGMENT_NAME;
+  const leaf = nestedSlot.page ?? nestedSlot.default ?? undefined;
+  if (!nestedSlot.page && layoutsByPosition.size === 0) {
+    // An unmatched slot is a lone `__DEFAULT__` segment.
+    return [
+      {
+        dynamic: false,
+        generateStaticParams: false,
+        identity: [leafName, leaf],
+        treePath: slotPath,
+      },
+    ];
+  }
+  const rootLayout = layoutsByPosition.get(0);
+  const segments: AppPageStaticParamsWalkSegment[] = [
+    {
+      dynamic: false,
+      generateStaticParams: false,
+      identity: [`@${nestedSlot.name ?? ""}`, rootLayout],
+      treePath: slotPath,
+    },
+  ];
+  const branchSegments = nestedSlot.page ? (nestedSlot.routeSegments ?? []) : [];
+  const depth = nestedSlot.page
+    ? Math.max(
+        nestedSlot.pageTreePosition ?? 0,
+        branchSegments.length,
+        ...(nestedSlot.layoutTreePositions ?? []),
+      )
+    : 0;
+  let treePath = [...slotPath];
+  for (let index = 0; index < depth; index++) {
+    treePath = [...treePath, 0];
+    const name = branchSegments[index];
+    const layout = layoutsByPosition.get(index + 1);
+    segments.push({
+      dynamic: name !== undefined && isDynamicSegment(name),
+      generateStaticParams: false,
+      identity: [name ?? "", layout],
+      treePath,
+    });
+  }
+  segments.push({
+    dynamic: false,
+    generateStaticParams: false,
+    identity: [leafName, leaf],
+    treePath: [...treePath, 0],
+  });
+  segments.push(...collectNestedSlotChildSegments(nestedSlot.nestedSlots, slotPath));
   return segments;
 }
 

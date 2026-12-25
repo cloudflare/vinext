@@ -3534,6 +3534,281 @@ describe("app page route wiring helpers", () => {
     ]);
   });
 
+  it("wraps a slot layout's nested slot prop in its segment's error and loading boundaries", () => {
+    // Next.js's createComponentTree hands a segment's error and loading files
+    // to the LayoutRouter of each of its parallel routes, so
+    // `@outer/error.tsx` catches `@outer/@inner/page` as it catches
+    // `children`. Its not-found, forbidden and unauthorized files go only to
+    // `children`'s.
+    function OuterLayout(props: Record<string, unknown>) {
+      return createElement("div", null, props.children as ReactNode, props.inner as ReactNode);
+    }
+    function OuterError() {
+      return createElement("p", null, "outer error");
+    }
+    function OuterLoading() {
+      return createElement("p", null, "outer loading");
+    }
+    function OuterNotFound() {
+      return createElement("p", null, "outer not found");
+    }
+    function InnerPage() {
+      return createElement("p", null, "inner page");
+    }
+    const pageElements: { component: unknown; slotNotFoundBoundary?: string }[] = [];
+    const elements = buildAppPageElements({
+      createPageElement(component, props, _slotLayoutIndex, slotNotFoundBoundary) {
+        pageElements.push({ component, slotNotFoundBoundary });
+        return createElement(component, props);
+      },
+      element: createElement(PageProbe),
+      makeThenableParams(value) {
+        return Promise.resolve(value);
+      },
+      matchedParams: {},
+      route: {
+        error: null,
+        errors: [null],
+        layoutTreePositions: [],
+        layouts: [],
+        loading: null,
+        notFound: null,
+        notFounds: [null],
+        routeSegments: ["specific"],
+        slots: {
+          outer: {
+            default: null,
+            error: { default: OuterError },
+            layout: { default: OuterLayout },
+            layoutIndex: -1,
+            loading: { default: OuterLoading },
+            name: "outer",
+            nestedSlots: [
+              {
+                name: "inner",
+                ownerTreePosition: 0,
+                page: { default: InnerPage },
+                routeSegments: ["specific"],
+              },
+            ],
+            notFound: null,
+            notFounds: [{ default: OuterNotFound }],
+            notFoundTreePositions: [0],
+            page: { default: SlotPage },
+            routeSegments: ["specific"],
+          },
+        },
+        templateTreePositions: [],
+        templates: [],
+      },
+      routePath: "/specific",
+      rootNotFoundModule: null,
+    });
+
+    const outerSlotId = AppElementsWire.encodeSlotId("outer", "/");
+    const layout = findElement(elements[outerSlotId], (element) => element.type === OuterLayout);
+    if (!layout) throw new Error("expected @outer's layout");
+    const boundaries = (node: unknown) => {
+      const spine: string[] = [];
+      findElement(node, (element) => {
+        const typeName = getElementTypeName(element.type);
+        if (typeName === "ErrorBoundary") {
+          spine.push(`error ${getElementTypeName(element.props.fallback)}`);
+        } else if (typeName === "NotFoundBoundary") {
+          spine.push(`not-found ${String(element.props.caughtId)}`);
+        } else if (typeName === "RedirectBoundary") {
+          spine.push("redirect");
+        } else if (
+          typeName === "Symbol(react.suspense)" &&
+          isValidElement(element.props.fallback)
+        ) {
+          spine.push(`loading ${getElementTypeName(element.props.fallback.type)}`);
+        }
+        return false;
+      });
+      return spine;
+    };
+
+    expect(boundaries(layout.props.children)).toEqual([
+      "error OuterError",
+      `not-found ${outerSlotId}:0`,
+      "loading OuterLoading",
+      "redirect",
+    ]);
+    // A named parallel route gets the segment's error and loading boundaries,
+    // and a redirect boundary of its own, but not its not-found boundary.
+    expect(boundaries(layout.props.inner)).toEqual([
+      "error OuterError",
+      "loading OuterLoading",
+      "redirect",
+    ]);
+    expect(findElement(layout.props.inner, (element) => element.type === InnerPage)).not.toBeNull();
+    // So the nested page's notFound() reaches the boundary above @outer's
+    // layout: here none of the slot's.
+    expect(pageElements.find(({ component }) => component === InnerPage)).toEqual({
+      component: InnerPage,
+      slotNotFoundBoundary: undefined,
+    });
+  });
+
+  it("gives each nested slot of the layout at a loading-shell prefetch's boundary that fallback", () => {
+    // @outer/layout owns @inner (a page) and @aux (a default); @outer/loading
+    // wraps each of the layout's parallel routes, so the shell shows it in all.
+    function OuterLayout(props: Record<string, unknown>) {
+      return createElement(
+        "div",
+        null,
+        props.children as ReactNode,
+        props.inner as ReactNode,
+        props.aux as ReactNode,
+      );
+    }
+    function OuterLoading() {
+      return createElement("p", null, "outer loading");
+    }
+    function InnerPage() {
+      return createElement("p", null, "inner page");
+    }
+    function AuxDefault() {
+      return createElement("p", null, "aux default");
+    }
+    const elements = buildAppPageElements({
+      element: createElement(PageProbe),
+      makeThenableParams(value) {
+        return Promise.resolve(value);
+      },
+      matchedParams: {},
+      route: {
+        error: null,
+        errors: [null],
+        layoutTreePositions: [],
+        layouts: [],
+        loading: null,
+        notFound: null,
+        notFounds: [null],
+        routeSegments: ["specific"],
+        slots: {
+          outer: {
+            default: null,
+            error: null,
+            layout: { default: OuterLayout },
+            layoutIndex: -1,
+            loading: { default: OuterLoading },
+            name: "outer",
+            nestedSlots: [
+              {
+                name: "inner",
+                ownerTreePosition: 0,
+                page: { default: InnerPage },
+                routeSegments: ["specific"],
+              },
+              { name: "aux", ownerTreePosition: 0, default: { default: AuxDefault } },
+              // The shell doesn't read a page below its boundary, so one
+              // without a component still gets the fallback.
+              {
+                name: "broken",
+                ownerTreePosition: 0,
+                page: {},
+                routeSegments: ["specific"],
+              },
+              // Nor a default.
+              { name: "brokenDefault", ownerTreePosition: 0, default: {} },
+            ],
+            page: { default: SlotPage },
+            routeSegments: ["specific"],
+          },
+        },
+        templateTreePositions: [],
+        templates: [],
+      },
+      routePath: "/specific",
+      rootNotFoundModule: null,
+      renderMode: APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+    });
+
+    const slot = elements[AppElementsWire.encodeSlotId("outer", "/")];
+    const layout = findElement(slot, (element) => element.type === OuterLayout);
+    if (!layout) throw new Error("expected @outer's layout");
+    for (const prop of ["children", "inner", "aux", "broken", "brokenDefault"]) {
+      expect(
+        findElement(layout.props[prop], (element) => element.type === OuterLoading),
+      ).not.toBeNull();
+    }
+    for (const component of [SlotPage, InnerPage, AuxDefault]) {
+      expect(findElement(slot, (element) => element.type === component)).toBeNull();
+    }
+  });
+
+  it("still gives a layout above a loading-shell prefetch's boundary a prop for each nested slot", () => {
+    // @outer/layout owns @inner, and the first boundary is
+    // @outer/foo/loading.tsx, below it. The layout renders in the shell with
+    // every parallel route's prop; @inner's subtree isn't sent, so it renders
+    // nothing.
+    function OuterLayout(props: Record<string, unknown>) {
+      return createElement("div", null, props.children as ReactNode, props.inner as ReactNode);
+    }
+    function FooLoading() {
+      return createElement("p", null, "foo loading");
+    }
+    function InnerPage() {
+      return createElement("p", null, "inner page");
+    }
+    const elements = buildAppPageElements({
+      element: createElement(PageProbe),
+      makeThenableParams(value) {
+        return Promise.resolve(value);
+      },
+      matchedParams: {},
+      route: {
+        error: null,
+        errors: [null],
+        layoutTreePositions: [],
+        layouts: [],
+        loading: null,
+        notFound: null,
+        notFounds: [null],
+        routeSegments: ["foo"],
+        slots: {
+          outer: {
+            default: null,
+            error: null,
+            layout: { default: OuterLayout },
+            layoutIndex: -1,
+            loading: null,
+            loadings: [{ default: FooLoading }],
+            loadingTreePositions: [1],
+            name: "outer",
+            nestedSlots: [
+              {
+                name: "inner",
+                ownerTreePosition: 0,
+                page: { default: InnerPage },
+                routeSegments: ["foo"],
+              },
+            ],
+            page: { default: SlotPage },
+            routeSegments: ["foo"],
+          },
+        },
+        templateTreePositions: [],
+        templates: [],
+      },
+      routePath: "/foo",
+      rootNotFoundModule: null,
+      renderMode: APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+    });
+
+    const slot = elements[AppElementsWire.encodeSlotId("outer", "/")];
+    const layout = findElement(slot, (element) => element.type === OuterLayout);
+    if (!layout) throw new Error("expected @outer's layout");
+    expect(
+      findElement(layout.props.children, (element) => element.type === FooLoading),
+    ).not.toBeNull();
+    expect(layout.props.inner).toBeDefined();
+    expect(findElement(layout.props.inner, (element) => element.type === FooLoading)).toBeNull();
+    expect(findElement(slot, (element) => element.type === InnerPage)).toBeNull();
+  });
+
   it("retains matching intercepted layouts with marker-bearing branch segments", () => {
     function PhotosLayout(props: { children?: ReactNode }) {
       return createElement("section", { "data-photos-layout": true }, props.children);

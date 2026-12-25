@@ -503,6 +503,49 @@ describe("resolveAppPageSegmentConfig", () => {
     ).toBe("force-cache");
   });
 
+  it("lets a force fetchCache mode after opposing only modes override them", () => {
+    // A force mode anywhere in the route suppresses only-mode errors, so the
+    // conflict is checked once every segment has been read.
+    expect(
+      resolveAppPageSegmentConfig({
+        layouts: [{ fetchCache: "only-cache" }, { fetchCache: "only-no-store" }],
+        page: { fetchCache: "force-cache" },
+      }).fetchCache,
+    ).toBe("force-cache");
+    // In a slot's subtree, `@outer/layout` and `@outer/leaf/page` set opposing
+    // only modes, and `@outer/@inner/leaf/deeper/page`, below them, forces.
+    expect(
+      resolveAppPageSegmentConfig({
+        page: {},
+        parallelBranches: [
+          {
+            layout: { fetchCache: "only-cache" },
+            name: "outer",
+            nestedSlots: [
+              {
+                name: "inner",
+                ownerTreePosition: 0,
+                page: { fetchCache: "force-cache" },
+                pageTreePosition: 2,
+                routeSegments: ["leaf", "deeper"],
+              },
+            ],
+            page: { fetchCache: "only-no-store" },
+            pageTreePosition: 1,
+            routeSegments: ["leaf"],
+          },
+        ],
+      }).fetchCache,
+    ).toBe("force-cache");
+    // Without a force mode, the opposing only modes still conflict.
+    expect(() =>
+      resolveAppPageSegmentConfig({
+        layouts: [{ fetchCache: "only-cache" }, { fetchCache: "only-no-store" }],
+        page: { fetchCache: "default-cache" },
+      }),
+    ).toThrow(/incompatible fetchCache values including "only-no-store"/);
+  });
+
   it("resolves just the fetchCache mode for route-specific render scopes", () => {
     expect(
       resolveAppPageFetchCacheMode({
@@ -535,6 +578,284 @@ describe("resolveAppPageSegmentConfig", () => {
     ).toBe("edge");
 
     expect(resolveAppPageSegmentConfig({ page: {} }).runtime).toBeUndefined();
+  });
+
+  it("lets a nested slot's page override its layouts' dynamic and runtime", () => {
+    // Next.js's reduceAppConfig overwrites both as it visits deeper segments,
+    // so within a nested slot's branch the page wins over its layouts.
+    const withNestedSlot = (
+      layout: { dynamic?: string; runtime?: string },
+      page: { dynamic?: string; runtime?: string },
+    ) => ({
+      page: {},
+      parallelBranches: [
+        {
+          layout: {},
+          name: "outer",
+          nestedSlots: [
+            {
+              layouts: [layout],
+              layoutTreePositions: [1],
+              name: "inner",
+              ownerTreePosition: 0,
+              page,
+              routeSegments: ["leaf"],
+            },
+          ],
+          page: {},
+          routeSegments: ["leaf"],
+        },
+      ],
+    });
+
+    const overridden = withNestedSlot(
+      { dynamic: "force-static", runtime: "edge" },
+      { dynamic: "auto", runtime: "nodejs" },
+    );
+    expect(resolveAppPageDynamicConfig(overridden)).toBe("auto");
+    expect(resolveAppPageSegmentConfig(overridden)).toMatchObject({
+      dynamicConfig: "auto",
+      runtime: "nodejs",
+    });
+    // A layout's value still applies when its page sets none, and
+    // `force-dynamic` sticks, as on the main chain.
+    expect(
+      resolveAppPageSegmentConfig(withNestedSlot({ dynamic: "force-static", runtime: "edge" }, {})),
+    ).toMatchObject({ dynamicConfig: "force-static", runtime: "edge" });
+    expect(
+      resolveAppPageDynamicConfig(
+        withNestedSlot({ dynamic: "force-dynamic" }, { dynamic: "auto" }),
+      ),
+    ).toBe("force-dynamic");
+  });
+
+  it("lets a nested slot's page override its layouts' fetchCache", () => {
+    // Next.js's reduceAppConfig overwrites `fetchCache` as it visits deeper
+    // segments, so a nested page's `auto` wins over its layout's
+    // `default-cache`. A slot without nested slots keeps the first value.
+    const withNestedSlot = (layout: { fetchCache?: string }, page: { fetchCache?: string }) => ({
+      page: {},
+      parallelBranches: [
+        {
+          layout: {},
+          name: "outer",
+          nestedSlots: [
+            {
+              layouts: [layout],
+              layoutTreePositions: [1],
+              name: "inner",
+              ownerTreePosition: 0,
+              page,
+              routeSegments: ["leaf"],
+            },
+          ],
+          page: {},
+          routeSegments: ["leaf"],
+        },
+      ],
+    });
+
+    expect(
+      resolveAppPageSegmentConfig(
+        withNestedSlot({ fetchCache: "default-cache" }, { fetchCache: "auto" }),
+      ).fetchCache,
+    ).toBe("auto");
+    // The owning slot layout sits above the nested page, so the page wins too.
+    expect(
+      resolveAppPageSegmentConfig({
+        page: {},
+        parallelBranches: [
+          {
+            layout: { fetchCache: "default-cache" },
+            name: "outer",
+            nestedSlots: [
+              {
+                name: "inner",
+                ownerTreePosition: 0,
+                page: { fetchCache: "auto" },
+                routeSegments: ["leaf"],
+              },
+            ],
+            page: {},
+            routeSegments: ["leaf"],
+          },
+        ],
+      }).fetchCache,
+    ).toBe("auto");
+    // A layout's value applies when its page sets none.
+    expect(
+      resolveAppPageSegmentConfig(withNestedSlot({ fetchCache: "default-cache" }, {})).fetchCache,
+    ).toBe("default-cache");
+    // Force and only modes still take route-level precedence.
+    expect(
+      resolveAppPageSegmentConfig(
+        withNestedSlot({ fetchCache: "force-no-store" }, { fetchCache: "default-cache" }),
+      ).fetchCache,
+    ).toBe("force-no-store");
+    // The main chain's value stays authoritative over a slot's.
+    expect(
+      resolveAppPageSegmentConfig({
+        ...withNestedSlot({ fetchCache: "default-cache" }, { fetchCache: "auto" }),
+        page: { fetchCache: "default-cache" },
+      }).fetchCache,
+    ).toBe("default-cache");
+  });
+
+  it("lets a slot inside a nested slot's layout override that layout's dynamic and runtime", () => {
+    // `@outer/@inner/layout` is force-static on the edge and `@inner/default`
+    // sets nothing, while `@inner/@leaf/page` sets auto on Node.js. The leaf
+    // sits below the layout in the loader tree, so its values win.
+    const options = {
+      page: {},
+      parallelBranches: [
+        {
+          layout: {},
+          name: "outer",
+          nestedSlots: [
+            {
+              default: {},
+              layouts: [{ dynamic: "force-static", runtime: "edge" }],
+              layoutTreePositions: [0],
+              name: "inner",
+              nestedSlots: [
+                {
+                  name: "leaf",
+                  ownerTreePosition: 0,
+                  page: { dynamic: "auto", runtime: "nodejs" },
+                  routeSegments: [],
+                },
+              ],
+              ownerTreePosition: 0,
+              page: null,
+            },
+          ],
+          page: {},
+          routeSegments: [],
+        },
+      ],
+    };
+    expect(resolveAppPageSegmentConfig(options)).toMatchObject({
+      dynamicConfig: "auto",
+      runtime: "nodejs",
+    });
+  });
+
+  it("lets a nested slot's page override the slot layout that owns it", () => {
+    // `@outer/layout` is force-static on the edge and owns `@inner`, whose
+    // page sets auto on Node.js. The page sits below the layout in the loader
+    // tree, so its values win.
+    const withOuterLayout = (innerPage: { dynamic?: string; runtime?: string }) => ({
+      page: {},
+      parallelBranches: [
+        {
+          layout: { dynamic: "force-static", runtime: "edge" },
+          name: "outer",
+          nestedSlots: [
+            {
+              name: "inner",
+              ownerTreePosition: 0,
+              page: innerPage,
+              routeSegments: ["leaf"],
+            },
+          ],
+          page: {},
+          routeSegments: ["leaf"],
+        },
+      ],
+    });
+    expect(
+      resolveAppPageSegmentConfig(withOuterLayout({ dynamic: "auto", runtime: "nodejs" })),
+    ).toMatchObject({ dynamicConfig: "auto", runtime: "nodejs" });
+    // The slot layout's values still apply when nothing below it sets any.
+    expect(resolveAppPageSegmentConfig(withOuterLayout({}))).toMatchObject({
+      dynamicConfig: "force-static",
+      runtime: "edge",
+    });
+  });
+
+  it("reduces a slot's subtree in the loader tree's breadth-first order", () => {
+    // `@outer/section/@beta/page` and `@outer/@alpha/section/page` are both
+    // three levels below @outer's root. Breadth-first, children before slots,
+    // @outer/section's @beta is reached before @alpha's section folder, so
+    // @alpha's page is visited last and its values win.
+    const options = {
+      page: {},
+      parallelBranches: [
+        {
+          configLayouts: [{}],
+          configLayoutTreePositions: [1],
+          layout: {},
+          name: "outer",
+          nestedSlots: [
+            {
+              name: "alpha",
+              ownerTreePosition: 0,
+              page: { dynamic: "force-static", runtime: "edge" },
+              pageTreePosition: 1,
+              routeSegments: ["section"],
+            },
+            {
+              name: "beta",
+              ownerTreePosition: 1,
+              page: { dynamic: "auto", runtime: "nodejs" },
+              pageTreePosition: 0,
+              routeSegments: [],
+            },
+          ],
+          page: {},
+          pageTreePosition: 1,
+          routeSegments: ["section"],
+        },
+      ],
+    };
+    expect(resolveAppPageSegmentConfig(options)).toMatchObject({
+      dynamicConfig: "force-static",
+      runtime: "edge",
+    });
+  });
+
+  it("counts a slot page's route-group folders when ordering its subtree", () => {
+    // `@outer/(a)/(b)/page` sets auto on Node.js, and `@outer/@inner/page`
+    // force-static on the edge. The groups are loader-tree segments, so the
+    // outer page sits below the inner one and its values win, though its
+    // `routeSegments` are empty.
+    const options = {
+      page: {},
+      parallelBranches: [
+        {
+          layout: {},
+          name: "outer",
+          nestedSlots: [
+            {
+              name: "inner",
+              ownerTreePosition: 0,
+              page: { dynamic: "force-static", runtime: "edge" },
+              pageTreePosition: 0,
+              routeSegments: [],
+            },
+          ],
+          page: { dynamic: "auto", runtime: "nodejs" },
+          pageTreePosition: 2,
+          routeSegments: [],
+        },
+      ],
+    };
+    expect(resolveAppPageSegmentConfig(options)).toMatchObject({
+      dynamicConfig: "auto",
+      runtime: "nodejs",
+    });
+    // A nested page in route groups is deeper than the outer page beside them.
+    expect(
+      resolveAppPageSegmentConfig({
+        ...options,
+        parallelBranches: [
+          {
+            ...options.parallelBranches[0],
+            nestedSlots: [{ ...options.parallelBranches[0].nestedSlots[0], pageTreePosition: 3 }],
+          },
+        ],
+      }),
+    ).toMatchObject({ dynamicConfig: "force-static", runtime: "edge" });
   });
 });
 
@@ -863,6 +1184,44 @@ describe("hasAppPageGenerateStaticParamsAtLastDynamicSegment", () => {
         routeSegments: ["[id]"],
       }),
     ).toBe(false);
+  });
+
+  it("places a slot page below its route-group folders, after a shallower nested slot's dynamic segment", () => {
+    // app/[id]/page.tsx and app/@outer/[id]/(a)/(b)/page.tsx export it; the
+    // root-owned nested slot app/@outer/@inner/[slug]/page.tsx doesn't. The
+    // groups are loader-tree segments, so the outer page is visited after
+    // @inner's [slug], and its generator is the last word.
+    const walk = (pageTreePosition: number | undefined) =>
+      lastDynamicSegmentHasGenerateStaticParams(
+        collectAppPageStaticParamsWalkSegments({
+          layouts: [{}],
+          layoutTreePositions: [0],
+          page: { generateStaticParams: () => [] },
+          parallelBranches: [
+            {
+              layout: {},
+              name: "outer",
+              nestedSlots: [
+                {
+                  name: "inner",
+                  ownerTreePosition: 0,
+                  page: {},
+                  pageTreePosition: 1,
+                  routeSegments: ["[slug]"],
+                },
+              ],
+              ownerTreePosition: 0,
+              page: { generateStaticParams: () => [] },
+              pageTreePosition,
+              routeSegments: ["[id]"],
+            },
+          ],
+          routeSegments: ["[id]"],
+        }),
+      );
+    expect(walk(3)).toBe(true);
+    // Without route groups, the outer page sits beside [slug], and comes first.
+    expect(walk(1)).toBe(false);
   });
 
   it("orders slot folder names by UTF-8 bytes", () => {

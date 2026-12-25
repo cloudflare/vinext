@@ -98,9 +98,34 @@ type LazyLoadableSlot = {
   __loadErrors?: LazyModuleLoaderArray | null;
   __loadNotFound?: LazyModuleThunk | null;
   __loadNotFounds?: LazyModuleLoaderArray | null;
+  nestedSlots?: readonly LazyLoadableNestedSlot[] | null;
   /** Hydrated only after an intercept matches, not with the slot's base modules. */
   intercepts?: LazyLoadableIntercept[];
 };
+
+type LazyLoadableNestedSlot = {
+  page?: unknown;
+  default?: unknown;
+  layouts?: readonly unknown[];
+  __loadPage?: LazyModuleThunk | null;
+  __loadDefault?: LazyModuleThunk | null;
+  __loadLayouts?: LazyModuleLoaderArray | null;
+  nestedSlots?: readonly LazyLoadableNestedSlot[] | null;
+};
+
+/** Load the modules of a slot's nested slots, and of theirs. */
+function pushNestedSlotLoads(
+  loads: Promise<unknown>[],
+  nestedSlots: readonly LazyLoadableNestedSlot[] | null | undefined,
+): void {
+  for (const nestedSlot of nestedSlots ?? []) {
+    const target = nestedSlot as Record<string, unknown>;
+    pushFieldLoad(loads, target, "page", nestedSlot.__loadPage);
+    pushFieldLoad(loads, target, "default", nestedSlot.__loadDefault);
+    pushArrayLoads(loads, nestedSlot.layouts, nestedSlot.__loadLayouts);
+    pushNestedSlotLoads(loads, nestedSlot.nestedSlots);
+  }
+}
 
 export type LazyLoadableRoute = {
   page?: unknown;
@@ -335,6 +360,7 @@ export function ensureAppRouteModulesLoaded<TRoute extends LazyLoadableRoute>(
     pushArrayLoads(loads, slot.errors, slot.__loadErrors);
     pushFieldLoad(loads, slot as Record<string, unknown>, "notFound", slot.__loadNotFound);
     pushArrayLoads(loads, slot.notFounds, slot.__loadNotFounds);
+    pushNestedSlotLoads(loads, slot.nestedSlots);
   }
 
   if (loads.length === 0) {

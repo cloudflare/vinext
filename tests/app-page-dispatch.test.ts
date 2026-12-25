@@ -183,6 +183,14 @@ type TestRoute = {
         loadings?: readonly ({ default?: unknown } | null | undefined)[] | null;
         loadingTreePositions?: readonly number[] | null;
         name?: string;
+        nestedSlots?:
+          | readonly {
+              name: string;
+              ownerTreePosition: number;
+              default?: { default?: unknown } | null;
+              page?: { default?: unknown } | null;
+            }[]
+          | null;
         ownerTreePosition?: number | null;
         page?: { default?: unknown; dynamic?: unknown; generateMetadata?: unknown } | null;
         routeSegments?: readonly string[] | null;
@@ -6306,6 +6314,151 @@ describe("app page dispatch", () => {
     );
     expect(buildPageElement).not.toHaveBeenCalled();
     expect(isrSet).not.toHaveBeenCalled();
+  });
+
+  // Next.js's createComponentTree reports a nested slot page without a default
+  // export as an error. Only the tree the render shows counts: an
+  // interception's source route, not the matched target it replaces, and not
+  // the slot the intercepting page fills.
+  it("answers a nested slot page without a default export from the tree an interception renders", async () => {
+    const asideSlot = (inner: { default?: unknown }) => ({
+      default: { default: () => null },
+      layout: { default: () => null },
+      layoutIndex: 0,
+      name: "aside",
+      nestedSlots: [{ name: "inner", ownerTreePosition: 0, page: inner }],
+      ownerTreePosition: 1,
+      page: { default: () => null },
+    });
+    const dispatchWith = async ({
+      intercepts,
+      sourceSlots,
+      targetSlots,
+      whole = false,
+      renderMode,
+    }: {
+      intercepts: boolean;
+      sourceSlots: NonNullable<TestRoute["slots"]>;
+      targetSlots: NonNullable<TestRoute["slots"]>;
+      whole?: boolean;
+      renderMode?: DispatchOptions["renderMode"];
+    }) => {
+      const buildPageElement = vi.fn(async (route: TestRoute) => route.pattern);
+      const sourceRoute = createRoute({
+        layouts: [{ default: () => null }, { default: () => null }],
+        layoutTreePositions: [0, 1],
+        params: [],
+        pattern: "/feed",
+        routeSegments: ["feed"],
+        slots: {
+          "modal@app/feed/@modal": {
+            default: { default: () => null },
+            layoutIndex: 1,
+            name: "modal",
+            ownerTreePosition: 1,
+          },
+          ...sourceSlots,
+        },
+      });
+      const { options } = createDispatchOptions({
+        buildPageElement,
+        cleanPathname: "/photos/123",
+        findIntercept: () =>
+          intercepts
+            ? {
+                interceptBranchSegments: ["(..)photos", "[id]"],
+                matchedParams: { id: "123" },
+                page: { default: "modal-page" },
+                slotKey: "modal@app/feed/@modal",
+                sourceRouteIndex: 1,
+                ...(whole && {
+                  ownerDefault: { default: () => null },
+                  rendersWholeInterceptingRoute: true,
+                }),
+              }
+            : null,
+        getSourceRoute: (sourceRouteIndex) => (sourceRouteIndex === 1 ? sourceRoute : undefined),
+        isRscRequest: true,
+        params: { id: "123" },
+        renderMode,
+        route: createRoute({
+          isDynamic: true,
+          params: ["id"],
+          pattern: "/photos/[id]",
+          routeSegments: ["photos", "[id]"],
+          slots: targetSlots,
+        }),
+      });
+      const response = await dispatchAppPage(options);
+      return { status: response.status, body: await response.text(), buildPageElement };
+    };
+    const broken = { "aside@app/aside": asideSlot({}) };
+    const fine = { "aside@app/aside": asideSlot({ default: () => null }) };
+
+    // The matched target's tree isn't rendered by the interception.
+    const replacedTarget = await dispatchWith({
+      intercepts: true,
+      sourceSlots: fine,
+      targetSlots: broken,
+    });
+    expect(replacedTarget.status).toBe(200);
+    expect(replacedTarget.buildPageElement).toHaveBeenCalledOnce();
+    expect(replacedTarget.buildPageElement.mock.calls[0][0].pattern).toBe("/feed");
+
+    // The source route's tree is.
+    const brokenSource = await dispatchWith({
+      intercepts: true,
+      sourceSlots: broken,
+      targetSlots: fine,
+    });
+    expect(brokenSource.status).toBe(500);
+    expect(brokenSource.body).toBe("Page has no default export");
+    expect(brokenSource.buildPageElement).not.toHaveBeenCalled();
+
+    // The intercepting page replaces its slot's branch, nested slots included.
+    const replacedSlot = await dispatchWith({
+      intercepts: true,
+      sourceSlots: {
+        "modal@app/feed/@modal": { ...asideSlot({}), name: "modal" },
+      },
+      targetSlots: fine,
+    });
+    expect(replacedSlot.status).toBe(200);
+    expect(replacedSlot.buildPageElement).toHaveBeenCalledOnce();
+    expect(replacedSlot.buildPageElement.mock.calls[0][0].pattern).toBe("/feed");
+
+    // A whole intercepting route shows the other slots at their defaults.
+    const wholeRoute = await dispatchWith({
+      intercepts: true,
+      sourceSlots: broken,
+      targetSlots: fine,
+      whole: true,
+    });
+    expect(wholeRoute.status).toBe(200);
+    expect(wholeRoute.buildPageElement).toHaveBeenCalledOnce();
+
+    // Without an interception, the matched route's tree renders.
+    const brokenTarget = await dispatchWith({
+      intercepts: false,
+      sourceSlots: fine,
+      targetSlots: broken,
+    });
+    expect(brokenTarget.status).toBe(500);
+    expect(brokenTarget.body).toBe("Page has no default export");
+    expect(brokenTarget.buildPageElement).not.toHaveBeenCalled();
+
+    // A loading-shell prefetch never renders a nested slot's page, so it
+    // doesn't check it, with or without an interception.
+    for (const intercepts of [false, true]) {
+      const loadingShell = await dispatchWith({
+        intercepts,
+        renderMode: APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+        sourceSlots: broken,
+        targetSlots: broken,
+      });
+      expect(loadingShell.status).toBe(200);
+      expect(loadingShell.buildPageElement).toHaveBeenCalledOnce();
+    }
   });
 
   it("renders an interception from its own matched route under the interception's config", async () => {

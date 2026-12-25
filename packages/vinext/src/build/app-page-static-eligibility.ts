@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "pathslash";
+import { findSlotPageTreePosition, type NestedParallelSlot } from "../routing/app-route-graph.js";
 import type { AppRoute } from "../routing/app-router.js";
 import {
   collectAppPageStaticGenerationRuntimes,
@@ -10,6 +11,7 @@ import {
   lastDynamicSegmentHasGenerateStaticParams,
   resolveAppPageSegmentConfig,
   resolveAppPageStaticGenerationRuntime,
+  type NestedSlotSegmentModules,
 } from "../server/app-segment-config.js";
 import {
   extractExportConstBoolean,
@@ -79,14 +81,30 @@ export function classifyAppPageRouteStaticEligibility(
   const { isUnreadable, read: readSegmentConfig } = createSegmentConfigReader(readMdxEsm);
   const layouts = route.layouts.map(readSegmentConfig);
   const page = readSegmentConfig(route.pagePath);
+  const readNestedSlots = (
+    nestedSlots: readonly NestedParallelSlot[] | undefined,
+  ): NestedSlotSegmentModules[] =>
+    (nestedSlots ?? []).map((nestedSlot) => ({
+      default: readSegmentConfig(nestedSlot.defaultPath),
+      layouts: nestedSlot.layoutPaths.map(readSegmentConfig),
+      layoutTreePositions: nestedSlot.layoutTreePositions,
+      name: nestedSlot.name,
+      nestedSlots: readNestedSlots(nestedSlot.nestedSlots),
+      ownerTreePosition: nestedSlot.ownerTreePosition,
+      page: readSegmentConfig(nestedSlot.pagePath),
+      pageTreePosition: nestedSlot.pageTreePosition,
+      routeSegments: nestedSlot.routeSegments,
+    }));
   const parallelBranches = route.parallelSlots.map((slot) => ({
     configLayouts: (slot.configLayoutPaths ?? []).map(readSegmentConfig),
     configLayoutTreePositions: slot.configLayoutTreePositions ?? [],
     isDefault: !slot.pagePath,
     layout: readSegmentConfig(slot.layoutPath),
     name: slot.name,
+    nestedSlots: readNestedSlots(slot.nestedSlots),
     ownerTreePosition: slot.ownerTreePosition ?? null,
     page: readSegmentConfig(slot.pagePath ?? slot.defaultPath),
+    pageTreePosition: findSlotPageTreePosition(slot),
     routeSegments: slot.routeSegments,
   }));
   if (isUnreadable()) return "unreadable";
@@ -117,7 +135,9 @@ export function classifyAppPageRouteStaticEligibility(
       revalidateSeconds: segmentConfig.revalidateSeconds,
     });
   if (classify(lastDynamicSegmentHasGenerateStaticParams(walkSegments))) return "eligible";
-  // The runtime never stores such a route with a slot generator.
+  // The runtime never stores such a route with a slot generator. A nested
+  // slot's generator isn't run anywhere (see collectNestedSlotSegments), so
+  // it doesn't count.
   const hasSlotGenerator = parallelBranches.some((branch) =>
     [branch.layout, ...branch.configLayouts, branch.page].some(
       (config) => config?.generateStaticParams !== undefined,

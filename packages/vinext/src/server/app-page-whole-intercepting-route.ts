@@ -279,7 +279,8 @@ export function toWholeInterceptingRouteRender<TRoute extends RenderableWholeRou
 /**
  * A slot showing its default as Next.js's lone `__DEFAULT__` segment: none of
  * the layouts, loading, error and not-found files and segments of the branch
- * its page would take, the slot directory's own included.
+ * its page would take, the slot directory's own included, nor those layouts'
+ * own slots.
  */
 function toDefaultSlot<TSlot extends object>(slot: TSlot): TSlot {
   return {
@@ -293,6 +294,7 @@ function toDefaultSlot<TSlot extends object>(slot: TSlot): TSlot {
     loading: null,
     loadings: null,
     loadingTreePositions: null,
+    nestedSlots: null,
     notFound: null,
     notFoundTreePosition: null,
     notFounds: null,
