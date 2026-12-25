@@ -3936,11 +3936,13 @@ describe("app page dispatch", () => {
 
     it("prints a malformed navigation signal that RSC and SSR both report once when build debugging is on", async () => {
       vi.stubEnv("NEXT_DEBUG_BUILD", "1");
-      const broken = Object.assign(new Error("broken"), { digest: "NEXT_REDIRECT;broken" });
+      // SSR reports its own copy of the RSC error, decoded from its digest.
+      const malformedSignal = () =>
+        Object.assign(new Error("broken"), { digest: "NEXT_REDIRECT;broken" });
       const result = await prerender({
-        extraErrors: (render) => (render === 1 ? [broken] : []),
+        extraErrors: (render) => (render === 1 ? [malformedSignal()] : []),
         failingRenders: () => false,
-        ssrErrors: (render) => (render === 1 ? [broken] : []),
+        ssrErrors: (render) => (render === 1 ? [malformedSignal()] : []),
       });
 
       expect(result.renders).toBe(2);

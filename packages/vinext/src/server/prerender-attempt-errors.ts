@@ -37,12 +37,23 @@ export function notePrerenderAttemptRenderError(): void {
 /**
  * Holds back an error the current prerender attempt never logs, so that a
  * discarded attempt can still print it when build debugging is on. An error
- * that reaches both the RSC and the SSR render is held back once.
+ * that reaches both the RSC and the SSR render is held back once: SSR gets its
+ * own copy, decoded from the Flight digest, so a digest matches it too.
  */
 export function deferPrerenderAttemptDebugError(error: unknown): void {
   const state = prerenderAttemptErrorsAls.getStore();
-  if (!state || state.deferredLogs.some((entry) => entry.error === error)) return;
-  state.deferredLogs.push({ error, log() {} });
+  if (!state) return;
+  const digest = getStringDigest(error);
+  const seen = state.deferredLogs.some(
+    (entry) =>
+      entry.error === error || (digest !== undefined && getStringDigest(entry.error) === digest),
+  );
+  if (!seen) state.deferredLogs.push({ error, log() {} });
+}
+
+function getStringDigest(error: unknown): string | undefined {
+  if (typeof error !== "object" || error === null || !("digest" in error)) return undefined;
+  return typeof error.digest === "string" ? error.digest : undefined;
 }
 
 /**
