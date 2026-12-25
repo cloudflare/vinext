@@ -85,6 +85,7 @@ import { AppRouterScrollCommitProvider } from "vinext/shims/app-router-scroll";
 import {
   beginAppRouterScrollIntent,
   consumeAppRouterScrollIntent,
+  clearAppRouterScrollIntent,
   type AppRouterScrollIntent,
 } from "vinext/shims/app-router-scroll-state";
 import { installWindowNext, setWindowNextInternalSourcePage } from "../client/window-next.js";
@@ -3813,6 +3814,12 @@ function bootstrapHydration(
       restorePopstateScrollPosition(historyState);
       return;
     }
+    // The traversal supersedes any navigation still in flight and restores the
+    // entry's own scroll position. Neither the hash target nor the top-of-page
+    // fallback that navigateClientSide schedules once the superseded navigation
+    // settles may scroll the restored page, as when a raw history write
+    // discards a pending navigation (discardPendingNavigation).
+    clearAppRouterScrollIntent();
     if (canRestoreSnapshot) {
       const snapshotNavigationId = browserNavigationController.beginNavigation();
       // A traversal discards the Server Action in flight, as any navigation
