@@ -6,6 +6,7 @@ import { getRequestExecutionContext } from "vinext/shims/request-context";
 import { copyLinkHeaderProvenance } from "./app-response-header-provenance.js";
 import { preserveFullyBufferedBodyMetadata } from "./fully-buffered-response.js";
 import { isReactLargeShellError } from "./react-large-shell-error.js";
+import { waitForImmediateThenTimer } from "./prerender-work-unit-setup.js";
 import {
   runWithPrerenderAttemptErrors,
   type PrerenderAttemptErrors,
@@ -32,11 +33,32 @@ type PrerenderAttemptResult =
   /** A request API read ended the attempt, whose read is still under way. */
   | { kind: "bailout"; rest: Promise<PrerenderAttemptRead> };
 
-/** The request API read that ended an attempt, held back from the owner. */
-type PrerenderAttemptBailout = {
-  expression: string;
-  onBailout?: (ended: boolean) => void;
+/** What an attempt reported to its own work unit instead of the owner's. */
+type PrerenderAttemptWork = {
+  /** The request API read that ended the attempt, held back from the owner. */
+  bailout?: { expression: string; onBailout?: (ended: boolean) => void };
+  /** Its `"use cache"` reads that haven't settled yet. */
+  cacheReads: Set<Promise<void>>;
 };
+
+/**
+ * Waits for a discarded attempt's `"use cache"` reads, such as one its page
+ * didn't wait on, as Next.js awaits `cacheSignal.cacheReady()` before its
+ * final render: a fill that settles later would add its tags and cache life
+ * to the next render's. Like the owner's wait, a read started by work a
+ * settled one resumes still counts. Each fill settles by its timeout at the
+ * latest.
+ */
+async function waitForAttemptCacheReads(reads: Set<Promise<void>>): Promise<void> {
+  for (;;) {
+    if (reads.size > 0) {
+      await Promise.all(reads);
+      continue;
+    }
+    await waitForImmediateThenTimer();
+    if (reads.size === 0) return;
+  }
+}
 
 async function readResponse(
   render: () => Promise<Response>,
@@ -63,14 +85,15 @@ async function readResponse(
  * dynamic APIs hang until the response is ready, then reject, so reading its
  * whole body never waits on them. A request API read in the attempt ends the
  * attempt, not the owner's prerender, as Next.js's prospective render tracks
- * no dynamic usage: the read is recorded in `bailout`, and the owner hears of
+ * no dynamic usage: the read is recorded in `work`, and the owner hears of
  * it only if the attempt is kept. An attempt the read still holds a task later
- * ends with a `bailout` result, while its read goes on.
+ * ends with a `bailout` result, while its read goes on. Its `"use cache"`
+ * reads are recorded too, and still reach the owner.
  */
 async function readAttempt(
   store: PrerenderStore | undefined,
   render: () => Promise<Response>,
-  bailout: { signaled?: PrerenderAttemptBailout },
+  work: PrerenderAttemptWork,
 ): Promise<PrerenderAttemptResult> {
   if (!store) return readResponse(render, () => {});
   const controller = new AbortController();
@@ -82,11 +105,16 @@ async function readAttempt(
     ...store,
     renderSignal: controller.signal,
     signalPrerenderBailout(expression, onBailout) {
-      if (bailout.signaled) return;
-      bailout.signaled = { expression, onBailout };
+      if (work.bailout) return;
+      work.bailout = { expression, onBailout };
       // A task later, as the owner ends its prerender, so an error the render
       // already has under way still counts.
       setTimeout(endAttempt, 0);
+    },
+    trackPrerenderCacheRead(settled) {
+      work.cacheReads.add(settled);
+      void settled.then(() => work.cacheReads.delete(settled));
+      store.trackPrerenderCacheRead?.(settled);
     },
   };
   const read = workUnitAsyncStorage.run(attemptStore, () =>
@@ -155,27 +183,31 @@ export async function renderAppPagePrerenderWithRetry(
   };
   const workUnit = workUnitAsyncStorage.getStore();
   const store = workUnit?.type === "prerender" ? workUnit : undefined;
-  const bailout: { signaled?: PrerenderAttemptBailout } = {};
+  const work: PrerenderAttemptWork = { cacheReads: new Set() };
   const restoreMarker = deferPrerenderSpecialErrorMarker(attempt);
   let result: PrerenderAttemptResult;
   try {
     result = await runWithPrerenderAttemptErrors(attempt, () =>
-      readAttempt(store, options.render, bailout),
+      readAttempt(store, options.render, work),
     );
   } finally {
     restoreMarker();
   }
 
+  // A render that rejected or a document that failed is dropped too, as
+  // Next.js ignores a prospective render's rejected result.
+  const failure =
+    result.kind === "error" ? result : result.kind === "response" ? result.bodyError : undefined;
   // Only an attempt that settled is rendered again. One a request API read
   // still holds can't be cancelled (React's render takes no signal), so it is
   // kept rather than left to change the request's state under the next render.
-  if (!attempt.hasRenderError || result.kind === "bailout") {
+  if (result.kind === "bailout" || (!attempt.hasRenderError && !failure)) {
     for (const effect of attempt.keptEffects) effect();
     for (const entry of attempt.deferredLogs) entry.log();
     // The kept attempt's request API read ends the prerender, as a single
     // render's read would.
-    const { signaled } = bailout;
-    if (signaled) store?.signalPrerenderBailout?.(signaled.expression, signaled.onBailout);
+    const { bailout } = work;
+    if (bailout) store?.signalPrerenderBailout?.(bailout.expression, bailout.onBailout);
     const read = result.kind === "bailout" ? await result.rest : result;
     if (read.kind === "error") throw read.error;
     return rebuildResponse(read);
@@ -192,6 +224,14 @@ export async function renderAppPagePrerenderWithRetry(
       printDebugThrownValueForProspectiveRender(entry.error, options.routePattern);
     }
   }
+  if (
+    failure &&
+    printsDiscardedErrors &&
+    !attempt.deferredLogs.some((entry) => entry.error === failure.error)
+  ) {
+    printDebugThrownValueForProspectiveRender(failure.error, options.routePattern);
+  }
+  await waitForAttemptCacheReads(work.cacheReads);
   options.resetRenderState();
   return options.render();
 }

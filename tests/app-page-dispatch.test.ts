@@ -92,6 +92,7 @@ import {
   VINEXT_RSC_REDIRECT_HEADER,
 } from "../packages/vinext/src/server/headers.js";
 import { runWithPrerenderWorkUnit } from "../packages/vinext/src/server/prerender-work-unit-setup.js";
+import { workUnitAsyncStorage } from "../packages/vinext/src/shims/internal/work-unit-async-storage.js";
 import { createMissingDefaultExportError } from "../packages/vinext/src/server/app-segment-default-export.js";
 import {
   getFrameworkLinkHeader,
@@ -3622,6 +3623,12 @@ describe("app page dispatch", () => {
       failingStreams?: (render: number) => boolean;
       /** The request's execution context, as the prerender server installs it. */
       executionContext?: ExecutionContextLike;
+      /** Renders whose document stream fails, without reporting to onError. */
+      failingDocuments?: (render: number) => boolean;
+      /** Renders whose SSR pass throws, without reporting to onError. */
+      rejectingSsr?: (render: number) => boolean;
+      /** Renders whose RSC stream and SSR pass wait for this before they end. */
+      rscStreamWaits?: (render: number) => Promise<void> | undefined;
       /** Renders whose RSC stream and document never end, as one a request API read holds. */
       hangingStreams?: (render: number) => boolean;
       /** Runs the dispatch in the prerender's work unit, as the prerender server does. */
@@ -3652,6 +3659,15 @@ describe("app page dispatch", () => {
             for (const error of options.ssrErrors?.(renders) ?? []) {
               captureOptions?.onSsrError?.(error);
             }
+            await options.rscStreamWaits?.(renders);
+            if (options.rejectingSsr?.(renders)) throw new Error(`SSR ${renders} rejected`);
+            if (options.failingDocuments?.(renders)) {
+              return new ReadableStream<Uint8Array>({
+                start(controller) {
+                  controller.error(new Error(`document ${renders} failed`));
+                },
+              });
+            }
             if (options.hangingStreams?.(renders)) return new ReadableStream<Uint8Array>();
             return createStream(["<html>page</html>"]);
           },
@@ -3677,6 +3693,16 @@ describe("app page dispatch", () => {
             });
           }
           if (options.hangingStreams?.(renders)) return new ReadableStream<Uint8Array>();
+          const waits = options.rscStreamWaits?.(renders);
+          if (waits) {
+            return new ReadableStream<Uint8Array>({
+              async start(controller) {
+                await waits;
+                controller.enqueue(new TextEncoder().encode("flight"));
+                controller.close();
+              },
+            });
+          }
           return createStream(["flight"]);
         },
       });
@@ -3856,6 +3882,75 @@ describe("app page dispatch", () => {
       expect(result.body).toBe("");
       expect(result.headers.get("cache-control")).toBe("no-store, must-revalidate");
       expect(result.loggedErrors).toEqual([result.renderedErrors[0]]);
+    });
+
+    it("renders a page again when its first document fails without reporting an error", async () => {
+      const result = await prerender({
+        failingDocuments: (render) => render === 1,
+        failingRenders: () => false,
+      });
+
+      expect(result.renders).toBe(2);
+      expect(result.status).toBe(200);
+      expect(result.body).toBe("<html>page</html>");
+      expect(result.loggedErrors).toEqual([]);
+    });
+
+    it("renders a page again when its first render rejects without reporting an error", async () => {
+      const result = await prerender({
+        failingRenders: () => false,
+        rejectingSsr: (render) => render === 1,
+      });
+
+      expect(result.renders).toBe(2);
+      expect(result.status).toBe(200);
+      expect(result.body).toBe("<html>page</html>");
+      expect(result.loggedErrors).toEqual([]);
+    });
+
+    it("prints a discarded attempt's rejection when build debugging is on", async () => {
+      vi.stubEnv("NEXT_DEBUG_BUILD", "1");
+      const result = await prerender({
+        failingRenders: () => false,
+        rejectingSsr: (render) => render === 1,
+      });
+
+      expect(result.renders).toBe(2);
+      expect(result.loggedErrors.map((error) => error.message)).toEqual([
+        expect.stringContaining("Route /posts/[slug] errored during the prospective render."),
+      ]);
+    });
+
+    it("waits for a discarded attempt's cache reads before it renders again", async () => {
+      // Next.js awaits cacheSignal.cacheReady() before its final render, so a
+      // fill only the first render started can't add its cache life to it.
+      let firstFill: Promise<void> | undefined;
+      const result = await prerender({
+        failingRenders: (render) => render === 1,
+        inPrerenderWorkUnit: true,
+        onRender(render) {
+          if (render !== 1) {
+            _setRequestScopedCacheLife({ revalidate: 60 });
+            return;
+          }
+          firstFill = new Promise<void>((resolve) => {
+            setTimeout(() => {
+              _setRequestScopedCacheLife({ revalidate: 5 });
+              resolve();
+            }, 10);
+          });
+          const workUnit = workUnitAsyncStorage.getStore();
+          if (workUnit?.type === "prerender") workUnit.trackPrerenderCacheRead?.(firstFill);
+        },
+        // Without the wait, the first fill settles while the second render runs.
+        rscStreamWaits: (render) => (render === 2 ? firstFill : undefined),
+      });
+
+      expect(result.renders).toBe(2);
+      expect(result.status).toBe(200);
+      expect(JSON.parse(result.headers.get(VINEXT_PRERENDER_CACHE_LIFE_HEADER) ?? "null")).toEqual(
+        expect.objectContaining({ revalidate: 60 }),
+      );
     });
 
     it("ends the prerender for a request API read of an attempt it keeps", async () => {
