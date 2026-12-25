@@ -429,6 +429,12 @@ type ResolvePagesPageDataResponseResult = {
   onDemandRevalidateSuccess?: boolean;
   /** See {@link ResolvePagesPageDataNotFoundResult.noFallback}. */
   noFallback?: true;
+  /**
+   * A cached page, its document or its data payload. Next.js's pages-handler.ts
+   * sends it with its development `no-store`, while a redirect result, a
+   * `notFound` data response and a response user code sent leave before that.
+   */
+  cachedPage?: true;
 };
 
 type ResolvePagesPageDataNotFoundResult = {
@@ -1165,6 +1171,15 @@ function finalizeCachedPagesResponse(
   return { kind: "response", response };
 }
 
+/** {@link finalizeCachedPagesResponse} for a cached page's document or data. */
+function finalizeCachedPageResponse(
+  response: Response,
+  options: Parameters<typeof finalizeCachedPagesResponse>[1],
+  html?: string,
+): ResolvePagesPageDataResponseResult {
+  return { ...finalizeCachedPagesResponse(response, options, html), cachedPage: true };
+}
+
 export async function resolvePagesPageData(
   options: ResolvePagesPageDataOptions,
 ): Promise<ResolvePagesPageDataResult> {
@@ -1241,7 +1256,7 @@ export async function resolvePagesPageData(
             options.statusCode ?? value.status,
             value.headers,
           );
-      return finalizeCachedPagesResponse(
+      return finalizeCachedPageResponse(
         response,
         options,
         sendsPagePropsJson ? undefined : value.html,
@@ -1664,7 +1679,7 @@ export async function resolvePagesPageData(
             ? { headers: { [NEXTJS_DEPLOYMENT_ID_HEADER]: options.deploymentId } }
             : undefined,
         );
-        return finalizeCachedPagesResponse(
+        return finalizeCachedPageResponse(
           applyCachedPagesRepresentationHeaders(response, "HIT", cached.value, options),
           options,
         );
@@ -1698,7 +1713,7 @@ export async function resolvePagesPageData(
         options.statusCode ?? cachedValue.status,
         cachedValue.headers,
       );
-      return finalizeCachedPagesResponse(hitResponse, options, cachedValue.html);
+      return finalizeCachedPageResponse(hitResponse, options, cachedValue.html);
     }
 
     if (
@@ -1738,7 +1753,7 @@ export async function resolvePagesPageData(
             ? { headers: { [NEXTJS_DEPLOYMENT_ID_HEADER]: options.deploymentId } }
             : undefined,
         );
-        return finalizeCachedPagesResponse(
+        return finalizeCachedPageResponse(
           applyCachedPagesRepresentationHeaders(response, "STALE", cached.value, options),
           options,
         );
@@ -1768,7 +1783,7 @@ export async function resolvePagesPageData(
         options.statusCode ?? cachedValue.status,
         cachedValue.headers,
       );
-      return finalizeCachedPagesResponse(staleResponse, options, cachedValue.html);
+      return finalizeCachedPageResponse(staleResponse, options, cachedValue.html);
     }
 
     const generatedPageData =

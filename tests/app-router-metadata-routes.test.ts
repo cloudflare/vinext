@@ -608,11 +608,10 @@ describe("metadata routes integration (App Router)", () => {
     const unlistedBody = await unlisted.text();
     expect(unlisted.status).toBe(404);
     expect(unlistedBody).not.toContain("DRAFT DATA");
-    // Next.js serves the same never-cached not-found page as an unmatched URL.
+    // Next.js serves the same never-cached not-found page as an unmatched URL,
+    // which development renders with its `no-store` policy.
     expect(unlistedBody).toContain("404 - Page Not Found");
-    expect(unlisted.headers.get("cache-control")).toBe(
-      "private, no-cache, no-store, max-age=0, must-revalidate",
-    );
+    expect(unlisted.headers.get("cache-control")).toBe("no-store");
 
     const unlistedOptions = await fetch(`${baseUrl}/metadata-static-params/unlisted-draft/data`, {
       method: "OPTIONS",

@@ -19,7 +19,12 @@ const treePrefetchHeaders = {
 };
 
 test.describe("Next.js compat: segment cache closed params (dynamicParams = false)", () => {
-  test("rejects unlisted params at the routing level", async ({ request }) => {
+  test("rejects unlisted params at the routing level", async ({ request }, testInfo) => {
+    // As for an unmatched route, the routing-level 404 is never cached. In
+    // development, Next.js renders it through base-server.ts `pipe()`, which
+    // sends `no-store` over that policy.
+    const rejectedCacheControl =
+      testInfo.project.name === "app-router" ? "no-store" : NEVER_CACHE_CONTROL;
     const allowedResponse = await request.get(`${ROOT}/products/allowed`);
     expect(allowedResponse.status()).toBe(200);
     const allowed = await allowedResponse.text();
@@ -32,8 +37,7 @@ test.describe("Next.js compat: segment cache closed params (dynamicParams = fals
     // its generateMetadata with the rejected param.
     const rejectedResponse = await request.get(`${ROOT}/products/rejected`);
     expect(rejectedResponse.status()).toBe(404);
-    // As for an unmatched route, the routing-level 404 is never cached.
-    expect(rejectedResponse.headers()["cache-control"]).toBe(NEVER_CACHE_CONTROL);
+    expect(rejectedResponse.headers()["cache-control"]).toBe(rejectedCacheControl);
     const rejected = await rejectedResponse.text();
     expect(rejected).toContain(ROOT_NOT_FOUND);
     for (const marker of [
@@ -49,7 +53,7 @@ test.describe("Next.js compat: segment cache closed params (dynamicParams = fals
 
     const rejectedRsc = await request.get(`${ROOT}/products/rejected`, { headers: { RSC: "1" } });
     expect(rejectedRsc.status()).toBe(404);
-    expect(rejectedRsc.headers()["cache-control"]).toBe(NEVER_CACHE_CONTROL);
+    expect(rejectedRsc.headers()["cache-control"]).toBe(rejectedCacheControl);
     const rejectedPayload = await rejectedRsc.text();
     expect(rejectedPayload).toContain(ROOT_NOT_FOUND);
     for (const marker of [
@@ -71,7 +75,7 @@ test.describe("Next.js compat: segment cache closed params (dynamicParams = fals
       headers: treePrefetchHeaders,
     });
     expect(rejectedTree.status()).toBe(404);
-    expect(rejectedTree.headers()["cache-control"]).toBe(NEVER_CACHE_CONTROL);
+    expect(rejectedTree.headers()["cache-control"]).toBe(rejectedCacheControl);
     expect(await rejectedTree.text()).not.toContain("product-record-");
   });
 

@@ -1,4 +1,4 @@
-import { failAction, redirectToConfigPolicy, setTheme } from "./actions";
+import { failAction, redirectToConfigPolicy, redirectToRscRoute, setTheme } from "./actions";
 
 export default function ActionCacheControlPage() {
   return (
@@ -11,6 +11,9 @@ export default function ActionCacheControlPage() {
       </form>
       <form action={redirectToConfigPolicy}>
         <button>Redirect</button>
+      </form>
+      <form action={redirectToRscRoute}>
+        <button>Redirect to a Flight route</button>
       </form>
     </main>
   );

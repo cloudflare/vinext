@@ -231,6 +231,9 @@ ${middlewareImportCode}
 export const authorizeOnDemandRevalidate = __isOnDemandRevalidateRequest;
 export const buildId = ${BUILD_ID_REFERENCE} ?? null;
 export const prerenderSecret = ${PRERENDER_SECRET_REFERENCE} ?? null;
+// The development server's request stage sends its page responses with the
+// development Cache-Control.
+export const isDev = process.env.NODE_ENV !== "production";
 const i18nConfig = ${i18nConfigJson};
 export const hasMiddleware = ${JSON.stringify(Boolean(middlewarePath))};
 export const hasRequestAwareDocument = ${JSON.stringify(hasRequestAwareDocument)};
@@ -632,6 +635,9 @@ export const buildId = ${BUILD_ID_REFERENCE} ?? null;
 // Per-build capability used by Worker entries to authorize remote path
 // discovery. It is never included in responses or exposed to user modules.
 export const prerenderSecret = ${PRERENDER_SECRET_REFERENCE} ?? null;
+// The development server's request stage sends its page responses with the
+// development Cache-Control.
+export const isDev = process.env.NODE_ENV !== "production";
 // The Worker request stage strips basePath before calling this, so the data
 // path must not lose it again: with basePath "/docs", "/docs/docs/_next/data/..."
 // is the page path "/docs/_next/data/...", not a data request.
@@ -759,6 +765,7 @@ __setPagesClientAssets(__pagesClientAssets);
 function __createRenderPage() {
   return __createPagesPageHandler({
   pageRoutes,
+  isDev: process.env.NODE_ENV !== "production",
   errorPageRoute: _errorPageRoute,
   matchRoute: (url) => matchRoute(url, pageRoutes),
   i18nConfig,

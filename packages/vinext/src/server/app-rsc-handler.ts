@@ -171,6 +171,7 @@ import type { AppPagePprFallbackCacheShell } from "./app-ppr-fallback-shell.js";
 import {
   applyCdnResponseHeaders,
   captureCdnResponsePolicyOverrides,
+  DEV_DOCUMENT_CACHE_CONTROL,
   isCdnResponsePolicyHeader,
   NEVER_CACHE_CONTROL,
   reconcileCdnResponseHeadersAfterOuterPolicy,
@@ -634,7 +635,7 @@ function withRouteMissCacheControl(
       markAppRscResponseConfigHeadersApplied(unmarkedResponse);
     }
   }
-  return withUnmatchedRouteCacheControl(unmarkedResponse);
+  return withRenderedUnmatchedRouteCacheControl(unmarkedResponse);
 }
 
 type DispatchMatchedPageOptions<TRoute> = {
@@ -1129,6 +1130,81 @@ function requestWithoutRscCacheBustingSearchParam(request: Request): Request {
   return cloneRequestWithUrl(request, url.toString());
 }
 
+// As Next.js's app-page-runtime.ts does for every `routeModule.isDev`
+// response, a development page response, document or RSC payload, carries
+// exactly `no-store`, whatever the route's caching config, next.config or
+// middleware set: anything storable lets a back navigation restore the page
+// from before the latest edit. It is reasserted after next.config headers.
+// test/development/dev-cache-control/dev-cache-control.test.ts and
+// test/e2e/app-dir/custom-cache-control/custom-cache-control.test.ts
+const devPageResponses = new WeakSet<Response>();
+
+function markDevPageResponse(response: Response): void {
+  devPageResponses.add(response);
+}
+
+// A hybrid Pages `_next/data` miss answered in development, with the policy
+// Next.js's router-server.ts 404 case gives it, reasserted after next.config
+// headers like a development page response's.
+const devPagesDataMissPolicies = new WeakMap<Response, string>();
+
+/**
+ * The development Cache-Control of a hybrid Pages `_next/data` miss, as the
+ * Node dev server and the Worker request stage send it: router-server.ts
+ * renders /404 for it, which the development server sends with `no-store` (or
+ * the draft-mode policy). A subresource gets that 404 case's never-cache
+ * policy, and so does a data request in an app with middleware, which
+ * router-server.ts answers with its soft miss before /404 renders.
+ */
+async function devPagesDataMissCacheControl(
+  response: Response,
+  request: Request,
+  hasMiddleware: boolean,
+): Promise<string | null> {
+  if (
+    hasMiddleware ||
+    isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))
+  ) {
+    return NEVER_CACHE_CONTROL;
+  }
+  // The Pages preview helper loads only here, so App requests never pull the
+  // Pages runtime (and its node:crypto use) into their path.
+  const { pagesDevCacheControl } = await import("./pages-dev-cache-control.js");
+  return pagesDevCacheControl(response, request);
+}
+
+/**
+ * Send a development page response with the development `no-store` policy,
+ * or the given one, through the CDN adapter so it also clears the
+ * provider-specific cache headers middleware or next.config staged.
+ */
+function withDevPageCacheControl(
+  response: Response,
+  cacheControl: string = DEV_DOCUMENT_CACHE_CONTROL,
+): Response {
+  const applyPolicy = (headers: Headers): void => {
+    applyCdnResponseHeaders(headers, { cacheControl });
+  };
+  try {
+    applyPolicy(response.headers);
+    return response;
+  } catch {
+    // Response.redirect() exposes immutable headers.
+    const headers = new Headers(response.headers);
+    applyPolicy(headers);
+    const rebuilt = preserveFullyBufferedBodyMetadata(
+      response,
+      new Response(response.body, {
+        headers,
+        status: response.status,
+        statusText: response.statusText,
+      }),
+    );
+    copyLinkHeaderProvenance(response.headers, rebuilt.headers);
+    return rebuilt;
+  }
+}
+
 /** Send a response with a never-cache policy, rebuilding immutable headers. */
 function withNeverCacheControl(
   response: Response,
@@ -1164,6 +1240,20 @@ const unmatchedRouteResponses = new WeakSet<Response>();
 function withUnmatchedRouteCacheControl(response: Response): Response {
   const markedResponse = withNeverCacheControl(response);
   unmatchedRouteResponses.add(markedResponse);
+  return markedResponse;
+}
+
+// Next.js renders an unmatched route's 404 document or RSC payload through
+// base-server.ts `pipe()`, whose development branch sends `no-store` over
+// router-server.ts's never-cache policy, also when it falls back to the
+// default 404 page or the request is outside the basePath. A plain-text 404
+// router-server.ts answers before any render keeps that policy.
+const renderedUnmatchedRouteResponses = new WeakSet<Response>();
+
+/** Send an unmatched route's rendered 404, as {@link withUnmatchedRouteCacheControl}. */
+function withRenderedUnmatchedRouteCacheControl(response: Response): Response {
+  const markedResponse = withUnmatchedRouteCacheControl(response);
+  renderedUnmatchedRouteResponses.add(markedResponse);
   return markedResponse;
 }
 
@@ -1232,6 +1322,16 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       request.headers.has(VINEXT_INTERCEPTION_ID_HEADER)
     ) {
       setInterceptionResponseUncacheable(true);
+    }
+    // Next.js's router-server.ts renders the 404 for a request outside the
+    // basePath like any other miss, and base-server.ts sends it with the
+    // development `no-store`, set last so it also wins over an uncacheable
+    // interception's policy. A subresource gets its 404 first, with the
+    // never-cache policy router-server.ts sets before that check.
+    if (options.isDev && normalized.status === 404) {
+      return isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))
+        ? withUnmatchedRouteCacheControl(normalized)
+        : withRenderedUnmatchedRouteCacheControl(normalized);
     }
     return normalized;
   }
@@ -2291,6 +2391,14 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       setInterceptionResponseUncacheable(true);
       return true;
     };
+    // The 404 that refuses a source stands in for the page render a direct
+    // request would get, which development sends with `no-store`.
+    const refusedSourceResponse = (): Response => {
+      options.clearRequestContext();
+      const response = notFoundResponse();
+      if (options.isDev) markDevPageResponse(response);
+      return response;
+    };
     // A direct request to a redirected source never renders it.
     if (
       configMatchers?.matchRedirect(
@@ -2302,8 +2410,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       ) &&
       !dropsRefusedSource()
     ) {
-      options.clearRequestContext();
-      return notFoundResponse();
+      return refusedSourceResponse();
     }
     // Raw pathname the source's config rewrites match, like `paramsPathname`
     // for the target's beforeFiles rewrites.
@@ -2416,8 +2523,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       if (sourceMiddlewareResult.kind === "externalRewrite") {
         // Reported only for a source the request drops when middleware answers.
         if (!dropsRefusedSource()) {
-          options.clearRequestContext();
-          return notFoundResponse();
+          return refusedSourceResponse();
         }
       } else if (sourceMiddlewareResult.kind === "response") {
         if (!dropsRefusedSource()) {
@@ -2437,8 +2543,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           // A destination outside the basePath resolves no route at all.
           if (options.basePath && sourceMiddlewareResult.rewriteHadBasePath === false) {
             if (!dropsRefusedSource()) {
-              options.clearRequestContext();
-              return notFoundResponse();
+              return refusedSourceResponse();
             }
           } else {
             // A direct request takes the config rewrites from the middleware
@@ -2594,8 +2699,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       // renders the target directly, as for a page without the intercept.
       if (didRewriteSourceExternally) rewroteToNonInterceptingSource = true;
       if (!mayInterceptSource && !dropsRefusedSource()) {
-        options.clearRequestContext();
-        return notFoundResponse();
+        return refusedSourceResponse();
       }
     }
   }
@@ -3355,7 +3459,8 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       options.clearRequestContext();
       const headers = new Headers();
       mergeMiddlewareResponseHeaders(headers, middlewareContext.headers);
-      return withUnmatchedRouteCacheControl(notFoundResponse({ headers }));
+      // Next.js's router-server.ts renders this 404 like any other miss.
+      return withRenderedUnmatchedRouteCacheControl(notFoundResponse({ headers }));
     }
 
     if (pagesDataRequest) {
@@ -3363,8 +3468,22 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       // Answered in the uncached request stage, as when every Pages route
       // that matched rejected the path, so a staged response stage and its
       // shared cache never see this request.
-      const labelRequestStageAnswer = (response: Response): Response =>
-        dispatchResponseStage ? withRequestStageBypassCacheState(response) : response;
+      const labelRequestStageAnswer = async (response: Response): Promise<Response> => {
+        const answer = dispatchResponseStage
+          ? withRequestStageBypassCacheState(response)
+          : response;
+        if (options.isDev) {
+          // As the Node dev server and the Worker request stage send a data
+          // miss, after next.config headers.
+          const cacheControl = await devPagesDataMissCacheControl(
+            answer,
+            request,
+            typeof options.runMiddleware === "function",
+          );
+          if (cacheControl) devPagesDataMissPolicies.set(answer, cacheControl);
+        }
+        return answer;
+      };
       // Past a `fallback: false` page that rejected the path, the Pages client
       // still holds that page for it. A data 404 makes it hard-navigate, so
       // the document request reaches the route that answers it.
@@ -3443,7 +3562,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           scriptNonce: scriptNonce ?? null,
         });
         // As in Next.js, an unmatched route's 404 is never cached.
-        return withUnmatchedRouteCacheControl(await composeResponseStageResponse(response));
+        return withRenderedUnmatchedRouteCacheControl(await composeResponseStageResponse(response));
       }
 
       // Routing ended in a miss, so the build's 404 request is rendering its
@@ -3466,14 +3585,16 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       if (renderedNotFoundResponse) {
         // The root layout can redirect() during this render.
         return markAppRscApplicationResponse(
-          withUnmatchedRouteCacheControl(renderedNotFoundResponse),
+          withRenderedUnmatchedRouteCacheControl(renderedNotFoundResponse),
         );
       }
 
       options.clearRequestContext();
       const headers = new Headers();
       mergeMiddlewareResponseHeaders(headers, middlewareContext.headers);
-      return withUnmatchedRouteCacheControl(notFoundResponse({ headers }));
+      // This stands in for the default 404 page Next.js's router-server.ts
+      // renders when the app has no not-found route of its own.
+      return withRenderedUnmatchedRouteCacheControl(notFoundResponse({ headers }));
     };
 
     if (!match) {
@@ -3603,7 +3724,10 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         prefetchInlining: options.prefetchInlining,
       });
       options.clearRequestContext();
-      return applyMiddlewareContextToResponse(response, middlewareContext);
+      const treeResponse = applyMiddlewareContextToResponse(response, middlewareContext);
+      // Like a page response, a development route tree carries `no-store`.
+      if (options.isDev) markDevPageResponse(treeResponse);
+      return treeResponse;
     }
     const prerenderRouteParamsPayload = readTrustedPrerenderRouteParams(request);
     const prerenderRouteParamsMatch = matchPrerenderRouteParamsPayload(
@@ -3924,6 +4048,9 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         ),
       );
     }
+    // Dev keeps the single-stage path: a response stage only runs in a
+    // multi-stage production build.
+    if (options.isDev && !matchedResponseStage) markDevPageResponse(pageResponse);
     return markAppRscApplicationResponse(pageResponse);
   };
 
@@ -4095,7 +4222,18 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
           )
         : null;
     if (pagesDataNormalization?.notFoundResponse) {
-      return pagesDataNormalization.notFoundResponse;
+      const notFoundResponse = pagesDataNormalization.notFoundResponse;
+      if (options.isDev) {
+        // Next.js's router-server.ts handles a stale build ID's data URL in
+        // the same 404 case as any other data miss.
+        const cacheControl = await devPagesDataMissCacheControl(
+          notFoundResponse,
+          rawRequest,
+          typeof options.runMiddleware === "function",
+        );
+        if (cacheControl) applyCdnResponseHeaders(notFoundResponse.headers, { cacheControl });
+      }
+      return notFoundResponse;
     }
     const isPagesDataRequest = pagesDataNormalization?.isDataReq === true;
     const executionContext = isExecutionContextLike(ctx)
@@ -4237,10 +4375,30 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
             recordCacheability: dispatchResponseStage === undefined,
             requestContext: preMiddlewareRequestContext,
           });
-          if (serverActionResponses.has(response)) return withServerActionCacheControl(response);
-          return interceptionResponseUncacheable || unmatchedRouteResponses.has(response)
-            ? withNeverCacheControl(response)
-            : response;
+          if (serverActionResponses.has(response)) {
+            // Next.js's app-page-runtime.ts sends the development `no-store`
+            // after the action render, also over the target policy a streamed
+            // redirect copied. In production that redirect keeps it.
+            if (!options.isDev) return withServerActionCacheControl(response);
+            const devResponse = withDevPageCacheControl(response);
+            return isStreamedActionRedirectResponse(response)
+              ? markStreamedActionRedirectResponse(devResponse)
+              : devResponse;
+          }
+          if (unmatchedRouteResponses.has(response)) {
+            return options.isDev && renderedUnmatchedRouteResponses.has(response)
+              ? withDevPageCacheControl(response)
+              : withNeverCacheControl(response);
+          }
+          // Next.js sets the development `no-store` last, so it also wins over
+          // an uncacheable interception's never-cache policy.
+          if (devPageResponses.has(response)) return withDevPageCacheControl(response);
+          const devPagesDataMissPolicy = devPagesDataMissPolicies.get(response);
+          if (devPagesDataMissPolicy !== undefined) {
+            return withDevPageCacheControl(response, devPagesDataMissPolicy);
+          }
+          if (interceptionResponseUncacheable) return withNeverCacheControl(response);
+          return response;
         },
         {
           cacheComponents: options.createPprFallbackShells !== undefined,

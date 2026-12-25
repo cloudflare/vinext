@@ -1,4 +1,5 @@
-import { describe, it, expect, vi } from "vite-plus/test";
+import { afterEach, describe, it, expect, vi } from "vite-plus/test";
+import { CloudflareCdnCacheAdapter } from "../packages/cloudflare/src/cache/cdn-adapter.runtime.js";
 import {
   runPagesRequest,
   wrapMiddlewareWithBasePath,
@@ -111,6 +112,36 @@ describe("missing static assets after routing", () => {
     expect(result.response.status).toBe(404);
     expect(result.response.headers.get("cache-control")).toContain("no-store");
   });
+  // Next.js's router-server.ts renders /404 for a document outside the
+  // basePath, which the development server sends with `no-store` over a
+  // next.config Cache-Control. A subresource keeps the never-cache policy.
+  it.each([
+    ["the render adapter", true, undefined, "no-store"],
+    ["the dev intent path", false, undefined, "no-store"],
+    ["a subresource", true, "image", "private, no-cache, no-store, max-age=0, must-revalidate"],
+  ])(
+    "sends a development 404 outside basePath with its Cache-Control (%s)",
+    async (_name, render, dest, expected) => {
+      const result = await runPagesRequest(
+        makeRequest("/outside", dest ? { "sec-fetch-dest": dest } : undefined),
+        baseDeps({
+          isDev: true,
+          basePath: "/app",
+          hadBasePath: false,
+          configHeaders: [
+            {
+              source: "/:path*",
+              headers: [{ key: "Cache-Control", value: "public, max-age=3600" }],
+            },
+          ],
+          renderPage: render ? makeRenderPage() : undefined,
+        }),
+      );
+      if (result.type !== "response") throw new Error("expected response");
+      expect(result.response.status).toBe(404);
+      expect(result.response.headers.get("cache-control")).toBe(expected);
+    },
+  );
   it.each([false, true])(
     "preserves terminal middleware 404s (render adapter: %s)",
     async (render) => {
@@ -501,6 +532,35 @@ describe("middleware", () => {
     if (result.type !== "response") return;
     expect(result.response.status).toBe(404);
     expect(result.response.headers.get("x-mw-seen")).toBe("1");
+  });
+
+  // router-server.ts's 404 case sets its never-cache policy after middleware,
+  // and with middleware answers the data request before /404 renders, so the
+  // development `no-store` the deferred miss carries doesn't apply.
+  it("sends a development deferred data 404 with middleware the never-cache policy", async () => {
+    const result = await runPagesRequest(
+      makeRequest("/_next/data/stale/journal.json"),
+      baseDeps({
+        isDev: true,
+        hasMiddleware: true,
+        dataNotFoundResponse: new Response("{}", {
+          status: 404,
+          headers: { "cache-control": "no-store" },
+        }),
+        isDataReq: true,
+        isDataRequest: true,
+        runMiddleware: makeMiddleware({
+          continue: true,
+          responseHeaders: [["cache-control", "public, max-age=3600"]],
+        }),
+      }),
+    );
+
+    if (result.type !== "response") throw new Error("expected response");
+    expect(result.response.status).toBe(404);
+    expect(result.response.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
   });
 
   // Next.js routes a stale data URL through middleware to router-server.ts's
@@ -1040,6 +1100,36 @@ describe("middleware", () => {
     expect(result.response.headers.get("content-type")).toContain("application/json");
     expect(result.response.headers.get("x-nextjs-matched-path")).toBe("/unknown");
     expect(await result.response.text()).toBe("{}");
+  });
+
+  // Next.js's router-server.ts sets its never-cache 404 policy, then answers
+  // the middleware data soft miss before any page renders, so the development
+  // `no-store` of a rendered page never reaches it.
+  it("sends a development middleware data miss with the never-cache policy", async () => {
+    const result = await runPagesRequest(
+      makeRequest("/unknown"),
+      baseDeps({
+        isDev: true,
+        isDataReq: true,
+        isDataRequest: true,
+        hasMiddleware: true,
+        runMiddleware: makeMiddleware({
+          continue: true,
+          responseHeaders: new Headers({ "cache-control": "public, max-age=3600" }),
+        }),
+        matchPageRoute: vi.fn().mockReturnValue(null),
+        renderPage: vi.fn(
+          async () =>
+            new Response("not found", { status: 404, headers: { "cache-control": "no-store" } }),
+        ),
+      }),
+    );
+
+    if (result.type !== "response") throw new Error("expected response");
+    expect(await result.response.text()).toBe("{}");
+    expect(result.response.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
   });
 
   it("keeps data misses as JSON 404 when generated wiring provides a no-op middleware", async () => {
@@ -3998,5 +4088,104 @@ describe("wrapMiddlewareWithBasePath", () => {
     const wrapped = wrapMiddlewareWithBasePath(runMiddleware, "/root", true);
     await wrapped(makeRequest("/"), null, { isDataRequest: false });
     expect(runMiddleware.mock.calls[0][0].url).toBe("http://localhost/root");
+  });
+});
+
+// The development policies of early responses go through the CDN adapter, so
+// a cacheable provider-specific header that next.config or middleware staged,
+// which outranks Cache-Control at the edge, doesn't survive them.
+describe("development early responses with CDN-scoped cache headers", () => {
+  afterEach(() => setCdnCacheAdapter(new DefaultCdnCacheAdapter()));
+
+  const NEVER_CACHE = "private, no-cache, no-store, max-age=0, must-revalidate";
+  const cdnConfigHeaders = [
+    {
+      source: "/:path*",
+      headers: [
+        { key: "Cache-Control", value: "public, max-age=3600" },
+        { key: "CDN-Cache-Control", value: "public, max-age=3600" },
+        { key: "Cloudflare-CDN-Cache-Control", value: "public, max-age=3600" },
+      ],
+    },
+  ];
+  const expectNoCdnPolicy = (response: Response): void => {
+    expect(response.headers.get("cdn-cache-control")).toBeNull();
+    expect(response.headers.get("cloudflare-cdn-cache-control")).toBeNull();
+  };
+
+  it("clears them on a 404 outside basePath", async () => {
+    setCdnCacheAdapter(new CloudflareCdnCacheAdapter());
+    const result = await runPagesRequest(
+      makeRequest("/outside"),
+      baseDeps({
+        isDev: true,
+        basePath: "/app",
+        hadBasePath: false,
+        // Only a `basePath: false` rule matches outside the basePath.
+        configHeaders: cdnConfigHeaders.map((rule) => ({ ...rule, basePath: false as const })),
+        renderPage: makeRenderPage(),
+      }),
+    );
+    if (result.type !== "response") throw new Error("expected response");
+    expect(result.response.status).toBe(404);
+    expect(result.response.headers.get("cache-control")).toBe("no-store");
+    expectNoCdnPolicy(result.response);
+  });
+
+  // The deferred miss is answered before next.config headers are staged, so
+  // only middleware's headers reach it.
+  it("clears them on a deferred data 404 with middleware", async () => {
+    setCdnCacheAdapter(new CloudflareCdnCacheAdapter());
+    const result = await runPagesRequest(
+      makeRequest("/_next/data/stale/journal.json"),
+      baseDeps({
+        isDev: true,
+        hasMiddleware: true,
+        dataNotFoundResponse: new Response("{}", {
+          status: 404,
+          headers: { "cache-control": "no-store" },
+        }),
+        isDataReq: true,
+        isDataRequest: true,
+        runMiddleware: makeMiddleware({
+          continue: true,
+          responseHeaders: [
+            ["cdn-cache-control", "public, max-age=60"],
+            ["cloudflare-cdn-cache-control", "public, max-age=60"],
+          ],
+        }),
+      }),
+    );
+    if (result.type !== "response") throw new Error("expected response");
+    expect(result.response.status).toBe(404);
+    expect(result.response.headers.get("cache-control")).toBe(NEVER_CACHE);
+    expectNoCdnPolicy(result.response);
+  });
+
+  it("clears them on a middleware data soft miss", async () => {
+    setCdnCacheAdapter(new CloudflareCdnCacheAdapter());
+    const result = await runPagesRequest(
+      makeRequest("/unknown"),
+      baseDeps({
+        isDev: true,
+        isDataReq: true,
+        isDataRequest: true,
+        hasMiddleware: true,
+        configHeaders: cdnConfigHeaders,
+        runMiddleware: makeMiddleware({
+          continue: true,
+          responseHeaders: new Headers({ "cdn-cache-control": "public, max-age=60" }),
+        }),
+        matchPageRoute: vi.fn().mockReturnValue(null),
+        renderPage: vi.fn(
+          async () =>
+            new Response("not found", { status: 404, headers: { "cache-control": "no-store" } }),
+        ),
+      }),
+    );
+    if (result.type !== "response") throw new Error("expected response");
+    expect(await result.response.text()).toBe("{}");
+    expect(result.response.headers.get("cache-control")).toBe(NEVER_CACHE);
+    expectNoCdnPolicy(result.response);
   });
 });
