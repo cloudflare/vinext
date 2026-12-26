@@ -73,6 +73,12 @@ type AppRootSegmentLoader<TModule> = (() => Promise<TModule>) | null;
 
 type AppRootSegmentLoaders<TModule> = {
   layout?: AppRootSegmentLoader<TModule>;
+  /**
+   * Next.js loads the root template before the layout's segment config can
+   * bail out of the render, so its module runs (and can fail the 404) even
+   * when the page is left to runtime from there.
+   */
+  template?: AppRootSegmentLoader<TModule>;
   error: AppRootSegmentLoader<TModule>;
   loading: AppRootSegmentLoader<TModule>;
   forbidden: AppRootSegmentLoader<TModule>;
@@ -103,8 +109,8 @@ type AppFallbackRendererOptions<TModule extends AppPageModule = AppPageModule> =
   /** Whether the app has a root `app/layout`, rather than only route-group root layouts. */
   hasAppRootLayout?: boolean;
   /**
-   * Lazy loaders of the app directory's own layout, error, loading, forbidden
-   * and unauthorized files. Next.js's /_not-found root segment holds them, so
+   * Lazy loaders of the app directory's own layout, template, error, loading,
+   * forbidden and unauthorized files. Next.js's /_not-found root segment holds them, so
    * dev and the build's prerender check them on a route miss. The layout is
    * scanned on its own, so an app without a page that lists it checks it too.
    */
@@ -415,7 +421,8 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
             }
             if (dynamic === "force-dynamic" || revalidate === 0) return leaveToRuntime();
           }
-          const [rootError, rootLoading, appForbidden, appUnauthorized] = await Promise.all([
+          const [, rootError, rootLoading, appForbidden, appUnauthorized] = await Promise.all([
+            load(appRootSegmentLoaders?.template),
             load(appRootSegmentLoaders?.error),
             load(appRootSegmentLoaders?.loading),
             authInterrupts ? load(appRootSegmentLoaders?.forbidden) : null,

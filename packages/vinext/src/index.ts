@@ -6743,6 +6743,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             // lists them.
             const appRootSegmentPaths = {
               layout: findFileWithExts(appDir, "layout", fileMatcher),
+              template: findFileWithExts(appDir, "template", fileMatcher),
               error: findFileWithExts(appDir, "error", fileMatcher),
               loading: findFileWithExts(appDir, "loading", fileMatcher),
               forbidden: findFileWithExts(appDir, "forbidden", fileMatcher),

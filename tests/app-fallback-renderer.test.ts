@@ -1245,6 +1245,7 @@ describe("app fallback renderer route miss with a dynamic segment config", () =>
           rootLayoutModules: [revalidateZeroLayout],
           authInterrupts: true,
           appRootSegmentLoaders: {
+            template: boundaryLoader,
             error: boundaryLoader,
             loading: boundaryLoader,
             forbidden: boundaryLoader,
@@ -1292,6 +1293,35 @@ describe("app fallback renderer route miss with a dynamic segment config", () =>
           }),
         ).toEqual(leftToRuntime);
         expect(errorLoader).toHaveBeenCalledOnce();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    // Next.js loads the root template before it reads the layout's config.
+    it("fails the prerender when the root template's module throws", async () => {
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      try {
+        expect(
+          await renderRouteMiss({
+            rootLayoutModules: [layout],
+            rootNotFoundModule: notFound as TestModule,
+            appRootSegmentLoaders: {
+              template: async () => {
+                throw new Error("template evaluation failed");
+              },
+              error: null,
+              loading: null,
+              forbidden: null,
+              unauthorized: null,
+            },
+          }),
+        ).toEqual({
+          status: 500,
+          cacheLife: null,
+          marker: "not-found",
+          body: "Error: template evaluation failed",
+        });
       } finally {
         vi.unstubAllEnvs();
       }
