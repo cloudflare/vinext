@@ -2553,6 +2553,71 @@ describe("app route handler execution helpers", () => {
     errorSpy.mockRestore();
   });
 
+  // Ported from Next.js:
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/app-route-response-delivery/app-route-response-delivery.test.ts
+  it.each([
+    { method: "GET", status: 500, reportedErrors: 1 },
+    // Next.js never reads the body of a HEAD response, so a lock doesn't matter.
+    { method: "HEAD", status: 200, reportedErrors: 0 },
+  ])(
+    "answers $method with $status when the response body is locked",
+    async ({ method, status, reportedErrors }) => {
+      const dynamicUsage = createDynamicUsageState();
+      const reportRequestError = vi.fn();
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+      try {
+        const response = await executeAppRouteHandler({
+          buildPageCacheTags(pathname, extraTags) {
+            return [pathname, ...extraTags];
+          },
+          cleanPathname: "/api/locked",
+          clearRequestContext() {},
+          consumeDynamicUsage: dynamicUsage.consumeDynamicUsage,
+          executionContext: null,
+          getAndClearPendingCookies() {
+            return [];
+          },
+          getCollectedFetchTags() {
+            return [];
+          },
+          getDraftModeCookieHeader() {
+            return null;
+          },
+          handler: { dynamic: "auto" },
+          handlerFn() {
+            const stream = new ReadableStream<Uint8Array>();
+            const locked = new Response(stream);
+            stream.getReader();
+            return locked;
+          },
+          isAutoHead: false,
+          isProduction: true,
+          isrRouteKey(pathname) {
+            return "route:" + pathname;
+          },
+          async isrSet() {},
+          markDynamicUsage: dynamicUsage.markDynamicUsage,
+          method,
+          middlewareContext: { headers: null, status: null },
+          params: {},
+          reportRequestError,
+          request: new Request("https://example.com/api/locked", { method }),
+          revalidateSeconds: null,
+          routePattern: "/api/locked",
+          setHeadersAccessPhase() {
+            return "render";
+          },
+        });
+
+        expect(response.status).toBe(status);
+        expect(reportRequestError).toHaveBeenCalledTimes(reportedErrors);
+      } finally {
+        errorSpy.mockRestore();
+      }
+    },
+  );
+
   it("rejects middleware control responses returned from route handlers", async () => {
     // The NextResponse.next() case is ported from Next.js:
     // test/e2e/app-dir/app-routes/app-custom-routes.test.ts

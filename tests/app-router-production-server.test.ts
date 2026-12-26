@@ -2237,6 +2237,31 @@ describe("App Router Production server (startProdServer)", () => {
     }
   });
 
+  // Ported from Next.js:
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/app-route-response-delivery/app-route-response-delivery.test.ts
+  it("sends a route handler's empty stream with Content-Length: 0", async () => {
+    const res = await rawHttpRequest(new URL("/api/stream-delivery/empty", baseUrl));
+    expect(res.status).toBe(200);
+    expect(res.headers["content-type"]).toBe("text/plain");
+    expect(res.headers["content-length"]).toBe("0");
+    expect(res.headers["transfer-encoding"]).toBeUndefined();
+    expect(res.body.toString()).toBe("");
+  });
+
+  it("returns 500 when a route handler's response body is locked", async () => {
+    const res = await fetch(`${baseUrl}/api/stream-delivery/locked`, {
+      signal: AbortSignal.timeout(5_000),
+    });
+    expect(res.status).toBe(500);
+    expect(await res.text()).toBe("");
+  });
+
+  it("closes the connection when a route handler's stream fails before its first chunk", async () => {
+    await expect(
+      rawHttpRequest(new URL("/api/stream-delivery/first-chunk-error", baseUrl)),
+    ).rejects.toThrow();
+  });
+
   it("does not treat a route handler's reflected static-file header as a framework signal", async () => {
     const direct = await fetch(`${baseUrl}/internal-header-secret.txt`);
     expect(direct.status).toBe(403);
