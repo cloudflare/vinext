@@ -37,6 +37,11 @@ class CapturingNodeResponse extends PassThrough {
   statusCode = 0;
   headers: Record<string, string | string[]> = {};
 
+  setHeader(name: string, value: string | string[]): this {
+    this.headers[name] = value;
+    return this;
+  }
+
   writeHead(
     statusCode: number,
     headersOrStatusText: string | Record<string, string | string[]>,
@@ -53,6 +58,11 @@ class DisconnectingNodeResponse extends Writable {
   statusCode = 0;
   headers: Record<string, string | string[]> = {};
   writeCount = 0;
+
+  setHeader(name: string, value: string | string[]): this {
+    this.headers[name] = value;
+    return this;
+  }
 
   writeHead(
     statusCode: number,
@@ -5481,6 +5491,24 @@ describe("Set-Cookie header preservation in prod-server", () => {
     // existing encoding.
     expect(res.headers["Vary"]).toBe("Accept-Encoding");
     expect(Buffer.concat(chunks).toString()).toBe("encoded");
+  });
+
+  // Ported from Next.js:
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/send-response.test.ts
+  it("sendWebResponse commits nothing when the body is locked", async () => {
+    const http = await import("node:http");
+    const { sendWebResponse } = await import("../packages/vinext/src/server/prod-server.js");
+    const stream = new ReadableStream<Uint8Array>();
+    const response = new Response(stream, { headers: { "cache-control": "public, max-age=60" } });
+    stream.getReader();
+    const res = new http.ServerResponse({ method: "GET" } as any);
+
+    await expect(
+      sendWebResponse(response, { method: "GET", headers: {} } as any, res, false),
+    ).rejects.toThrow();
+    // The caller can still send a 500 that inherits no header from the response.
+    expect(res.headersSent).toBe(false);
+    expect(res.getHeaderNames()).toEqual([]);
   });
 
   it("sendWebResponse resolves after the response body finishes", async () => {

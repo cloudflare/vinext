@@ -1816,23 +1816,29 @@ async function sendWebResponse(
     nodeHeaders["Content-Encoding"] = encoding;
   }
 
-  writeHead(varyByEncoding ? mergeVaryHeader(nodeHeaders, "Accept-Encoding") : nodeHeaders);
-
-  if (!webResponse.body) {
-    res.end();
-    return;
-  }
+  const responseHeaders = varyByEncoding
+    ? mergeVaryHeader(nodeHeaders, "Accept-Encoding")
+    : nodeHeaders;
 
   // HEAD requests: send headers only, skip the body
-  if (req.method === "HEAD") {
+  if (!webResponse.body || req.method === "HEAD") {
+    writeHead(responseHeaders);
     cancelResponseBody(webResponse);
     res.end();
     return;
   }
 
   // Convert Web ReadableStream to Node.js Readable and pipe to response.
-  // Readable.fromWeb() is available since Node.js 17.
+  // Readable.fromWeb() is available since Node.js 17. It throws for a locked
+  // body, so call it while the caller can still answer with a 500.
   const nodeStream = Readable.fromWeb(webResponse.body as import("node:stream/web").ReadableStream);
+
+  // Like Next.js, leave the headers uncommitted until the first chunk, so Node
+  // frames an empty stream with Content-Length: 0 instead of chunked encoding.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/send-response.ts
+  res.statusCode = status;
+  if (statusText) res.statusMessage = statusText;
+  for (const [name, value] of Object.entries(responseHeaders)) res.setHeader(name, value);
 
   if (shouldCompress) {
     // Use streaming flush modes so progressive HTML remains decodable before the

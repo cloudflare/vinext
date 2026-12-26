@@ -460,6 +460,12 @@ async function executeAppRouteHandlerImpl(
       // The marker is reserved for routing; this rebuild keeps the webSocket.
       return stripAppRouteHandlerRouteMissMarker(response);
     }
+    // Fail the route while it can still answer with a 500, before a server
+    // commits the handler's status. Next.js also answers a locked body with a
+    // 500, except for HEAD, whose body it never reads.
+    if (options.method !== "HEAD" && response.body?.locked) {
+      throw new TypeError("The Route Handler returned a response whose body is locked to a reader");
+    }
     const draftModeBeforeCompletion =
       options.getActiveDraftModeState?.() ?? options.isDraftMode === true;
     const handlerDraftCookieBeforeCompletion =

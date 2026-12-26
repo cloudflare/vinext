@@ -1053,6 +1053,16 @@ describe("App Router integration", () => {
     expect(body).toBe("");
   });
 
+  // Ported from Next.js:
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/app-route-response-delivery/app-route-response-delivery.test.ts
+  it("returns 500 when a route handler's response body is locked", async () => {
+    const res = await fetch(`${baseUrl}/api/stream-delivery/locked`, {
+      signal: AbortSignal.timeout(5_000),
+    });
+    expect(res.status).toBe(500);
+    expect(await res.text()).toBe("");
+  });
+
   it("rejects middleware control responses returned from route handlers", async () => {
     // The NextResponse.next() case is ported from Next.js:
     // test/e2e/app-dir/app-routes/app-custom-routes.test.ts
