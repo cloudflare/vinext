@@ -1639,6 +1639,40 @@ describe("parallel route supplemental refreshes", () => {
         state: "active",
       }),
     );
+    // A children slot the render fills directly is never promoted in the
+    // carrier's place: the carrier fills the unmatched slot, and the other
+    // slot takes its own render.
+    const withOther = (elements: AppElements, otherSlot: AppElementsSlotBinding): AppElements => {
+      const elementsMetadata = AppElementsWire.readMetadata(elements);
+      return {
+        ...elements,
+        ...AppElementsWire.createMetadataEntries({
+          interceptionContext: null,
+          layoutIds: elementsMetadata.layoutIds,
+          rootLayoutTreePath: "/",
+          routeId: elementsMetadata.routeId,
+          slotBindings: [...elementsMetadata.slotBindings, otherSlot],
+        }),
+      };
+    };
+    const otherBinding: AppElementsSlotBinding = {
+      activeRouteId: "route:/nested",
+      ownerLayoutId: "layout:/nested",
+      refreshPathAndSearch: "/nested",
+      slotId: "slot:children:/nested/other",
+      state: "active",
+    };
+    const combinedResult = mergeRefreshedParallelSlot(
+      { ...withOther(primary, otherBinding), "slot:children:/nested/other": "stale other" },
+      { ...withOther(sourcePage, otherBinding), "slot:children:/nested/other": "fresh other" },
+      new Map([
+        ...keptSlots,
+        [otherBinding.slotId, { intercepted: false, pathAndSearch: "/nested" }],
+      ]),
+    );
+    expect(combinedResult["slot:children:/nested"]).toBe("fresh parent tree");
+    expect(combinedResult["slot:children:/nested/other"]).toBe("fresh other");
+
     // A render of a URL the slot was not kept from fills nothing.
     const otherSource: AppElements = {
       ...sourcePage,

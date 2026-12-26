@@ -704,6 +704,21 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
     return NextResponse.next({ request: { headers } });
   }
 
+  // Redirects a refresh once to another search of the same page, then clears
+  // its cookie, so a later request for the old search renders it.
+  // Coverage: tests/e2e/app-router/retained-slot-search-refresh.spec.ts
+  if (
+    pathname === "/nextjs-compat/retained-slot-search/one" &&
+    request.nextUrl.searchParams.get("value") === "redirect-from" &&
+    request.cookies.has("retained-slot-search-redirect")
+  ) {
+    const target = request.nextUrl.clone();
+    target.searchParams.set("value", "redirected");
+    const response = NextResponse.redirect(target);
+    response.cookies.delete("retained-slot-search-redirect");
+    return response;
+  }
+
   // An interception source whose public pathname names a page without the
   // intercepted slot, rewritten to a page that has it.
   if (pathname === "/nextjs-compat/intercept-source-group/club/moved") {
@@ -895,6 +910,7 @@ export const config = {
     "/interception-mw/:path*",
     "/intercept-refresh-mw/:path*",
     "/nextjs-compat/intercept-source-group/club/moved",
+    "/nextjs-compat/retained-slot-search/one",
     "/actions",
     "/beforeinteractive-head-ordering/:path*",
     "/beforeinteractive-head-ordering",

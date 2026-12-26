@@ -2708,16 +2708,6 @@ function bootstrapHydration(
       // authoritative payload arrives. Keep every candidate in this navigation
       // anchored to the same pre-navigation identity base.
       const navigationInitiationState = getBrowserRouterState();
-      // A refresh requests the URL shown now, which a shallow history write
-      // can have moved since the state's page was committed.
-      const refreshInitiationState =
-        navigationKind === "refresh"
-          ? withShownUrlSlotBindings(
-              navigationInitiationState,
-              new URL(href, window.location.origin),
-              __basePath,
-            )
-          : navigationInitiationState;
       const mountedSlotsHeader = getMountedSlotIdsHeader(navigationInitiationState.elements);
       // Only a push or replace names the layouts it holds, as only it keeps
       // them: a refresh re-renders every layout, as in Next.js.
@@ -2732,6 +2722,18 @@ function bootstrapHydration(
       while (true) {
         prediction = null;
         const url = new URL(currentHref, window.location.origin);
+        // A refresh requests the URL shown now, which a shallow history write
+        // can have moved since the state's page was committed, and each
+        // redirect hop requests the URL it was redirected to. The slots the
+        // state's page rendered come from that request, as Next.js fills the
+        // segments with no refresh URL of their own from its primary request
+        // and only corrects the canonical URL on a redirect. Slots an earlier
+        // page left keep the URL they were rendered at.
+        // Ref: packages/next/src/client/components/render-tree.ts (RedirectRetry)
+        const refreshInitiationState =
+          navigationKind === "refresh"
+            ? withShownUrlSlotBindings(navigationInitiationState, url, __basePath)
+            : navigationInitiationState;
         const requestState = getRequestState(
           navigationKind,
           url.pathname,

@@ -82,3 +82,24 @@ test("keeps a retained slot's URL and the page on a cache-miss traversal", async
   await expect(page.locator("#retained-value")).toHaveText("first");
   await expect(page.locator("#active-page")).toHaveText("three");
 });
+
+// A refresh the server redirects to another search of the same page renders
+// the page's own slots from the redirected response, as Next.js fills the
+// segments with no refresh URL of their own from its primary request and
+// only corrects the canonical URL (render-tree.ts, RedirectRetry). The old
+// search is never fetched again.
+test("refreshes the page's slots at the URL a refresh redirects to", async ({ page }) => {
+  await page.goto(`${BASE}${PREFIX}/one?value=redirect-from`);
+  await waitForAppRouterHydration(page);
+  await expect(page.locator("#retained-value")).toHaveText("redirect-from");
+  const originalRender = await page.locator("#retained-render").textContent();
+
+  await page
+    .context()
+    .addCookies([{ name: "retained-slot-search-redirect", url: BASE, value: "1" }]);
+  await page.locator("#refresh-button").click();
+  await expect(page).toHaveURL(`${BASE}${PREFIX}/one?value=redirected`);
+  await expect(page.locator("#retained-render")).not.toHaveText(originalRender!);
+  await expect(page.locator("#retained-value")).toHaveText("redirected");
+  await expect(page.locator("#active-page")).toHaveText("one");
+});
