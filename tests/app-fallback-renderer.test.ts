@@ -1493,6 +1493,44 @@ describe("app fallback renderer route miss with a dynamic segment config", () =>
       },
     );
 
+    // Next.js awaits each root segment file before it starts the next, so a
+    // slow error file that throws fails it before the later files load.
+    it("loads the root boundary files one at a time", async () => {
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      const laterLoader = vi.fn(async (): Promise<TestModule> => {
+        throw new Error("later boundary evaluation failed");
+      });
+      try {
+        expect(
+          await renderRouteMiss(
+            {
+              rootLayoutModules: [forceDynamicLayout],
+              authInterrupts: true,
+              appRootSegmentLoaders: {
+                template: null,
+                error: async () => {
+                  await new Promise((resolve) => setTimeout(resolve, 10));
+                  throw new Error("error boundary evaluation failed");
+                },
+                loading: laterLoader,
+                forbidden: laterLoader,
+                unauthorized: laterLoader,
+              },
+            },
+            { staticExport: true },
+          ),
+        ).toEqual({
+          status: 500,
+          cacheLife: null,
+          marker: "not-found",
+          body: "Error: error boundary evaluation failed",
+        });
+        expect(laterLoader).not.toHaveBeenCalled();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
     it("renders a static 404", async () => {
       vi.stubEnv("VINEXT_PRERENDER", "1");
       try {

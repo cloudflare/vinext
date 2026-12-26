@@ -438,16 +438,16 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
             }
             if (dynamic === "force-dynamic" || revalidate === 0) return leaveToRuntime(null);
           }
-          // Next.js loads the root template before the segment's boundary
-          // files (createComponentTreeInternal), so a template module that
-          // throws fails the render before they run.
+          // Next.js loads the root segment's files one at a time, in this
+          // order (createComponentTreeInternal), so the first module that
+          // throws fails the render before the later ones start.
           await load(appRootSegmentLoaders?.template);
-          const [rootError, rootLoading, appForbidden, appUnauthorized] = await Promise.all([
-            load(appRootSegmentLoaders?.error),
-            load(appRootSegmentLoaders?.loading),
-            authInterrupts ? load(appRootSegmentLoaders?.forbidden) : null,
-            authInterrupts ? load(appRootSegmentLoaders?.unauthorized) : null,
-          ]);
+          const rootError = await load(appRootSegmentLoaders?.error);
+          const rootLoading = await load(appRootSegmentLoaders?.loading);
+          const appForbidden = authInterrupts ? await load(appRootSegmentLoaders?.forbidden) : null;
+          const appUnauthorized = authInterrupts
+            ? await load(appRootSegmentLoaders?.unauthorized)
+            : null;
           const rootSegment = (
             modules: readonly (TModule | null | undefined)[],
             convention: "layout" | "error" | "loading" | "not-found" | "forbidden" | "unauthorized",
