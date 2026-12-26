@@ -3506,7 +3506,7 @@ describe("App Router Production server (startProdServer)", () => {
     expect(response.headers.get("content-type")).toContain("text/x-component");
 
     const flight = await response.text();
-    expect(flight).toContain("NEXT_REDIRECT;;%2Fabout");
+    expect(flight).toContain("NEXT_REDIRECT;replace;/about;307;");
   });
 
   it("renders not-found metadata when deferred generateMetadata calls notFound", async () => {

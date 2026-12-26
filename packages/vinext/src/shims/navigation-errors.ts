@@ -63,45 +63,72 @@ export function isThrownNavigationError(error: unknown): boolean {
 // URL is only in its digest: libraries compare the message to rethrow it.
 const REDIRECT_ERROR_CODE = "NEXT_REDIRECT";
 
+// The server registers this on globalThis (see internal/headers-state.ts), so
+// this client-shared module needn't import the request state. It is absent in
+// the browser, where Next.js's actionAsyncStorage has no store either.
+const IS_SERVER_ACTION_SCOPE_KEY = Symbol.for("vinext.navigationErrors.isServerActionScope");
+
+function isServerActionScope(): boolean {
+  const resolver = Reflect.get(globalThis, IS_SERVER_ACTION_SCOPE_KEY) as
+    | (() => boolean)
+    | undefined;
+  return resolver?.() === true;
+}
+
 /**
- * The omitted redirect type is resolved by the catch site: push for Server
- * Actions and replace for ordinary SSR/RSC rendering.
+ * Builds Next.js's `NEXT_REDIRECT;<type>;<url>;<status>;` digest, with the URL
+ * verbatim. Libraries that copy Next.js's isRedirectError read these five
+ * parts, so the format must match exactly.
+ *
+ * Ported from Next.js: packages/next/src/client/components/redirect.ts
+ * (getRedirectError, redirect, permanentRedirect). As there, an omitted type
+ * is `push` inside a Server Action and `replace` elsewhere.
  */
-export function redirect(url: string, type?: "replace" | "push" | RedirectType): never {
+function throwRedirectError(
+  url: string,
+  type: "replace" | "push" | RedirectType | undefined,
+  statusCode: 307 | 308,
+): never {
+  const resolvedType = type ?? (isServerActionScope() ? RedirectType.push : RedirectType.replace);
   throw new VinextNavigationError(
     REDIRECT_ERROR_CODE,
-    `${REDIRECT_ERROR_CODE};${type ?? ""};${encodeURIComponent(url)}`,
+    `${REDIRECT_ERROR_CODE};${resolvedType};${url};${statusCode};`,
   );
 }
 
-export function permanentRedirect(
-  url: string,
-  type: "replace" | "push" | RedirectType = "replace",
-): never {
-  throw new VinextNavigationError(
-    REDIRECT_ERROR_CODE,
-    `${REDIRECT_ERROR_CODE};${type};${encodeURIComponent(url)};308`,
-  );
+export function redirect(url: string, type?: "replace" | "push" | RedirectType): never {
+  throwRedirectError(url, type, 307);
+}
+
+export function permanentRedirect(url: string, type?: "replace" | "push" | RedirectType): never {
+  throwRedirectError(url, type, 308);
+}
+
+// As in Next.js, each HTTP access fallback error's message is its digest.
+// Ported from Next.js: packages/next/src/client/components/not-found.ts,
+// forbidden.ts and unauthorized.ts.
+function throwHTTPAccessFallbackError(status: 401 | 403 | 404): never {
+  const digest = `${HTTP_ERROR_FALLBACK_ERROR_CODE};${status}`;
+  throw new VinextNavigationError(digest, digest);
 }
 
 export function notFound(): never {
-  throw new VinextNavigationError("NEXT_NOT_FOUND", `${HTTP_ERROR_FALLBACK_ERROR_CODE};404`);
+  throwHTTPAccessFallbackError(404);
 }
 
 export function forbidden(): never {
-  throw new VinextNavigationError("NEXT_FORBIDDEN", `${HTTP_ERROR_FALLBACK_ERROR_CODE};403`);
+  throwHTTPAccessFallbackError(403);
 }
 
 export function unauthorized(): never {
-  throw new VinextNavigationError("NEXT_UNAUTHORIZED", `${HTTP_ERROR_FALLBACK_ERROR_CODE};401`);
+  throwHTTPAccessFallbackError(401);
 }
 
 type RedirectErrorShape = Error & { digest: string };
 
 /**
- * vinext accepts its three-part redirect digest and Next.js's five-part form.
- * This is deliberately only a cheap prefix gate because vinext permits an
- * empty redirect type; parseRedirectDigest is the authoritative validator.
+ * A cheap prefix gate that also accepts older three-part redirect digests;
+ * parseRedirectDigest is the authoritative validator.
  */
 export function isRedirectError(error: unknown): error is RedirectErrorShape {
   return (
