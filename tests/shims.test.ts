@@ -15999,25 +15999,29 @@ describe("NextURL basePath and locale properties", () => {
     expect(url.locale).toBe("fr");
   });
 
-  it("matches domain locale from the detected pathname locale", async () => {
-    // Ported from Next.js: packages/next/src/shared/lib/i18n/detect-domain-locale.ts
+  // Next.js's NextURL calls detectDomainLocale() with the host only:
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/web/next-url.ts
+  it.each([
+    { href: "https://example.com/fr/about", domain: undefined, defaultLocale: "en" },
+    { href: "https://example.fr/de/about", domain: "example.fr", defaultLocale: "fr" },
+  ])("does not match a domain by the pathname locale of $href", async ({ href, ...expected }) => {
     const { NextURL } = await import("../packages/vinext/src/shims/server.js");
-    const url = new NextURL("https://example.com/fr/about", undefined, {
+    const url = new NextURL(href, undefined, {
       nextConfig: {
         i18n: {
           locales: ["en", "fr", "de"],
           defaultLocale: "en",
           domains: [
-            { domain: "example.fr", defaultLocale: "fr", locales: ["fr"] },
             { domain: "example.de", defaultLocale: "de", locales: ["de"] },
+            { domain: "example.fr", defaultLocale: "fr", locales: ["fr"] },
           ],
         },
       },
     });
-    expect(url.domainLocale?.domain).toBe("example.fr");
-    expect(url.defaultLocale).toBe("fr");
-    expect(url.locale).toBe("fr");
+    expect(url.domainLocale?.domain).toBe(expected.domain);
+    expect(url.defaultLocale).toBe(expected.defaultLocale);
     expect(url.pathname).toBe("/about");
+    expect(url.href).toBe(href);
   });
 
   // --- NextRequest integration ---
