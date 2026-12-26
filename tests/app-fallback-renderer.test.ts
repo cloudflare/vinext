@@ -1258,6 +1258,73 @@ describe("app fallback renderer route miss with a dynamic segment config", () =>
     }
   });
 
+  // The reduced config takes each segment's last `dynamic` and `revalidate`,
+  // so a not-found file that overrides the root layout's gets prerendered.
+  // The render loads the root boundary files, then bails out at the dynamic
+  // root layout (createComponentTreeInternal), so a throwing boundary module
+  // still fails it.
+  describe.each([
+    [
+      'dynamic = "force-dynamic" under a force-static not-found file',
+      forceDynamicLayout,
+      { default: NotFoundBoundary, dynamic: "force-static" },
+    ],
+    [
+      "revalidate = 0 under a not-found file with revalidate = 60",
+      revalidateZeroLayout,
+      { default: NotFoundBoundary, revalidate: 60 },
+    ],
+  ])("a root layout with %s", (_, layout, notFound) => {
+    it("leaves the 404 to runtime once the root boundary files load", async () => {
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      const errorLoader = vi.fn(async () => routeErrorModule);
+      try {
+        expect(
+          await renderRouteMiss({
+            rootLayoutModules: [layout],
+            rootNotFoundModule: notFound as TestModule,
+            appRootSegmentLoaders: {
+              error: errorLoader,
+              loading: null,
+              forbidden: null,
+              unauthorized: null,
+            },
+          }),
+        ).toEqual(leftToRuntime);
+        expect(errorLoader).toHaveBeenCalledOnce();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it("fails the prerender when a root boundary file's module throws", async () => {
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      try {
+        expect(
+          await renderRouteMiss({
+            rootLayoutModules: [layout],
+            rootNotFoundModule: notFound as TestModule,
+            appRootSegmentLoaders: {
+              error: async () => {
+                throw new Error("module evaluation failed");
+              },
+              loading: null,
+              forbidden: null,
+              unauthorized: null,
+            },
+          }),
+        ).toEqual({
+          status: 500,
+          cacheLife: null,
+          marker: "not-found",
+          body: "Error: module evaluation failed",
+        });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+  });
+
   // global-not-found replaces the root layout in the /_not-found tree, so only
   // its own segment config counts.
   it("reads global-not-found's segment config in place of the root layout's", async () => {

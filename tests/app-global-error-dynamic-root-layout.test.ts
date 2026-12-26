@@ -69,8 +69,7 @@ describe.each(FIXTURES)("App Router throwing root layout with %s (prerender)", (
       consoleError.mockRestore();
     }
 
-    // The production server of the same build renders / and the 404 at
-    // runtime.
+    // The production server of the same build renders / at runtime.
     const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
     ({ server } = await startProdServer({
       port: 0,

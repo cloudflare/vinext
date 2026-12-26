@@ -386,27 +386,34 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
               ? await load(appRootSegmentLoaders?.layout)
               : null;
           const notFoundModule = hasAppRootLayout ? rootNotFoundModule : appNotFoundModule;
-          // Next.js's build leaves a dynamic /_not-found page to runtime. Its
-          // segment config comes from its layouts and its page: the root
-          // layout and the not-found file, or global-not-found alone. A
-          // `revalidate = 0` in any of them makes the reduced revalidate 0
-          // (as `force-dynamic` does outside Cache Components), so the build
-          // never prerenders the page (build/index.ts), and a prerender would
-          // bail out at a `force-dynamic` segment anyway
-          // (createComponentTreeInternal). So a 404 it can't write doesn't
-          // fail the build, even if its render would throw. Only the layout
-          // and page modules decide it, so it's decided before the boundary
-          // files load.
-          if (
-            process.env.VINEXT_PRERENDER === "1" &&
-            [...layouts, appLayout, useGlobalNotFound ? null : notFoundModule].some(
-              (module) => module?.dynamic === "force-dynamic" || module?.revalidate === 0,
-            )
-          ) {
+          const isPrerender = process.env.VINEXT_PRERENDER === "1";
+          const leaveToRuntime = () => {
             clearRequestContext();
             const headers = new Headers({ "Cache-Control": NO_STORE_CACHE_CONTROL });
             applyPrerenderCacheLifeHeader(headers, { revalidate: 0 });
             return new Response(null, { status: 404, headers });
+          };
+          // Next.js's build leaves a dynamic /_not-found page to runtime. It
+          // reduces the page's segment config from its layouts and its page
+          // (the root layout and the not-found file, or global-not-found
+          // alone), the last `dynamic` and `revalidate` each segment defines
+          // winning, and never prerenders it when that config is
+          // `force-dynamic` (revalidate 0 outside Cache Components) or
+          // `revalidate = 0` (reduceAppConfig, build/index.ts). It decides
+          // from the layout and page modules alone, before the boundary
+          // files load.
+          if (isPrerender) {
+            let dynamic: unknown;
+            let revalidate: unknown;
+            for (const module of [
+              ...layouts,
+              appLayout,
+              useGlobalNotFound ? null : notFoundModule,
+            ]) {
+              if (module?.dynamic !== undefined) dynamic = module.dynamic;
+              if (module?.revalidate !== undefined) revalidate = module.revalidate;
+            }
+            if (dynamic === "force-dynamic" || revalidate === 0) return leaveToRuntime();
           }
           const [rootError, rootLoading, appForbidden, appUnauthorized] = await Promise.all([
             load(appRootSegmentLoaders?.error),
@@ -418,25 +425,31 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
             modules: readonly (TModule | null | undefined)[],
             convention: "layout" | "error" | "loading" | "not-found" | "forbidden" | "unauthorized",
           ) => modules.map((module) => ({ module, convention, depth: 0 }));
-          segmentFiles.assertAppPageSegmentDefaultExports(segmentFiles.APP_NOT_FOUND_PAGE_PATH, [
-            ...rootSegment([...layouts, appLayout], "layout"),
-            ...rootSegment([rootError], "error"),
-            ...rootSegment([rootLoading], "loading"),
-            ...rootSegment([notFoundModule], "not-found"),
-            ...(authInterrupts
-              ? [
-                  ...rootSegment(
-                    [hasAppRootLayout ? rootForbiddenModule : appForbidden],
-                    "forbidden",
-                  ),
-                  ...rootSegment(
-                    [hasAppRootLayout ? rootUnauthorizedModule : appUnauthorized],
-                    "unauthorized",
-                  ),
-                ]
-              : []),
-          ]);
-          return null;
+          // Otherwise the build prerenders it, and the render bails out at a
+          // root layout whose own config is dynamic (createComponentTreeInternal),
+          // once the root segment's boundary files have loaded.
+          const bailedOut = segmentFiles.assertAppPageSegmentDefaultExports(
+            segmentFiles.APP_NOT_FOUND_PAGE_PATH,
+            [
+              ...rootSegment([...layouts, appLayout], "layout"),
+              ...rootSegment([rootError], "error"),
+              ...rootSegment([rootLoading], "loading"),
+              ...rootSegment([notFoundModule], "not-found"),
+              ...(authInterrupts
+                ? [
+                    ...rootSegment(
+                      [hasAppRootLayout ? rootForbiddenModule : appForbidden],
+                      "forbidden",
+                    ),
+                    ...rootSegment(
+                      [hasAppRootLayout ? rootUnauthorizedModule : appUnauthorized],
+                      "unauthorized",
+                    ),
+                  ]
+                : []),
+            ],
+          );
+          return bailedOut && isPrerender ? leaveToRuntime() : null;
         } catch (error) {
           if (process.env.VINEXT_PRERENDER === "1") {
             // Like next build's /_not-found prerender, this fails the 404's:
