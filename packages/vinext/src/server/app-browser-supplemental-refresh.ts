@@ -157,6 +157,30 @@ export function withShownUrlSlotBindings<
 }
 
 /**
+ * A history entry's slot paths as of the URL a traversal to it requests. A
+ * redirect hop requests another URL than the entry's: the slots the entry's
+ * page rendered at its own URL come from that request, as Next.js fills the
+ * segments with no refresh URL of their own from its primary request on a
+ * redirect (see withShownUrlSlotBindings). The others keep their URL.
+ */
+export function withRequestedUrlSlotPaths(
+  slotPaths: readonly ActiveSlotPath[] | null,
+  entryUrl: URL,
+  requestedUrl: URL,
+  basePath: string,
+): readonly ActiveSlotPath[] | null {
+  if (slotPaths === null) return null;
+  const entryPathAndSearch = `${stripBasePath(entryUrl.pathname, basePath)}${entryUrl.search}`;
+  const requestedPathAndSearch = `${stripBasePath(requestedUrl.pathname, basePath)}${requestedUrl.search}`;
+  if (entryPathAndSearch === requestedPathAndSearch) return slotPaths;
+  return slotPaths.map((slotPath) =>
+    slotPath.pathAndSearch === entryPathAndSearch
+      ? { ...slotPath, pathAndSearch: requestedPathAndSearch }
+      : slotPath,
+  );
+}
+
+/**
  * The slots a history entry's state kept, each with the URL it was rendered
  * at, for a traversal that starts from another entry; null when the entry names
  * none.

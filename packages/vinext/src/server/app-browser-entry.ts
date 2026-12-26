@@ -137,6 +137,7 @@ import {
   resolveSupplementalRefreshes,
   supplyRetainedElements,
   takesSupplementalRefreshes,
+  withRequestedUrlSlotPaths,
   withShownUrlSlotBindings,
 } from "./app-browser-supplemental-refresh.js";
 import { createAppBrowserNavigationAbortCoordinator } from "./app-browser-navigation-abort.js";
@@ -2763,18 +2764,27 @@ function bootstrapHydration(
         // each with the URL it was rendered at, come from its history state,
         // unless a raw history write made it (see
         // readHistoryStateTraversalKeptSlotPaths).
+        // A redirect hop requests another URL than the entry's: the slots the
+        // entry's page rendered come from that request.
         const traversalActiveSlotPaths =
           navigationKind === "traverse"
-            ? readHistoryStateTraversalKeptSlotPaths(activeTraversalIntent?.historyState)
+            ? withRequestedUrlSlotPaths(
+                readHistoryStateTraversalKeptSlotPaths(activeTraversalIntent?.historyState),
+                new URL(href, window.location.origin),
+                url,
+                __basePath,
+              )
             : null;
         const persistedSourcePageRefreshes = shouldSupplementVisibleBranches
           ? resolvePersistedSourcePageRefreshes({
               activeSlotPaths:
                 navigationKind === "traverse"
-                  ? (readHistoryStateTraversalSourcePaths(
+                  ? (traversalActiveSlotPaths ??
+                    readHistoryStateTraversalSourcePaths(
                       activeTraversalIntent?.historyState,
                       url.search,
-                    ) ?? [])
+                    ) ??
+                    [])
                   : undefined,
               basePath: __basePath,
               refreshUrl: url,

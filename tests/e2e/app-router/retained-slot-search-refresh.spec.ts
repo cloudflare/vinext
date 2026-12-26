@@ -103,3 +103,25 @@ test("refreshes the page's slots at the URL a refresh redirects to", async ({ pa
   await expect(page.locator("#retained-value")).toHaveText("redirected");
   await expect(page.locator("#active-page")).toHaveText("one");
 });
+
+// The same for a cache-miss traversal the server redirects: the entry's own
+// slots render from the redirected response, never from the entry's old URL.
+test("renders an entry's slots at the URL a traversal redirects to", async ({ page }) => {
+  await page.goto(`${BASE}${PREFIX}/one?value=redirect-from`);
+  await waitForAppRouterHydration(page);
+  await expect(page.locator("#retained-value")).toHaveText("redirect-from");
+
+  await page.locator(`a[href="${PREFIX}/two?value=second"]`).click();
+  await expect(page.locator("#active-page")).toHaveText("two");
+  // A refresh leaves the /one entry stale, so going back to it refetches it.
+  await page.locator("#refresh-button").click();
+  await expect(page.locator("#retained-value")).toHaveText("redirect-from");
+
+  await page
+    .context()
+    .addCookies([{ name: "retained-slot-search-redirect", url: BASE, value: "1" }]);
+  await page.goBack();
+  await expect(page).toHaveURL(`${BASE}${PREFIX}/one?value=redirected`);
+  await expect(page.locator("#retained-value")).toHaveText("redirected");
+  await expect(page.locator("#active-page")).toHaveText("one");
+});
