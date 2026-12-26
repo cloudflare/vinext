@@ -1298,9 +1298,14 @@ describe("app fallback renderer route miss with a dynamic segment config", () =>
       }
     });
 
-    // Next.js loads the root template before it reads the layout's config.
+    // Next.js loads the root template before the boundary files and before
+    // it reads the layout's config, so a template that fails, even slowly,
+    // fails it before the boundary files run.
     it("fails the prerender when the root template's module throws", async () => {
       vi.stubEnv("VINEXT_PRERENDER", "1");
+      const errorLoader = vi.fn(async (): Promise<TestModule> => {
+        throw new Error("error boundary evaluation failed");
+      });
       try {
         expect(
           await renderRouteMiss({
@@ -1308,9 +1313,10 @@ describe("app fallback renderer route miss with a dynamic segment config", () =>
             rootNotFoundModule: notFound as TestModule,
             appRootSegmentLoaders: {
               template: async () => {
+                await new Promise((resolve) => setTimeout(resolve, 10));
                 throw new Error("template evaluation failed");
               },
-              error: null,
+              error: errorLoader,
               loading: null,
               forbidden: null,
               unauthorized: null,
@@ -1322,6 +1328,7 @@ describe("app fallback renderer route miss with a dynamic segment config", () =>
           marker: "not-found",
           body: "Error: template evaluation failed",
         });
+        expect(errorLoader).not.toHaveBeenCalled();
       } finally {
         vi.unstubAllEnvs();
       }
