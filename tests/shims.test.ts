@@ -15731,6 +15731,20 @@ describe("NextURL basePath and locale properties", () => {
     expect(url.clone().href).toBe("https://example.com/api/example");
   });
 
+  it.each([
+    ["/fr/login", "/fr/login"],
+    ["/FR/login", "/FR/login"],
+    ["/fr", "/fr"],
+    ["/french", "/fr/french"],
+    ["/en/login", "/fr/en/login"],
+  ])("formats a pathname set to %s on a French URL as %s", async (pathname, expected) => {
+    // Ported from Next.js: packages/next/src/shared/lib/router/utils/add-locale.ts
+    const { NextURL } = await import("../packages/vinext/src/shims/server.js");
+    const url = new NextURL("https://example.com/fr/old", undefined, i18nConfig);
+    url.pathname = pathname;
+    expect(url.href).toBe(`https://example.com${expected}`);
+  });
+
   it("detects API paths case-insensitively when formatting locale URLs", async () => {
     const { NextURL } = await import("../packages/vinext/src/shims/server.js");
     const url = new NextURL("https://example.com/fr/API/example", undefined, i18nConfig);
