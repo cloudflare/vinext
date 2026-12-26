@@ -283,6 +283,37 @@ describe("Image SSR rendering", () => {
     expect(html).toContain("data:image/png;base64,xyz");
   });
 
+  // Ported from Next.js:
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/next-image-new/app-dir/app-dir-static.test.ts
+  it.each([
+    { given: { width: 300 }, width: 300, height: 200 },
+    { given: { height: 40 }, width: 60, height: 40 },
+    { given: { width: 300, height: 40 }, width: 300, height: 40 },
+  ])("sizes a 1200x800 static import given $given", ({ given, width, height }) => {
+    const imageProps = { alt: "", src: { src: "/hero.png", width: 1200, height: 800 }, ...given };
+
+    const html = ReactDOMServer.renderToString(React.createElement(Image, imageProps));
+    expect(html).toContain(`width="${width}" height="${height}"`);
+    expect(getImageProps(imageProps).props).toMatchObject({ width, height });
+  });
+
+  it("keeps the given side of a static import without a readable size", () => {
+    const src = { src: "/icon.svg", width: 0, height: 0 };
+    expect(getImageProps({ alt: "", src, width: 24 }).props).toMatchObject({
+      width: 24,
+      height: 0,
+    });
+  });
+
+  it("does not scale a static import in next/legacy/image, like Next.js", async () => {
+    const { default: LegacyImage } = await import("../packages/vinext/src/shims/legacy-image.js");
+    const src = { src: "/hero.png", width: 1200, height: 800 };
+    const html = ReactDOMServer.renderToString(
+      React.createElement(LegacyImage, { alt: "", src, height: 40 }),
+    );
+    expect(html).toContain('width="1200" height="40"');
+  });
+
   it("bypasses optimization for deployment-tagged SVG static imports", () => {
     const src = "/_next/static/media/icon.0123abcd.svg?dpl=deployment-1";
     const html = ReactDOMServer.renderToString(
