@@ -170,6 +170,23 @@ export const VINEXT_PRERENDER_RENDER_ERROR_HEADER = "x-vinext-prerender-render-e
 export const VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR = "not-found";
 
 /**
+ * The render error header's value on the root not-found page's 404 when its
+ * segment config makes it dynamic, so the build leaves it to runtime and
+ * writes no 404.html. Unlike the prerender cache-life header, a config or
+ * middleware header can't set it.
+ */
+export const VINEXT_PRERENDER_NOT_FOUND_DYNAMIC = "not-found-dynamic";
+
+/**
+ * The render error header's value in place of `VINEXT_PRERENDER_NOT_FOUND_DYNAMIC`
+ * on a static export's root not-found page when its render bails out at a
+ * `dynamic = "force-dynamic"` segment, which fails Next.js's export
+ * (StaticGenBailoutError). A bailout at `revalidate = 0` only leaves the page
+ * out of the export.
+ */
+export const VINEXT_PRERENDER_NOT_FOUND_FORCE_DYNAMIC = "not-found-force-dynamic";
+
+/**
  * `VINEXT_PRERENDER_RENDER_ERROR_HEADER` value for a Pages render that threw a
  * data-method usage error (`getStaticPaths` without `getStaticProps`, ...),
  * which fails the build.
@@ -182,6 +199,12 @@ export const VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR = "pages-data-methods";
  * while prerendering.
  */
 export const VINEXT_PRERENDER_NOT_FOUND_HEADER = "x-vinext-prerender-not-found";
+
+/**
+ * Set by the prerender step on its request for the App Router 404 page in a
+ * static export (`output: "export"`). Honored only while prerendering.
+ */
+export const VINEXT_PRERENDER_STATIC_EXPORT_HEADER = "x-vinext-prerender-static-export";
 
 /**
  * Prerender-only marker: the response's 401, 403, 404 or redirect is its page's

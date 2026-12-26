@@ -139,6 +139,16 @@ export function supportsNativeCommandLock(viteVersion: string): boolean {
 }
 
 /**
+ * Vite 8.3.2 (vitejs/vite#23611) classifies a preload dependency as a
+ * stylesheet by its URL pathname. Older Vite 8 releases check whether the whole
+ * URL ends in `.css`, so a `renderBuiltUrl` stylesheet URL with a query gets a
+ * modulepreload link instead of a stylesheet and its styles never apply.
+ */
+export function supportsQueryStylesheetPreload(viteVersion: string): boolean {
+  return isVersionAtLeast(viteVersion, 8, 3, 2);
+}
+
+/**
  * Vite 8.3 (from 8.3.0-beta.0, vitejs/vite#23310) adds the top-level
  * `tsconfig` option, which points its native resolve.tsconfigPaths and
  * transforms at a config other than tsconfig.json. Older Vite 8 releases
@@ -167,6 +177,7 @@ function isVersionAtLeast(
 export function assertSupportedViteVersion(): {
   supportsNativeTypeofWindowFolding: boolean;
   supportsTopLevelTsconfig: boolean;
+  supportsQueryStylesheetPreload: boolean;
 } {
   const toolchainVersion = getViteToolchainVersion();
   const [major] = parseViteVersion(toolchainVersion.vite)!;
@@ -179,5 +190,6 @@ export function assertSupportedViteVersion(): {
       toolchainVersion.rolldown,
     ),
     supportsTopLevelTsconfig: supportsTopLevelTsconfig(toolchainVersion.vite),
+    supportsQueryStylesheetPreload: supportsQueryStylesheetPreload(toolchainVersion.vite),
   };
 }

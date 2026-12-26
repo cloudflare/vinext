@@ -23,8 +23,15 @@ import {
   isInsideUnifiedScope,
   runWithUnifiedStateMutation,
 } from "./unified-request-context.js";
-import { createPprFallbackShellSuspensePromise } from "./ppr-fallback-shell.js";
+import {
+  createPprFallbackShellSuspensePromise,
+  getPprFallbackShellState,
+} from "./ppr-fallback-shell.js";
 import { getMiddlewareRequestHeaders } from "./internal/middleware-request-headers-scope.js";
+import { workUnitAsyncStorage } from "./internal/work-unit-async-storage.js";
+import { suppressHangingPromiseAbortRejections } from "./internal/make-hanging-promise.js";
+import { trackPromiseUse } from "./internal/track-promise-use.js";
+import { recordRouteCacheabilityProbeBailout } from "./cacheability-classification.js";
 import type { RenderRequestApiKind } from "../server/cache-proof.js";
 import type { ReadonlyRequestCookies } from "@vinext/types/next/upstream/dist/server/web/spec-extension/adapters/request-cookies";
 import type { ResponseCookie } from "@vinext/types/next/upstream/dist/compiled/@edge-runtime/cookies/index";
@@ -77,6 +84,11 @@ export type HeadersContext = {
   staticParamsRoute?: string;
   draftModeEnabled?: boolean;
   forceStatic?: boolean;
+  /**
+   * Set once routing finds the build's own request for the 404 page a miss:
+   * its render reads the build request instead of suspending on it.
+   */
+  prerenderNotFound?: boolean;
   mutableCookies?: RequestCookies;
   readonlyCookies?: RequestCookies;
   readonlyHeaders?: Headers;
@@ -311,6 +323,88 @@ export function suspendConnectionProbe(): Promise<never> | null {
   // the probe does not keep, so the suspended code (and the async context its
   // continuation captured) is collected with the request.
   return new Promise<never>(() => {});
+}
+
+/**
+ * In a Cache Components prerender, Next.js's `cookies()`, `headers()` and
+ * `connection()` return a promise that never resolves (`makeHangingCookies`,
+ * `makeHangingHeaders`, `makeDynamicHangingPromise`), so the prerender never
+ * runs the code after them and the route is dynamic, without an error.
+ * Sources: packages/next/src/server/request/{cookies,headers,connection}.ts
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/request/cookies.ts
+ *
+ * vinext doesn't store a partial shell for such a route, so like a
+ * `"use cache: private"` boundary, reading the promise ends the whole
+ * prerender as dynamic before any code after it runs. The returned function
+ * does that; callers run it once the promise is read (`trackPromiseUse`), so a
+ * render that only calls the API and then fails still fails. Middleware runs
+ * with a request store of its own in Next.js, so its calls never hang. A
+ * fallback shell's render keeps its own handling: `cookies()`, `headers()` and
+ * `connection()` suspend into its Suspense fallbacks before this runs.
+ */
+export function preparePrerenderRequestApiBailout(
+  kind: "connection" | "cookies" | "headers",
+): (() => void) | null {
+  const workUnit = workUnitAsyncStorage.getStore();
+  if (workUnit === undefined) return null;
+  // `cookies()` and `headers()` hang only in a `prerender`, `connection()` in
+  // each prerender kind.
+  const hangs =
+    workUnit.type === "prerender" ||
+    (kind === "connection" &&
+      (workUnit.type === "prerender-client" || workUnit.type === "prerender-runtime"));
+  const headersContext = _getState().headersContext;
+  // A force-static route reads an empty request instead (as in Next.js,
+  // before it looks at the work unit), and its render stays static. The
+  // build's request for the 404 page, once routing found it a miss, reads its
+  // own empty request too: vinext stores no partial shell, so a hang would
+  // leave the build without `404.html`, or waiting on a Suspense boundary
+  // that never completes. The marker header alone doesn't count, as a
+  // subrequest can forward it to a route that matches.
+  if (
+    !hangs ||
+    headersContext?.forceStatic ||
+    headersContext?.prerenderNotFound ||
+    getMiddlewareRequestHeaders() !== undefined ||
+    getPprFallbackShellState() !== null
+  ) {
+    return null;
+  }
+  const expression = `\`${kind}()\``;
+  return () => {
+    suppressHangingPromiseAbortRejections(workUnit.renderSignal);
+    // A probe classifies the route dynamic only if the bailout ends the
+    // prerender: a render error that wins instead must still fail the probe.
+    workUnit.signalPrerenderBailout?.(expression, (ended) =>
+      recordRouteCacheabilityProbeBailout(ended ? "request-api" : "late-request-api", {
+        cacheable: false,
+        dynamicUsage: true,
+        reason: `${expression} requires request-time execution`,
+      }),
+    );
+  };
+}
+
+// One hanging promise per prerender and API, as Next.js caches them by
+// prerender store: React needs a stable thenable for the same read.
+const prerenderRequestApiPromises = new WeakMap<object, Map<string, unknown>>();
+
+function suspendPrerenderRequestApi<T extends object>(
+  kind: "cookies" | "headers",
+): (Promise<T> & T) | null {
+  const bailout = preparePrerenderRequestApiBailout(kind);
+  const workUnit = workUnitAsyncStorage.getStore();
+  if (!bailout || !workUnit) return null;
+  let promises = prerenderRequestApiPromises.get(workUnit);
+  if (!promises) prerenderRequestApiPromises.set(workUnit, (promises = new Map()));
+  const cached = promises.get(kind) as (Promise<T> & T) | undefined;
+  if (cached) return cached;
+  const promise = _decorateSuspendingRequestApiPromise(
+    trackPromiseUse(new Promise<T>(() => {}), bailout),
+    bailout,
+  );
+  promises.set(kind, promise);
+  return promise;
 }
 
 export function peekRenderRequestApiUsage(): RenderRequestApiKind[] {
@@ -695,7 +789,13 @@ function _decorateRejectedRequestApiPromise<T extends object>(error: unknown): P
 
 function _decorateSuspendingRequestApiPromise<T extends object>(
   promise: Promise<T>,
+  onSyncAccess?: () => void,
 ): Promise<T> & T {
+  // A synchronous read uses the request API as much as `await` does.
+  const suspend = (): never => {
+    onSyncAccess?.();
+    throw promise;
+  };
   return new Proxy(promise as Promise<T> & T, {
     get(promiseTarget, prop) {
       if (prop === "then" || prop === "catch" || prop === "finally") {
@@ -703,17 +803,11 @@ function _decorateSuspendingRequestApiPromise<T extends object>(
         return typeof value === "function" ? value.bind(promiseTarget) : value;
       }
 
-      throw promise;
+      return suspend();
     },
-    getOwnPropertyDescriptor() {
-      throw promise;
-    },
-    has() {
-      throw promise;
-    },
-    ownKeys() {
-      throw promise;
-    },
+    getOwnPropertyDescriptor: suspend,
+    has: suspend,
+    ownKeys: suspend,
   });
 }
 
@@ -1063,6 +1157,8 @@ export function headers(): Promise<Headers> & Headers {
   if (fallbackShellPromise) {
     return _decorateSuspendingRequestApiPromise(fallbackShellPromise);
   }
+  const prerenderPromise = suspendPrerenderRequestApi<Headers>("headers");
+  if (prerenderPromise) return prerenderPromise;
 
   const readonlyHeaders = readsPrivateScope
     ? _getPrivateScopeHeaders(headersContext, privateScope!)
@@ -1107,6 +1203,8 @@ function cookiesImpl(): Promise<RequestCookies> & RequestCookies {
   if (fallbackShellPromise) {
     return _decorateSuspendingRequestApiPromise(fallbackShellPromise);
   }
+  const prerenderPromise = suspendPrerenderRequestApi<RequestCookies>("cookies");
+  if (prerenderPromise) return prerenderPromise;
 
   // Like Next.js, a "use cache: private" scope reads the request's cookies
   // read-only, even in a Server Action or Route Handler: development's
