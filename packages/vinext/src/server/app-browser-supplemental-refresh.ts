@@ -231,6 +231,11 @@ function mergeLeftMountedSlots(
   return merged;
 }
 
+function slotTreePath(slotId: string): string | null {
+  const parsedSlot = AppElementsWire.parseElementKey(slotId);
+  return parsedSlot?.kind === "slot" ? parsedSlot.treePath : null;
+}
+
 function isChildrenSlotId(slotId: string): boolean {
   const parsedSlot = AppElementsWire.parseElementKey(slotId);
   return parsedSlot?.kind === "slot" && parsedSlot.name === "children";
@@ -274,14 +279,21 @@ function findKeptChildrenPromotion(
     .map((binding) => binding.slotId);
   if (destinationSlotIds.length !== 1) return null;
   const destinationSlotId = destinationSlotIds[0];
-  // A binding that fills a slot kept from its own URL is that slot's, never a
-  // carrier.
-  const carriers = refreshedChildrenBindings.filter(
-    (binding) =>
+  // The carrier holds the page at a shallower children address than the
+  // slot it fills, so a children slot at the same or a deeper address is
+  // filled from its own render, never promoted. The carrier's own slot can be
+  // kept from the same URL: a promotion keeps both.
+  const destinationTreePath = slotTreePath(destinationSlotId);
+  const carriers = refreshedChildrenBindings.filter((binding) => {
+    const carrierTreePath = slotTreePath(binding.slotId);
+    return (
       binding.refreshPathAndSearch !== undefined &&
-      keptFrom(keptSlots, destinationSlotId, binding.refreshPathAndSearch, false) &&
-      !keptFrom(keptSlots, binding.slotId, binding.refreshPathAndSearch, false),
-  );
+      destinationTreePath !== null &&
+      carrierTreePath !== null &&
+      isDescendantPathname(destinationTreePath, carrierTreePath) &&
+      keptFrom(keptSlots, destinationSlotId, binding.refreshPathAndSearch, false)
+    );
+  });
   return carriers.length === 1 ? { carrierSlotId: carriers[0].slotId, destinationSlotId } : null;
 }
 

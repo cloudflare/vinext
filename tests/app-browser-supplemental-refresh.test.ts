@@ -1639,6 +1639,15 @@ describe("parallel route supplemental refreshes", () => {
         state: "active",
       }),
     );
+    // The next refresh starts from that result, which keeps both the carrier's
+    // root slot and the promoted slot from /nested: the carrier still fills
+    // the unmatched slot of the next payload.
+    const nextResult = mergeRefreshedParallelSlot(
+      primary,
+      { ...sourcePage, "slot:children:/": "fresher parent tree" },
+      resolveKeptSlots(AppElementsWire.readMetadata(keptResult).slotBindings),
+    );
+    expect(nextResult["slot:children:/nested"]).toBe("fresher parent tree");
     // A children slot the render fills directly is never promoted in the
     // carrier's place: the carrier fills the unmatched slot, and the other
     // slot takes its own render.
