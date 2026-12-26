@@ -9,7 +9,13 @@ import {
   runWithRequestContext,
 } from "../packages/vinext/src/shims/unified-request-context.js";
 import { runWithExecutionContext } from "../packages/vinext/src/shims/request-context.js";
-import { VINEXT_PRERENDER_RENDER_ERROR_HEADER } from "../packages/vinext/src/server/headers.js";
+import {
+  VINEXT_PRERENDER_CACHE_LIFE_HEADER,
+  VINEXT_PRERENDER_NOT_FOUND_DYNAMIC,
+  VINEXT_PRERENDER_NOT_FOUND_FORCE_DYNAMIC,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+  VINEXT_PRERENDER_STATIC_EXPORT_HEADER,
+} from "../packages/vinext/src/server/headers.js";
 
 function createStreamFromMarkup(markup: string): ReadableStream<Uint8Array> {
   return new ReadableStream({
@@ -1155,5 +1161,404 @@ describe("app fallback renderer route miss without a component default export", 
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+});
+
+// Next.js's build never prerenders a dynamic /_not-found page: one whose
+// layout or page segment (the root layout and the not-found file, or
+// global-not-found alone) exports `revalidate = 0` or `dynamic =
+// "force-dynamic"` (build/index.ts, reduceAppConfig). The build's prerender
+// leaves it to runtime without rendering it.
+describe("app fallback renderer route miss with a dynamic segment config", () => {
+  function ThrowingLayout(): never {
+    throw new Error("layout error");
+  }
+  const revalidateZeroLayout = { default: ThrowingLayout, revalidate: 0 };
+  const forceDynamicLayout = { default: ThrowingLayout, dynamic: "force-dynamic" };
+  const renderRouteMiss = async (
+    options: Parameters<typeof createRenderer>[0],
+    { staticExport = false } = {},
+  ) => {
+    const { renderer } = createRenderer(options);
+    const response = await renderer.renderNotFound(
+      null,
+      false,
+      new Request("https://example.com/missing", {
+        headers: staticExport ? { [VINEXT_PRERENDER_STATIC_EXPORT_HEADER]: "1" } : {},
+      }),
+      undefined,
+      undefined,
+      { headers: null, status: null },
+    );
+    return {
+      status: response?.status,
+      cacheLife: response?.headers.get(VINEXT_PRERENDER_CACHE_LIFE_HEADER) ?? null,
+      marker: response?.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) ?? null,
+      body: (await response?.text()) ?? "",
+    };
+  };
+  const leftToRuntime = {
+    status: 404,
+    cacheLife: null,
+    marker: VINEXT_PRERENDER_NOT_FOUND_DYNAMIC,
+    body: "",
+  };
+  it.each([
+    ["revalidate = 0", revalidateZeroLayout],
+    ['dynamic = "force-dynamic"', forceDynamicLayout],
+  ])("leaves the 404 to runtime under a root layout with %s", async (_, layout) => {
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    try {
+      expect(await renderRouteMiss({ rootLayoutModules: [layout] })).toEqual(leftToRuntime);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("leaves the 404 to runtime when the not-found file has revalidate = 0", async () => {
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    try {
+      expect(
+        await renderRouteMiss({
+          rootLayoutModules: [overrideLayoutModule],
+          rootNotFoundModule: { default: NotFoundBoundary, revalidate: 0 } as TestModule,
+        }),
+      ).toEqual(leftToRuntime);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  // Next.js never prerenders it, so its files aren't checked either.
+  it("leaves the 404 to runtime before checking the not-found file's default export", async () => {
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    try {
+      expect(
+        await renderRouteMiss({
+          rootLayoutModules: [forceDynamicLayout],
+          rootNotFoundModule: { a: 1 } as unknown as TestModule,
+        }),
+      ).toEqual(leftToRuntime);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  // Next.js decides from the layout and page config alone, so the root
+  // boundary files never load, and one whose module throws can't fail it.
+  it("leaves the 404 to runtime without loading the root boundary files", async () => {
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    const boundaryLoader = vi.fn(async (): Promise<TestModule> => {
+      throw new Error("module evaluation failed");
+    });
+    try {
+      expect(
+        await renderRouteMiss({
+          rootLayoutModules: [revalidateZeroLayout],
+          authInterrupts: true,
+          appRootSegmentLoaders: {
+            template: boundaryLoader,
+            error: boundaryLoader,
+            loading: boundaryLoader,
+            forbidden: boundaryLoader,
+            unauthorized: boundaryLoader,
+          },
+        }),
+      ).toEqual(leftToRuntime);
+      expect(boundaryLoader).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  // The reduced config takes each segment's last `dynamic` and `revalidate`,
+  // so a not-found file that overrides the root layout's gets prerendered.
+  // The render loads the root boundary files, then bails out at the dynamic
+  // root layout (createComponentTreeInternal), so a throwing boundary module
+  // still fails it.
+  describe.each([
+    [
+      'dynamic = "force-dynamic" under a force-static not-found file',
+      forceDynamicLayout,
+      { default: NotFoundBoundary, dynamic: "force-static" },
+    ],
+    [
+      "revalidate = 0 under a not-found file with revalidate = 60",
+      revalidateZeroLayout,
+      { default: NotFoundBoundary, revalidate: 60 },
+    ],
+  ])("a root layout with %s", (_, layout, notFound) => {
+    it("leaves the 404 to runtime once the root boundary files load", async () => {
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      const errorLoader = vi.fn(async () => routeErrorModule);
+      try {
+        expect(
+          await renderRouteMiss({
+            rootLayoutModules: [layout],
+            rootNotFoundModule: notFound as TestModule,
+            appRootSegmentLoaders: {
+              error: errorLoader,
+              loading: null,
+              forbidden: null,
+              unauthorized: null,
+            },
+          }),
+        ).toEqual(leftToRuntime);
+        expect(errorLoader).toHaveBeenCalledOnce();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    // Next.js loads the root template before the boundary files and before
+    // it reads the layout's config, so a template that fails, even slowly,
+    // fails it before the boundary files run.
+    it("fails the prerender when the root template's module throws", async () => {
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      const errorLoader = vi.fn(async (): Promise<TestModule> => {
+        throw new Error("error boundary evaluation failed");
+      });
+      try {
+        expect(
+          await renderRouteMiss({
+            rootLayoutModules: [layout],
+            rootNotFoundModule: notFound as TestModule,
+            appRootSegmentLoaders: {
+              template: async () => {
+                await new Promise((resolve) => setTimeout(resolve, 10));
+                throw new Error("template evaluation failed");
+              },
+              error: errorLoader,
+              loading: null,
+              forbidden: null,
+              unauthorized: null,
+            },
+          }),
+        ).toEqual({
+          status: 500,
+          cacheLife: null,
+          marker: "not-found",
+          body: "Error: template evaluation failed",
+        });
+        expect(errorLoader).not.toHaveBeenCalled();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it("fails the prerender when a root boundary file's module throws", async () => {
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      try {
+        expect(
+          await renderRouteMiss({
+            rootLayoutModules: [layout],
+            rootNotFoundModule: notFound as TestModule,
+            appRootSegmentLoaders: {
+              error: async () => {
+                throw new Error("module evaluation failed");
+              },
+              loading: null,
+              forbidden: null,
+              unauthorized: null,
+            },
+          }),
+        ).toEqual({
+          status: 500,
+          cacheLife: null,
+          marker: "not-found",
+          body: "Error: module evaluation failed",
+        });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+  });
+
+  // global-not-found replaces the root layout in the /_not-found tree, so only
+  // its own segment config counts.
+  it("reads global-not-found's segment config in place of the root layout's", async () => {
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    try {
+      const globalNotFound = { default: () => React.createElement("html", null, "global") };
+      const staticGlobalNotFound = await renderRouteMiss({
+        rootLayoutModules: [forceDynamicLayout],
+        globalNotFoundModule: globalNotFound,
+      });
+      expect(staticGlobalNotFound.status).toBe(404);
+      expect(staticGlobalNotFound.cacheLife).toBeNull();
+      expect(staticGlobalNotFound.body).toContain("global");
+      expect(
+        await renderRouteMiss({
+          rootLayoutModules: [overrideLayoutModule],
+          globalNotFoundModule: { ...globalNotFound, revalidate: 0 } as TestModule,
+        }),
+      ).toEqual(leftToRuntime);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  // A static export renders every page it doesn't prerender
+  // (export/index.ts), so the render loads the root template and boundary
+  // files, then bails out at the first dynamic segment from the root down
+  // (createComponentTreeInternal): at a force-dynamic one it fails the export,
+  // so the 404 is marked; at revalidate = 0 it only leaves the page out.
+  describe("in a static export", () => {
+    const leftToRuntimeForceDynamic = {
+      ...leftToRuntime,
+      marker: VINEXT_PRERENDER_NOT_FOUND_FORCE_DYNAMIC,
+    };
+    const forceDynamicNotFound = { default: NotFoundBoundary, dynamic: "force-dynamic" };
+    const boundaryLoaders = (error: () => Promise<TestModule>) => ({
+      template: null,
+      error,
+      loading: null,
+      forbidden: null,
+      unauthorized: null,
+    });
+
+    it.each([
+      ["a root layout with revalidate = 0", revalidateZeroLayout, undefined, leftToRuntime],
+      [
+        'a root layout with dynamic = "force-dynamic"',
+        forceDynamicLayout,
+        undefined,
+        leftToRuntimeForceDynamic,
+      ],
+      [
+        "a force-dynamic not-found file",
+        overrideLayoutModule,
+        forceDynamicNotFound,
+        leftToRuntimeForceDynamic,
+      ],
+      [
+        "a force-dynamic not-found file under a root layout with revalidate = 0",
+        { ...overrideLayoutModule, revalidate: 0 },
+        forceDynamicNotFound,
+        leftToRuntime,
+      ],
+      [
+        "a not-found file with revalidate = 0",
+        overrideLayoutModule,
+        { default: NotFoundBoundary, revalidate: 0 },
+        leftToRuntime,
+      ],
+    ])(
+      "leaves the 404 out at %s once the root boundary files load",
+      async (_, layout, notFound, expected) => {
+        vi.stubEnv("VINEXT_PRERENDER", "1");
+        const errorLoader = vi.fn(async () => routeErrorModule);
+        try {
+          expect(
+            await renderRouteMiss(
+              {
+                rootLayoutModules: [layout as TestModule],
+                ...(notFound ? { rootNotFoundModule: notFound as TestModule } : {}),
+                appRootSegmentLoaders: boundaryLoaders(errorLoader),
+              },
+              { staticExport: true },
+            ),
+          ).toEqual(expected);
+          expect(errorLoader).toHaveBeenCalledOnce();
+        } finally {
+          vi.unstubAllEnvs();
+        }
+      },
+    );
+
+    it.each([
+      ["revalidate = 0", revalidateZeroLayout],
+      ['dynamic = "force-dynamic"', forceDynamicLayout],
+    ])(
+      "fails the 404 when the root template's module throws under a root layout with %s",
+      async (_, layout) => {
+        vi.stubEnv("VINEXT_PRERENDER", "1");
+        try {
+          expect(
+            await renderRouteMiss(
+              {
+                rootLayoutModules: [layout],
+                appRootSegmentLoaders: {
+                  ...boundaryLoaders(async () => routeErrorModule),
+                  template: async () => {
+                    throw new Error("template evaluation failed");
+                  },
+                },
+              },
+              { staticExport: true },
+            ),
+          ).toEqual({
+            status: 500,
+            cacheLife: null,
+            marker: "not-found",
+            body: "Error: template evaluation failed",
+          });
+        } finally {
+          vi.unstubAllEnvs();
+        }
+      },
+    );
+
+    // Next.js awaits each root segment file before it starts the next, so a
+    // slow error file that throws fails it before the later files load.
+    it("loads the root boundary files one at a time", async () => {
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      const laterLoader = vi.fn(async (): Promise<TestModule> => {
+        throw new Error("later boundary evaluation failed");
+      });
+      try {
+        expect(
+          await renderRouteMiss(
+            {
+              rootLayoutModules: [forceDynamicLayout],
+              authInterrupts: true,
+              appRootSegmentLoaders: {
+                template: null,
+                error: async () => {
+                  await new Promise((resolve) => setTimeout(resolve, 10));
+                  throw new Error("error boundary evaluation failed");
+                },
+                loading: laterLoader,
+                forbidden: laterLoader,
+                unauthorized: laterLoader,
+              },
+            },
+            { staticExport: true },
+          ),
+        ).toEqual({
+          status: 500,
+          cacheLife: null,
+          marker: "not-found",
+          body: "Error: error boundary evaluation failed",
+        });
+        expect(laterLoader).not.toHaveBeenCalled();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it("renders a static 404", async () => {
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      try {
+        const response = await renderRouteMiss(
+          { rootLayoutModules: [overrideLayoutModule] },
+          { staticExport: true },
+        );
+        expect(response.status).toBe(404);
+        expect(response.cacheLife).toBeNull();
+        expect(response.body).toContain("data-layout");
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+  });
+
+  it("renders the 404 outside the build's prerender", async () => {
+    const response = await renderRouteMiss({
+      rootLayoutModules: [{ ...overrideLayoutModule, revalidate: 0 } as TestModule],
+    });
+    expect(response.status).toBe(404);
+    expect(response.cacheLife).toBeNull();
+    expect(response.body).toContain("data-layout");
   });
 });
