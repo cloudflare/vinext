@@ -675,6 +675,736 @@ describe("app route handler execution helpers", () => {
     },
   );
 
+  async function runRouteInOwner(
+    handlerFn: () => Promise<Response>,
+    reportRequestError: (error: unknown) => void | Promise<void>,
+    probeDeadlineMs?: number,
+    dynamic: "auto" | "force-dynamic" = "auto",
+  ): Promise<{ response: Response; probe?: Record<string, unknown> }> {
+    const { runWithPrerenderWorkUnit } =
+      await import("../packages/vinext/src/server/prerender-work-unit-setup.js");
+    const { headersContextFromRequest } = await import("../packages/vinext/src/shims/headers.js");
+    const request = new Request("https://example.com/api/report", {
+      headers: { "x-test": "from-header" },
+    });
+    // The response stage finalizes a probe inside the request's context.
+    const run = (finalize: (response: Response) => Promise<Response> = async (r) => r) =>
+      runWithRequestContext(
+        createRequestContext({ headersContext: headersContextFromRequest(request) }),
+        async () =>
+          finalize(
+            await runWithPrerenderWorkUnit(
+              () =>
+                executeAppRouteHandler({
+                  buildPageCacheTags: (pathname, extraTags) => [pathname, ...extraTags],
+                  cleanPathname: "/api/report",
+                  clearRequestContext() {},
+                  consumeDynamicUsage: () => false,
+                  executionContext: null,
+                  getAndClearPendingCookies: () => [],
+                  getCollectedFetchTags: () => [],
+                  getDraftModeCookieHeader: () => null,
+                  handler: { dynamic },
+                  handlerFn,
+                  isAutoHead: false,
+                  isProduction: true,
+                  isrRouteKey: (pathname) => "route:" + pathname,
+                  async isrSet() {},
+                  markDynamicUsage() {},
+                  method: "GET",
+                  middlewareContext: { headers: null, status: null },
+                  params: {},
+                  reportRequestError,
+                  request,
+                  revalidateSeconds: null,
+                  routePattern: "/api/report-" + Date.now(),
+                  setHeadersAccessPhase: () => "render",
+                }),
+              { cacheComponents: true, route: "/api/report" },
+            ),
+          ),
+      );
+    if (probeDeadlineMs === undefined) {
+      const previous = process.env.VINEXT_PRERENDER;
+      process.env.VINEXT_PRERENDER = "1";
+      try {
+        return { response: await run() };
+      } finally {
+        if (previous === undefined) delete process.env.VINEXT_PRERENDER;
+        else process.env.VINEXT_PRERENDER = previous;
+      }
+    }
+    const ctx = {
+      [CACHEABILITY_REQUEST_STATE]: {
+        captureDeadlineAt: Date.now() + probeDeadlineMs,
+        mode: "probe" as const,
+        route: { kind: "app-route" as const, pattern: "/api/report" },
+      },
+      waitUntil() {},
+    };
+    return runWithExecutionContext(ctx, async () => {
+      let response!: Response;
+      const finalized = await run((owned) => {
+        response = owned;
+        return finalizeWorkerCacheabilityResponse(owned, ctx);
+      });
+      return { response, probe: (await finalized.json()) as Record<string, unknown> };
+    });
+  }
+
+  it("keeps a handler's 500 over a headers() read next to its error while onRequestError is still reporting", async () => {
+    const reported: unknown[] = [];
+    const { response } = await runRouteInOwner(
+      async () => {
+        await Promise.all([headers(), Promise.reject(new Error("route-boom"))]);
+        return new Response("unreachable");
+      },
+      async (error) => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        reported.push(error);
+      },
+    );
+    expect(response.status).toBe(500);
+    expect(reported).toHaveLength(1);
+  });
+
+  it("keeps a handler's 500 over a headers() read next to its error while its revalidations drain", async () => {
+    const previousHandler = getDataCacheHandler();
+    setDataCacheHandler({
+      get: previousHandler.get.bind(previousHandler),
+      set: previousHandler.set.bind(previousHandler),
+      async revalidateTag() {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      },
+    });
+    try {
+      const { response } = await runRouteInOwner(
+        async () => {
+          revalidateTag("drained", { expire: 0 });
+          await Promise.all([headers(), Promise.reject(new Error("route-boom"))]);
+          return new Response("unreachable");
+        },
+        () => {},
+      );
+      expect(response.status).toBe(500);
+    } finally {
+      setDataCacheHandler(previousHandler);
+    }
+  });
+
+  it.each([
+    { api: "cookies", read: () => cookies() },
+    { api: "headers", read: () => headers() },
+  ])(
+    "records a probe dynamic when a handler that answered despite a headers() read reads $api() from its body",
+    async ({ api, read }) => {
+      const { probe } = await runRouteInOwner(
+        () =>
+          Promise.all([headers(), Promise.reject(new Error("caught"))]).then(
+            () => new Response("unreachable"),
+            () =>
+              new Response(
+                new ReadableStream<Uint8Array>({
+                  async start(controller) {
+                    controller.enqueue(new TextEncoder().encode("start"));
+                    await new Promise((resolve) => setTimeout(resolve, 10));
+                    await read();
+                    controller.close();
+                  },
+                }),
+              ),
+          ),
+        () => {},
+        200,
+      );
+      expect(probe).toMatchObject({
+        reason: `\`${api}()\` requires request-time execution`,
+        state: "dynamic",
+      });
+    },
+  );
+
+  it("keeps a probe's 500 when a handler that answered with it reads headers() again from its body", async () => {
+    const { probe } = await runRouteInOwner(
+      () =>
+        Promise.all([headers(), Promise.reject(new Error("caught"))]).then(
+          () => new Response("unreachable"),
+          () =>
+            new Response(
+              new ReadableStream<Uint8Array>({
+                async start(controller) {
+                  controller.enqueue(new TextEncoder().encode("failed"));
+                  await new Promise((resolve) => setTimeout(resolve, 10));
+                  await headers();
+                  controller.close();
+                },
+              }),
+              { status: 500 },
+            ),
+        ),
+      () => {},
+      200,
+    );
+    expect(probe).toMatchObject({ reason: "route returned HTTP 500", state: "probe-failed" });
+  });
+
+  it("records a probe dynamic when a handler that answered despite a headers() read never finishes its body", async () => {
+    const { probe } = await runRouteInOwner(
+      () =>
+        Promise.all([headers(), Promise.reject(new Error("caught"))]).then(
+          () => new Response("unreachable"),
+          () =>
+            new Response(
+              new ReadableStream<Uint8Array>({
+                start(controller) {
+                  controller.enqueue(new TextEncoder().encode("start"));
+                },
+              }),
+            ),
+        ),
+      () => {},
+      200,
+    );
+    expect(probe).toMatchObject({
+      reason: "`headers()` requires request-time execution",
+      state: "dynamic",
+    });
+  });
+
+  it("fails a probe whose streamed body errors after the handler answered despite a headers() read", async () => {
+    const { probe } = await runRouteInOwner(
+      () =>
+        Promise.all([headers(), Promise.reject(new Error("caught"))]).then(
+          () => new Response("unreachable"),
+          () =>
+            new Response(
+              new ReadableStream<Uint8Array>({
+                async start(controller) {
+                  controller.enqueue(new TextEncoder().encode("start"));
+                  await new Promise((resolve) => setTimeout(resolve, 10));
+                  controller.error(new Error("body-boom"));
+                },
+              }),
+            ),
+        ),
+      () => {},
+      500,
+      // Streams the body instead of completing it inside the handler.
+      "force-dynamic",
+    );
+    expect(probe).toMatchObject({ reason: "body-boom", state: "probe-failed" });
+  });
+
+  it("keeps a probe's 500 when the handler's body reads headers() while the route completes it", async () => {
+    const { probe } = await runRouteInOwner(
+      async () =>
+        new Response(
+          // Pulled only once the route consumes it, after the handler answered.
+          new ReadableStream<Uint8Array>(
+            {
+              async pull(controller) {
+                void headers().then(() => {});
+                await new Promise((resolve) => setTimeout(resolve, 10));
+                controller.enqueue(new TextEncoder().encode("failed"));
+                controller.close();
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+          { status: 500 },
+        ),
+      () => {},
+      200,
+    );
+    expect(probe).toMatchObject({
+      reason: "route returned HTTP 500",
+      state: "probe-failed",
+      status: 500,
+    });
+  });
+
+  it("fails a probe whose handler returned NextResponse.next() after a headers() read while onRequestError never finishes reporting it", async () => {
+    const { probe } = await runRouteInOwner(
+      () =>
+        Promise.all([headers(), Promise.reject(new Error("caught"))]).then(
+          () => new Response("unreachable"),
+          () => new Response(null, { headers: { "x-middleware-next": "1" } }),
+        ),
+      () => new Promise<void>(() => {}),
+      50,
+    );
+    expect(probe).toMatchObject({
+      reason: "response body did not complete before the probe deadline",
+      state: "probe-failed",
+    });
+  });
+
+  it("fails a probe whose body read headers() and failed while onRequestError never finishes reporting it", async () => {
+    const { probe } = await runRouteInOwner(
+      async () =>
+        new Response(
+          // Pulled only once the route consumes it, after the handler answered.
+          new ReadableStream<Uint8Array>(
+            {
+              async pull(controller) {
+                await Promise.all([headers(), Promise.reject(new Error("body-boom"))]).catch(
+                  (error: unknown) => controller.error(error),
+                );
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+        ),
+      () => new Promise<void>(() => {}),
+      50,
+    );
+    expect(probe).toMatchObject({
+      reason: "response body did not complete before the probe deadline",
+      state: "probe-failed",
+    });
+  });
+
+  it("fails a probe whose body read headers() and failed while the revalidations it queued drain past the deadline", async () => {
+    const { _queuePendingRevalidation } =
+      await import("../packages/vinext/src/shims/cache-request-state.js");
+    const { probe } = await runRouteInOwner(
+      async () =>
+        new Response(
+          // Pulled only once the route consumes it, after the handler answered.
+          new ReadableStream<Uint8Array>(
+            {
+              async pull(controller) {
+                _queuePendingRevalidation(new Promise((resolve) => setTimeout(resolve, 100)));
+                await Promise.all([headers(), Promise.reject(new Error("body-boom"))]).catch(
+                  (error: unknown) => controller.error(error),
+                );
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+        ),
+      () => {},
+      50,
+    );
+    expect(probe).toMatchObject({
+      reason: "response body did not complete before the probe deadline",
+      state: "probe-failed",
+    });
+  });
+
+  it("fails a probe whose handler answered despite a headers() read while a failed revalidation waits for a slower one past the deadline", async () => {
+    const { _queuePendingRevalidation } =
+      await import("../packages/vinext/src/shims/cache-request-state.js");
+    const { probe } = await runRouteInOwner(
+      () =>
+        Promise.all([headers(), Promise.reject(new Error("caught"))]).then(
+          () => new Response("unreachable"),
+          () => {
+            const failed = Promise.reject(new Error("revalidation-boom"));
+            failed.catch(() => {});
+            _queuePendingRevalidation(failed);
+            _queuePendingRevalidation(new Promise((resolve) => setTimeout(resolve, 100)));
+            return new Response("caught");
+          },
+        ),
+      () => {},
+      50,
+    );
+    expect(probe).toMatchObject({
+      reason: "response body did not complete before the probe deadline",
+      state: "probe-failed",
+    });
+  });
+
+  it("fails a probe whose handler body ended after a late headers() read while a detached cache fill runs past the deadline", async () => {
+    const { workUnitAsyncStorage } =
+      await import("../packages/vinext/src/shims/internal/work-unit-async-storage.js");
+    const { probe } = await runRouteInOwner(
+      async () => {
+        const workUnit = workUnitAsyncStorage.getStore();
+        if (workUnit?.type === "prerender")
+          workUnit.trackPrerenderCacheRead?.(new Promise(() => {}));
+        return new Response(
+          // Pulled only once the route consumes it, after the handler answered.
+          new ReadableStream<Uint8Array>(
+            {
+              pull(controller) {
+                void headers().then(() => {});
+                controller.enqueue(new TextEncoder().encode("ok"));
+                controller.close();
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+        );
+      },
+      () => {},
+      50,
+    );
+    expect(probe).toMatchObject({
+      reason: "response body did not complete before the probe deadline",
+      state: "probe-failed",
+    });
+  });
+
+  it("fails a probe whose streamed handler body ended after a late headers() read while a failed revalidation waits for a slower one", async () => {
+    const { _queuePendingRevalidation } =
+      await import("../packages/vinext/src/shims/cache-request-state.js");
+    let pulls = 0;
+    const { probe } = await runRouteInOwner(
+      async () =>
+        new Response(
+          new ReadableStream<Uint8Array>(
+            {
+              pull(controller) {
+                pulls += 1;
+                if (pulls > 1) {
+                  controller.close();
+                  return;
+                }
+                void headers().then(() => {});
+                const failed = Promise.reject(new Error("revalidation-boom"));
+                failed.catch(() => {});
+                _queuePendingRevalidation(failed);
+                _queuePendingRevalidation(new Promise((resolve) => setTimeout(resolve, 200)));
+                // Over the capture limit, so the route streams the rest.
+                controller.enqueue(new Uint8Array(17 * 1024 * 1024));
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+        ),
+      () => {},
+      100,
+    );
+    expect(probe).toMatchObject({
+      reason: "response body did not complete before the probe deadline",
+      state: "probe-failed",
+    });
+  });
+
+  it("ends a build prerender as dynamic when a handler's body waits on headers() after it answered", async () => {
+    const { VINEXT_PRERENDER_CACHE_LIFE_HEADER } =
+      await import("../packages/vinext/src/server/headers.js");
+    const { response } = await runRouteInOwner(
+      async () =>
+        new Response(
+          // Pulled only once the route consumes it, after the handler answered.
+          new ReadableStream<Uint8Array>(
+            {
+              async pull(controller) {
+                await headers();
+                controller.close();
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+          { headers: { "Cache-Control": "public, max-age=60" } },
+        ),
+      () => {},
+    );
+    expect(response.headers.get("cache-control")).toContain("no-store");
+    expect(response.headers.get(VINEXT_PRERENDER_CACHE_LIFE_HEADER)).toContain('"revalidate":0');
+    expect(await response.text()).toBe("");
+  }, 5_000);
+
+  it("ends a build prerender as dynamic when a handler that answered despite a headers() read has a body waiting on headers()", async () => {
+    const { VINEXT_PRERENDER_CACHE_LIFE_HEADER } =
+      await import("../packages/vinext/src/server/headers.js");
+    const { response } = await runRouteInOwner(
+      () =>
+        Promise.all([headers(), Promise.reject(new Error("caught"))]).then(
+          () => new Response("unreachable"),
+          () =>
+            new Response(
+              // Pulled only once the route consumes it, after the handler answered.
+              new ReadableStream<Uint8Array>(
+                {
+                  async pull(controller) {
+                    await headers();
+                    controller.close();
+                  },
+                },
+                { highWaterMark: 0 },
+              ),
+              { headers: { "Cache-Control": "public, max-age=60" } },
+            ),
+        ),
+      () => {},
+    );
+    expect(response.headers.get("cache-control")).toContain("no-store");
+    expect(response.headers.get(VINEXT_PRERENDER_CACHE_LIFE_HEADER)).toContain('"revalidate":0');
+  }, 5_000);
+
+  it("ends a build prerender as dynamic soon when a handler body's start() read headers() before the handler answered", async () => {
+    const { VINEXT_PRERENDER_CACHE_LIFE_HEADER } =
+      await import("../packages/vinext/src/server/headers.js");
+    const { response } = await runRouteInOwner(
+      async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            // Runs while the handler builds its Response, so the read signals
+            // before the handler answers.
+            async start(controller) {
+              await headers();
+              controller.close();
+            },
+          }),
+          { headers: { "Cache-Control": "public, max-age=60" } },
+        ),
+      () => {},
+    );
+    expect(response.headers.get("cache-control")).toContain("no-store");
+    expect(response.headers.get(VINEXT_PRERENDER_CACHE_LIFE_HEADER)).toContain('"revalidate":0');
+    expect(await response.text()).toBe("");
+  }, 5_000);
+
+  it("ends a build prerender as dynamic for a handler body the route streams past its bounded capture", async () => {
+    const { VINEXT_PRERENDER_CACHE_LIFE_HEADER } =
+      await import("../packages/vinext/src/server/headers.js");
+    let pulls = 0;
+    const { response } = await runRouteInOwner(
+      async () =>
+        new Response(
+          new ReadableStream<Uint8Array>(
+            {
+              async pull(controller) {
+                pulls += 1;
+                if (pulls === 1) {
+                  // Over the capture limit, so the route streams the rest.
+                  controller.enqueue(new Uint8Array(17 * 1024 * 1024));
+                  return;
+                }
+                await headers();
+                controller.close();
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+          { headers: { "Cache-Control": "public, max-age=60" } },
+        ),
+      () => {},
+    );
+    expect(response.headers.get("cache-control")).toContain("no-store");
+    expect(response.headers.get(VINEXT_PRERENDER_CACHE_LIFE_HEADER)).toContain('"revalidate":0');
+    expect(await response.text()).toBe("");
+  }, 5_000);
+
+  it("keeps a build prerender's whole handler body that runs past its bounded capture without reading request data", async () => {
+    let pulls = 0;
+    const { response } = await runRouteInOwner(
+      async () =>
+        new Response(
+          new ReadableStream<Uint8Array>(
+            {
+              pull(controller) {
+                pulls += 1;
+                if (pulls > 1) {
+                  controller.close();
+                  return;
+                }
+                // Over the capture limit, so the route streams the rest.
+                controller.enqueue(new Uint8Array(17 * 1024 * 1024).fill(97));
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+          { headers: { "Cache-Control": "public, max-age=60" } },
+        ),
+      () => {},
+    );
+    expect(response.headers.get("cache-control")).toBe("public, max-age=60");
+    expect((await response.arrayBuffer()).byteLength).toBe(17 * 1024 * 1024);
+  }, 5_000);
+
+  it.each([
+    { label: "never ends", rest: () => new Promise<void>(() => {}) },
+    { label: "always has more", rest: async () => {} },
+  ])(
+    "ends a build prerender as dynamic for a handler body past its bounded capture that $label",
+    async ({ rest }) => {
+      const { VINEXT_PRERENDER_CACHE_LIFE_HEADER } =
+        await import("../packages/vinext/src/server/headers.js");
+      let pulls = 0;
+      const { response } = await runRouteInOwner(
+        async () =>
+          new Response(
+            new ReadableStream<Uint8Array>(
+              {
+                async pull(controller) {
+                  pulls += 1;
+                  if (pulls === 1) {
+                    // Over the capture limit, so the route streams the rest.
+                    controller.enqueue(new Uint8Array(17 * 1024 * 1024));
+                    return;
+                  }
+                  await rest();
+                  controller.enqueue(new Uint8Array(1));
+                },
+              },
+              { highWaterMark: 0 },
+            ),
+            { headers: { "Cache-Control": "public, max-age=60" } },
+          ),
+        () => {},
+      );
+      expect(response.headers.get("cache-control")).toContain("no-store");
+      expect(response.headers.get(VINEXT_PRERENDER_CACHE_LIFE_HEADER)).toContain('"revalidate":0');
+    },
+    5_000,
+  );
+
+  it("keeps a build prerender's whole handler body past its bounded capture while its revalidations drain", async () => {
+    const { _queuePendingRevalidation } =
+      await import("../packages/vinext/src/shims/cache-request-state.js");
+    let pulls = 0;
+    const { response } = await runRouteInOwner(
+      async () =>
+        new Response(
+          new ReadableStream<Uint8Array>(
+            {
+              pull(controller) {
+                pulls += 1;
+                if (pulls > 1) {
+                  controller.close();
+                  return;
+                }
+                // The route drains it once the body ends.
+                _queuePendingRevalidation(new Promise((resolve) => setTimeout(resolve, 50)));
+                // Over the capture limit, so the route streams the rest.
+                controller.enqueue(new Uint8Array(17 * 1024 * 1024).fill(97));
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+          { headers: { "Cache-Control": "public, max-age=60" } },
+        ),
+      () => {},
+    );
+    expect(response.headers.get("cache-control")).toBe("public, max-age=60");
+    expect((await response.arrayBuffer()).byteLength).toBe(17 * 1024 * 1024);
+  }, 5_000);
+
+  it("fails a probe whose body yields more past its deadline after a late headers() read", async () => {
+    const ctx = {
+      [CACHEABILITY_REQUEST_STATE]: {
+        captureDeadlineAt: Date.now() - 1,
+        mode: "probe" as const,
+        probeBailout: {
+          kind: "late-request-api" as const,
+          outcome: {
+            cacheable: false,
+            dynamicUsage: true,
+            reason: "`headers()` requires request-time execution",
+          },
+        },
+        route: { kind: "app-route" as const, pattern: "/api/report" },
+      },
+      waitUntil() {},
+    };
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          controller.enqueue(new Uint8Array([1]));
+          controller.error(new Error("body-boom"));
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const finalized = await finalizeWorkerCacheabilityResponse(new Response(body), ctx);
+    expect(await finalized.json()).toMatchObject({ reason: "body-boom", state: "probe-failed" });
+  });
+
+  it("records a probe dynamic whose body still has more past its deadline after a late headers() read", async () => {
+    const ctx = {
+      [CACHEABILITY_REQUEST_STATE]: {
+        captureDeadlineAt: Date.now() - 1,
+        mode: "probe" as const,
+        probeBailout: {
+          kind: "late-request-api" as const,
+          outcome: {
+            cacheable: false,
+            dynamicUsage: true,
+            reason: "`headers()` requires request-time execution",
+          },
+        },
+        route: { kind: "app-route" as const, pattern: "/api/report" },
+      },
+      waitUntil() {},
+    };
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        // More chunks than the reads one task past the deadline gets.
+        for (let i = 0; i < 300; i++) controller.enqueue(new Uint8Array([i % 256]));
+      },
+    });
+    const finalized = await finalizeWorkerCacheabilityResponse(new Response(body), ctx);
+    expect(await finalized.json()).toMatchObject({
+      reason: "`headers()` requires request-time execution",
+      state: "dynamic",
+    });
+  });
+
+  it("fails a probe whose body already failed when its deadline passed after a late headers() read", async () => {
+    const ctx = {
+      [CACHEABILITY_REQUEST_STATE]: {
+        captureDeadlineAt: Date.now() - 1,
+        mode: "probe" as const,
+        probeBailout: {
+          kind: "late-request-api" as const,
+          outcome: {
+            cacheable: false,
+            dynamicUsage: true,
+            reason: "`headers()` requires request-time execution",
+          },
+        },
+        route: { kind: "app-route" as const, pattern: "/api/report" },
+      },
+      waitUntil() {},
+    };
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.error(new Error("body-boom"));
+      },
+    });
+    const finalized = await finalizeWorkerCacheabilityResponse(new Response(body), ctx);
+    expect(await finalized.json()).toMatchObject({ reason: "body-boom", state: "probe-failed" });
+  });
+
+  it("stops a probe at its deadline while onRequestError never finishes reporting", async () => {
+    const { probe } = await runRouteInOwner(
+      async () => {
+        await Promise.all([headers(), Promise.reject(new Error("route-boom"))]);
+        return new Response("unreachable");
+      },
+      () => new Promise<void>(() => {}),
+      50,
+    );
+    expect(probe).toMatchObject({
+      reason: "response body did not complete before the probe deadline",
+      state: "probe-failed",
+    });
+  });
+
+  it.each([
+    { label: "an empty 204", init: { status: 204 }, body: null },
+    { label: "a 200 with a body", init: { status: 200 }, body: "caught" },
+  ])(
+    "keeps $label a handler answers despite a headers() read next to a caught rejection",
+    async ({ init, body }) => {
+      const { response } = await runRouteInOwner(
+        () =>
+          Promise.all([headers(), Promise.reject(new Error("caught"))]).then(
+            () => new Response("unreachable"),
+            () => new Response(body, init),
+          ),
+        () => {},
+      );
+      expect(response.status).toBe(init.status);
+      expect(await response.text()).toBe(body ?? "");
+    },
+  );
+
   it("marks dynamic route handlers and skips cache writes when request data is read", async () => {
     const dynamicUsage = createDynamicUsageState();
     const routePattern = "/api/dynamic-" + Date.now();

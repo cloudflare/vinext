@@ -107,3 +107,66 @@ describe("patch-nextjs-vercel-cdn-expectations", () => {
     expect(fs.readdirSync(nextjsDir)).toEqual([]);
   });
 });
+
+describe("run-nextjs-deploy-suite prepare-only mode", () => {
+  const SKIP_DEPLOYMENT_FILE = "test/lib/e2e-utils/index.ts";
+
+  // A checkout with one file for each patch script, and a vinext tree whose
+  // React predates the error #441 change so the React patch is a no-op.
+  function preparedCheckout(): { nextjsDir: string; vinextDir: string } {
+    const nextjsDir = makeTempDir();
+    fs.writeFileSync(path.join(nextjsDir, "run-tests.js"), "");
+    const notFoundTest = path.join(nextjsDir, NOT_FOUND_TEST);
+    fs.mkdirSync(path.dirname(notFoundTest), { recursive: true });
+    fs.copyFileSync(path.join(FIXTURES, "not-found-non-document.test.ts.txt"), notFoundTest);
+    const e2eUtils = path.join(nextjsDir, SKIP_DEPLOYMENT_FILE);
+    fs.mkdirSync(path.dirname(e2eUtils), { recursive: true });
+    fs.writeFileSync(e2eUtils, "if (options.skipDeployment) {\n}\n");
+
+    const vinextDir = makeTempDir();
+    const react = path.join(vinextDir, "node_modules/react");
+    fs.mkdirSync(react, { recursive: true });
+    fs.writeFileSync(path.join(react, "package.json"), JSON.stringify({ version: "19.2.0" }));
+    return { nextjsDir, vinextDir };
+  }
+
+  function prepareOnly(nextjsDir: string, vinextDir: string, env: Record<string, string> = {}) {
+    execFileSync("bash", [path.join(REPO_DIR, "scripts/run-nextjs-deploy-suite.sh"), nextjsDir], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        VINEXT_BUILD: "0",
+        NEXTJS_PREPARE: "0",
+        NEXTJS_PREPARE_ONLY: "1",
+        VINEXT_DIR: vinextDir,
+        ...env,
+      },
+    });
+  }
+
+  it("leaves the checkout's tests as upstream wrote them", () => {
+    const { nextjsDir, vinextDir } = preparedCheckout();
+    const before = {
+      notFound: fs.readFileSync(path.join(nextjsDir, NOT_FOUND_TEST), "utf8"),
+      e2eUtils: fs.readFileSync(path.join(nextjsDir, SKIP_DEPLOYMENT_FILE), "utf8"),
+    };
+    prepareOnly(nextjsDir, vinextDir);
+
+    expect(fs.readFileSync(path.join(nextjsDir, NOT_FOUND_TEST), "utf8")).toBe(before.notFound);
+    expect(fs.readFileSync(path.join(nextjsDir, SKIP_DEPLOYMENT_FILE), "utf8")).toBe(
+      before.e2eUtils,
+    );
+  });
+
+  it("patches the checkout with NEXTJS_PREPARE_PATCH=1", () => {
+    const { nextjsDir, vinextDir } = preparedCheckout();
+    prepareOnly(nextjsDir, vinextDir, { NEXTJS_PREPARE_PATCH: "1" });
+
+    expect(fs.readFileSync(path.join(nextjsDir, NOT_FOUND_TEST), "utf8")).toContain(
+      "if (false /* vinext: Vercel CDN only */) {",
+    );
+    expect(fs.readFileSync(path.join(nextjsDir, SKIP_DEPLOYMENT_FILE), "utf8")).toContain(
+      "process.env.VINEXT_RUN_SKIPPED_DEPLOYMENT_TESTS !== '1'",
+    );
+  });
+});

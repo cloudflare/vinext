@@ -1232,6 +1232,7 @@ export function createPagesPageHandler(
             basePath: vinextConfig.basePath,
             assetPrefix: vinextConfig.assetPrefix,
             deploymentId: process.env.__VINEXT_DEPLOYMENT_ID || process.env.NEXT_DEPLOYMENT_ID,
+            versionStylesheets: process.env.__VINEXT_UNVERSIONED_STYLESHEETS !== "1",
             crossOrigin: vinextConfig.crossOrigin,
             initialStylesheetHrefs,
           });

@@ -349,7 +349,7 @@ import {
   SSR_EXTERNAL_REACT_ENTRIES,
   VINEXT_OPTIMIZE_DEPS_EXCLUDE,
 } from "./plugins/rsc-client-shim-excludes.js";
-import { createServerExternalsManifestPlugin } from "./plugins/server-externals-manifest.js";
+import { createServerExternalsManifestPlugins } from "./plugins/server-externals-manifest.js";
 import { createTransitiveExternalsPlugin } from "./plugins/transitive-externals.js";
 // Keep this source-relative: resolving through vinext's package export can read
 // a stale built copy while developing or testing the source tree.
@@ -2356,6 +2356,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   const {
     supportsNativeTypeofWindowFolding: useNativeTypeofWindowFolding,
     supportsTopLevelTsconfig: canPassTsconfigToVite,
+    supportsQueryStylesheetPreload: versionStylesheetsInJs,
   } = assertSupportedViteVersion();
   // Reserve CLI ownership while evaluating the outer config, before an earlier
   // plugin's config hook can create a nested programmatic Vite server.
@@ -3463,7 +3464,12 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // shows Vite would load that config.
   let postcssConfigFailure: { error: unknown; searchPath: string | undefined } | undefined;
 
+  const [serverExternalsResolveStart, serverExternalsManifest] =
+    createServerExternalsManifestPlugins();
   const plugins: PluginOption[] = [
+    // Sees each server bare-import resolution start, before any plugin that
+    // resolves or externalizes it (see serverExternalsManifest below).
+    serverExternalsResolveStart,
     buildLifecyclePlugins[0],
     {
       // Resolve PostCSS string plugin names that Vite can't handle.
@@ -4507,6 +4513,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         defines["process.env.__VINEXT_DEPLOYMENT_ID"] = JSON.stringify(
           nextConfig.deploymentId ?? "",
         );
+        // Before Vite 8.3.2 a stylesheet URL in JavaScript stays unversioned
+        // (see renderVinextBuiltUrl), so the server's stylesheet links do too.
+        defines["process.env.__VINEXT_UNVERSIONED_STYLESHEETS"] = JSON.stringify(
+          versionStylesheetsInJs ? "" : "1",
+        );
         // Public `process.env.NEXT_DEPLOYMENT_ID` — Next.js statically inlines
         // this into client (and web worker) bundles via its DefinePlugin so
         // that user code like `new Worker(new URL('./w.ts', import.meta.url))`
@@ -5267,6 +5278,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                           nextConfig.deploymentId,
                           context.hostType,
                           context.hostId,
+                          versionStylesheetsInJs,
                         ),
                 },
               }
@@ -6731,6 +6743,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             // lists them.
             const appRootSegmentPaths = {
               layout: findFileWithExts(appDir, "layout", fileMatcher),
+              template: findFileWithExts(appDir, "template", fileMatcher),
               error: findFileWithExts(appDir, "error", fileMatcher),
               loading: findFileWithExts(appDir, "loading", fileMatcher),
               forbidden: findFileWithExts(appDir, "forbidden", fileMatcher),
@@ -8973,6 +8986,7 @@ export const loadServerActionClient = ${
                 basePath: bp,
                 trailingSlash: nextConfig?.trailingSlash ?? false,
                 skipTrailingSlashRedirect: nextConfig?.skipTrailingSlashRedirect ?? false,
+                skipProxyUrlNormalize: nextConfig?.skipProxyUrlNormalize ?? false,
                 i18nConfig: nextConfig?.i18n ?? null,
                 configRedirects: nextConfig?.redirects ?? [],
                 configRewrites: nextConfig?.rewrites ?? {
@@ -10217,7 +10231,7 @@ export const loadServerActionClient = ${
     // Used by emitStandaloneOutput to determine which packages to copy into
     // standalone/node_modules/ — uses the bundler's own import graph instead of
     // fragile regex scanning of emitted files.
-    createServerExternalsManifestPlugin(),
+    serverExternalsManifest,
     // Preserve importer-relative package identity for nested copies of
     // serverExternalPackages. Next.js refuses to externalize these requests
     // when their importer and project-root resolutions differ.
@@ -10683,6 +10697,9 @@ export const loadServerActionClient = ${
               assetPrefix: nextConfig.assetPrefix,
               includeClientEntry: !hasAppDir ? true : hasPagesDir ? "pages-client-entry" : false,
               sriAlgorithm: hasAppDir ? nextConfig.subresourceIntegrityAlgorithm : undefined,
+              // Flight rows name the stylesheets the server links, which stay
+              // unversioned before Vite 8.3.2 (see renderVinextBuiltUrl).
+              deploymentId: versionStylesheetsInJs ? nextConfig.deploymentId : undefined,
             });
 
             let ssrManifest: Record<string, string[]> | undefined;
