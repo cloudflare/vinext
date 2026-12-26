@@ -465,6 +465,16 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
           `import(/* @vite-ignore */ url, { with: { type: "text" } })`,
           `import(/* @vite-ignore */ url)`,
         ],
+        // Between the source and the comma, comments stay where they are,
+        // before the removed range, and aren't repeated.
+        [
+          `import(url /* @vite-ignore */, { with: { type: "text" } })`,
+          `import(url /* @vite-ignore */)`,
+        ],
+        [
+          `import((url /* a */) /* b */, /* c */ { with: { type: "text" } })`,
+          `import((url /* a */) /* b */ /* c */)`,
+        ],
         [
           `import(url, /* @vite-ignore */ { with: { type: "text" } })`,
           `import(url /* @vite-ignore */)`,

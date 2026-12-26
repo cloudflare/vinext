@@ -370,6 +370,8 @@ function dropImportOptions(
   };
   const comma = scan(node.source.end, options.start, /\)/);
   if (code[comma] !== ",") throw new Error("Expected a comma after the dynamic import's source");
+  // Comments before the comma stay in place, outside the removed range, so
+  // only the ones from the comma on are written back.
   comments.length = 0;
   scan(comma + 1, options.start, /\(/);
   scan(options.end, node.end - 1, /[),]/);
