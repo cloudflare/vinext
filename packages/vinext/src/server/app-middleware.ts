@@ -19,6 +19,7 @@ import {
 } from "./middleware-runtime.js";
 import { cloneRequestWithHeaders, processMiddlewareHeaders } from "./request-pipeline.js";
 import { internalServerErrorResponse } from "./http-error-responses.js";
+import { VINEXT_RSC_CACHE_BUSTING_SEARCH_PARAM } from "./app-rsc-cache-busting.js";
 
 export type AppMiddlewareContext = {
   headers: Headers | null;
@@ -255,6 +256,18 @@ export function requestWithMiddlewareContextHeaders(
   );
 }
 
+/**
+ * The query an external rewrite forwards: `query` plus the request's `_rsc`
+ * token, which the destination needs to validate an RSC request.
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/web/adapter.ts
+ */
+export function searchWithRscToken(query: URLSearchParams, request: Request): string {
+  const params = new URLSearchParams(query);
+  const token = new URL(request.url).searchParams.get(VINEXT_RSC_CACHE_BUSTING_SEARCH_PARAM);
+  if (token !== null) params.set(VINEXT_RSC_CACHE_BUSTING_SEARCH_PARAM, token);
+  return params.toString();
+}
+
 export async function proxyExternalMiddlewareRewrite(
   request: Request,
   rewriteUrl: string,
@@ -265,7 +278,12 @@ export async function proxyExternalMiddlewareRewrite(
   setNavigationContext(null);
 
   const { proxyExternalRequest } = await import("../config/config-matchers.js");
-  const proxyResponse = await proxyExternalRequest(proxyRequest, rewriteUrl);
+  // The URL middleware chose carries the whole query, as in Next.js.
+  const proxyResponse = await proxyExternalRequest(
+    proxyRequest,
+    rewriteUrl,
+    searchWithRscToken(new URLSearchParams(), request),
+  );
   const headers = new Headers(proxyResponse.headers);
   processMiddlewareHeaders(headers);
 

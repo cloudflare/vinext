@@ -1198,10 +1198,14 @@ function parseExternalRewriteUrl(externalUrl: string): URL | null {
  * method, headers, and body to the external destination.
  *
  * Works in all runtimes (Node.js, Cloudflare Workers) via the standard fetch() API.
+ *
+ * `search` is the query to forward. Callers pass the routed one, since
+ * middleware and earlier rewrites may have changed it since the request.
  */
 export async function proxyExternalRequest(
   request: Request,
   externalUrl: string,
+  search: string = new URL(request.url).search,
 ): Promise<Response> {
   // On Node a TRACE, TRACK or CONNECT request is carried under a stand-in
   // method, since fetch() can't send the real one. Answer it with the same
@@ -1210,8 +1214,6 @@ export async function proxyExternalRequest(
     return new Response(null, { status: 405 });
   }
 
-  // Build the full external URL, preserving query parameters from the original request
-  const originalUrl = new URL(request.url);
   // A param substituted into the destination host can make it invalid (see
   // substituteDestinationParams). Next.js answers an unparsable proxy target
   // with a 500; throwing here would surface as a Workers exception page.
@@ -1223,9 +1225,9 @@ export async function proxyExternalRequest(
   const destinationKeys = new Set(targetUrl.searchParams.keys());
 
   // If the rewrite destination already has query params, merge them.
-  // Destination params take precedence — original request params are only added
+  // Destination params take precedence — forwarded params are only added
   // when the destination doesn't already specify that key.
-  for (const [key, value] of originalUrl.searchParams) {
+  for (const [key, value] of new URLSearchParams(search)) {
     if (!destinationKeys.has(key)) {
       targetUrl.searchParams.append(key, value);
     }

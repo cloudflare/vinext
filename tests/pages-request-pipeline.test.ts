@@ -1636,6 +1636,50 @@ describe("external proxy", () => {
     mockFetch.mockRestore();
   });
 
+  // Next.js forwards the routed query, not the request's own:
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/lib/router-utils/resolve-routes.ts
+  it.each([
+    {
+      kind: "a config rewrite after middleware changed the query",
+      rewriteUrl: "/api/users?tenant=acme",
+      earlierRewrites: [],
+      upstream: "https://upstream.example/users?tenant=acme",
+    },
+    {
+      kind: "a config rewrite after another one added to the query",
+      rewriteUrl: undefined,
+      earlierRewrites: [{ source: "/users", destination: "/api/users?tenant=acme" }],
+      upstream: "https://upstream.example/users?token=secret&tenant=acme",
+    },
+    {
+      kind: "a middleware rewrite",
+      rewriteUrl: "https://upstream.example/embed",
+      earlierRewrites: [],
+      upstream: "https://upstream.example/embed",
+    },
+  ])("forwards the routed query for $kind", async ({ rewriteUrl, earlierRewrites, upstream }) => {
+    const mockFetch = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response("upstream"));
+    try {
+      await runPagesRequest(
+        makeRequest("/users?token=secret"),
+        baseDeps({
+          configRewrites: {
+            beforeFiles: [
+              ...earlierRewrites,
+              { source: "/api/:path*", destination: "https://upstream.example/:path*" },
+            ],
+            afterFiles: [],
+            fallback: [],
+          },
+          runMiddleware: makeMiddleware({ continue: true, rewriteUrl }),
+        }),
+      );
+      expect(mockFetch.mock.calls.map(([url]) => url)).toEqual([upstream]);
+    } finally {
+      mockFetch.mockRestore();
+    }
+  });
+
   // Every adapter (Node, dev, Workers) proxies through this pipeline. Next.js
   // proxies a next.config external rewrite without the headers it staged, and
   // sets the upstream's headers over a middleware rewrite's, keeping
@@ -1849,7 +1893,11 @@ describe("beforeFiles rewrites", () => {
     if (result.type !== "response") return;
     expect(result.response.status).toBe(200);
     expect(await result.response.text()).toBe("from external rewrite");
-    expect(proxyExternal).toHaveBeenCalledWith(expect.any(Request), "https://example.vercel.sh");
+    expect(proxyExternal).toHaveBeenCalledWith(
+      expect.any(Request),
+      "https://example.vercel.sh",
+      "",
+    );
   });
 
   it("applies default afterFiles rewrites for requests inside basePath", async () => {
@@ -2272,6 +2320,7 @@ describe("API routes", () => {
     expect(proxyExternal).toHaveBeenCalledWith(
       expect.any(Request),
       "https://upstream.example/auth/session?from=config",
+      "?client=vinext",
     );
   });
 

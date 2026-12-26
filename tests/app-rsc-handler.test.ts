@@ -10551,8 +10551,10 @@ describe("createAppRscHandler", () => {
       expect(response.status).toBe(200);
       expect(receivedUrls).toHaveLength(1);
       const forwardedUrl = new URL(`http://vinext.local${receivedUrls[0]}`);
-      expect(forwardedUrl.searchParams.has(VINEXT_RSC_CACHE_BUSTING_SEARCH_PARAM)).toBe(true);
-      expect(forwardedUrl.searchParams.get("tab")).toBe("latest");
+      // Middleware's URL has no query, so only the `_rsc` token is added to it.
+      expect([...forwardedUrl.searchParams.keys()]).toEqual([
+        VINEXT_RSC_CACHE_BUSTING_SEARCH_PARAM,
+      ]);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
@@ -14619,6 +14621,51 @@ describe("createAppRscHandler", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/lib/router-utils/resolve-routes.ts
+  it.each([
+    { kind: "config", rewriteTo: () => "https://example.test/docs/proxy?tenant=acme" },
+    { kind: "middleware", rewriteTo: (upstream: string) => `${upstream}/proxy?tenant=acme` },
+  ])(
+    "forwards the query middleware chose, not the request's, to a $kind external rewrite",
+    async ({ rewriteTo }) => {
+      const receivedUrls: string[] = [];
+      const server = createServer((req, res) => {
+        receivedUrls.push(req.url ?? "");
+        res.end("upstream");
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const upstreamBase = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+      try {
+        const headers = createRscRequestHeaders({ mountedSlotsHeader: "slot:modal:/" });
+        const rscUrl = await createRscRequestUrl("/docs/users?token=secret", headers);
+        const handler = createHandler({
+          configHeaders: [],
+          configRewrites: {
+            beforeFiles: [{ source: "/proxy", destination: `${upstreamBase}/proxy` }],
+            afterFiles: [],
+            fallback: [],
+          },
+          matchRoute: () => null,
+          middlewareModule: {
+            default: () =>
+              new Response(null, { headers: { "x-middleware-rewrite": rewriteTo(upstreamBase) } }),
+          },
+        });
+
+        await handler(new Request(`https://example.test${rscUrl}`, { headers }), null);
+
+        expect(receivedUrls).toHaveLength(1);
+        const { searchParams } = new URL(`${upstreamBase}${receivedUrls[0]}`);
+        expect(searchParams.has(VINEXT_RSC_CACHE_BUSTING_SEARCH_PARAM)).toBe(true);
+        searchParams.delete(VINEXT_RSC_CACHE_BUSTING_SEARCH_PARAM);
+        expect(searchParams.toString()).toBe("tenant=acme");
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    },
+  );
 
   it.each(["beforeFiles", "afterFiles", "fallback"] as const)(
     "validates out-of-basePath RSC requests before %s external rewrite proxies",
