@@ -677,17 +677,23 @@ function buildGenerateStaticParamsEntries(
   for (const route of routes) {
     if (!route.isDynamic) continue;
 
-    const layoutGroups = appRouteLayoutStaticParamsGroups(route);
+    const groupsByLayoutPath = new Map(
+      appRouteLayoutStaticParamsGroups(route).map((group) => [group.layoutPath, group]),
+    );
+    // Every layout above counts, also one above the first dynamic segment:
+    // Next.js applies the fetchCache of any segment with a generator
+    // (build/static-paths/app.ts generateRouteStaticParams).
     const aboveLayoutSources: string[] = [];
     const routeParentSources: string[] = [];
-    for (const group of layoutGroups) {
-      const source = layoutSource(group.layoutPath);
-      if (group.pattern === route.pattern) {
+    for (const layoutPath of route.layouts) {
+      const source = layoutSource(layoutPath);
+      const group = groupsByLayoutPath.get(layoutPath);
+      if (group?.pattern === route.pattern) {
         appendStaticParamSource(sourcesByPattern, route.pattern, source);
       } else {
         routeParentSources.push(source);
       }
-      if (!layoutGroupsByKey.has(group.key)) {
+      if (group && !layoutGroupsByKey.has(group.key)) {
         layoutGroupsByKey.set(group.key, {
           parentSources: [...aboveLayoutSources],
           pattern: group.pattern,

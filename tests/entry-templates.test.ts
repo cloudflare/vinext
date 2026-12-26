@@ -1393,8 +1393,10 @@ describe("App Router generated manifest construction", () => {
     expect(dynamicRouteEntry).toContain("page: null");
     expect(dynamicRouteEntry).toContain("__pageLoader: load_17");
     expect(dynamicRouteEntry).toContain('params: ["photoId"]');
+    // The root and `/dashboard` layouts sit above the first dynamic segment,
+    // but their segment fetchCache still applies to the page's generator.
     expect(manifest.generateStaticParamsEntries).toEqual([
-      '  "/dashboard/:id": __createAppPrerenderStaticParamsResolver([{ load: load_5 }], ["id"]),',
+      '  "/dashboard/:id": __createAppPrerenderStaticParamsResolver([{ load: load_5 }], ["id"], [{ load: load_1 }, { load: load_7 }]),',
     ]);
   });
 
