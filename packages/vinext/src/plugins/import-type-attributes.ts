@@ -3,13 +3,7 @@ import { isUtf8 } from "node:buffer";
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "pathslash";
-import {
-  createIdResolver,
-  type DevEnvironment,
-  type Environment,
-  type ESTree,
-  type Plugin,
-} from "vite";
+import type { DevEnvironment, ESTree, Plugin } from "vite";
 import {
   getAstName,
   parseProgram,
@@ -24,8 +18,6 @@ type ImportType = "text" | "bytes";
 type VirtualSource = { kind: "file"; path: string } | { kind: "data"; uri: string };
 
 const VIRTUAL_PREFIX = "\0vinext-import-type:";
-// Vite's own test for a bare import, the kind it sends to the dependency optimizer.
-const BARE_IMPORT_RE = /^(?![a-zA-Z]:)[\w@](?!.*:\/\/)/;
 // The type goes last: an id that ends in the file's extension would be claimed
 // by extension-based plugins (Vite's JSON plugin for `data.json` as text).
 // oxlint-disable-next-line no-control-regex -- null byte prefix is intentional (Vite virtual module convention)
@@ -109,7 +101,6 @@ export function createImportTypeAttributesPlugin(
   // environments, hence the environment in the key.
   const virtualModules = new Map<string, VirtualSource>();
   const virtualModuleKey = (environment: string, id: string) => `${environment}\n${id}`;
-  let bareResolver: ReturnType<typeof createIdResolver> | undefined;
   const virtualId = (
     environment: string,
     label: string,
@@ -245,26 +236,28 @@ export function createImportTypeAttributesPlugin(
           );
         }
 
+        const resolved = await this.resolve(request, importer, { ...options, skipSelf: true });
+        if (!resolved) return null;
+        const resolvedId = resolved.id;
+
+        let [filePath, suffix] = splitQueryAndFragment(resolvedId);
         // In dev, Vite resolves a bare import of a dependency to the
         // optimizer's pre-bundle (`.vite/deps/pkg.js?v=...`), which holds
-        // generated code, may not be written yet, and gets registered for
-        // pre-bundling. The package's own file is what is read, as in a build:
-        // a bare request resolves without the optimizer, as Vite's dependency
-        // scan resolves it.
-        const environment = optimizeDeps ? null : (this.environment as Environment);
-        let resolvedId: string | undefined;
-        if (
-          BARE_IMPORT_RE.test(request) &&
-          environment?.mode === "dev" &&
-          (environment as DevEnvironment).depsOptimizer
-        ) {
-          bareResolver ??= createIdResolver(environment.getTopLevelConfig(), { scan: true });
-          resolvedId = await bareResolver(environment, request, importer);
+        // generated code and may not be written yet. The package's own file
+        // is what is read, as in a build: the optimizer records it as the
+        // pre-bundle's source.
+        const optimizer = optimizeDeps
+          ? undefined
+          : (this.environment as DevEnvironment).depsOptimizer;
+        if (optimizer?.isOptimizedDepFile(filePath)) {
+          const source = optimizer.metadata.depInfoList.find((info) => info.file === filePath)?.src;
+          if (!source) {
+            return this.error(
+              `[vinext] Could not read "${request}" imported with { type: "${type}" }: it resolved to the dependency optimizer's "${resolvedId}", whose source is unknown.`,
+            );
+          }
+          [filePath, suffix] = splitQueryAndFragment(source);
         }
-        resolvedId ??= (await this.resolve(request, importer, { ...options, skipSelf: true }))?.id;
-        if (!resolvedId) return null;
-
-        const [filePath, suffix] = splitQueryAndFragment(resolvedId);
         if (!path.isAbsolute(filePath) || !fs.existsSync(filePath)) {
           return this.error(
             `[vinext] Could not read "${request}" imported with { type: "${type}" }: it resolved to "${resolvedId}", which is not a file.`,

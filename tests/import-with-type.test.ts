@@ -131,7 +131,18 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
         root,
         cacheDir: testCacheDir(root),
         configFile: false,
-        plugins: [vinext({ appDir: root })],
+        plugins: [
+          vinext({ appDir: root }),
+          // A plugin that maps an installed bare package (one the app never
+          // imports) to another file.
+          {
+            name: "test:remap-bare-package",
+            enforce: "pre",
+            resolveId(id) {
+              return id === "msw" ? path.join(root, "app/api/data.txt") : null;
+            },
+          },
+        ],
         ...dependencyConfig(root),
         server: { host: "127.0.0.1", port: 0 },
         logLevel: "silent",
@@ -205,6 +216,17 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
       const loaded = await container.load(resolved!.id);
       const code = typeof loaded === "string" ? loaded : (loaded?.code ?? "");
       expect(code).toBe(`export default ${JSON.stringify(fs.readFileSync(entry, "utf8"))};\n`);
+    }, 60_000);
+
+    // The app's resolve plugins still decide where a bare package goes.
+    it("reads the file a plugin resolves a bare package to", async () => {
+      const container = server!.environments.client.pluginContainer;
+      const importer = path.join(root, "app/client/text-view.tsx");
+      const resolved = await container.resolveId(markedSpecifier("msw"), importer);
+      expect(resolved?.id).toBe(`${VIRTUAL_PREFIX}${path.join(root, "app/api/data.txt")}~:text`);
+      const loaded = await container.load(resolved!.id);
+      const code = typeof loaded === "string" ? loaded : (loaded?.code ?? "");
+      expect(code).toBe(`export default "hello world\\n";\n`);
     }, 60_000);
 
     // Turbopack's base64 decoding is canonical: `Zh==` has non-zero trailing
