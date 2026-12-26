@@ -228,6 +228,7 @@ describe("typeof window compilation", () => {
       vi.mocked(assertSupportedViteVersion).mockReturnValueOnce({
         supportsNativeTypeofWindowFolding: nativeFolding,
         supportsTopLevelTsconfig: true,
+        supportsQueryStylesheetPreload: true,
       });
       const root = await fs.mkdtemp(path.join(os.tmpdir(), "vinext-typeof-window-scan-gate-"));
       temporaryDirectories.push(root);

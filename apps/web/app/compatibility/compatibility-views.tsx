@@ -1,13 +1,14 @@
 "use client";
 
 /**
- * Client wrapper that owns the router-filter state shared by the contribution
- * grid and the line chart. Lifting state up here lets a single Tabs control
- * filter both visualisations in lockstep — the alternative (two independent
+ * Client wrapper that renders the router-filter tabs shared by the
+ * contribution grid and the line chart. One Tabs control lets a single filter
+ * drive both visualisations in lockstep — the alternative (two independent
  * filter rows, or one row that lives inside one of the components and somehow
  * mirrors to the other) is worse for users and worse for the code.
  *
- * State scope: router filter only. The grid still owns its own internal
+ * The filter state lives in CompatibilityVersionProvider so it is shared by
+ * every version's panel and survives a version switch. The grid still owns its own internal
  * concerns (column-count measurement, hover tooltip, etc.).
  *
  * The trend chart receives full per-router series (one number per router per
@@ -15,8 +16,9 @@
  * extra fetches happen when the user changes the tab.
  */
 import { Tabs } from "@cloudflare/kumo/components/tabs";
-import { useMemo, useState } from "react";
-import { CompatibilityLineChart, type TrendPoint } from "./compatibility-line-chart";
+import { useMemo } from "react";
+import { CompatibilityLineChart, type TrendSeries } from "./compatibility-line-chart";
+import { useCompatibilityVersion } from "./compatibility-version";
 import { CompatibilityTableDialog, ContributionGrid, type GridCell } from "./contribution-grid";
 import { cellMatchesFilter, countByFilter, type RouterFilter } from "./router-buckets";
 
@@ -38,8 +40,18 @@ const TABS: ReadonlyArray<{ value: RouterFilter; label: string }> = [
   { value: "unknown", label: "Other" },
 ];
 
-export function CompatibilityViews({ cells, trend }: { cells: GridCell[]; trend: TrendPoint[] }) {
-  const [filter, setFilter] = useState<RouterFilter>("all");
+export function CompatibilityViews({
+  cells,
+  trends,
+  nextRef,
+}: {
+  cells: GridCell[];
+  /** Every version's trend; the chart fades all but `nextRef`. */
+  trends: TrendSeries[];
+  nextRef: string;
+}) {
+  // Shared across versions so the filter survives a version switch.
+  const { filter, setFilter } = useCompatibilityVersion();
 
   // Count per filter — fed into the tab labels so users can see how many
   // files each filter would show before clicking. Recomputed only when
@@ -85,7 +97,7 @@ export function CompatibilityViews({ cells, trend }: { cells: GridCell[]; trend:
 
       <section>
         <h3 className="mb-3 text-sm font-medium text-kumo-subtle">Compatibility over time</h3>
-        <CompatibilityLineChart points={trend} filter={filter} />
+        <CompatibilityLineChart series={trends} selected={nextRef} filter={filter} />
       </section>
     </div>
   );

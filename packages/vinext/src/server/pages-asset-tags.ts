@@ -226,6 +226,12 @@ type CollectAssetTagsOptions = {
   basePath?: string;
   assetPrefix?: string;
   deploymentId?: string;
+  /**
+   * Whether stylesheet hrefs carry the deployment ID. False before Vite 8.3.2,
+   * whose preload helper can't take a stylesheet URL with a query, so the
+   * stylesheet URLs in JavaScript stay unversioned and these have to match.
+   */
+  versionStylesheets?: boolean;
   crossOrigin?: string;
   initialStylesheetHrefs?: Set<string>;
 };
@@ -273,7 +279,9 @@ export function collectAssetTags(options: CollectAssetTagsOptions): string {
     // module's query string. Querying Pages JavaScript entries therefore gives
     // the entry and its imports different module identities, which can execute
     // the hydration bootstrap twice when a lazy page chunk imports shared code.
-    return value.endsWith(".js") ? url : appendDeploymentIdQuery(url, options.deploymentId);
+    const unversioned =
+      value.endsWith(".js") || (value.endsWith(".css") && options.versionStylesheets === false);
+    return unversioned ? url : appendDeploymentIdQuery(url, options.deploymentId);
   };
 
   // Load the set of lazy chunk filenames (only reachable via dynamic imports).

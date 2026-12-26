@@ -337,6 +337,36 @@ describe("generic HTTP multi-stage transport", () => {
     ]);
   });
 
+  // Ported from Next.js: fetchInternalImage runs the route a local source
+  // reaches and rejects its status outside 200-299
+  // (packages/next/src/server/image-optimizer.ts).
+  it("keeps the status a response-stage route or a miss answers an image source with", async () => {
+    const results = [];
+    for (const source of ["/api/auth-challenge", "/missing/image-source.png"]) {
+      const res = await fetch(
+        `${requestServer.origin}/_next/image?url=${encodeURIComponent(source)}&w=640&q=75`,
+        { headers: { accept: "image/webp" } },
+      );
+      results.push({ source, status: res.status, body: await res.text() });
+    }
+    const body = '"url" parameter is valid but internal response is invalid';
+    expect(results).toEqual([
+      { source: "/api/auth-challenge", status: 401, body },
+      { source: "/missing/image-source.png", status: 404, body },
+    ]);
+  });
+
+  it("does not answer an image source with middleware's status when a route overrides it", async () => {
+    // Middleware's 404 is not final: the page's redirect() keeps its 307,
+    // which is followed to an HTML page, an invalid image.
+    const res = await fetch(
+      `${requestServer.origin}/_next/image?url=${encodeURIComponent("/status-redirect-page.png")}&w=640&q=75`,
+      { headers: { accept: "image/webp" } },
+    );
+    expect(res.status).toBe(400);
+    expect(await res.text()).toBe("The requested resource isn't a valid image.");
+  });
+
   // The fixture enables cacheComponents, which rejects `runtime = "edge"`, so
   // only the Node.js runtime's collision rules are covered here. The edge
   // runtime's are in multi-stage-http-edge.test.ts.
