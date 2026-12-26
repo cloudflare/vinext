@@ -1097,13 +1097,12 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   // the page out. Other renders that reach the page answer with a 500.
   const checksSegmentDefaultExports =
     (process.env.NODE_ENV === "development" || isPrerender) && !isRouteTreeOrLoadingShellPrefetch;
+  // A nested slot's page renders in the same renders as the route's own page:
+  // without PPR, a loading-shell prefetch gives each nested slot at most its
+  // segment's loading fallback (see createNestedSlotLayoutProps), as Next.js's
+  // createComponentTree stops at the loading boundary without checking the
+  // page below it.
   const respondsWithoutPageDefaultExport = rendersPage && !checksSegmentDefaultExports;
-  // A nested slot's page renders only in a render that reaches pages: an
-  // empty prefetch renders none, and a loading-shell prefetch gives each
-  // nested slot at most its segment's loading fallback (see
-  // createNestedSlotLayoutProps), as Next.js's createComponentTree stops at
-  // the loading boundary without checking the page below it.
-  const checksNestedSlotPages = !checksSegmentDefaultExports && !isRouteTreeOrLoadingShellPrefetch;
   if (options.hasPageModule && !options.hasPageDefaultExport && respondsWithoutPageDefaultExport) {
     return respondWithoutPageDefaultExport();
   }
@@ -1755,9 +1754,8 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   >({
     async buildPageElement(interceptRoute, interceptParams, interceptOpts, interceptSearchParams) {
       if (
-        (respondsWithoutPageDefaultExport &&
-          rendersInterceptPageWithoutDefaultExport(interceptOpts)) ||
-        (checksNestedSlotPages &&
+        respondsWithoutPageDefaultExport &&
+        (rendersInterceptPageWithoutDefaultExport(interceptOpts) ||
           rendersNestedSlotPageWithoutDefaultExport(interceptRoute, interceptOpts))
       ) {
         interceptPageHasNoDefaultExport = true;
@@ -1923,9 +1921,8 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     return interceptResult.response;
   }
   if (
-    (respondsWithoutPageDefaultExport &&
-      rendersInterceptPageWithoutDefaultExport(interceptResult.interceptOpts)) ||
-    (checksNestedSlotPages &&
+    respondsWithoutPageDefaultExport &&
+    (rendersInterceptPageWithoutDefaultExport(interceptResult.interceptOpts) ||
       rendersNestedSlotPageWithoutDefaultExport(route, interceptResult.interceptOpts))
   ) {
     return respondWithoutPageDefaultExport();

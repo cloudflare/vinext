@@ -85,7 +85,9 @@ export function classifyAppPageRouteStaticEligibility(
     nestedSlots: readonly NestedParallelSlot[] | undefined,
   ): NestedSlotSegmentModules[] =>
     (nestedSlots ?? []).map((nestedSlot) => ({
-      default: readSegmentConfig(nestedSlot.defaultPath),
+      // Only a nested slot without a page renders its default, as the manifest
+      // loads it.
+      default: nestedSlot.pagePath ? null : readSegmentConfig(nestedSlot.defaultPath),
       layouts: nestedSlot.layoutPaths.map(readSegmentConfig),
       layoutTreePositions: nestedSlot.layoutTreePositions,
       name: nestedSlot.name,

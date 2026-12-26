@@ -273,6 +273,25 @@ describe("nested parallel slots below a slot: route graph", () => {
     expect(classifyAppPageRouteStaticEligibility(route!, null)).toBe("every-param");
   });
 
+  it("doesn't read a nested slot's default when its page matches (/nested-mdx-default)", async () => {
+    invalidateAppRouteCache();
+    const routes = await appRouter(path.join(FIXTURE_DIR, "app"), [
+      "tsx",
+      "ts",
+      "jsx",
+      "js",
+      "mdx",
+    ]);
+    const route = routes.find((candidate) => candidate.pattern === "/nested-mdx-default");
+    const innerSlot = route?.parallelSlots.find((slot) => slot.name === "outer")?.nestedSlots?.[0];
+    expect(innerSlot?.defaultPath).toBe(
+      path.join(FIXTURE_DIR, "app/nested-mdx-default/@outer/@inner/default.mdx"),
+    );
+    // Without the MDX parser, reading the default would make the route
+    // unreadable, though only @inner/page renders, as in the manifest.
+    expect(classifyAppPageRouteStaticEligibility(route!, null)).toBe("eligible");
+  });
+
   it("counts a slot's root layout for its fonts when it wraps the slot's default", async () => {
     invalidateAppRouteCache();
     const routes = await appRouter(path.join(FIXTURE_DIR, "app"));
@@ -301,6 +320,48 @@ describe("nested parallel slots below a slot (dev)", () => {
   });
 
   defineNestedSlotTests(() => baseUrl);
+});
+
+// With PPR, Next.js's route-tree and loading-shell prefetches reach the page
+// (both bailouts are gated on !isRoutePPREnabled), so a matched nested slot
+// page without a default export fails them, as the route's own page does (see
+// tests/app-prefetch-no-default-export.test.ts).
+describe("nested parallel slots below a slot (dev, cacheComponents)", () => {
+  let fixtureRoot = "";
+  let server: ViteDevServer | undefined;
+  let baseUrl = "";
+
+  beforeAll(async () => {
+    fixtureRoot = await createIsolatedFixture(
+      FIXTURE_DIR,
+      "vinext-app-nested-slot-layout-props-cc-",
+    );
+    ({ server, baseUrl } = await startFixtureServer(fixtureRoot, {
+      appDir: fixtureRoot,
+      nextConfig: { cacheComponents: true },
+    }));
+  }, 120_000);
+
+  afterAll(async () => {
+    await server?.close();
+    if (fixtureRoot) await removeIsolatedFixture(fixtureRoot);
+  });
+
+  it.each(["prefetch-empty", "prefetch-loading-shell"])(
+    "fails a %s request that reaches a nested slot page without a default export",
+    async (renderMode) => {
+      const res = await fetch(`${baseUrl}/nested-no-export`, {
+        headers: {
+          RSC: "1",
+          "Next-Router-Prefetch": "1",
+          "x-vinext-rsc-render-mode": renderMode,
+        },
+      });
+      const body = await res.text();
+      expect(res.status, body.slice(0, 300)).toBe(500);
+      expect(body).not.toContain("nested no-export inner default");
+    },
+  );
 });
 
 describe("nested parallel slots below a slot (production)", () => {
