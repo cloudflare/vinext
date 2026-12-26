@@ -141,7 +141,8 @@ describe("prefetch of a page without a default export (production)", () => {
   }, 180_000);
 
   afterAll(async () => {
-    await new Promise((resolve) => server?.close(resolve));
+    const s = server;
+    if (s) await new Promise((resolve) => s.close(resolve));
     if (outDir) await fs.rm(outDir, { recursive: true, force: true });
   });
 
