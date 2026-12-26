@@ -170,6 +170,15 @@ export const VINEXT_PRERENDER_RENDER_ERROR_HEADER = "x-vinext-prerender-render-e
 export const VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR = "not-found";
 
 /**
+ * The render error header's value on the root not-found page's 404 when the
+ * page is left to runtime because its render reaches a `dynamic =
+ * "force-dynamic"` segment. Next.js's static export renders such a page and
+ * fails (StaticGenBailoutError); one left to runtime by `revalidate = 0` is
+ * never rendered, so it fails nothing.
+ */
+export const VINEXT_PRERENDER_NOT_FOUND_FORCE_DYNAMIC = "not-found-force-dynamic";
+
+/**
  * `VINEXT_PRERENDER_RENDER_ERROR_HEADER` value for a Pages render that threw a
  * data-method usage error (`getStaticPaths` without `getStaticProps`, ...),
  * which fails the build.

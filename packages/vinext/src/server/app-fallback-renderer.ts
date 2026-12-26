@@ -8,7 +8,11 @@ import {
 } from "./app-page-boundary-render.js";
 import { DEFAULT_GLOBAL_ERROR_MODULE } from "./default-global-error-module.js";
 import { NO_STORE_CACHE_CONTROL } from "./cache-control.js";
-import { VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR } from "./headers.js";
+import {
+  VINEXT_PRERENDER_NOT_FOUND_FORCE_DYNAMIC,
+  VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+} from "./headers.js";
 import { applyPrerenderCacheLifeHeader } from "./prerender-cache-life-header.js";
 import {
   DEFAULT_GLOBAL_NOT_FOUND_MODULE,
@@ -30,6 +34,7 @@ import {
   runInPageRenderScope,
 } from "vinext/shims/internal/request-api-phase";
 import type { AppRenderErrorContextOverrides } from "./app-rsc-error-handler.js";
+import type { DynamicSegmentBailout } from "./app-segment-default-export.js";
 import type { FontOwners } from "vinext/shims/font-utils";
 
 // oxlint-disable-next-line @typescript-eslint/no-explicit-any
@@ -393,10 +398,18 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
               : null;
           const notFoundModule = hasAppRootLayout ? rootNotFoundModule : appNotFoundModule;
           const isPrerender = process.env.VINEXT_PRERENDER === "1";
-          const leaveToRuntime = () => {
+          // Marks a page left to runtime at a force-dynamic segment, which
+          // Next.js's static export renders and fails.
+          const leaveToRuntime = (bailout: DynamicSegmentBailout) => {
             clearRequestContext();
             const headers = new Headers({ "Cache-Control": NO_STORE_CACHE_CONTROL });
             applyPrerenderCacheLifeHeader(headers, { revalidate: 0 });
+            if (bailout === "force-dynamic") {
+              headers.set(
+                VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+                VINEXT_PRERENDER_NOT_FOUND_FORCE_DYNAMIC,
+              );
+            }
             return new Response(null, { status: 404, headers });
           };
           // Next.js's build leaves a dynamic /_not-found page to runtime. It
@@ -407,19 +420,22 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
           // `force-dynamic` (revalidate 0 outside Cache Components) or
           // `revalidate = 0` (reduceAppConfig, build/index.ts). It decides
           // from the layout and page modules alone, before the boundary
-          // files load.
+          // files load. A static export does render a force-dynamic page,
+          // which bails out at its first dynamic segment from the root down.
           if (isPrerender) {
+            const pageModules = [...layouts, appLayout, useGlobalNotFound ? null : notFoundModule];
             let dynamic: unknown;
             let revalidate: unknown;
-            for (const module of [
-              ...layouts,
-              appLayout,
-              useGlobalNotFound ? null : notFoundModule,
-            ]) {
+            for (const module of pageModules) {
               if (module?.dynamic !== undefined) dynamic = module.dynamic;
               if (module?.revalidate !== undefined) revalidate = module.revalidate;
             }
-            if (dynamic === "force-dynamic" || revalidate === 0) return leaveToRuntime();
+            if (dynamic === "force-dynamic") {
+              return leaveToRuntime(
+                segmentFiles.findDynamicSegmentBailout(pageModules) ?? "force-dynamic",
+              );
+            }
+            if (revalidate === 0) return leaveToRuntime("revalidate");
           }
           // Next.js loads the root template before the segment's boundary
           // files (createComponentTreeInternal), so a template module that
@@ -438,7 +454,7 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
           // Otherwise the build prerenders it, and the render bails out at a
           // root layout whose own config is dynamic (createComponentTreeInternal),
           // once the root segment's boundary files have loaded.
-          const bailedOut = segmentFiles.assertAppPageSegmentDefaultExports(
+          const bailout = segmentFiles.assertAppPageSegmentDefaultExports(
             segmentFiles.APP_NOT_FOUND_PAGE_PATH,
             [
               ...rootSegment([...layouts, appLayout], "layout"),
@@ -459,7 +475,7 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
                 : []),
             ],
           );
-          return bailedOut && isPrerender ? leaveToRuntime() : null;
+          return bailout && isPrerender ? leaveToRuntime(bailout) : null;
         } catch (error) {
           if (process.env.VINEXT_PRERENDER === "1") {
             // Like next build's /_not-found prerender, this fails the 404's:

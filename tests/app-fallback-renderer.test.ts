@@ -11,6 +11,7 @@ import {
 import { runWithExecutionContext } from "../packages/vinext/src/shims/request-context.js";
 import {
   VINEXT_PRERENDER_CACHE_LIFE_HEADER,
+  VINEXT_PRERENDER_NOT_FOUND_FORCE_DYNAMIC,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
 } from "../packages/vinext/src/server/headers.js";
 
@@ -1190,18 +1191,53 @@ describe("app fallback renderer route miss with a dynamic segment config", () =>
     };
   };
   const leftToRuntime = { status: 404, cacheLife: '{"revalidate":0}', marker: null, body: "" };
+  // Next.js's static export renders a page left to runtime at a force-dynamic
+  // segment, and fails it, so the 404 is marked.
+  const leftToRuntimeForceDynamic = {
+    ...leftToRuntime,
+    marker: VINEXT_PRERENDER_NOT_FOUND_FORCE_DYNAMIC,
+  };
 
   it.each([
-    ["revalidate = 0", revalidateZeroLayout],
-    ['dynamic = "force-dynamic"', forceDynamicLayout],
-  ])("leaves the 404 to runtime under a root layout with %s", async (_, layout) => {
+    ["revalidate = 0", revalidateZeroLayout, leftToRuntime],
+    ['dynamic = "force-dynamic"', forceDynamicLayout, leftToRuntimeForceDynamic],
+  ])("leaves the 404 to runtime under a root layout with %s", async (_, layout, expected) => {
     vi.stubEnv("VINEXT_PRERENDER", "1");
     try {
-      expect(await renderRouteMiss({ rootLayoutModules: [layout] })).toEqual(leftToRuntime);
+      expect(await renderRouteMiss({ rootLayoutModules: [layout] })).toEqual(expected);
     } finally {
       vi.unstubAllEnvs();
     }
   });
+
+  // The export's render bails out at the first dynamic segment from the root
+  // down: a revalidate = 0 root layout before a force-dynamic not-found file.
+  it.each([
+    [
+      "a force-dynamic not-found file under a root layout with revalidate = 0",
+      { ...overrideLayoutModule, revalidate: 0 },
+      leftToRuntime,
+    ],
+    ["a force-dynamic not-found file", overrideLayoutModule, leftToRuntimeForceDynamic],
+  ])(
+    "marks the 404 left to runtime by %s by its first dynamic segment",
+    async (_, layout, expected) => {
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      try {
+        expect(
+          await renderRouteMiss({
+            rootLayoutModules: [layout as TestModule],
+            rootNotFoundModule: {
+              default: NotFoundBoundary,
+              dynamic: "force-dynamic",
+            } as TestModule,
+          }),
+        ).toEqual(expected);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
 
   it("leaves the 404 to runtime when the not-found file has revalidate = 0", async () => {
     vi.stubEnv("VINEXT_PRERENDER", "1");
@@ -1226,7 +1262,7 @@ describe("app fallback renderer route miss with a dynamic segment config", () =>
           rootLayoutModules: [forceDynamicLayout],
           rootNotFoundModule: { a: 1 } as unknown as TestModule,
         }),
-      ).toEqual(leftToRuntime);
+      ).toEqual(leftToRuntimeForceDynamic);
     } finally {
       vi.unstubAllEnvs();
     }
@@ -1269,13 +1305,15 @@ describe("app fallback renderer route miss with a dynamic segment config", () =>
       'dynamic = "force-dynamic" under a force-static not-found file',
       forceDynamicLayout,
       { default: NotFoundBoundary, dynamic: "force-static" },
+      leftToRuntimeForceDynamic,
     ],
     [
       "revalidate = 0 under a not-found file with revalidate = 60",
       revalidateZeroLayout,
       { default: NotFoundBoundary, revalidate: 60 },
+      leftToRuntime,
     ],
-  ])("a root layout with %s", (_, layout, notFound) => {
+  ])("a root layout with %s", (_, layout, notFound, expected) => {
     it("leaves the 404 to runtime once the root boundary files load", async () => {
       vi.stubEnv("VINEXT_PRERENDER", "1");
       const errorLoader = vi.fn(async () => routeErrorModule);
@@ -1291,7 +1329,7 @@ describe("app fallback renderer route miss with a dynamic segment config", () =>
               unauthorized: null,
             },
           }),
-        ).toEqual(leftToRuntime);
+        ).toEqual(expected);
         expect(errorLoader).toHaveBeenCalledOnce();
       } finally {
         vi.unstubAllEnvs();
