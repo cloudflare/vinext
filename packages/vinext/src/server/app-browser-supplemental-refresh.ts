@@ -231,6 +231,55 @@ function mergeLeftMountedSlots(
   return merged;
 }
 
+function isChildrenSlotId(slotId: string): boolean {
+  const parsedSlot = AppElementsWire.parseElementKey(slotId);
+  return parsedSlot?.kind === "slot" && parsedSlot.name === "children";
+}
+
+/**
+ * The children carrier of a refreshed render that mergeRefreshedParallelSlot
+ * promotes into the current render's one unmatched children slot, when the
+ * client kept that slot from the URL the carrier was rendered at; null when
+ * there is none, or it is ambiguous.
+ */
+function findPromotionCarrierSlotId(
+  currentMetadata: ReturnType<typeof AppElementsWire.readMetadata>,
+  refreshedMetadata: ReturnType<typeof AppElementsWire.readMetadata>,
+  keptSlots: ReadonlyMap<string, KeptSlot>,
+): string | null {
+  const interceptedSlotId = currentMetadata.interception?.slotId ?? null;
+  const refreshedChildrenBindings = refreshedMetadata.slotBindings.filter(
+    (binding) =>
+      binding.state === "active" &&
+      binding.slotId !== interceptedSlotId &&
+      isChildrenSlotId(binding.slotId),
+  );
+  const promotableSlotIds = currentMetadata.slotBindings
+    .filter(
+      (binding) =>
+        binding.state === "unmatched" &&
+        isChildrenSlotId(binding.slotId) &&
+        !refreshedChildrenBindings.some((refreshed) => refreshed.slotId === binding.slotId),
+    )
+    .map((binding) => binding.slotId);
+  if (promotableSlotIds.length !== 1) return null;
+  const promotableSlotId = promotableSlotIds[0];
+  const carriers = refreshedChildrenBindings.filter(
+    (binding) =>
+      binding.refreshPathAndSearch !== undefined &&
+      keptFrom(keptSlots, promotableSlotId, binding.refreshPathAndSearch, false),
+  );
+  // The promotion takes a single children binding: another one the render
+  // fills on its own would leave the carrier unpromoted.
+  const othersKept = refreshedChildrenBindings.some(
+    (binding) =>
+      binding !== carriers[0] &&
+      binding.refreshPathAndSearch !== undefined &&
+      keptFrom(keptSlots, binding.slotId, binding.refreshPathAndSearch, false),
+  );
+  return carriers.length === 1 && !othersKept ? carriers[0].slotId : null;
+}
+
 export function mergeRefreshedParallelSlot(
   currentElements: AppElements,
   refreshedElements: AppElements,
@@ -251,11 +300,19 @@ export function mergeRefreshedParallelSlot(
     // Ref: packages/next/src/client/components/render-tree.ts
     // (accumulateRefreshUrl)
     const interceptedSlotId = currentMetadata.interception?.slotId ?? null;
+    // A source tree's children carrier fills the one unmatched children slot
+    // of the current render it is promoted into (see below), so it is kept
+    // from the URL that slot was kept from.
+    const promotionCarrierSlotId =
+      keptSlots === null
+        ? null
+        : findPromotionCarrierSlotId(currentMetadata, refreshedMetadata, keptSlots);
     const refreshedBindings = refreshedMetadata.slotBindings.filter(
       (binding) =>
         binding.state === "active" &&
         binding.slotId !== interceptedSlotId &&
         (keptSlots === null ||
+          binding.slotId === promotionCarrierSlotId ||
           (binding.refreshPathAndSearch !== undefined &&
             keptFrom(keptSlots, binding.slotId, binding.refreshPathAndSearch, false))) &&
         Object.hasOwn(refreshedElements, binding.slotId),

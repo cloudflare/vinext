@@ -1609,6 +1609,58 @@ describe("parallel route supplemental refreshes", () => {
       expect.objectContaining({ slotId: "slot:drawer:/nested", state: "active" }),
       expect.objectContaining({ slotId: "slot:modal:/nested", state: "active" }),
     ]);
+
+    // A refresh or a server action's revalidation names the URL each slot was
+    // kept from: the client kept the nested children slot from /nested, which
+    // the source page's render carries at the root children address.
+    const keptSlots = resolveKeptSlots([
+      {
+        activeRouteId: "route:/nested",
+        ownerLayoutId: "layout:/nested",
+        refreshPathAndSearch: "/nested",
+        slotId: "slot:children:/nested",
+        state: "active",
+      },
+      {
+        activeRouteId: "route:/nested/modal",
+        ownerLayoutId: "layout:/nested",
+        refreshPathAndSearch: "/nested/modal",
+        slotId: "slot:modal:/nested",
+        state: "active",
+      },
+    ]);
+    const keptResult = mergeRefreshedParallelSlot(primary, sourcePage, keptSlots);
+    expect(keptResult["slot:children:/nested"]).toBe("fresh parent tree");
+    expect(keptResult["slot:modal:/nested"]).toBe("fresh modal");
+    expect(AppElementsWire.readMetadata(keptResult).slotBindings).toContainEqual(
+      expect.objectContaining({
+        refreshPathAndSearch: "/nested",
+        slotId: "slot:children:/nested",
+        state: "active",
+      }),
+    );
+    // A render of a URL the slot was not kept from fills nothing.
+    const otherSource: AppElements = {
+      ...sourcePage,
+      ...AppElementsWire.createMetadataEntries({
+        interceptionContext: null,
+        layoutIds: ["layout:/", "layout:/nested"],
+        rootLayoutTreePath: "/",
+        routeId: "route:/nested",
+        slotBindings: [
+          {
+            activeRouteId: "route:/nested",
+            ownerLayoutId: "layout:/",
+            refreshPathAndSearch: "/nested?tab=other",
+            slotId: "slot:children:/",
+            state: "active",
+          },
+        ],
+      }),
+    };
+    expect(
+      mergeRefreshedParallelSlot(primary, otherSource, keptSlots)["slot:children:/nested"],
+    ).toBe(AppElementsWire.unmatchedSlotValue);
   });
 
   // A payload the server did not intercept keeps its own layouts too, and a

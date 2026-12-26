@@ -6124,6 +6124,17 @@ describe("app browser navigation controller", () => {
         expect.objectContaining({ renderId: committed.renderId, routeId: committed.routeId }),
         expect.objectContaining({ renderId: recovered.renderId, routeId: recovered.routeId }),
       ]);
+
+      // Neither a superseded nor a replaced render keeps its write until a
+      // later render commits: the controller holds no state for either.
+      const suspended = await commitAction("route:/settings/suspended");
+      const superseding = await commitAction("route:/settings/superseding");
+      controller.beginNavigationRenderCommit(suspended.renderId);
+      const replaced = await commitAction("route:/settings/replaced");
+      controller.drainPrePaintEffects(replaced.renderId);
+      controller.beginNavigationRenderCommit(superseding.renderId);
+      controller.beginNavigationRenderCommit(replaced.renderId);
+      expect(recordedVisibleStates()).toHaveLength(2);
     } finally {
       detach();
     }
