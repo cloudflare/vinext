@@ -159,6 +159,19 @@ export function sanitizeBlurDataURL(url: string): string | undefined {
 }
 
 /**
+ * Next.js also takes a `data:image/...` URL as the `placeholder` itself
+ * (get-img-props.ts). It paints like a blur placeholder with that URL.
+ */
+export function resolvePlaceholder(
+  placeholder: ImageProps["placeholder"],
+  blurDataURL: string | undefined,
+): { placeholder: ImageProps["placeholder"]; blurDataURL: string | undefined } {
+  return placeholder?.startsWith("data:image/")
+    ? { placeholder: "blur", blurDataURL: placeholder }
+    : { placeholder, blurDataURL };
+}
+
+/**
  * Determine if a src is a remote URL (CDN-optimizable) or local.
  */
 export function isRemoteUrl(src: string): boolean {
@@ -421,7 +434,7 @@ export function getImageProps(props: ImageProps): { props: ImgProps } {
     preload: _preload,
     priority,
     quality: _quality,
-    placeholder,
+    placeholder: placeholderProp,
     blurDataURL: blurDataURLProp,
     loader,
     sizes,
@@ -438,12 +451,13 @@ export function getImageProps(props: ImageProps): { props: ImgProps } {
     ...rest
   } = props;
 
+  const { placeholder, blurDataURL } = resolvePlaceholder(placeholderProp, blurDataURLProp);
   const {
     src,
     width: imgWidth,
     height: imgHeight,
     blurDataURL: imgBlurDataURL,
-  } = resolveImageSource({ src: srcProp, width, height, blurDataURL: blurDataURLProp });
+  } = resolveImageSource({ src: srcProp, width, height, blurDataURL });
   const shouldPreload = _preload === true || priority === true;
   const isInlineSrc = isDataOrBlobUrl(src);
 
