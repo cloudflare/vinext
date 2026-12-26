@@ -2676,8 +2676,16 @@ export async function prerenderApp({
       } else if (readPrerenderCacheLifeHeader(notFoundRes.headers)?.revalidate === 0) {
         // A dynamic /_not-found page (its segment config has `revalidate = 0`
         // or `dynamic = "force-dynamic"`) renders at runtime, as next build
-        // leaves it: no 404.html.
+        // leaves it: no 404.html. A static export has no runtime to leave it
+        // to, so, as for a dynamic route above, the export fails.
         await notFoundRes.body?.cancel();
+        if (mode === "export") {
+          results.push({
+            route: "/404",
+            status: "error",
+            error: `Route uses dynamic rendering (force-dynamic or revalidate=0) which is not supported with output: 'export'`,
+          });
+        }
       } else if (notFoundRes.status === 404) {
         const html404 = await notFoundRes.text();
         results.push({

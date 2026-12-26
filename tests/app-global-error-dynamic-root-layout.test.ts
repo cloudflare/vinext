@@ -28,6 +28,8 @@ describe.each(FIXTURES)("App Router throwing root layout with %s (prerender)", (
   let outDir: string;
   let routes: PrerenderRouteResult[];
   let loggedErrors: string[];
+  let exportOutDir: string;
+  let exportRoutes: PrerenderRouteResult[];
 
   beforeAll(async () => {
     const rscBundlePath = await buildAppFixture(fixtureDir);
@@ -46,6 +48,15 @@ describe.each(FIXTURES)("App Router throwing root layout with %s (prerender)", (
       });
       routes = result.routes;
       loggedErrors = consoleError.mock.calls.map((args) => args.map(String).join(" "));
+      exportOutDir = fs.mkdtempSync(path.join(os.tmpdir(), `vinext-${name}-export-out-`));
+      const exportResult = await prerenderApp({
+        mode: "export",
+        rscBundlePath,
+        routes: await appRouter(path.join(fixtureDir, "app")),
+        outDir: exportOutDir,
+        config: await resolveNextConfig({ output: "export" }),
+      });
+      exportRoutes = exportResult.routes;
     } finally {
       consoleError.mockRestore();
     }
@@ -53,6 +64,7 @@ describe.each(FIXTURES)("App Router throwing root layout with %s (prerender)", (
 
   afterAll(() => {
     if (outDir) fs.rmSync(outDir, { recursive: true, force: true });
+    if (exportOutDir) fs.rmSync(exportOutDir, { recursive: true, force: true });
   });
 
   it("leaves / to runtime", () => {
@@ -73,5 +85,17 @@ describe.each(FIXTURES)("App Router throwing root layout with %s (prerender)", (
     const { assertNoFatalPrerenderRoutes } =
       await import("../packages/vinext/src/build/run-prerender.js");
     expect(() => assertNoFatalPrerenderRoutes(routes)).not.toThrow();
+  });
+
+  // A static export has no runtime to leave the 404 to, so it fails, as
+  // next build's export of a dynamic page does.
+  it("fails a static export of the 404 page", () => {
+    expect(exportRoutes.find((result) => result.route === "/404")).toEqual({
+      route: "/404",
+      status: "error",
+      error:
+        "Route uses dynamic rendering (force-dynamic or revalidate=0) which is not supported with output: 'export'",
+    });
+    expect(fs.existsSync(path.join(exportOutDir, "404.html"))).toBe(false);
   });
 });
