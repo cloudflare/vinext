@@ -63,7 +63,9 @@ function readNestedSlotSegmentConfigs(
   read: ReturnType<typeof createSegmentConfigReader>["read"],
 ): NestedSlotSegmentModules[] {
   return (nestedSlots ?? []).map((nestedSlot) => ({
-    default: read(nestedSlot.defaultPath),
+    // Only a nested slot without a page renders its default, as the manifest
+    // loads it.
+    default: nestedSlot.pagePath ? null : read(nestedSlot.defaultPath),
     layouts: nestedSlot.layoutPaths.map(read),
     layoutTreePositions: nestedSlot.layoutTreePositions,
     name: nestedSlot.name,
