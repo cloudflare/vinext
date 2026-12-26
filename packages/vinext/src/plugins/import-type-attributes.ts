@@ -3,7 +3,13 @@ import { isUtf8 } from "node:buffer";
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "pathslash";
-import type { ESTree, Plugin } from "vite";
+import {
+  createIdResolver,
+  type DevEnvironment,
+  type Environment,
+  type ESTree,
+  type Plugin,
+} from "vite";
 import {
   getAstName,
   parseProgram,
@@ -18,6 +24,8 @@ type ImportType = "text" | "bytes";
 type VirtualSource = { kind: "file"; path: string } | { kind: "data"; uri: string };
 
 const VIRTUAL_PREFIX = "\0vinext-import-type:";
+// Vite's own test for a bare import, the kind it sends to the dependency optimizer.
+const BARE_IMPORT_RE = /^(?![a-zA-Z]:)[\w@](?!.*:\/\/)/;
 // The type goes last: an id that ends in the file's extension would be claimed
 // by extension-based plugins (Vite's JSON plugin for `data.json` as text).
 // oxlint-disable-next-line no-control-regex -- null byte prefix is intentional (Vite virtual module convention)
@@ -101,6 +109,7 @@ export function createImportTypeAttributesPlugin(
   // environments, hence the environment in the key.
   const virtualModules = new Map<string, VirtualSource>();
   const virtualModuleKey = (environment: string, id: string) => `${environment}\n${id}`;
+  let bareResolver: ReturnType<typeof createIdResolver> | undefined;
   const virtualId = (
     environment: string,
     label: string,
@@ -236,13 +245,29 @@ export function createImportTypeAttributesPlugin(
           );
         }
 
-        const resolved = await this.resolve(request, importer, { ...options, skipSelf: true });
-        if (!resolved) return null;
+        // In dev, Vite resolves a bare import of a dependency to the
+        // optimizer's pre-bundle (`.vite/deps/pkg.js?v=...`), which holds
+        // generated code, may not be written yet, and gets registered for
+        // pre-bundling. The package's own file is what is read, as in a build:
+        // a bare request resolves without the optimizer, as Vite's dependency
+        // scan resolves it.
+        const environment = optimizeDeps ? null : (this.environment as Environment);
+        let resolvedId: string | undefined;
+        if (
+          BARE_IMPORT_RE.test(request) &&
+          environment?.mode === "dev" &&
+          (environment as DevEnvironment).depsOptimizer
+        ) {
+          bareResolver ??= createIdResolver(environment.getTopLevelConfig(), { scan: true });
+          resolvedId = await bareResolver(environment, request, importer);
+        }
+        resolvedId ??= (await this.resolve(request, importer, { ...options, skipSelf: true }))?.id;
+        if (!resolvedId) return null;
 
-        const [filePath, suffix] = splitQueryAndFragment(resolved.id);
+        const [filePath, suffix] = splitQueryAndFragment(resolvedId);
         if (!path.isAbsolute(filePath) || !fs.existsSync(filePath)) {
           return this.error(
-            `[vinext] Could not read "${request}" imported with { type: "${type}" }: it resolved to "${resolved.id}", which is not a file.`,
+            `[vinext] Could not read "${request}" imported with { type: "${type}" }: it resolved to "${resolvedId}", which is not a file.`,
           );
         }
         return virtualId(
@@ -306,17 +331,24 @@ function staticAttributeType(attributes: readonly ESTree.ImportAttribute[]): str
 // TypeScript wrappers (`{ ... } as ImportCallOptions`, `"text" as const`) are
 // erased before Turbopack sees the code, so they are looked through.
 function dynamicAttributeType(options: ESTree.Expression): string | null {
-  const object = unwrapTypeScript(options);
+  const attributes = lastPropertyValue(unwrapTypeScript(options), "with");
+  const value = attributes && lastPropertyValue(unwrapTypeScript(attributes), "type");
+  if (!value) return null;
+  const type = unwrapTypeScript(value);
+  return type.type === "Literal" && typeof type.value === "string" ? type.value : null;
+}
+
+// The value of an object literal's `key`. The last property of that name
+// wins, as in JavaScript, so the properties are read from the end. A spread
+// or a computed key after it may set it too, so the value isn't known then.
+function lastPropertyValue(object: ESTree.Node, key: string): ESTree.Node | null {
   if (object.type !== "ObjectExpression") return null;
-  for (const property of object.properties) {
-    if (property.type !== "Property" || getAstName(property.key) !== "with") continue;
-    const attributes = unwrapTypeScript(property.value);
-    if (attributes.type !== "ObjectExpression") return null;
-    for (const attribute of attributes.properties) {
-      if (attribute.type !== "Property" || getAstName(attribute.key) !== "type") continue;
-      const value = unwrapTypeScript(attribute.value);
-      return value.type === "Literal" && typeof value.value === "string" ? value.value : null;
-    }
+  for (let i = object.properties.length - 1; i >= 0; i--) {
+    const property = object.properties[i];
+    if (property.type !== "Property") return null;
+    if (property.computed && property.key.type !== "Literal") return null;
+    if (getAstName(property.key) !== key) continue;
+    return property.kind === "init" && !property.method ? property.value : null;
   }
   return null;
 }

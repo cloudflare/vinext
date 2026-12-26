@@ -193,6 +193,20 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
       expect(exact?.id).toMatch(/^\0vinext-import-type:.*\/app\/api\/forms\/payload\.js~:text$/);
     }, 60_000);
 
+    // A bare package resolves to its own entry file, as in a build and in
+    // Turbopack, never to the dependency optimizer's pre-bundle, which may not
+    // be written yet and holds generated code.
+    it("reads a bare package's entry file, not its pre-bundle", async () => {
+      const container = server!.environments.client.pluginContainer;
+      const importer = path.join(root, "app/client/text-view.tsx");
+      const entry = fs.realpathSync(path.join(root, "node_modules/react/index.js"));
+      const resolved = await container.resolveId(markedSpecifier("react"), importer);
+      expect(resolved?.id).toBe(`${VIRTUAL_PREFIX}${entry}~:text`);
+      const loaded = await container.load(resolved!.id);
+      const code = typeof loaded === "string" ? loaded : (loaded?.code ?? "");
+      expect(code).toBe(`export default ${JSON.stringify(fs.readFileSync(entry, "utf8"))};\n`);
+    }, 60_000);
+
     // Turbopack's base64 decoding is canonical: `Zh==` has non-zero trailing
     // bits.
     it("rejects non-canonical base64 data URIs", async () => {
@@ -532,10 +546,26 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
           call,
         ).toBe(`export const later = () => import("./x");\n`);
       }
-      // Other types are left to the runtime.
-      expect(
-        transform(`export const j = import("./a.json", { with: { type: "json" } });\n`, true),
-      ).toBeNull();
+      // The last of duplicate properties wins, as in JavaScript.
+      for (const call of [
+        `import("./x", { with: { type: "json", type: "text" } })`,
+        `import("./x", { with: { type: "json" }, with: { type: "bytes" } })`,
+      ]) {
+        expect(transform(`export const later = () => ${call};\n`, false), call).toBe(
+          `export const later = () => import("./x");\n`,
+        );
+      }
+      // Other types are left to the runtime, as is a type a later property
+      // overrides or may override (a spread or a computed key).
+      for (const call of [
+        `import("./a.json", { with: { type: "json" } })`,
+        `import("./a.json", { with: { type: "text", type: "json" } })`,
+        `import("./a.json", { with: { type: "text" }, with: { type: "json" } })`,
+        `import("./a.json", { with: { type: "text", ...attributes } })`,
+        `import("./a.json", { with: { type: "text", [key]: "json" } })`,
+      ]) {
+        expect(transform(`export const j = ${call};\n`, true), call).toBeNull();
+      }
       // Next to a static import, the static one is rewritten and the dynamic
       // one loses its options.
       const mixed = `import t from "./data.txt" with { type: "text" };\nexport const later = import("./dynamic.js", { "with": { type: "text" } });\n`;
