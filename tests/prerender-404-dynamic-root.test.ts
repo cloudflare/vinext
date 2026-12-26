@@ -405,3 +405,53 @@ describe("hybrid prerender server with the 404 marker on another path", () => {
     expect(html).not.toContain("slug page");
   }, 60_000);
 });
+
+// The build leaves a dynamic /_not-found page to runtime on its own marker,
+// which a config header can't set, not on the prerender cache-life header,
+// which one can.
+describe("App Router 404 with a config header that sets the prerender cache-life header", () => {
+  const fixtureDir = path.resolve(
+    import.meta.dirname,
+    "./fixtures/app-prerender-404-forged-cache-life",
+  );
+  const FORGED_CONFIG = {
+    headers: async () => [
+      {
+        source: "/:path*",
+        headers: [{ key: "x-vinext-prerender-cache-life", value: '{"revalidate":0}' }],
+      },
+    ],
+  };
+  let rscBundlePath: string;
+  let outDir: string;
+
+  beforeAll(async () => {
+    rscBundlePath = await buildAppFixture(fixtureDir, FORGED_CONFIG);
+    outDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-forged-cache-life-404-"));
+  }, 120_000);
+
+  afterAll(() => {
+    fs.rmSync(outDir, { recursive: true, force: true });
+  });
+
+  it("still writes 404.html", async () => {
+    const { prerenderApp } = await import("../packages/vinext/src/build/prerender.js");
+    const { appRouter } = await import("../packages/vinext/src/routing/app-router.js");
+    const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
+
+    const result = await prerenderApp({
+      mode: "default",
+      rscBundlePath,
+      routes: await appRouter(path.join(fixtureDir, "app")),
+      outDir,
+      config: await resolveNextConfig(FORGED_CONFIG),
+    });
+
+    expect(result.routes.find((route) => route.route === "/404")).toMatchObject({
+      status: "rendered",
+    });
+    expect(fs.readFileSync(path.join(outDir, "404.html"), "utf-8")).toContain(
+      "This page could not be found.",
+    );
+  }, 60_000);
+});

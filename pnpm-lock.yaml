@@ -1513,6 +1513,8 @@ importers:
 
   tests/fixtures/app-build-outdir: {}
 
+  tests/fixtures/app-cache-components-prerender-request-apis: {}
+
   tests/fixtures/app-cache-components-route-handler-errors: {}
 
   tests/fixtures/app-cache-components-segment-config: {}
@@ -1564,6 +1566,10 @@ importers:
 
   tests/fixtures/app-dynamic-root-404-path: {}
 
+  tests/fixtures/app-global-error-layout-error: {}
+
+  tests/fixtures/app-global-error-with-style-import: {}
+
   tests/fixtures/app-isr-post-shell-error: {}
 
   tests/fixtures/app-layout-error: {}
@@ -1600,6 +1606,10 @@ importers:
   tests/fixtures/app-nested-slot-layout-props: {}
 
   tests/fixtures/app-ppr-fallback-shell: {}
+
+  tests/fixtures/app-prefetch-no-default-export: {}
+
+  tests/fixtures/app-prerender-404-forged-cache-life: {}
 
   tests/fixtures/app-prerender-error-output: {}
 
