@@ -1829,7 +1829,7 @@ describe("App Router generated manifest construction", () => {
     });
 
     expect(manifest.generateStaticParamsEntries).toEqual([
-      '  "/:lang/:locale/other/:slug": __createAppPrerenderStaticParamsResolver([{ load: load_0 }], ["lang","locale"]),',
+      '  "/:lang/:locale/other/:slug": __createAppPrerenderStaticParamsResolver([{ load: load_0 }], ["lang","locale"], [{ load: load_1 }]),',
       '  "layouts:[lang]/[locale]": __createAppPrerenderStaticParamsResolver([{ load: load_1 }], ["lang","locale"]),',
     ]);
     expect(manifest.rootParamNameEntries).toEqual([
@@ -1885,7 +1885,7 @@ describe("App Router generated manifest construction", () => {
 
     expect(manifest.generateStaticParamsEntries).toEqual([
       '  "/:slug": __createAppPrerenderStaticParamsResolver([{ load: load_1 }, { load: load_0 }], []),',
-      '  "/:slug/details": __createAppPrerenderStaticParamsResolver([{ load: load_2 }], []),',
+      '  "/:slug/details": __createAppPrerenderStaticParamsResolver([{ load: load_2 }], [], [{ load: load_1 }]),',
       '  "layouts:[slug]": __createAppPrerenderStaticParamsResolver([{ load: load_1 }], []),',
     ]);
   });
@@ -1949,8 +1949,8 @@ describe("App Router generated manifest construction", () => {
     });
 
     expect(manifest.generateStaticParamsEntries).toEqual([
-      '  "/:slug/foo": __createAppPrerenderStaticParamsResolver([{ load: load_0 }], []),',
-      '  "/:slug/bar": __createAppPrerenderStaticParamsResolver([{ load: load_2 }], []),',
+      '  "/:slug/foo": __createAppPrerenderStaticParamsResolver([{ load: load_0 }], [], [{ load: load_1 }]),',
+      '  "/:slug/bar": __createAppPrerenderStaticParamsResolver([{ load: load_2 }], [], [{ load: load_3 }]),',
       '  "/:slug": __createAppPrerenderStaticParamsResolver([{ load: load_4 }], []),',
       '  "layouts:[slug]/(a)": __createAppPrerenderStaticParamsResolver([{ load: load_1 }], []),',
       '  "layouts:[slug]/(b)": __createAppPrerenderStaticParamsResolver([{ load: load_3 }], []),',
@@ -1997,9 +1997,9 @@ describe("App Router generated manifest construction", () => {
     });
 
     expect(manifest.generateStaticParamsEntries).toEqual([
-      '  "/:lang/:slug": __createAppPrerenderStaticParamsResolver([{ load: load_0 }], []),',
+      '  "/:lang/:slug": __createAppPrerenderStaticParamsResolver([{ load: load_0 }], [], [{ load: load_1 }, { load: load_2 }]),',
       '  "layouts:[lang]": __createAppPrerenderStaticParamsResolver([{ load: load_1 }], []),',
-      '  "layouts:[lang]/(group)": __createAppPrerenderStaticParamsResolver([{ load: load_2 }], []),',
+      '  "layouts:[lang]/(group)": __createAppPrerenderStaticParamsResolver([{ load: load_2 }], [], [{ load: load_1 }]),',
     ]);
   });
 
@@ -2039,7 +2039,7 @@ describe("App Router generated manifest construction", () => {
     });
 
     expect(manifest.generateStaticParamsEntries).toEqual([
-      '  "/:lang/docs v2/:section/:slug": __createAppPrerenderStaticParamsResolver([{ load: load_0 }], ["lang","section"]),',
+      '  "/:lang/docs v2/:section/:slug": __createAppPrerenderStaticParamsResolver([{ load: load_0 }], ["lang","section"], [{ load: load_1 }]),',
       '  "layouts:[lang]/docs%20v2/[section]": __createAppPrerenderStaticParamsResolver([{ load: load_1 }], ["lang","section"]),',
     ]);
     expect(manifest.rootParamNameEntries).toEqual([

@@ -664,22 +664,46 @@ function buildGenerateStaticParamsEntries(
   // A route's params come only from its own tree: never from the page at a
   // prefix, which belongs to a sibling route, nor from another route group's
   // layout there. Key each layout alone, by its directory, for deeper routes.
-  const layoutGroupsByKey = new Map<string, { pattern: string; sources: string[] }>();
+  const layoutGroupsByKey = new Map<
+    string,
+    { parentSources: string[]; pattern: string; sources: string[] }
+  >();
+  // The layouts above a page's own sources, which the build resolves in
+  // requests of their own. Their segment fetchCache still applies to the
+  // page's generators (see createAppPrerenderStaticParamsResolver).
+  const parentSourcesByPattern = new Map<string, string[]>();
   const layoutSource = (layoutPath: string) => `{ load: ${imports.getLazyLoaderVar(layoutPath)} }`;
 
   for (const route of routes) {
     if (!route.isDynamic) continue;
 
     const layoutGroups = appRouteLayoutStaticParamsGroups(route);
+    const aboveLayoutSources: string[] = [];
+    const routeParentSources: string[] = [];
     for (const group of layoutGroups) {
+      const source = layoutSource(group.layoutPath);
       if (group.pattern === route.pattern) {
-        appendStaticParamSource(sourcesByPattern, route.pattern, layoutSource(group.layoutPath));
+        appendStaticParamSource(sourcesByPattern, route.pattern, source);
+      } else {
+        routeParentSources.push(source);
       }
-      if (layoutGroupsByKey.has(group.key)) continue;
-      layoutGroupsByKey.set(group.key, {
-        pattern: group.pattern,
-        sources: [layoutSource(group.layoutPath)],
-      });
+      if (!layoutGroupsByKey.has(group.key)) {
+        layoutGroupsByKey.set(group.key, {
+          parentSources: [...aboveLayoutSources],
+          pattern: group.pattern,
+          sources: [source],
+        });
+      }
+      aboveLayoutSources.push(source);
+    }
+
+    // An App Route handler inherits no layouts (resolveParentParams).
+    if (
+      route.pagePath &&
+      routeParentSources.length > 0 &&
+      !parentSourcesByPattern.has(route.pattern)
+    ) {
+      parentSourcesByPattern.set(route.pattern, routeParentSources);
     }
 
     if (route.pagePath) {
@@ -703,15 +727,25 @@ function buildGenerateStaticParamsEntries(
     }
   }
 
-  const entry = (key: string, pattern: string, sources: string[]): string => {
+  const entry = (
+    key: string,
+    pattern: string,
+    sources: string[],
+    parentSources: readonly string[] = [],
+  ): string => {
     const rootParamNames = namesByPattern.get(pattern) ?? [];
+    const parentSourcesArg = parentSources.length > 0 ? `, [${parentSources.join(", ")}]` : "";
     return `  ${JSON.stringify(key)}: __createAppPrerenderStaticParamsResolver([${sources.join(
       ", ",
-    )}], ${JSON.stringify(rootParamNames)}),`;
+    )}], ${JSON.stringify(rootParamNames)}${parentSourcesArg}),`;
   };
   return [
-    ...Array.from(sourcesByPattern, ([pattern, sources]) => entry(pattern, pattern, sources)),
-    ...Array.from(layoutGroupsByKey, ([key, group]) => entry(key, group.pattern, group.sources)),
+    ...Array.from(sourcesByPattern, ([pattern, sources]) =>
+      entry(pattern, pattern, sources, parentSourcesByPattern.get(pattern)),
+    ),
+    ...Array.from(layoutGroupsByKey, ([key, group]) =>
+      entry(key, group.pattern, group.sources, group.parentSources),
+    ),
   ];
 }
 

@@ -10,6 +10,7 @@ import {
   setCurrentForceDynamicFetchDefault,
   type FetchCacheMode,
 } from "vinext/shims/fetch-cache";
+import { runOutsideWorkStoreScope } from "vinext/shims/internal/work-store-scope";
 import { isRouteSegmentFetchCache } from "./app-segment-config.js";
 import { patternToNextRoute } from "../routing/route-pattern.js";
 import { isUnknownRecord } from "../utils/record.js";
@@ -82,6 +83,27 @@ function isLazyStaticParamsSource(value: unknown): value is LazyStaticParamsSour
   );
 }
 
+/**
+ * A lazy source's module, imported outside the endpoint's work store: Next.js
+ * loads a route's segment modules (build/segment-config/app/app-segments.ts
+ * collectSegments) before buildAppStaticPaths enters the generators' work
+ * store, so a fetch at a module's top level isn't validated there.
+ */
+async function loadStaticParamsSource(
+  source: LazyStaticParamsSource,
+): Promise<ResolvedStaticParamsSource | null> {
+  const mod = await runOutsideWorkStoreScope(() => source.load());
+  if (!mod || typeof mod !== "object") return null;
+  const { fetchCache, generateStaticParams } = mod as {
+    fetchCache?: unknown;
+    generateStaticParams?: unknown;
+  };
+  if (!isGenerateStaticParamsFunction(generateStaticParams)) return null;
+  return isRouteSegmentFetchCache(fetchCache)
+    ? { fetchCache, generateStaticParams }
+    : { generateStaticParams };
+}
+
 function isRootParams(value: unknown): value is RootParams {
   if (!isUnknownRecord(value)) return false;
   const prototype = Object.getPrototypeOf(value);
@@ -101,10 +123,17 @@ function isRootParams(value: unknown): value is RootParams {
  *  - otherwise composes all sources into the cartesian set of param objects.
  *
  * Returns `null` (no resolver) only when the pattern has zero sources at all.
+ *
+ * `parentSources` are the lazy layouts above these sources in the route's
+ * tree, whose generators the build calls in requests of their own. Next.js
+ * walks a route's segments in one work store, so a parent generator's
+ * segment `fetchCache` still applies when these generators run: the resolver
+ * applies the last one before its own sources, without calling the parents.
  */
 export function createAppPrerenderStaticParamsResolver(
   sources: readonly unknown[],
   rootParamNames?: readonly string[],
+  parentSources: readonly unknown[] = [],
 ): AppPrerenderStaticParamsResolver | null {
   // A source is usable if it is an eager generateStaticParams function or a
   // lazy `{ load }` page source. Keep them in their original order so the
@@ -120,32 +149,39 @@ export function createAppPrerenderStaticParamsResolver(
   // preserves `sources` order: each source maps to its eager function or its
   // awaited lazy function, then non-functions are dropped. The request that
   // starts the shared resolution stays alive until it settles.
-  let resolvedFns: ResolvedStaticParamsSource[] | null = null;
-  let resolvePromise: Promise<ResolvedStaticParamsSource[]> | null = null;
-  const resolveFns = (): Promise<ResolvedStaticParamsSource[]> => {
-    if (resolvedFns) return Promise.resolve(resolvedFns);
+  type ResolvedSources = {
+    fns: ResolvedStaticParamsSource[];
+    /** The fetchCache the parent segments' generators leave in the work store. */
+    inheritedFetchCache?: FetchCacheMode;
+  };
+  let resolved: ResolvedSources | null = null;
+  let resolvePromise: Promise<ResolvedSources> | null = null;
+  const resolveFns = (): Promise<ResolvedSources> => {
+    if (resolved) return Promise.resolve(resolved);
     if (!resolvePromise) {
       resolvePromise = shareIsolatePromise(
         (async () => {
-          const maybeFns = await Promise.all(
-            usableSources.map(async (source): Promise<ResolvedStaticParamsSource | null> => {
-              if (isGenerateStaticParamsFunction(source)) return { generateStaticParams: source };
-              const mod = await source.load();
-              if (!mod || typeof mod !== "object") return null;
-              const { fetchCache, generateStaticParams } = mod as {
-                fetchCache?: unknown;
-                generateStaticParams?: unknown;
-              };
-              if (!isGenerateStaticParamsFunction(generateStaticParams)) return null;
-              return isRouteSegmentFetchCache(fetchCache)
-                ? { fetchCache, generateStaticParams }
-                : { generateStaticParams };
-            }),
-          );
-          resolvedFns = maybeFns.filter(
-            (source): source is ResolvedStaticParamsSource => source !== null,
-          );
-          return resolvedFns;
+          const [maybeFns, maybeParents] = await Promise.all([
+            Promise.all(
+              usableSources.map(async (source): Promise<ResolvedStaticParamsSource | null> =>
+                isGenerateStaticParamsFunction(source)
+                  ? { generateStaticParams: source }
+                  : loadStaticParamsSource(source),
+              ),
+            ),
+            Promise.all(parentSources.filter(isLazyStaticParamsSource).map(loadStaticParamsSource)),
+          ]);
+          // Next.js applies a segment's fetchCache only when the segment has a
+          // generator (generateRouteStaticParams skips the others).
+          let inheritedFetchCache: FetchCacheMode | undefined;
+          for (const parent of maybeParents) {
+            if (parent?.fetchCache !== undefined) inheritedFetchCache = parent.fetchCache;
+          }
+          resolved = {
+            fns: maybeFns.filter((source): source is ResolvedStaticParamsSource => source !== null),
+            inheritedFetchCache,
+          };
+          return resolved;
         })(),
       );
     }
@@ -153,7 +189,8 @@ export function createAppPrerenderStaticParamsResolver(
   };
 
   return async (input) => {
-    const fns = await resolveFns();
+    const { fns, inheritedFetchCache } = await resolveFns();
+    if (inheritedFetchCache !== undefined) setCurrentFetchCacheMode(inheritedFetchCache);
     // Each generator sees as root params only those its parent params provide.
     const route = patternToNextRoute(input.route ?? "");
     const runWithParentRootParams = <T>(parentParams: RootParams, fn: () => Promise<T>) =>
