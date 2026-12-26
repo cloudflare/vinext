@@ -1027,6 +1027,22 @@ function _getMiddlewareReadonlyHeaders(requestHeaders: Headers): Headers {
   return view;
 }
 
+// The contexts `cookies()` reads in middleware that runs without a request
+// headers context, by the NextRequest's headers.
+const _middlewareCookiesContexts = new WeakMap<Headers, HeadersContext>();
+
+function _getMiddlewareCookiesContext(): HeadersContext | null {
+  const requestHeaders = getMiddlewareRequestHeaders();
+  if (!requestHeaders) return null;
+  let ctx = _middlewareCookiesContexts.get(requestHeaders);
+  if (!ctx) {
+    const cookies = parseEdgeRequestCookieHeader(requestHeaders.get("cookie") ?? "");
+    ctx = { headers: requestHeaders, cookies };
+    _middlewareCookiesContexts.set(requestHeaders, ctx);
+  }
+  return ctx;
+}
+
 /**
  * Create a HeadersContext from a standard Request object.
  *
@@ -1185,7 +1201,9 @@ function cookiesImpl(): Promise<RequestCookies> & RequestCookies {
 
   const state = _getState();
   const privateScope = getPrivateUseCacheScope();
-  const headersContext = state.headersContext;
+  // Pages Router middleware runs without a request headers context. Next.js
+  // builds the request store from the NextRequest there too, as for headers().
+  const headersContext = state.headersContext ?? _getMiddlewareCookiesContext();
   if (!headersContext && !privateScope?.requestCookies) {
     return _decorateRejectedRequestApiPromise<RequestCookies>(
       new Error(
