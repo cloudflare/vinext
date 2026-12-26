@@ -3082,6 +3082,63 @@ describe("MetadataHead rendering", () => {
     expect(html).toContain('content="xyz789"');
   });
 
+  // Ported from Next.js:
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/metadata/metadata.test.ts
+  it("renders one verification tag per value, including `me`", () => {
+    const html = renderMetadataToHtml({
+      verification: {
+        google: ["google", ""],
+        yahoo: 123,
+        yandex: ["yandex-1", "yandex-2"],
+        me: ["my-email", "my-link"],
+        other: { "facebook-domain-verification": ["fb-1", "fb-2"] },
+      },
+    });
+    expect(html).toBe(
+      '<meta name="google-site-verification" content="google">' +
+        '<meta name="y_key" content="123">' +
+        '<meta name="yandex-verification" content="yandex-1">' +
+        '<meta name="yandex-verification" content="yandex-2">' +
+        '<meta name="me" content="my-email">' +
+        '<meta name="me" content="my-link">' +
+        '<meta name="facebook-domain-verification" content="fb-1">' +
+        '<meta name="facebook-domain-verification" content="fb-2">',
+    );
+  });
+
+  // Ported from Next.js:
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/metadata/metadata.test.ts
+  it.each([
+    ["a string", "/a.png", '<link rel="apple-touch-startup-image" href="/a.png">'],
+    [
+      "one descriptor",
+      { url: "/a.png", media: "(device-width: 768px)" },
+      '<link rel="apple-touch-startup-image" href="/a.png" media="(device-width: 768px)">',
+    ],
+    [
+      "a list of both",
+      ["/a.png", { url: "/b.png", media: "(device-width: 768px)" }],
+      '<link rel="apple-touch-startup-image" href="/a.png">' +
+        '<link rel="apple-touch-startup-image" href="/b.png" media="(device-width: 768px)">',
+    ],
+  ])("renders appleWebApp.startupImage given as %s", (_, startupImage, links) => {
+    const html = renderMetadataToHtml({
+      metadataBase: new URL("https://example.com"),
+      appleWebApp: { startupImage },
+    });
+    expect(html).toBe(
+      '<meta name="mobile-web-app-capable" content="yes">' +
+        '<meta name="apple-mobile-web-app-status-bar-style" content="default">' +
+        links,
+    );
+  });
+
+  it("renders only the capable tag for `appleWebApp: true`", () => {
+    expect(renderMetadataToHtml({ appleWebApp: true })).toBe(
+      '<meta name="mobile-web-app-capable" content="yes">',
+    );
+  });
+
   it("renders icon link tags from icons metadata", () => {
     const html = renderToStaticMarkup(
       React.createElement(MetadataHead, {
