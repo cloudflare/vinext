@@ -1232,6 +1232,32 @@ describe("app fallback renderer route miss with a dynamic segment config", () =>
     }
   });
 
+  // Next.js decides from the layout and page config alone, so the root
+  // boundary files never load, and one whose module throws can't fail it.
+  it("leaves the 404 to runtime without loading the root boundary files", async () => {
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    const boundaryLoader = vi.fn(async (): Promise<TestModule> => {
+      throw new Error("module evaluation failed");
+    });
+    try {
+      expect(
+        await renderRouteMiss({
+          rootLayoutModules: [revalidateZeroLayout],
+          authInterrupts: true,
+          appRootSegmentLoaders: {
+            error: boundaryLoader,
+            loading: boundaryLoader,
+            forbidden: boundaryLoader,
+            unauthorized: boundaryLoader,
+          },
+        }),
+      ).toEqual(leftToRuntime);
+      expect(boundaryLoader).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   // global-not-found replaces the root layout in the /_not-found tree, so only
   // its own segment config counts.
   it("reads global-not-found's segment config in place of the root layout's", async () => {

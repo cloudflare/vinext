@@ -378,17 +378,13 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
           // (app-route-module-loader.ts).
           const load = (loader: AppRootSegmentLoader<TModule> | undefined) =>
             loader ? runOutsideRequestScopes(() => Promise.resolve().then(loader)) : null;
-          const [appLayout, rootError, rootLoading, appForbidden, appUnauthorized] =
-            await Promise.all([
-              // Without a page route that lists app/layout, rootLayouts is
-              // empty, but Next.js's /_not-found root segment still holds it,
-              // unless global-not-found replaces it.
-              !hasAppRootLayout && !useGlobalNotFound ? load(appRootSegmentLoaders?.layout) : null,
-              load(appRootSegmentLoaders?.error),
-              load(appRootSegmentLoaders?.loading),
-              authInterrupts ? load(appRootSegmentLoaders?.forbidden) : null,
-              authInterrupts ? load(appRootSegmentLoaders?.unauthorized) : null,
-            ]);
+          // Without a page route that lists app/layout, rootLayouts is empty,
+          // but Next.js's /_not-found root segment still holds it, unless
+          // global-not-found replaces it.
+          const appLayout =
+            !hasAppRootLayout && !useGlobalNotFound
+              ? await load(appRootSegmentLoaders?.layout)
+              : null;
           const notFoundModule = hasAppRootLayout ? rootNotFoundModule : appNotFoundModule;
           // Next.js's build leaves a dynamic /_not-found page to runtime. Its
           // segment config comes from its layouts and its page: the root
@@ -398,7 +394,9 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
           // never prerenders the page (build/index.ts), and a prerender would
           // bail out at a `force-dynamic` segment anyway
           // (createComponentTreeInternal). So a 404 it can't write doesn't
-          // fail the build, even if its render would throw.
+          // fail the build, even if its render would throw. Only the layout
+          // and page modules decide it, so it's decided before the boundary
+          // files load.
           if (
             process.env.VINEXT_PRERENDER === "1" &&
             [...layouts, appLayout, useGlobalNotFound ? null : notFoundModule].some(
@@ -410,6 +408,12 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
             applyPrerenderCacheLifeHeader(headers, { revalidate: 0 });
             return new Response(null, { status: 404, headers });
           }
+          const [rootError, rootLoading, appForbidden, appUnauthorized] = await Promise.all([
+            load(appRootSegmentLoaders?.error),
+            load(appRootSegmentLoaders?.loading),
+            authInterrupts ? load(appRootSegmentLoaders?.forbidden) : null,
+            authInterrupts ? load(appRootSegmentLoaders?.unauthorized) : null,
+          ]);
           const rootSegment = (
             modules: readonly (TModule | null | undefined)[],
             convention: "layout" | "error" | "loading" | "not-found" | "forbidden" | "unauthorized",
