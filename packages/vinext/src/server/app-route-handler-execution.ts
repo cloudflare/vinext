@@ -11,6 +11,7 @@ import type { CachedRouteValue } from "vinext/shims/cache-handler";
 import type { NextRequest } from "vinext/shims/server";
 import { _drainPendingRevalidations } from "vinext/shims/cache-request-state";
 import { runWithRootParamsUsage } from "vinext/shims/root-params";
+import { workUnitAsyncStorage } from "vinext/shims/internal/work-unit-async-storage";
 import {
   applyCdnResponseHeaders,
   hasCdnResponsePolicy,
@@ -53,6 +54,7 @@ import {
   isRouteCacheabilityEvaluation,
   markRouteCacheabilityExplicitResponsePolicy,
   markRouteCacheabilityResponseBodyComplete,
+  routeCacheabilityResponseBodyEndRecorder,
   recordRouteCacheability,
 } from "vinext/shims/cacheability-classification";
 import {
@@ -138,6 +140,23 @@ function hasExplicitCacheableResponsePolicy(headers: Headers): boolean {
   return !hasExplicitNonCacheableResponsePolicy(headers) && hasCdnResponsePolicy(headers);
 }
 
+/** Whether the route accepts `response` (see `assertSupportedAppRouteHandlerResponse`). */
+function isSupportedAppRouteHandlerResponse(response: Response): boolean {
+  try {
+    assertSupportedAppRouteHandlerResponse(response);
+    return true;
+  } catch {
+    // The route rethrows the same error once the handler's work drains.
+    return false;
+  }
+}
+
+/** Tells an owning prerender that the handler answered (see `markPrerenderAnswer`). */
+function markPrerenderAnswer(answer: "response" | "error"): void {
+  const workUnit = workUnitAsyncStorage.getStore();
+  if (workUnit?.type === "prerender") workUnit.markPrerenderAnswer?.(answer);
+}
+
 export async function completeAppRouteHandlerResponse(
   response: Response,
 ): Promise<CompletedAppRouteHandlerResponse> {
@@ -174,6 +193,17 @@ function deferAppRouteHandlerCleanup(response: Response, cleanup: () => Promise<
     return response;
   }
 
+  const recordEnd = routeCacheabilityResponseBodyEndRecorder();
+  const workUnit = workUnitAsyncStorage.getStore();
+  const markPrerenderBodyEnded =
+    workUnit?.type === "prerender" ? workUnit.markPrerenderBodyEnded : undefined;
+  // Only the handler's own end counts, not one a consumer's cancel caused.
+  let cancelled = false;
+  const recordBodyEnd = () => {
+    if (cancelled) return;
+    recordEnd();
+    markPrerenderBodyEnded?.();
+  };
   const reader = response.body.getReader();
   let cleaned = false;
   const cleanOnce = async () => {
@@ -188,17 +218,20 @@ function deferAppRouteHandlerCleanup(response: Response, cleanup: () => Promise<
         try {
           const result = await reader.read();
           if (result.done) {
+            recordBodyEnd();
             await cleanOnce();
             controller.close();
           } else {
             controller.enqueue(result.value);
           }
         } catch (error) {
+          recordBodyEnd();
           await cleanOnce();
           controller.error(error);
         }
       },
       async cancel(reason) {
+        cancelled = true;
         try {
           await reader.cancel(reason);
         } finally {
@@ -373,14 +406,16 @@ async function executeAppRouteHandlerImpl(
       tracedResult = await traceAppRouteHandlerExecution(options.routePattern, async () => {
         try {
           try {
-            return {
-              kind: "handler" as const,
-              handlerResult: await runAppRouteHandler({
-                ...options,
-                dynamicConfig: options.handler.dynamic,
-              }),
-            };
+            const handlerResult = await runAppRouteHandler({
+              ...options,
+              dynamicConfig: options.handler.dynamic,
+            });
+            markPrerenderAnswer(
+              isSupportedAppRouteHandlerResponse(handlerResult.response) ? "response" : "error",
+            );
+            return { kind: "handler" as const, handlerResult };
           } catch (error) {
+            markPrerenderAnswer("error");
             if (
               resolveAppRouteHandlerSpecialError(error, {
                 isAction: isPossibleAppRouteActionRequest(options.request),
@@ -443,14 +478,20 @@ async function executeAppRouteHandlerImpl(
         requiresCompletedResponseAdmission: isRouteCacheabilityEvaluation(),
       })
     ) {
-      const completed = await completeAppRouteHandlerResponse(response).catch(
-        async (error: unknown) => {
-          // Drain what the body queued before it failed. The body error stays
-          // the response error, as the eager drain above does for handlers.
-          await _drainPendingRevalidations().catch(() => {});
-          throw error;
-        },
-      );
+      const completing = completeAppRouteHandlerResponse(response);
+      const workUnit = workUnitAsyncStorage.getStore();
+      if (workUnit?.type === "prerender") {
+        // A body the capture gave up on at its deadline stays unfinished.
+        workUnit.trackPrerenderBodyRead?.(
+          completing.then((result) => (result.completed ? undefined : new Promise(() => {}))),
+        );
+      }
+      const completed = await completing.catch(async (error: unknown) => {
+        // Drain what the body queued before it failed. The body error stays
+        // the response error, as the eager drain above does for handlers.
+        await _drainPendingRevalidations().catch(() => {});
+        throw error;
+      });
       response = completed.response;
       cleanupDeferredToBody = !completed.completed;
       if (completed.completed) {
@@ -708,20 +749,27 @@ async function executeAppRouteHandlerImpl(
     }
 
     logRequestError("[vinext] Route handler error:", error);
-    await options.reportRequestError(
-      error,
-      {
-        path: options.cleanPathname,
-        method: options.request.method,
-        headers: Object.fromEntries(options.request.headers.entries()),
-      },
-      {
-        routerKind: "App Router",
-        routePath: options.routePattern,
-        routeType: "route",
-        revalidateReason: options.revalidateReason,
-      },
+    const reported = Promise.resolve(
+      options.reportRequestError(
+        error,
+        {
+          path: options.cleanPathname,
+          method: options.request.method,
+          headers: Object.fromEntries(options.request.headers.entries()),
+        },
+        {
+          routerKind: "App Router",
+          routePath: options.routePattern,
+          routeType: "route",
+          revalidateReason: options.revalidateReason,
+        },
+      ),
     );
+    // A request API read next to the error must not end a prerender before
+    // its 500 exists.
+    const workUnit = workUnitAsyncStorage.getStore();
+    if (workUnit?.type === "prerender") workUnit.holdPrerenderBailout?.(reported);
+    await reported;
 
     return applyDraftModeCachePolicy(
       applyRouteHandlerMiddlewareContext(

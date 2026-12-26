@@ -9,7 +9,12 @@
 # Environment variables:
 #   VINEXT_BUILD=0     Skip building vinext (if already built)
 #   NEXTJS_PREPARE=1   Install + build Next.js and Playwright
-#   NEXTJS_PREPARE_ONLY=1  Prepare Next.js and exit (don't run tests)
+#   NEXTJS_PREPARE_ONLY=1  Prepare Next.js and exit (don't run tests). The
+#                      checkout's tests are left as upstream wrote them, so a
+#                      prepared clone stays a pristine reference.
+#   NEXTJS_PREPARE_PATCH=1  With NEXTJS_PREPARE_ONLY=1, also apply vinext's
+#                      test patches (CI prepares once, then runs the shards
+#                      from the prepared checkout)
 #   NEXT_TEST_GROUP    Shard group (e.g. "1/16")
 #   NEXT_TEST_CONCURRENCY  Parallel test count (default 2)
 set -euo pipefail
@@ -93,10 +98,12 @@ if [ "${NEXTJS_PREPARE:-0}" = "1" ]; then
   )
 fi
 
-node "${SCRIPT_DIR}/patch-nextjs-react-errors.mjs" "${NEXTJS_DIR}" "${VINEXT_DIR:-${REPO_DIR}}"
-node "${SCRIPT_DIR}/patch-nextjs-skip-deployment.mjs" "${NEXTJS_DIR}"
-node "${SCRIPT_DIR}/patch-nextjs-vercel-cdn-expectations.mjs" "${NEXTJS_DIR}"
-node "${SCRIPT_DIR}/patch-nextjs-vercel-only-failures.mjs" "${NEXTJS_DIR}"
+if [ "${NEXTJS_PREPARE_ONLY:-0}" != "1" ] || [ "${NEXTJS_PREPARE_PATCH:-0}" = "1" ]; then
+  node "${SCRIPT_DIR}/patch-nextjs-react-errors.mjs" "${NEXTJS_DIR}" "${VINEXT_DIR:-${REPO_DIR}}"
+  node "${SCRIPT_DIR}/patch-nextjs-skip-deployment.mjs" "${NEXTJS_DIR}"
+  node "${SCRIPT_DIR}/patch-nextjs-vercel-cdn-expectations.mjs" "${NEXTJS_DIR}"
+  node "${SCRIPT_DIR}/patch-nextjs-vercel-only-failures.mjs" "${NEXTJS_DIR}"
+fi
 
 if [ "${NEXTJS_PREPARE_ONLY:-0}" = "1" ]; then
   exit 0
