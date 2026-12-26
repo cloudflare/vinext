@@ -87,10 +87,18 @@ function validateAppendedHeader(name: string, value: string | readonly string[])
 export type PagesReqResResponse = Writable & {
   statusCode: number;
   readonly headersSent: boolean;
-  writeHead: (code: number, headers?: PagesReqResHeaders) => PagesReqResResponse;
+  writeHead: (
+    code: number,
+    statusMessageOrHeaders?: string | PagesReqResHeaders,
+    headers?: PagesReqResHeaders,
+  ) => PagesReqResResponse;
   setHeader: (name: string, value: PagesReqResHeaderValue) => PagesReqResResponse;
   appendHeader: (name: string, value: string | readonly string[]) => PagesReqResResponse;
   getHeader: (name: string) => PagesReqResHeaderValue | undefined;
+  getHeaderNames: () => string[];
+  hasHeader: (name: string) => boolean;
+  removeHeader: (name: string) => void;
+  flushHeaders: () => void;
   status: (code: number) => PagesReqResResponse;
   json: (data: unknown) => void;
   send: (data: unknown) => void;
@@ -360,10 +368,18 @@ class PagesResponseStream extends Writable {
     return this.writableEnded || this.resolved;
   }
 
-  writeHead(code: number, headers?: PagesReqResHeaders): PagesReqResResponse {
+  // Like Node, a status message may come before the headers. Fetch hosts pick
+  // their own reason phrase, so it is not kept.
+  writeHead(
+    code: number,
+    statusMessageOrHeaders?: string | PagesReqResHeaders,
+    headers?: PagesReqResHeaders,
+  ): PagesReqResResponse {
     this.resStatusCode = code;
-    if (headers) {
-      for (const [key, value] of Object.entries(headers)) {
+    const newHeaders =
+      typeof statusMessageOrHeaders === "string" ? headers : statusMessageOrHeaders;
+    if (newHeaders) {
+      for (const [key, value] of Object.entries(newHeaders)) {
         this.setHeaderValue(key, value, { append: false });
       }
     }
@@ -394,6 +410,30 @@ class PagesResponseStream extends Writable {
 
   getHeader(name: string): PagesReqResHeaderValue | undefined {
     return this.resHeaders[name.toLowerCase()];
+  }
+
+  getHeaderNames(): string[] {
+    return Object.keys(this.resHeaders);
+  }
+
+  hasHeader(name: string): boolean {
+    return name.toLowerCase() in this.resHeaders;
+  }
+
+  removeHeader(name: string): void {
+    if (this.headWritten || this.headersSent) {
+      throw Object.assign(new Error("Cannot remove headers after they are sent to the client"), {
+        code: "ERR_HTTP_HEADERS_SENT",
+      });
+    }
+    delete this.resHeaders[name.toLowerCase()];
+  }
+
+  // Resolves the Fetch Response before the first write, so an event stream
+  // can open while its handler is still waiting for the first event.
+  flushHeaders(): void {
+    this.headWritten = true;
+    this.resolveOnce();
   }
 
   status(code: number): PagesReqResResponse {
