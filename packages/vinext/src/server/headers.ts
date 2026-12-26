@@ -170,10 +170,19 @@ export const VINEXT_PRERENDER_RENDER_ERROR_HEADER = "x-vinext-prerender-render-e
 export const VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR = "not-found";
 
 /**
- * The render error header's value on a static export's root not-found page
- * when its render bails out at a `dynamic = "force-dynamic"` segment, which
- * fails Next.js's export (StaticGenBailoutError). A bailout at `revalidate =
- * 0` only leaves the page out of the export.
+ * The render error header's value on the root not-found page's 404 when its
+ * segment config makes it dynamic, so the build leaves it to runtime and
+ * writes no 404.html. Unlike the prerender cache-life header, a config or
+ * middleware header can't set it.
+ */
+export const VINEXT_PRERENDER_NOT_FOUND_DYNAMIC = "not-found-dynamic";
+
+/**
+ * The render error header's value in place of `VINEXT_PRERENDER_NOT_FOUND_DYNAMIC`
+ * on a static export's root not-found page when its render bails out at a
+ * `dynamic = "force-dynamic"` segment, which fails Next.js's export
+ * (StaticGenBailoutError). A bailout at `revalidate = 0` only leaves the page
+ * out of the export.
  */
 export const VINEXT_PRERENDER_NOT_FOUND_FORCE_DYNAMIC = "not-found-force-dynamic";
 

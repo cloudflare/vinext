@@ -62,6 +62,7 @@ import {
   VINEXT_PRERENDER_NOT_FOUND_HEADER,
   VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR,
   VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR,
+  VINEXT_PRERENDER_NOT_FOUND_DYNAMIC,
   VINEXT_PRERENDER_NOT_FOUND_FORCE_DYNAMIC,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_SPECIAL_ERROR_HEADER,
@@ -2680,7 +2681,12 @@ export async function prerenderApp({
           error: `RSC handler returned ${notFoundRes.status}`,
           fatal: true,
         });
-      } else if (readPrerenderCacheLifeHeader(notFoundRes.headers)?.revalidate === 0) {
+      } else if (
+        notFoundRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) ===
+          VINEXT_PRERENDER_NOT_FOUND_DYNAMIC ||
+        notFoundRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) ===
+          VINEXT_PRERENDER_NOT_FOUND_FORCE_DYNAMIC
+      ) {
         // A dynamic /_not-found page (its segment config has `revalidate = 0`
         // or `dynamic = "force-dynamic"`) renders at runtime, as next build
         // leaves it: no 404.html. A static export's render of it leaves it out

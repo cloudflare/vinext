@@ -9,12 +9,12 @@ import {
 import { DEFAULT_GLOBAL_ERROR_MODULE } from "./default-global-error-module.js";
 import { NO_STORE_CACHE_CONTROL } from "./cache-control.js";
 import {
+  VINEXT_PRERENDER_NOT_FOUND_DYNAMIC,
   VINEXT_PRERENDER_NOT_FOUND_FORCE_DYNAMIC,
   VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_STATIC_EXPORT_HEADER,
 } from "./headers.js";
-import { applyPrerenderCacheLifeHeader } from "./prerender-cache-life-header.js";
 import {
   DEFAULT_GLOBAL_NOT_FOUND_MODULE,
   withDefaultLayout,
@@ -401,18 +401,18 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
           const isPrerender = process.env.VINEXT_PRERENDER === "1";
           const isStaticExport =
             isPrerender && request.headers.get(VINEXT_PRERENDER_STATIC_EXPORT_HEADER) === "1";
-          // A static export's render that bails out at a force-dynamic
-          // segment fails the export, so its 404 is marked.
+          // Marks the 404 left to runtime, on a header config and middleware
+          // headers can't set; a static export's render that bails out at a
+          // force-dynamic segment fails the export, so it's marked apart.
           const leaveToRuntime = (bailout: DynamicSegmentBailout | null) => {
             clearRequestContext();
-            const headers = new Headers({ "Cache-Control": NO_STORE_CACHE_CONTROL });
-            applyPrerenderCacheLifeHeader(headers, { revalidate: 0 });
-            if (isStaticExport && bailout === "force-dynamic") {
-              headers.set(
-                VINEXT_PRERENDER_RENDER_ERROR_HEADER,
-                VINEXT_PRERENDER_NOT_FOUND_FORCE_DYNAMIC,
-              );
-            }
+            const headers = new Headers({
+              "Cache-Control": NO_STORE_CACHE_CONTROL,
+              [VINEXT_PRERENDER_RENDER_ERROR_HEADER]:
+                isStaticExport && bailout === "force-dynamic"
+                  ? VINEXT_PRERENDER_NOT_FOUND_FORCE_DYNAMIC
+                  : VINEXT_PRERENDER_NOT_FOUND_DYNAMIC,
+            });
             return new Response(null, { status: 404, headers });
           };
           // Next.js's build leaves a dynamic /_not-found page to runtime. It

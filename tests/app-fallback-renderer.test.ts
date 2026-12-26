@@ -11,6 +11,7 @@ import {
 import { runWithExecutionContext } from "../packages/vinext/src/shims/request-context.js";
 import {
   VINEXT_PRERENDER_CACHE_LIFE_HEADER,
+  VINEXT_PRERENDER_NOT_FOUND_DYNAMIC,
   VINEXT_PRERENDER_NOT_FOUND_FORCE_DYNAMIC,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_STATIC_EXPORT_HEADER,
@@ -1196,7 +1197,12 @@ describe("app fallback renderer route miss with a dynamic segment config", () =>
       body: (await response?.text()) ?? "",
     };
   };
-  const leftToRuntime = { status: 404, cacheLife: '{"revalidate":0}', marker: null, body: "" };
+  const leftToRuntime = {
+    status: 404,
+    cacheLife: null,
+    marker: VINEXT_PRERENDER_NOT_FOUND_DYNAMIC,
+    body: "",
+  };
   it.each([
     ["revalidate = 0", revalidateZeroLayout],
     ['dynamic = "force-dynamic"', forceDynamicLayout],
