@@ -627,18 +627,16 @@ export class NextURL {
       const candidate = this._dataPathSegment.toLowerCase();
       this._dataPathLocale = this._locales.find((l) => l.toLowerCase() === candidate);
     }
-    const detectedLocaleLower = detectedLocale?.toLowerCase();
     const hostHeader = this._headers?.host;
     const hostname = (
       typeof hostHeader === "string" && hostHeader
         ? hostHeader.split(":", 1)[0]
         : this._url.hostname
     ).toLowerCase();
+    // Next.js's NextURL picks the domain by host alone. A locale in the pathname
+    // must not, or that locale would become the default and drop out of `href`.
     this._domainLocale = this._domains?.find(
-      (domain) =>
-        domain.domain.split(":", 1)[0].toLowerCase() === hostname ||
-        detectedLocaleLower === domain.defaultLocale.toLowerCase() ||
-        domain.locales?.some((locale) => locale.toLowerCase() === detectedLocaleLower),
+      (domain) => domain.domain.split(":", 1)[0].toLowerCase() === hostname,
     );
     this._defaultLocale = this._domainLocale?.defaultLocale ?? this._configDefaultLocale;
     this._locale = detectedLocale ?? this._dataPathLocale ?? this._defaultLocale;
