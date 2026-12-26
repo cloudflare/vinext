@@ -1374,8 +1374,8 @@ export function GET(request) {
 
       const externals = JSON.parse(
         fs.readFileSync(path.join(tmpDir, "dist", "server", "vinext-externals.json"), "utf-8"),
-      ) as string[];
-      expect(externals).toContain("typescript");
+      ) as { packages: string[] };
+      expect(externals.packages).toContain("typescript");
 
       const built: { default?: unknown } = await import(
         `${pathToFileURL(path.join(tmpDir, "dist", "server", "index.js")).href}?t=${Date.now()}`
