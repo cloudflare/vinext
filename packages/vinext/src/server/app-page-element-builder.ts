@@ -41,6 +41,7 @@ import {
   type AppPageModule,
   type AppPageRouteHead,
   type AppPageRouteWiringRoute,
+  type AppPageSegmentModuleRecorder,
   type AppPageSlotOverride,
 } from "./app-page-route-wiring.js";
 import {
@@ -68,8 +69,14 @@ import { sanitizeErrorForClient } from "./app-rsc-errors.js";
 import { DEFAULT_GLOBAL_ERROR_MODULE } from "./default-global-error-module.js";
 import { resolveSlotParamOverrides } from "./app-page-navigation-params.js";
 import type { MetadataFileRoute } from "./metadata-routes.js";
-import { APP_RSC_RENDER_MODE_NAVIGATION, type AppRscRenderMode } from "./app-rsc-render-mode.js";
+import {
+  APP_RSC_RENDER_MODE_NAVIGATION,
+  APP_RSC_RENDER_MODE_PREFETCH_EMPTY,
+  APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+  type AppRscRenderMode,
+} from "./app-rsc-render-mode.js";
 import { createAppPageRenderIdentity } from "./app-page-render-identity.js";
+import type { AppPageSegmentFile } from "./app-segment-default-export.js";
 import {
   createAppPageMetadataSearchParamsObserver,
   makeObservedAppPageSearchParamsThenable,
@@ -296,6 +303,13 @@ export type AppPagePageRequest<TModule extends AppPageModule = AppPageModule> = 
   isForceStatic?: boolean;
   /** The render can never be stored (see buildAppPageElements). */
   isUncacheableRender?: boolean;
+  /**
+   * Whether this render may be stored, so a production render of it checks
+   * segment default exports as Next.js's prerenderAppPage does. The caller
+   * passes its cache decision; a render that doesn't (a server action's
+   * rerender) is never stored.
+   */
+  isStorableRender?: boolean;
   /** A loading shell without a loading boundary is the route tree (see buildAppPageElements). */
   routeTreeOnlyPrefetchShell?: boolean;
   /** Layouts the navigating client holds (see buildAppPageElements). */
@@ -339,6 +353,11 @@ export type BuildPageElementsOptions<
   rootForbiddenModule?: TModule | null;
   /** Root-level unauthorized.tsx module. Present when the app defines this file. */
   rootUnauthorizedModule?: TModule | null;
+  /**
+   * next.config `experimental.authInterrupts`. Next.js loads forbidden and
+   * unauthorized files, and so checks their default exports, only when on.
+   */
+  authInterrupts?: boolean;
   /** File-based metadata routes (favicon, manifest, sitemap, etc.). */
   metadataRoutes: readonly MetadataFileRoute[];
   /**
@@ -413,6 +432,7 @@ export async function buildPageElements<
     observePageSearchParamsAccess = false,
     isForceStatic = false,
     isUncacheableRender = false,
+    isStorableRender = false,
     routeTreeOnlyPrefetchShell = false,
     mountedLayouts = null,
     serveStreamingMetadata,
@@ -441,6 +461,7 @@ export async function buildPageElements<
   // the source/slot no-export handling. For a normal request this is identical
   // to `pageModule?.default` since `effectivePageModule === pageModule`.
   const EffectivePageComponent = effectivePageModule?.default;
+
   const effectiveParams = isSiblingIntercept ? (opts!.interceptParams ?? params) : params;
   // A whole intercepting route's tree reaches its page through the slot, so
   // its source page is the intercepting page's, without the slot's own
@@ -486,6 +507,34 @@ export async function buildPageElements<
       isSiblingIntercept || rendersWholeInterceptingRoute ? null : (opts?.interceptSlotId ?? null),
   });
 
+  // Like Next.js's createComponentTree, dev and prerendering renders check that
+  // each segment file the render uses default-exports a React component:
+  // the build's prerender, and, in production, a render of a page that may be
+  // stored (a cache miss or a regeneration, which Next.js renders through
+  // prerenderAppPage with isPrerendering). The route wiring reports each file
+  // as it wires it (see buildAppPageElements), so only the segments the render
+  // reaches are checked; an empty prefetch reaches none.
+  const isPrerenderingRender =
+    process.env.VINEXT_PRERENDER === "1" || (isProduction && isStorableRender);
+  const segmentFiles: AppPageSegmentFile[] | null =
+    (process.env.NODE_ENV === "development" || isPrerenderingRender) &&
+    renderMode !== APP_RSC_RENDER_MODE_PREFETCH_EMPTY
+      ? []
+      : null;
+  const recordSegmentModule: AppPageSegmentModuleRecorder | undefined = segmentFiles
+    ? (module, convention, depth) => {
+        // Next.js loads forbidden and unauthorized files only with
+        // experimental.authInterrupts (createComponentTreeInternal).
+        if (
+          options.authInterrupts !== true &&
+          (convention === "forbidden" || convention === "unauthorized")
+        ) {
+          return;
+        }
+        segmentFiles.push({ module, convention, depth });
+      }
+    : undefined;
+
   // Surface a clear "no default export" error for whichever page will render:
   // the source route page on a normal request, the intercepting page for a
   // sibling intercept, or the owner's `default` for the whole intercepting
@@ -498,9 +547,12 @@ export async function buildPageElements<
   const wholeRouteInterceptPage = rendersWholeInterceptingRoute
     ? (opts?.interceptPage as AppPageModule | null | undefined)
     : null;
+  // A render that checks its segment files reports the page's error with the
+  // others instead, from the root down.
   if (
-    ((hasPageModule || isSiblingIntercept || rendersOwnerDefault) && !EffectivePageComponent) ||
-    (wholeRouteInterceptPage && !wholeRouteInterceptPage.default)
+    !segmentFiles &&
+    (((hasPageModule || isSiblingIntercept || rendersOwnerDefault) && !EffectivePageComponent) ||
+      (wholeRouteInterceptPage && !wholeRouteInterceptPage.default))
   ) {
     let noExportRootLayout: string | null = null;
     const noExportLayoutIds = route.layouts.map((_, index) =>
@@ -1141,7 +1193,61 @@ export async function buildPageElements<
       : element;
   };
 
-  return traceCreateComponentTree(() => {
+  // The page the render shows, and a sibling interception's own files, which
+  // the builder wires itself. The route wiring reports the rest.
+  if (recordSegmentModule) {
+    const leafTreePosition = route.routeSegments?.length ?? 0;
+    if (
+      !isSiblingIntercept &&
+      !retainsInterceptionSource &&
+      renderMode !== APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL
+    ) {
+      recordSegmentModule(effectivePageModule, "page", leafTreePosition + 1);
+    }
+    if (isSiblingIntercept && renderMode !== APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL) {
+      // An interception's tree positions count from the folder holding its
+      // marker.
+      const markerIndex =
+        opts?.interceptSourcePageSegments?.findIndex((segment) =>
+          ["(.)", "(..)", "(...)"].some((marker) => segment.startsWith(marker)),
+        ) ?? -1;
+      const interceptBase = markerIndex >= 0 ? markerIndex : leafTreePosition;
+      const interceptLeaf = interceptBase + (opts?.interceptBranchSegments?.length ?? 0);
+      for (const [index, layoutModule] of (opts?.interceptLayouts ?? []).entries()) {
+        const layoutSegments = opts?.interceptLayoutSegments?.[index];
+        recordSegmentModule(
+          layoutModule,
+          "layout",
+          layoutSegments ? interceptBase + layoutSegments.length : interceptLeaf,
+        );
+      }
+      recordSegmentModule(opts?.interceptPage, "page", interceptLeaf + 1);
+      for (const [modules, treePositions, convention] of [
+        [opts?.interceptErrors, opts?.interceptErrorTreePositions, "error"],
+        [opts?.interceptLoadings, opts?.interceptLoadingTreePositions, "loading"],
+        [opts?.interceptNotFounds, opts?.interceptNotFoundTreePositions, "not-found"],
+        [opts?.interceptForbiddens, opts?.interceptForbiddenTreePositions, "forbidden"],
+        [opts?.interceptUnauthorizeds, opts?.interceptUnauthorizedTreePositions, "unauthorized"],
+      ] as const) {
+        for (const [index, module] of (modules ?? []).entries()) {
+          const treePosition = treePositions?.[index];
+          recordSegmentModule(
+            module,
+            convention,
+            treePosition === undefined ? interceptLeaf : interceptBase + treePosition,
+          );
+        }
+      }
+      recordSegmentModule(
+        opts?.interceptNotFound,
+        "not-found",
+        opts?.interceptNotFoundTreePosition == null
+          ? interceptLeaf
+          : interceptBase + opts.interceptNotFoundTreePosition,
+      );
+    }
+  }
+  const pageElements = traceCreateComponentTree(() => {
     if (effectivePageModule) {
       traceGetLayoutOrPageModule(APP_PAGE_SEGMENT_KEY, () => effectivePageModule);
     }
@@ -1191,6 +1297,7 @@ export async function buildPageElements<
         : null,
       mountedLayouts,
       mountedSlots,
+      onRenderSegmentModule: recordSegmentModule,
       makeThenableParams,
       matchedParams: params,
       pageRenderDependency,
@@ -1226,6 +1333,22 @@ export async function buildPageElements<
         : null,
     });
   });
+
+  if (segmentFiles) {
+    const { assertAppPageSegmentDefaultExports, createAppPageSegmentPagePath } =
+      await import("./app-segment-default-export.js");
+    // Like Next.js, the render names every segment by its App path: an
+    // interception's is the intercepting route's.
+    const isIntercepting = !!opts?.interceptSlotKey && !!opts.interceptPage;
+    assertAppPageSegmentDefaultExports(
+      createAppPageSegmentPagePath(
+        (isIntercepting ? opts?.interceptSourcePageSegments : null) ?? route.routeSegments ?? [],
+      ),
+      segmentFiles,
+      { bailsOutOfDynamicSegments: isPrerenderingRender },
+    );
+  }
+  return pageElements;
 }
 
 /**

@@ -191,12 +191,13 @@ describe("App Router next.config.js features (generateRscEntry)", () => {
     // module for Pages fallbacks. That bridge must expose the Pages API
     // dispatcher as well as page rendering, and the loaded page's data kind
     // for a render whose cache entry every host shares, and the custom `_app`
-    // for the prerender's static-paths endpoint.
+    // and `_error` for the prerender's static-paths endpoint.
     const code = generateSsrEntry(true);
 
     expect(code).toContain(`export {
   __ensureInstrumentation,
   getPagesAppComponent,
+  getPagesErrorPageRoute,
   getRuntimePageDataKind,
   handleApiRoute,
   matchApiRoute,

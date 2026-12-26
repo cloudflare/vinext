@@ -31,6 +31,20 @@ const nextConfig = {
   },
   async redirects() {
     return [
+      // Used by Vitest: pages-router.test.ts — an image source at a build
+      // asset URL stays immutable after it redirects.
+      {
+        source: "/_next/static/media/image-source-alias.png",
+        destination: "/heart.png",
+        permanent: false,
+      },
+      // Outside the build's media output, the same redirect keeps the
+      // must-revalidate policy, as Next.js' `isStatic` covers media only.
+      {
+        source: "/_next/static/image-source-alias.png",
+        destination: "/heart.png",
+        permanent: false,
+      },
       {
         source: "/old-about",
         destination: "/about",
