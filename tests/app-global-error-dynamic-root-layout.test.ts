@@ -9,6 +9,12 @@
  * `dynamic = "force-dynamic"`. Next.js prerenders neither `/` nor
  * `/_not-found` (the layout's segment config makes both dynamic), so
  * `next build` passes and the page renders global-error at runtime.
+ *
+ * The production server answers that page with the error document, which
+ * global-error renders into on the client once it hydrates. The upstream
+ * assertions on the rendered global-error (its text, and the style
+ * global-error.tsx imports) need a browser, so they run in the Next.js
+ * deploy suite, not here.
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -30,6 +36,8 @@ describe.each(FIXTURES)("App Router throwing root layout with %s (prerender)", (
   let loggedErrors: string[];
   let exportOutDir: string;
   let exportRoutes: PrerenderRouteResult[];
+  let server: import("node:http").Server | undefined;
+  let baseUrl: string;
 
   beforeAll(async () => {
     const rscBundlePath = await buildAppFixture(fixtureDir);
@@ -60,9 +68,23 @@ describe.each(FIXTURES)("App Router throwing root layout with %s (prerender)", (
     } finally {
       consoleError.mockRestore();
     }
+
+    // The production server of the same build renders / and the 404 at
+    // runtime.
+    const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
+    ({ server } = await startProdServer({
+      port: 0,
+      host: "127.0.0.1",
+      outDir: path.dirname(path.dirname(rscBundlePath)),
+      noCompression: true,
+    }));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Production server did not bind");
+    baseUrl = `http://127.0.0.1:${address.port}`;
   }, 180_000);
 
   afterAll(() => {
+    server?.close();
     if (outDir) fs.rmSync(outDir, { recursive: true, force: true });
     if (exportOutDir) fs.rmSync(exportOutDir, { recursive: true, force: true });
   });
@@ -97,5 +119,13 @@ describe.each(FIXTURES)("App Router throwing root layout with %s (prerender)", (
         "Route uses dynamic rendering (force-dynamic or revalidate=0) which is not supported with output: 'export'",
     });
     expect(fs.existsSync(path.join(exportOutDir, "404.html"))).toBe(false);
+  });
+
+  // At runtime the throwing root layout answers the error document, which
+  // global-error renders into on the client once it hydrates.
+  it("renders / at runtime as the error document", async () => {
+    const res = await fetch(`${baseUrl}/`);
+    expect(res.status).toBe(500);
+    expect(await res.text()).toContain('<html id="__next_error__">');
   });
 });
