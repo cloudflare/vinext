@@ -1451,13 +1451,12 @@ export function createAppBrowserNavigationController(
         // navigation commit does, so a later traversal refetches each from the
         // URL it now shows. Like a navigation's history write, that runs when
         // React starts committing this render: a render that suspends or is
-        // superseded never shows, so it never describes the entry. Its BFCache
-        // IDs come from the same merged state: the action's own map lacks the
-        // slots the planner preserved, so it would not match those slot paths.
+        // superseded never shows, so it never describes the entry. It leaves
+        // the BFCache IDs the sync below writes as they are.
         pendingRenderHistoryMetadataWrites.set(dispatchedState.renderId, () => {
           syncHistoryStatePreviousNextUrl(
             approvedRevalidationCommit.previousNextUrl,
-            dispatchedState.bfcacheIds,
+            undefined,
             dispatchedState,
           );
         });

@@ -6056,7 +6056,7 @@ describe("app browser navigation controller", () => {
       expect(syncHistoryStatePreviousNextUrl).toHaveBeenCalledTimes(2);
       expect(syncHistoryStatePreviousNextUrl).toHaveBeenLastCalledWith(
         null,
-        stateRef.current.bfcacheIds,
+        undefined,
         expect.objectContaining({
           navigationSnapshot: stateRef.current.navigationSnapshot,
           slotBindings: stateRef.current.slotBindings,
@@ -6124,84 +6124,6 @@ describe("app browser navigation controller", () => {
         expect.objectContaining({ renderId: committed.renderId, routeId: committed.routeId }),
         expect.objectContaining({ renderId: recovered.renderId, routeId: recovered.routeId }),
       ]);
-    } finally {
-      detach();
-    }
-  });
-
-  it("records the BFCache IDs of slots a same-URL server action render preserves", async () => {
-    const rootLayout = React.createElement("div", null, "root layout");
-    const dashboardLayout = React.createElement("div", null, "dashboard layout");
-    const modalSlot = React.createElement("div", null, "modal");
-    const modalSlotId = AppElementsWire.encodeSlotId("modal", "/dashboard");
-    const modalBinding = {
-      ownerLayoutId: "layout:/dashboard",
-      slotId: modalSlotId,
-      state: "active",
-    } satisfies AppElementsSlotBinding;
-    const initialState = createState({
-      bfcacheIds: {
-        "layout:/": "0",
-        "layout:/dashboard": "_b_4_",
-        [modalSlotId]: "_b_5_",
-      },
-      elements: createResolvedElements(
-        "route:/dashboard",
-        "/",
-        null,
-        {
-          "layout:/": rootLayout,
-          "layout:/dashboard": dashboardLayout,
-          [modalSlotId]: modalSlot,
-        },
-        ["layout:/", "layout:/dashboard"],
-        [modalBinding],
-      ),
-      layoutIds: ["layout:/", "layout:/dashboard"],
-      navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/dashboard", {}),
-      routeId: "route:/dashboard",
-      slotBindings: [modalBinding],
-    });
-    const syncHistoryStatePreviousNextUrl = vi.fn();
-    const { controller, detach, stateRef } = createControllerHarness(initialState, {
-      syncHistoryStatePreviousNextUrl,
-    });
-    stubWindow("https://example.com/dashboard");
-
-    try {
-      // The action's render skips the reusable dashboard layout and resolves
-      // the modal slot to its default, so its own BFCache map has no ID for
-      // the modal. The committed tree keeps the modal and its ID.
-      await controller.commitSameUrlNavigatePayload(
-        Promise.resolve(
-          createResolvedElements(
-            "route:/dashboard",
-            "/",
-            null,
-            {
-              [APP_SKIPPED_LAYOUT_IDS_KEY]: ["layout:/dashboard"],
-              "page:/dashboard": React.createElement("main", null, "dashboard"),
-            },
-            ["layout:/", "layout:/dashboard"],
-            [{ ownerLayoutId: "layout:/dashboard", slotId: modalSlotId, state: "default" }],
-          ),
-        ),
-        stateRef.current.navigationSnapshot,
-        { data: "saved", ok: true },
-      );
-      expect(stateRef.current.elements[modalSlotId]).toBe(modalSlot);
-      expect(stateRef.current.bfcacheIds[modalSlotId]).toBe("_b_5_");
-
-      controller.beginNavigationRenderCommit(stateRef.current.renderId);
-      controller.commitNavigationRender(stateRef.current.renderId);
-
-      // The entry pairs the committed slots with the committed IDs, so a
-      // later traversal restores the modal under the ID it was shown with.
-      expect(syncHistoryStatePreviousNextUrl).toHaveBeenLastCalledWith(
-        null,
-        stateRef.current.bfcacheIds,
-        expect.objectContaining({ slotBindings: stateRef.current.slotBindings }),
-      );
     } finally {
       detach();
     }

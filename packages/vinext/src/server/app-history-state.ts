@@ -11,8 +11,6 @@ const VINEXT_EXTERNAL_HISTORY_STATE_KEY = "__vinext_externalHistoryState";
 const VINEXT_TREE_SNAPSHOT_ID_HISTORY_STATE_KEY = "__vinext_treeSnapshotId";
 const VINEXT_TREE_SNAPSHOT_CLAIMED_HISTORY_STATE_KEY = "__vinext_treeSnapshotClaimed";
 const VINEXT_ACTIVE_SLOT_PATHS_HISTORY_STATE_KEY = "__vinext_activeSlotPaths";
-// Written by earlier versions; read only for traversal source discovery.
-const VINEXT_LEGACY_ACTIVE_ROUTE_PATHS_HISTORY_STATE_KEY = "__vinext_activeRoutePaths";
 
 type HistoryStateRecord = {
   [key: string]: unknown;
@@ -394,9 +392,9 @@ function isTreeSnapshotId(value: unknown): value is string {
  * The slots a traversal to an entry keeps, each with the URL it was rendered
  * at, or null when the entry can't name them: an entry a raw history write
  * created (a shallow write moves the URL without a render, so the slots it
- * copied may not be the ones it shows) or one an earlier bundle wrote. A
- * traversal to such an entry merges its retained renders unconstrained, as
- * before slots were kept with their URLs.
+ * copied may not be the ones it shows). A traversal to such an entry merges
+ * its retained renders unconstrained, as before slots were kept with their
+ * URLs.
  */
 export function readHistoryStateTraversalKeptSlotPaths(
   state: unknown,
@@ -408,10 +406,8 @@ export function readHistoryStateTraversalKeptSlotPaths(
  * The URLs a traversal to an entry refetches the slots it kept from, without
  * basePath. An entry that can't name its slots' URLs (see
  * readHistoryStateTraversalKeptSlotPaths) has them refetched at their pathnames
- * with the traversal URL's search, as before: that is the pathnames of the
- * slots a raw history write copied, or those an earlier bundle recorded under
- * `__vinext_activeRoutePaths`. History state outlives the document, so a
- * traversal after a reload onto a newer bundle can start from such an entry.
+ * with the traversal URL's search, as before: the pathnames of the slots a raw
+ * history write copied.
  */
 export function readHistoryStateTraversalSourcePaths(
   state: unknown,
@@ -420,18 +416,11 @@ export function readHistoryStateTraversalSourcePaths(
   const keptSlotPaths = readHistoryStateTraversalKeptSlotPaths(state);
   if (keptSlotPaths !== null) return keptSlotPaths;
   const copiedSlotPaths = readHistoryStateActiveSlotPaths(state);
-  const pathnames =
-    copiedSlotPaths === null
-      ? readHistoryStateRecord(state)?.[VINEXT_LEGACY_ACTIVE_ROUTE_PATHS_HISTORY_STATE_KEY]
-      : copiedSlotPaths.map(({ pathAndSearch }) => {
-          const searchIndex = pathAndSearch.indexOf("?");
-          return searchIndex === -1 ? pathAndSearch : pathAndSearch.slice(0, searchIndex);
-        });
-  if (!Array.isArray(pathnames)) return null;
+  if (copiedSlotPaths === null) return null;
   const sourcePaths = new Set<string>();
-  for (const pathname of pathnames) {
-    // Pathnames only, on the current origin: history state is page-writable.
-    if (!isSameOriginRefreshPathAndSearch(pathname) || pathname.includes("?")) return null;
+  for (const { pathAndSearch } of copiedSlotPaths) {
+    const searchIndex = pathAndSearch.indexOf("?");
+    const pathname = searchIndex === -1 ? pathAndSearch : pathAndSearch.slice(0, searchIndex);
     sourcePaths.add(`${pathname}${traversalSearch}`);
   }
   return sourcePaths.size > 0 ? [...sourcePaths].map((pathAndSearch) => ({ pathAndSearch })) : null;
