@@ -481,7 +481,7 @@ describe("Cloudflare Workers Response Store adapter", () => {
     );
     assert.match(
       await redirect.text(),
-      /NEXT_REDIRECT;;https%3A%2F%2Ftenant-a\.test%2Fstatic-default/,
+      /NEXT_REDIRECT;replace;https:\/\/tenant-a\.test\/static-default;307;/,
     );
   });
 
