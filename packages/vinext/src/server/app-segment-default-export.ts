@@ -196,11 +196,16 @@ export function assertAppPageSegmentDefaultExports(
       CONVENTION_ORDER[left.convention] - CONVENTION_ORDER[right.convention],
   );
   const checked = new Set<object>();
-  const bailsOutAt = createDynamicSegmentBailoutCheck();
+  let forceStatic = false;
   for (const { module, convention } of ordered) {
-    if (bailsOutOfDynamicSegments && (convention === "layout" || convention === "page")) {
-      const bailout = bailsOutAt(module);
-      if (bailout) return bailout;
+    if (bailsOutOfDynamicSegments && module && (convention === "layout" || convention === "page")) {
+      const dynamic = module.dynamic;
+      if (dynamic === "force-dynamic") return "force-dynamic";
+      // `dynamic = "error"` keeps the force-static it inherits.
+      if (typeof dynamic === "string" && dynamic !== "error") {
+        forceStatic = dynamic === "force-static";
+      }
+      if (module.revalidate === 0 && !forceStatic) return "revalidate";
     }
     if (!module || checked.has(module)) continue;
     checked.add(module);
@@ -216,41 +221,3 @@ export function assertAppPageSegmentDefaultExports(
  * "force-dynamic"`, or `revalidate = 0` without force-static in effect.
  */
 export type DynamicSegmentBailout = "force-dynamic" | "revalidate";
-
-/**
- * Returns a check that, called on each layout (or page) module from the root
- * down, returns the config the render bails out at in that segment, as
- * createComponentTreeInternal reads it: `dynamic` before `revalidate`, and a
- * segment that sets `dynamic`, other than to "error", deciding whether
- * force-static is in effect from there down.
- */
-function createDynamicSegmentBailoutCheck(): (
-  module: SegmentModule,
-) => DynamicSegmentBailout | null {
-  let forceStatic = false;
-  return (module) => {
-    if (!module) return null;
-    const dynamic = module.dynamic;
-    if (dynamic === "force-dynamic") return "force-dynamic";
-    // `dynamic = "error"` keeps the force-static it inherits.
-    if (typeof dynamic === "string" && dynamic !== "error") {
-      forceStatic = dynamic === "force-static";
-    }
-    return module.revalidate === 0 && !forceStatic ? "revalidate" : null;
-  };
-}
-
-/**
- * The config a prerender of the given layout and page modules, from the root
- * down, first bails out at, or null.
- */
-export function findDynamicSegmentBailout(
-  modules: readonly SegmentModule[],
-): DynamicSegmentBailout | null {
-  const bailsOutAt = createDynamicSegmentBailoutCheck();
-  for (const module of modules) {
-    const bailout = bailsOutAt(module);
-    if (bailout) return bailout;
-  }
-  return null;
-}

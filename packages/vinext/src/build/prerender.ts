@@ -68,6 +68,7 @@ import {
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
   VINEXT_PRERENDER_SECRET_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
+  VINEXT_PRERENDER_STATIC_EXPORT_HEADER,
 } from "../server/headers.js";
 import {
   encodePrerenderRouteParams,
@@ -2642,7 +2643,12 @@ export async function prerenderApp({
           : PRERENDER_NOT_FOUND_PATH;
       const notFoundRequest = new Request(
         `http://localhost${config.basePath ?? ""}${notFoundPath}`,
-        { headers: { [VINEXT_PRERENDER_NOT_FOUND_HEADER]: "1" } },
+        {
+          headers: {
+            [VINEXT_PRERENDER_NOT_FOUND_HEADER]: "1",
+            ...(mode === "export" ? { [VINEXT_PRERENDER_STATIC_EXPORT_HEADER]: "1" } : {}),
+          },
+        },
       );
       const notFoundRes = await runWithHeadersContext(
         headersContextFromRequest(notFoundRequest),
@@ -2677,9 +2683,9 @@ export async function prerenderApp({
       } else if (readPrerenderCacheLifeHeader(notFoundRes.headers)?.revalidate === 0) {
         // A dynamic /_not-found page (its segment config has `revalidate = 0`
         // or `dynamic = "force-dynamic"`) renders at runtime, as next build
-        // leaves it: no 404.html. A static export skips one left by
-        // `revalidate = 0` the same way, but renders a force-dynamic one,
-        // which fails the export (createComponentTreeInternal).
+        // leaves it: no 404.html. A static export's render of it leaves it out
+        // the same way when it bails out at `revalidate = 0`, but fails the
+        // export at a force-dynamic segment (createComponentTreeInternal).
         await notFoundRes.body?.cancel();
         if (
           mode === "export" &&
