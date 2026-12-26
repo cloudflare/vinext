@@ -19,6 +19,7 @@
  */
 
 import {
+  getAfterPhaseRequestApiError,
   getHeadersAccessPhase,
   isDraftModeEnabled,
   markDynamicUsage as _markDynamic,
@@ -27,7 +28,8 @@ import { getOrCreateAls } from "./internal/als-registry.js";
 import { sha256Hex } from "../utils/hash.js";
 import { isInsideUnifiedScope, getRequestContext } from "./unified-request-context.js";
 import { cacheForRequest } from "./cache-for-request.js";
-import { workUnitAsyncStorage } from "./internal/work-unit-async-storage.js";
+import { workUnitAsyncStorage, type WorkUnitStore } from "./internal/work-unit-async-storage.js";
+import { recordUseCacheInvalidDynamicUsageError } from "./internal/headers-state.js";
 import { makeHangingPromise } from "./internal/make-hanging-promise.js";
 import { isInsideWorkStoreScope } from "./internal/work-store-scope.js";
 import { encodeCacheTag, encodeCacheTags } from "../utils/encode-cache-tag.js";
@@ -315,6 +317,9 @@ const _resolvedIOPromise: Promise<void> = Promise.resolve(undefined);
  * resolves immediately — matching the browser/client implementation.
  */
 export function io(): Promise<void> {
+  // Like Next.js, io() throws in the after() work of a page render.
+  const afterPhaseError = getAfterPhaseRequestApiError("io");
+  if (afterPhaseError) throw afterPhaseError;
   const workUnitStore = workUnitAsyncStorage.getStore();
 
   if (workUnitStore) {
@@ -362,6 +367,160 @@ export function unstable_io(): Promise<void> {
 }
 
 let _unstableIoWarned = false;
+
+// ---------------------------------------------------------------------------
+// navigation / prefetch — Cache Components render-stage boundaries
+// ---------------------------------------------------------------------------
+
+type RenderStageApi = "navigation" | "prefetch";
+
+// What each boundary holds content back for, in Next.js's messages.
+const RENDER_STAGE_WORDING: Record<RenderStageApi, { purpose: string; reached: string }> = {
+  navigation: {
+    purpose: "the subsequent code must only run during an actual navigation",
+    reached: "a navigation",
+  },
+  prefetch: {
+    purpose: "the subsequent code must not run in the app shell",
+    reached: "a prefetch",
+  },
+};
+
+// Next.js names `workStore.route`; vinext's prerender store carries it, and a
+// request has its pathname (or the route whose `generateStaticParams` runs).
+function renderStageRoute(workUnitStore: WorkUnitStore | undefined): string {
+  if (workUnitStore && "route" in workUnitStore && workUnitStore.route) {
+    return workUnitStore.route;
+  }
+  if (isInsideUnifiedScope()) {
+    const ctx = getRequestContext();
+    const route = ctx.headersContext?.staticParamsRoute ?? ctx.serverContext?.pathname;
+    if (route) return route;
+  }
+  return "unknown";
+}
+
+function createMissingRequestStoreError(api: RenderStageApi): Error {
+  return new Error(
+    `\`${api}\` was called outside a request scope. Read more: https://nextjs.org/docs/messages/next-dynamic-api-wrong-context`,
+  );
+}
+
+// Whether the innermost cache scope is an unstable_cache() callback, which
+// Next.js tracks as its `unstable-cache` work unit. vinext marks it with its
+// own scope; a "use cache" function the callback calls is a `cache` work unit.
+function isInnermostUnstableCacheScope(): boolean {
+  const callback = _unstableCacheCallbackAls.getStore();
+  return callback !== undefined && callback.useCacheContext === _useCacheContextAls.getStore();
+}
+
+/**
+ * Shared implementation of `navigation()` and `prefetch()`.
+ *
+ * Ported from Next.js: packages/next/src/server/request/cache-stages.ts
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/request/cache-stages.ts
+ *
+ * vinext has no staged rendering yet (App Shells and runtime prefetches,
+ * #1614), so the branches Next.js takes without `stagedRendering` apply: a
+ * request and a static prerender resolve at once, and a runtime prerender
+ * hangs, as it does in a runtime shell that never reaches the stage.
+ */
+function renderStageBoundary(api: RenderStageApi, caller: () => Promise<void>): Promise<void> {
+  // Like Next.js's browser build of next/cache (packages/next/cache.js).
+  if (typeof window !== "undefined") {
+    throw new Error(`\`${api}\` is only available in a Server Component.`);
+  }
+  if (!isInsideWorkStoreScope()) throw createMissingRequestStoreError(api);
+
+  const workUnitStore = workUnitAsyncStorage.getStore();
+  const route = renderStageRoute(workUnitStore);
+  const { purpose, reached } = RENDER_STAGE_WORDING[api];
+  const requiresCacheComponents = () =>
+    new Error(
+      `Route ${route} used \`${api}()\`, which requires Cache Components to be enabled. Learn more: https://nextjs.org/docs/app/api-reference/config/next-config-js/cacheComponents`,
+    );
+  // vinext runs requests without a work unit when Cache Components is off.
+  if (String(process.env.__NEXT_CACHE_COMPONENTS) !== "true") throw requiresCacheComponents();
+  if (!workUnitStore) throw createMissingRequestStoreError(api);
+  // Like Next.js, it throws in the after() work of a page render, before the
+  // checks of its work unit.
+  const afterPhaseError = getAfterPhaseRequestApiError(api);
+  if (afterPhaseError) throw afterPhaseError;
+
+  if (isInnermostUnstableCacheScope()) {
+    throw createUnstableCacheStageError(api, route, purpose, reached);
+  }
+
+  switch (workUnitStore.type) {
+    case "request":
+    case "prerender":
+      return Promise.resolve(undefined);
+    case "prerender-runtime":
+      return makeHangingPromise(workUnitStore.renderSignal, route, `\`${api}()\``);
+    case "cache":
+    case "private-cache": {
+      const directive = workUnitStore.type === "cache" ? '"use cache"' : '"use cache: private"';
+      const error = new Error(
+        `Route ${route} used \`${api}()\` inside ${directive}. This is not currently supported. Instead, move the "use cache" directive to a function that's called below \`await ${api}()\`, so that the cached content is deferred to the ${api} without caching the stage boundary itself. See more info here: https://nextjs.org/docs/messages/next-request-in-use-cache`,
+      );
+      Error.captureStackTrace?.(error, caller);
+      recordUseCacheInvalidDynamicUsageError(error);
+      throw error;
+    }
+    case "unstable-cache":
+      throw createUnstableCacheStageError(api, route, purpose, reached);
+    case "generate-static-params":
+      throw new Error(
+        `Route ${route} used \`${api}()\` inside \`generateStaticParams\`. This is not supported because \`generateStaticParams\` runs at build time without ${reached}. Read more: https://nextjs.org/docs/messages/next-dynamic-api-wrong-context`,
+      );
+    case "prerender-client":
+      // Next.js throws its InvariantError here.
+      throw new Error(
+        `Invariant: \`${api}\` must not be used within a Client Component. Next.js should be preventing \`${api}\` from being included in Client Components statically, but did not in this case. This is a bug in Next.js.`,
+      );
+    case "prerender-legacy":
+      // Not reachable with Cache Components on, as in Next.js.
+      throw requiresCacheComponents();
+    default:
+      workUnitStore satisfies never;
+      return Promise.resolve(undefined);
+  }
+}
+
+function createUnstableCacheStageError(
+  api: RenderStageApi,
+  route: string,
+  purpose: string,
+  reached: string,
+): Error {
+  return new Error(
+    `Route ${route} used \`${api}()\` inside a function cached with \`unstable_cache()\`. The \`${api}()\` function is used to indicate ${purpose}, but \`unstable_cache()\` caches must be able to be produced before ${reached}, so this function is not allowed in this scope. See more info here: https://nextjs.org/docs/app/api-reference/functions/unstable_cache`,
+  );
+}
+
+/**
+ * Marks that the code below it should be deferred to an actual navigation
+ * rather than rendered in a runtime prefetch. It resolves at once in a request
+ * render and a static prerender. Requires Cache Components.
+ *
+ * Ported from Next.js: packages/next/src/server/request/cache-stages.ts
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/request/cache-stages.ts
+ */
+export function navigation(): Promise<void> {
+  return renderStageBoundary("navigation", navigation);
+}
+
+/**
+ * Marks that the code below it should be excluded from the app shell and
+ * deferred to a prefetch or a navigation. It resolves at once in a request
+ * render and a static prerender. Requires Cache Components.
+ *
+ * Ported from Next.js: packages/next/src/server/request/cache-stages.ts
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/request/cache-stages.ts
+ */
+export function prefetch(): Promise<void> {
+  return renderStageBoundary("prefetch", prefetch);
+}
 
 // ---------------------------------------------------------------------------
 // cacheLife / cacheTag — Next.js 15+ "use cache" APIs
@@ -934,4 +1093,6 @@ export default {
   cacheTag,
   unstable_cacheLife,
   unstable_cacheTag,
+  navigation,
+  prefetch,
 };

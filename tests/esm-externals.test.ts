@@ -170,9 +170,13 @@ describe("ESM externals", () => {
     expect(clientCode).not.toContain("process.browser");
     expect(clientCode).not.toContain("Browser only");
 
-    const externals = JSON.parse(
+    const manifest = JSON.parse(
       fs.readFileSync(path.join(root, "dist", "server", "vinext-externals.json"), "utf8"),
-    ) as string[];
+    ) as { packages: string[]; unresolved: string[] };
+    const externals = manifest.packages;
+    // Vite resolves and externalizes each of these before the manifest
+    // plugin's last `resolveId`, so standalone output requires them.
+    expect(manifest.unresolved).toEqual([]);
     expect(externals).toEqual(
       expect.arrayContaining([
         "esm-package1",

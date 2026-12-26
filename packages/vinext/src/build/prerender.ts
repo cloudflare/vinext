@@ -61,11 +61,16 @@ import {
   VINEXT_PRERENDER_REWRITTEN_HEADER,
   VINEXT_PRERENDER_METADATA_ROUTES_PATH,
   VINEXT_PRERENDER_NOT_FOUND_HEADER,
+  VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR,
+  VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR,
+  VINEXT_PRERENDER_NOT_FOUND_DYNAMIC,
+  VINEXT_PRERENDER_NOT_FOUND_FORCE_DYNAMIC,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_SPECIAL_ERROR_HEADER,
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
   VINEXT_PRERENDER_SECRET_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
+  VINEXT_PRERENDER_STATIC_EXPORT_HEADER,
 } from "../server/headers.js";
 import {
   encodePrerenderRouteParams,
@@ -156,6 +161,20 @@ class PrerenderUserFunctionError extends Error {
 // segment). Next.js throws from build/static-paths/app.ts validateParams,
 // which fails `next build` in every mode, so prerenderApp marks it fatal too.
 class InvalidStaticParamsError extends Error {}
+
+/**
+ * Next.js's build output for a page whose prerender threw: the path, then the
+ * error.
+ * Ported from Next.js: packages/next/src/export/worker.ts
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/export/worker.ts
+ */
+function formatPrerenderRenderError(urlPath: string, error: string): string {
+  return `Error occurred prerendering page "${urlPath}". Read more: https://nextjs.org/docs/messages/prerender-error\n${error}`;
+}
+
+// The prod server marked a Pages render whose data methods `next build`
+// rejects (x-vinext-prerender-render-error), so the route fails the build.
+class PrerenderPagesRenderError extends Error {}
 
 type PrerenderEndpointError = { message: string; stack?: string; page?: string };
 
@@ -1074,8 +1093,74 @@ export async function prerenderPages({
       });
     };
 
+    // `next build` checks each page module's data methods without routing
+    // (build/utils.ts `isPageStatic`) and prerenders a static page by its page
+    // path (export/worker.ts), so a redirect, rewrite or middleware answering
+    // the page's URL doesn't hide a data-method error. When the routed render
+    // didn't reach a page without dynamic segments, check its module through
+    // the static-paths endpoint, which throws the usage error `next build`
+    // fails on, and never calls getStaticPaths for such a page. A dynamic page
+    // was already checked there while its paths were collected, which must
+    // not call its getStaticPaths again. One check per page, whatever its
+    // locales.
+    const shadowedPageChecks = new Map<string, Promise<void>>();
+    const assertShadowedPageDataMethods = (pattern: string): Promise<void> => {
+      let check = shadowedPageChecks.get(pattern);
+      if (!check) {
+        check = (async () => {
+          const search = new URLSearchParams({ pattern });
+          const res = await fetch(`${baseUrl}/__vinext/prerender/pages-static-paths?${search}`, {
+            headers: secretHeaders,
+          });
+          const text = await res.text();
+          if (res.status === 500) {
+            const error = new PrerenderUserFunctionError(parsePrerenderEndpointError(text));
+            logStaticPathsError(pattern, error);
+            throw error;
+          }
+        })();
+        shadowedPageChecks.set(pattern, check);
+      }
+      return check;
+    };
+
     // Build the bundlePageRoutes list from static file analysis + route info.
-    // getStaticPaths is fetched from the prod server via a prerender endpoint.
+    // getStaticPaths is fetched from the prod server via a prerender endpoint,
+    // which first runs `next build`'s checks of the page's data methods
+    // (pages-static-paths-usage.ts) and fails with their error.
+    const fetchPagesStaticPaths = async (
+      pattern: string,
+      { locales, defaultLocale }: { locales: string[]; defaultLocale: string },
+    ): Promise<{ paths: Array<StaticPathsEntry>; fallback: unknown }> => {
+      const search = new URLSearchParams({ pattern: pattern });
+      if (locales.length > 0) search.set("locales", JSON.stringify(locales));
+      if (defaultLocale) search.set("defaultLocale", defaultLocale);
+      const res = await fetch(`${baseUrl}/__vinext/prerender/pages-static-paths?${search}`, {
+        headers: secretHeaders,
+      });
+      const text = await res.text();
+      if (!res.ok) {
+        // A 500 carries the real error thrown by the user's getStaticPaths
+        // in the JSON body (app-prerender-endpoints.ts). Surface it so the
+        // route fails with the genuine message, matching Next.js — rather
+        // than swallowing it into a misleading no-static-params skip. Other
+        // statuses (e.g. 404 = disabled/stale secret) keep the warn-and-skip
+        // behavior. Refs cloudflare/vinext#1982
+        if (res.status === 500) {
+          throw new PrerenderUserFunctionError(parsePrerenderEndpointError(text));
+        }
+        console.warn(
+          `[vinext] Warning: /__vinext/prerender/pages-static-paths returned ${res.status} for ${pattern}. ` +
+            `Dynamic paths will be skipped. This may indicate a stale or missing prerender secret.`,
+        );
+        return { paths: [], fallback: false };
+      }
+      if (res.status === 204 || text === "null") return { paths: [], fallback: false };
+      return staticPathsFromJson(JSON.parse(text)) as {
+        paths: Array<StaticPathsEntry>;
+        fallback: unknown;
+      };
+    };
     const bundlePageRoutes: BundleRoute[] = routes.map((r) => ({
       pattern: r.pattern,
       isDynamic: r.isDynamic ?? false,
@@ -1083,37 +1168,8 @@ export async function prerenderPages({
       filePath: r.filePath,
       module: {
         getStaticPaths: r.isDynamic
-          ? async ({ locales, defaultLocale }: { locales: string[]; defaultLocale: string }) => {
-              const search = new URLSearchParams({ pattern: r.pattern });
-              if (locales.length > 0) search.set("locales", JSON.stringify(locales));
-              if (defaultLocale) search.set("defaultLocale", defaultLocale);
-              const res = await fetch(
-                `${baseUrl}/__vinext/prerender/pages-static-paths?${search}`,
-                { headers: secretHeaders },
-              );
-              const text = await res.text();
-              if (!res.ok) {
-                // A 500 carries the real error thrown by the user's getStaticPaths
-                // in the JSON body (app-prerender-endpoints.ts). Surface it so the
-                // route fails with the genuine message, matching Next.js — rather
-                // than swallowing it into a misleading no-static-params skip. Other
-                // statuses (e.g. 404 = disabled/stale secret) keep the warn-and-skip
-                // behavior. Refs cloudflare/vinext#1982
-                if (res.status === 500) {
-                  throw new PrerenderUserFunctionError(parsePrerenderEndpointError(text));
-                }
-                console.warn(
-                  `[vinext] Warning: /__vinext/prerender/pages-static-paths returned ${res.status} for ${r.pattern}. ` +
-                    `Dynamic paths will be skipped. This may indicate a stale or missing prerender secret.`,
-                );
-                return { paths: [], fallback: false };
-              }
-              if (res.status === 204 || text === "null") return { paths: [], fallback: false };
-              return staticPathsFromJson(JSON.parse(text)) as {
-                paths: Array<StaticPathsEntry>;
-                fallback: unknown;
-              };
-            }
+          ? (args: { locales: string[]; defaultLocale: string }) =>
+              fetchPagesStaticPaths(r.pattern, args)
           : undefined,
       },
     }));
@@ -1129,19 +1185,51 @@ export async function prerenderPages({
     };
     const pagesToRender: PageToRender[] = [];
 
+    // A custom `/404` that `next build` rejects fails the build here, and the
+    // dedicated 404 block below doesn't render it.
+    let custom404Rejected = false;
     for (const route of bundlePageRoutes) {
       // Skip Next.js special pages (_app, _document, _error)
       if (BLOCKED_PAGES.includes(route.pattern)) continue;
-      // `/404` is rendered by the dedicated 404 block below. Production serves
-      // it with a 404 status, so the generic static-page loop must not treat
-      // that non-2xx response as a prerender failure.
-      if (route.pattern === "/404") continue;
 
       const {
         type,
         revalidate: classifiedRevalidate,
         hasStaticProps = false,
+        hasStaticPaths = false,
       } = classifyPagesRoute(route.filePath);
+
+      // `next build` rejects a getStaticProps page without dynamic segments
+      // that exports getStaticPaths while it collects page data, before any
+      // render or getStaticProps call (build/utils.ts `isPageStatic`), for
+      // `/404` and `/500` too. The endpoint runs that check on the page
+      // module, and never calls getStaticPaths for this page. Static analysis
+      // keeps the request to the pages that export both.
+      if (!route.isDynamic && hasStaticPaths) {
+        try {
+          await fetchPagesStaticPaths(route.pattern, {
+            locales: [...(config.i18n?.locales ?? [])],
+            defaultLocale: config.i18n?.defaultLocale ?? "",
+          });
+        } catch (e) {
+          recordRenderError(e);
+          const fatal = e instanceof PrerenderUserFunctionError;
+          if (fatal) logStaticPathsError(route.pattern, e);
+          results.push({
+            route: route.pattern,
+            status: "error",
+            error: (e as Error).message,
+            ...(fatal ? { fatal: true as const } : {}),
+          });
+          if (route.pattern === "/404") custom404Rejected = true;
+          continue;
+        }
+      }
+
+      // `/404` is rendered by the dedicated 404 block below. Production serves
+      // it with a 404 status, so the generic static-page loop must not treat
+      // that non-2xx response as a prerender failure.
+      if (route.pattern === "/404") continue;
 
       // Route type detection uses static file analysis (classifyPagesRoute).
       // Rendering is always done via HTTP through a local prod server, so we
@@ -1331,6 +1419,27 @@ export async function prerenderPages({
         let result: PrerenderRouteResult;
         try {
           const response = await renderPage(urlPath);
+          // Checked before any status handling: whatever answers a marked
+          // render (an error page's 3xx, a `/500` page's 500) fails the build.
+          // Only the page render for this exact URL counts, not a proxied one.
+          if (
+            response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) ===
+              VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR &&
+            response.headers.get(VINEXT_PRERENDER_REWRITTEN_HEADER) === "0"
+          ) {
+            await response.body?.cancel();
+            throw new PrerenderPagesRenderError(
+              `renderPage returned ${response.status} for ${urlPath}`,
+            );
+          }
+          if (!route.isDynamic && response.headers.get(VINEXT_PRERENDER_REWRITTEN_HEADER) !== "0") {
+            try {
+              await assertShadowedPageDataMethods(route.pattern);
+            } catch (e) {
+              void response.body?.cancel().catch(() => {});
+              throw e;
+            }
+          }
           // Only the page render for this exact URL confirms "0". Rewrites to other
           // pages, files, API routes, or proxies may be request-conditional, so
           // leave those paths to runtime rather than freezing the build result.
@@ -1450,6 +1559,9 @@ export async function prerenderPages({
             route: route.pattern,
             status: "error",
             error: config.enablePrerenderSourceMaps ? getErrorMessageWithStack(err) : err.message,
+            ...(e instanceof PrerenderPagesRenderError || e instanceof PrerenderUserFunctionError
+              ? { fatal: true as const }
+              : {}),
           };
         }
         onProgress?.({
@@ -1473,11 +1585,45 @@ export async function prerenderPages({
     const hasErrorPage = findRouteFileWithExts(pagesDir, "_error", fileMatcher) !== null;
     for (const locale of config.i18n?.locales ?? [undefined]) {
       if (!hasCustom404 && !hasErrorPage) break;
+      if (custom404Rejected) break;
       try {
         const notFoundRes = await renderPage(
           localizePagesPath(hasCustom404 ? "/404" : PRERENDER_NOT_FOUND_PATH, locale, config.i18n),
           hasCustom404 ? {} : { [VINEXT_PRERENDER_NOT_FOUND_HEADER]: "1" },
         );
+        // As in the page loop, a marked render (a custom `/404` or `_error`
+        // whose data methods `next build` rejects) fails the build.
+        if (
+          notFoundRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) ===
+            VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR &&
+          notFoundRes.headers.get(VINEXT_PRERENDER_REWRITTEN_HEADER) === "0"
+        ) {
+          void notFoundRes.body?.cancel().catch(() => {});
+          results.push({
+            route: "/404",
+            status: "error",
+            error: `renderPage returned ${notFoundRes.status} for ${localizePagesPath("/404", locale, config.i18n)}`,
+            fatal: true,
+          });
+          continue;
+        }
+        // Without a custom `/404`, `next build` renders `_error` as the static
+        // 404 (build/index.ts), so a redirect of the not-found path, such as
+        // a catch-all, doesn't hide `_error`'s data-method errors either.
+        if (notFoundRes.headers.get(VINEXT_PRERENDER_REWRITTEN_HEADER) !== "0") {
+          try {
+            await assertShadowedPageDataMethods(hasCustom404 ? "/404" : "/_error");
+          } catch (e) {
+            void notFoundRes.body?.cancel().catch(() => {});
+            results.push({
+              route: "/404",
+              status: "error",
+              error: (e as Error).message,
+              fatal: true,
+            });
+            continue;
+          }
+        }
         // Same rule as the page loop: a conditional rewrite of the 404 path to
         // another file, API, or page must not become the deployment-wide 404.
         if (
@@ -2260,7 +2406,9 @@ export async function prerenderApp({
               (response.headers.get(VINEXT_PRERENDER_REWRITTEN_HEADER) === "1" ||
                 (resumedRoute !== null && (resumedRoute !== routePattern || isFallback)));
             if (!ok || leftToRuntime || cacheControl.includes("no-store")) {
-              await response.body?.cancel();
+              // A render error's body is the error, which the build prints.
+              const errorText = fatal && !ok ? await response.text() : null;
+              if (errorText === null) await response.body?.cancel();
               return {
                 cacheControl,
                 leftToRuntime,
@@ -2272,6 +2420,7 @@ export async function prerenderApp({
                 tags: [],
                 status: response.status,
                 fatal,
+                errorText,
                 specialErrorLocation: null,
                 isSpecialError,
               };
@@ -2293,6 +2442,7 @@ export async function prerenderApp({
               status: response.status,
               tags: cacheTags,
               fatal: false,
+              errorText: null,
               specialErrorLocation: specialError?.location ?? null,
               isSpecialError,
             };
@@ -2306,11 +2456,19 @@ export async function prerenderApp({
           if (isSpeculative && !htmlRender.fatal) {
             return { route: routePattern, status: "skipped", reason: "dynamic" };
           }
+          if (htmlRender.fatal) {
+            const error = formatPrerenderRenderError(
+              urlPath,
+              htmlRender.errorText || `RSC handler returned ${htmlRender.status}`,
+            );
+            // Like next build's export worker, print it as the page fails.
+            console.error(error);
+            return { route: routePattern, status: "error", error, fatal: true };
+          }
           return {
             route: routePattern,
             status: "error",
             error: `RSC handler returned ${htmlRender.status}`,
-            ...(htmlRender.fatal ? { fatal: true as const } : {}),
           };
         }
 
@@ -2364,6 +2522,18 @@ export async function prerenderApp({
           const rscRes = await runWithHeadersContext(headersContextFromRequest(rscRequest), () =>
             rscHandler(rscRequest),
           );
+          if (rscRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1") {
+            // Same rule as the HTML render: a render error the page can't hide
+            // (a timed-out "use cache" fill) fails the build, even for a
+            // speculative render.
+            await rscRes.body?.cancel();
+            return {
+              route: routePattern,
+              status: "error",
+              error: `RSC fallback returned ${rscRes.status} for ${urlPath}`,
+              fatal: true,
+            };
+          }
           if (!rscRes.ok) {
             await rscRes.body?.cancel();
             throw new Error(
@@ -2504,13 +2674,68 @@ export async function prerenderApp({
           : PRERENDER_NOT_FOUND_PATH;
       const notFoundRequest = new Request(
         `http://localhost${config.basePath ?? ""}${notFoundPath}`,
-        { headers: { [VINEXT_PRERENDER_NOT_FOUND_HEADER]: "1" } },
+        {
+          headers: {
+            [VINEXT_PRERENDER_NOT_FOUND_HEADER]: "1",
+            ...(mode === "export" ? { [VINEXT_PRERENDER_STATIC_EXPORT_HEADER]: "1" } : {}),
+          },
+        },
       );
       const notFoundRes = await runWithHeadersContext(
         headersContextFromRequest(notFoundRequest),
         () => rscHandler(notFoundRequest),
       );
-      if (notFoundRes.status === 404) {
+      // Like next build's /_not-found prerender, an error of the not-found
+      // page's own render fails the build, not one of a dynamic route the
+      // nonexistent path reached. The fallback renderer answers that error
+      // with a 500 marked `not-found`.
+      if (
+        notFoundRes.status === 500 &&
+        notFoundRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) ===
+          VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR
+      ) {
+        const error = formatPrerenderRenderError(
+          "/_not-found",
+          (await notFoundRes.text()) || `RSC handler returned ${notFoundRes.status}`,
+        );
+        console.error(error);
+        results.push({ route: "/404", status: "error", error, fatal: true });
+      } else if (notFoundRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1") {
+        // Same rule as the route renders: a render error the page can't hide
+        // (a timed-out "use cache" fill) fails the build, as Next.js fails its
+        // `/_not-found` prerender.
+        await notFoundRes.body?.cancel();
+        results.push({
+          route: "/404",
+          status: "error",
+          error: `RSC handler returned ${notFoundRes.status}`,
+          fatal: true,
+        });
+      } else if (
+        notFoundRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) ===
+          VINEXT_PRERENDER_NOT_FOUND_DYNAMIC ||
+        notFoundRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) ===
+          VINEXT_PRERENDER_NOT_FOUND_FORCE_DYNAMIC
+      ) {
+        // A dynamic /_not-found page (its segment config has `revalidate = 0`
+        // or `dynamic = "force-dynamic"`) renders at runtime, as next build
+        // leaves it: no 404.html. A static export's render of it leaves it out
+        // the same way when it bails out at `revalidate = 0`, but fails the
+        // export at a force-dynamic segment (createComponentTreeInternal).
+        await notFoundRes.body?.cancel();
+        if (
+          mode === "export" &&
+          notFoundRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) ===
+            VINEXT_PRERENDER_NOT_FOUND_FORCE_DYNAMIC
+        ) {
+          results.push({
+            route: "/404",
+            status: "error",
+            error:
+              'Page with `dynamic = "force-dynamic"` couldn\'t be exported. `output: "export"` requires all pages be renderable statically because there is no runtime server to dynamically render routes in this output format. Learn more: https://nextjs.org/docs/app/building-your-application/deploying/static-exports',
+          });
+        }
+      } else if (notFoundRes.status === 404) {
         const html404 = await notFoundRes.text();
         results.push({
           route: "/404",

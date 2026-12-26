@@ -8,7 +8,7 @@
  * Previously housed in server/app-dev-server.ts.
  */
 import fs from "node:fs";
-import { buildAppRscManifestCode } from "./app-rsc-manifest.js";
+import { buildAppRscManifestCode, type AppRootSegmentPaths } from "./app-rsc-manifest.js";
 import { resolveEntryPath } from "./runtime-entry-module.js";
 import { VIRTUAL_USE_CACHE_MEMORY_SIZE } from "./use-cache-memory-size-module.js";
 import { toSlash } from "pathslash";
@@ -164,6 +164,8 @@ const routePatternPath = resolveEntryPath("../routing/route-pattern.js", import.
  * Passed from the Vite plugin where the full next.config.js is loaded.
  */
 type AppRouterConfig = {
+  /** The project root, which build issues name app files relative to. */
+  projectRoot?: string;
   /** Register the application's direct OpenTelemetry ESM loader in Node builds. */
   nodeOpenTelemetryLoader?: boolean;
   actionOwners?: Record<string, string[]> | null;
@@ -219,6 +221,8 @@ type AppRouterConfig = {
   inlineCss?: boolean;
   /** Enable standalone route-miss 404 handling (from experimental.globalNotFound). */
   globalNotFound?: boolean;
+  /** Load forbidden and unauthorized files (from experimental.authInterrupts). */
+  authInterrupts?: boolean;
   /** Enables Next.js Cache Components semantics for App Router document HTML. */
   cacheComponents?: boolean;
   /** Reads an MDX source's ESM exports, as the prerender listing does. */
@@ -241,6 +245,8 @@ type AppRouterConfig = {
   globalNotFoundPath?: string | null;
   /** Absolute path to `app/not-found.{tsx,ts,js,jsx}` when present. */
   appNotFoundPath?: string | null;
+  /** The app directory's own error, loading, forbidden and unauthorized files. */
+  appRootSegmentPaths?: AppRootSegmentPaths | null;
   /**
    * When true, the project has a `pages/` directory alongside the App Router.
    * The generated RSC entry exposes `/__vinext/prerender/pages-static-paths`
@@ -650,6 +656,7 @@ export const __imageConfig = ${JSON.stringify({
     contentSecurityPolicy: config?.imageConfig?.contentSecurityPolicy,
     minimumCacheTTL: config?.imageConfig?.minimumCacheTTL,
     maximumResponseBody: config?.imageConfig?.maximumResponseBody,
+    maximumRedirects: config?.imageConfig?.maximumRedirects,
   })};
 export const __clientBuildFiles = __pagesClientAssets.clientBuildFiles ?? [];
 // The matcher reads recorded prerenders, and this stage can run without the
@@ -891,6 +898,7 @@ export function generateRscEntry(
     contentSecurityPolicy: config?.imageConfig?.contentSecurityPolicy,
     minimumCacheTTL: config?.imageConfig?.minimumCacheTTL,
     maximumResponseBody: config?.imageConfig?.maximumResponseBody,
+    maximumRedirects: config?.imageConfig?.maximumRedirects,
   };
   const manifestCode = buildAppRscManifestCode({
     deferEagerImports: Boolean(instrumentationPath),
@@ -900,6 +908,8 @@ export function generateRscEntry(
     globalNotFoundPath:
       config?.globalNotFound === true ? (config.globalNotFoundPath ?? null) : null,
     appNotFoundPath: config?.appNotFoundPath ?? null,
+    appRootSegmentPaths: config?.appRootSegmentPaths ?? null,
+    projectRoot: config?.projectRoot,
   });
   const {
     imports,
@@ -914,6 +924,7 @@ export function generateRscEntry(
     rootLayoutVars,
     hasAppRootLayout,
     appNotFoundVar,
+    appRootSegmentLoaderVars,
     globalErrorVar,
     globalNotFoundImportSpecifier,
   } = manifestCode;
@@ -930,6 +941,14 @@ export function __ensureHybridPagesApplication(ctx) {
 async function __loadPrerenderPagesRoutes() {
   const __gspSsrEntry = await __ensureHybridPagesApplication();
   return __gspSsrEntry.pageRoutes;
+}
+async function __loadPrerenderPagesAppComponent() {
+  const __gspSsrEntry = await __ensureHybridPagesApplication();
+  return __gspSsrEntry.getPagesAppComponent?.() ?? null;
+}
+async function __loadPrerenderPagesErrorPageRoute() {
+  const __gspSsrEntry = await __ensureHybridPagesApplication();
+  return __gspSsrEntry.getPagesErrorPageRoute?.() ?? null;
 }
 `
     : "export function __ensureHybridPagesApplication() {}";
@@ -1172,6 +1191,17 @@ function __getNavigationFontOwners(route, interceptionId) {
     const intercept = interceptionId != null ? owners.intercepts[interceptionId] : undefined;
     return intercept ? [...owners.route, ...intercept] : owners.route;
   });
+}
+// The hrefs of the owners' font stylesheets (see plugins/font-css.ts); null,
+// every font's, those of every owner known so far.
+async function __getFontStylesheets(owners) {
+  if (owners == null) {
+    return import(/* @vite-ignore */ ${JSON.stringify(`/@id/__x00__${DEV_FONT_OWNERS_ID}?stylesheets`)}).then((m) => m.default);
+  }
+  const hrefs = await Promise.all(owners.map((owner) =>
+    import(/* @vite-ignore */ ${JSON.stringify(`/@id/__x00__${DEV_FONT_OWNERS_ID}?stylesheet=`)} + encodeURIComponent(owner)).then((m) => m.default),
+  ));
+  return [...new Set(hrefs.flat())];
 }`
     : `function __getFontOwners(route, render) {
   if (!__vinextFontOwners) return null;
@@ -1184,13 +1214,25 @@ function __getNavigationFontOwners(route, interceptionId) {
   if (!owners) return [];
   const intercept = interceptionId != null ? owners.intercepts?.[interceptionId] : undefined;
   return intercept ? [...(owners.route ?? []), ...intercept] : (owners.route ?? []);
+}
+// The hrefs of the owners' font stylesheets (see plugins/font-css.ts), from
+// the build's manifest, whatever modules this server has run.
+async function __getFontStylesheets(owners) {
+  const stylesheets = __vinextFontOwners?.stylesheets;
+  if (!stylesheets) return [];
+  return [...new Set((owners ?? Object.keys(stylesheets)).flatMap((owner) => stylesheets[owner] ?? []))];
 }`
 }
-function __getRouteFonts(owners) {
+// next.config's crossOrigin for the font stylesheets.
+const __fontCrossOrigin = ${JSON.stringify(crossOrigin ? { crossOrigin } : {})};
+async function __getRouteFonts(owners) {
   const styles = _getSSRFontStyles(owners);
   const preloads = _getSSRFontPreloads(owners);
   const links = _getSSRFontLinks(owners);
-  return styles.length > 0 || preloads.length > 0 || links.length > 0 ? { styles, preloads, links } : null;
+  const stylesheets = await __getFontStylesheets(owners);
+  return styles.length > 0 || preloads.length > 0 || links.length > 0 || stylesheets.length > 0
+    ? { styles, preloads, links, stylesheets, ...__fontCrossOrigin }
+    : null;
 }
 ${
   hasPagesDir
@@ -1454,8 +1496,17 @@ function __createFallbackRenderer() {
   globalErrorModule: ${globalErrorVar ? globalErrorVar : "null"},
   loadGlobalNotFoundModule: __loadGlobalNotFoundModule,
   globalNotFoundEnabled: ${config?.globalNotFound === true},
+  authInterrupts: ${config?.authInterrupts === true},
   hasAppRootLayout: ${hasAppRootLayout},
   appNotFoundModule: ${appNotFoundVar ?? "null"},
+  appRootSegmentLoaders: {
+    layout: ${appRootSegmentLoaderVars.layout ?? "null"},
+    template: ${appRootSegmentLoaderVars.template ?? "null"},
+    error: ${appRootSegmentLoaderVars.error ?? "null"},
+    loading: ${appRootSegmentLoaderVars.loading ?? "null"},
+    forbidden: ${appRootSegmentLoaderVars.forbidden ?? "null"},
+    unauthorized: ${appRootSegmentLoaderVars.unauthorized ?? "null"},
+  },
   metadataRoutes,
   ssrLoader() {
     return import.meta.viteRsc.loadModule("ssr", "index");
@@ -1466,6 +1517,8 @@ function __createFallbackRenderer() {
     getFontLinks: _getSSRFontLinks,
     getFontPreloads: _getSSRFontPreloads,
     getFontStyles: _getSSRFontStyles,
+    getFontStylesheets: __getFontStylesheets,
+    fontCrossOrigin: __fontCrossOrigin.crossOrigin,
   },
   makeThenableParams,
   sanitizer: __sanitizeErrorForClient,
@@ -1516,7 +1569,7 @@ function hasInterceptionId(interceptionId) {
 async function buildPageElements(route, params, routePath, pageRequest, displayPathname = routePath, scriptNonce) {
   // Hydrate lazy page/route-handler modules before any synchronous read.
   await __ensureRouteLoaded(route, pageRequest.opts);
-  const routeFonts = __getRouteFonts(
+  const routeFonts = await __getRouteFonts(
     await __getNavigationFontOwners(
       route,
       pageRequest?.opts?.interceptPage != null ? (pageRequest.opts.interceptionId ?? null) : null,
@@ -1533,6 +1586,7 @@ async function buildPageElements(route, params, routePath, pageRequest, displayP
     rootNotFoundModule: ${rootNotFoundVar ? rootNotFoundVar : "null"},
     rootForbiddenModule: ${rootForbiddenVar ? rootForbiddenVar : "null"},
     rootUnauthorizedModule: ${rootUnauthorizedVar ? rootUnauthorizedVar : "null"},
+    authInterrupts: ${config?.authInterrupts === true},
     metadataRoutes,
     basePath: __basePath,
     trailingSlash: __trailingSlash,
@@ -1725,6 +1779,7 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
           observePageSearchParamsAccess: buildOptions?.observePageSearchParamsAccess === true,
           isForceStatic: buildOptions?.isForceStatic === true,
           isUncacheableRender: buildOptions?.isUncacheableRender === true,
+          isStorableRender: buildOptions?.isStorableRender,
           routeTreeOnlyPrefetchShell: buildOptions?.routeTreeOnlyPrefetchShell === true,
           mountedLayouts: buildOptions?.mountedLayouts ?? null,
           serveStreamingMetadata: buildOptions?.serveStreamingMetadata,
@@ -2216,7 +2271,13 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       : ""
   }
   i18nConfig: __i18nConfig,
-  ${hasPagesDir ? `loadPrerenderPagesRoutes: __loadPrerenderPagesRoutes,` : ""}
+  ${
+    hasPagesDir
+      ? `loadPrerenderPagesRoutes: __loadPrerenderPagesRoutes,
+  loadPrerenderPagesAppComponent: __loadPrerenderPagesAppComponent,
+  loadPrerenderPagesErrorPageRoute: __loadPrerenderPagesErrorPageRoute,`
+      : ""
+  }
   ${
     (metadataRoutes?.length ?? 0) > 0
       ? `async getPrerenderMetadataRoutePaths(request) {

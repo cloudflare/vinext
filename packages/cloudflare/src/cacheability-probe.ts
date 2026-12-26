@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
+  CACHEABILITY_RENDER_ERROR_REASON,
   cacheabilityManifestRouteKey,
   cacheabilityRequestIdentity,
   cacheabilityRoutePathname,
@@ -753,8 +754,10 @@ export async function probeStagedWorkerCacheability(options: {
     if (
       result.state === "probe-failed" &&
       result.kind === "app-page" &&
-      result.status! >= 500 &&
-      result.reason === `route returned HTTP ${result.status}` &&
+      // A render error after the shell streamed with a 200 fails the page as
+      // one before it does.
+      ((result.status! >= 500 && result.reason === `route returned HTTP ${result.status}`) ||
+        result.reason === CACHEABILITY_RENDER_ERROR_REASON) &&
       target.route &&
       // A route the request stage may not move to, or a move without its
       // concrete pathname, fails as any other resolution below.

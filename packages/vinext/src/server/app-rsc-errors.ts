@@ -128,6 +128,43 @@ export function sanitizeErrorForClient(error: unknown, nodeEnv = process.env.NOD
   return sanitized;
 }
 
+/** The error a handler reports: the original behind a sanitized one. */
+function getReportableRscError(error: unknown): unknown {
+  return error && typeof error === "object" && ORIGINAL_SERVER_ERROR in error
+    ? Reflect.get(error, ORIGINAL_SERVER_ERROR)
+    : error;
+}
+
+function isClientSerializationError(error: unknown, nodeEnv: string | undefined): boolean {
+  return (
+    nodeEnv !== "production" &&
+    error instanceof Error &&
+    error.message.includes(
+      "Only plain objects, and a few built-ins, can be passed to Client Components",
+    )
+  );
+}
+
+/**
+ * Whether `createRscOnErrorHandler` passes `error` to `onRequestError`, given
+ * a request to report it on. A thrown string, a cancellation, a well-known
+ * control-flow digest (by prefix) and dev's serialization hint are not.
+ */
+export function isRscErrorReported(
+  error: unknown,
+  nodeEnv: string | undefined = process.env.NODE_ENV,
+): boolean {
+  const reportableError = getReportableRscError(error);
+  if (typeof reportableError === "string") return false;
+  if (isAppRenderAbortError(error) || isAppRenderAbortError(reportableError)) return false;
+  if (
+    (getDigestForWellKnownError(error) ?? getDigestForWellKnownError(reportableError)) !== undefined
+  ) {
+    return false;
+  }
+  return !isClientSerializationError(error, nodeEnv);
+}
+
 export function createRscOnErrorHandler(
   options: CreateRscOnErrorHandlerOptions,
 ): (error: unknown) => string | undefined {
@@ -168,10 +205,7 @@ export function createRscOnErrorHandler(
   return (error) => {
     const nodeEnv = options.nodeEnv ?? process.env.NODE_ENV;
     const isPrerender = process.env.VINEXT_PRERENDER === "1";
-    const reportableError =
-      error && typeof error === "object" && ORIGINAL_SERVER_ERROR in error
-        ? Reflect.get(error, ORIGINAL_SERVER_ERROR)
-        : error;
+    const reportableError = getReportableRscError(error);
 
     // Ported from Next.js: packages/next/src/server/app-render/create-error-handler.tsx
     // A thrown string is only hashed: not reported and not logged.
@@ -196,13 +230,7 @@ export function createRscOnErrorHandler(
       return wellKnownDigest;
     }
 
-    if (
-      nodeEnv !== "production" &&
-      error instanceof Error &&
-      error.message.includes(
-        "Only plain objects, and a few built-ins, can be passed to Client Components",
-      )
-    ) {
+    if (error instanceof Error && isClientSerializationError(error, nodeEnv)) {
       console.error(
         "[vinext] RSC serialization error: a non-plain object was passed from a Server Component to a Client Component.\n" +
           "\n" +
