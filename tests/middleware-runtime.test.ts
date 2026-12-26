@@ -3,6 +3,7 @@ import {
   executeMiddleware,
   runGeneratedMiddleware,
 } from "../packages/vinext/src/server/middleware-runtime.js";
+import { cookies } from "../packages/vinext/src/shims/headers.js";
 import { runWithExecutionContext } from "../packages/vinext/src/shims/request-context.js";
 import type { NextRequest } from "../packages/vinext/src/shims/server.js";
 
@@ -1320,6 +1321,42 @@ describe("middleware rewrite carrying x-middleware-next", () => {
 
     expect(result.continue).toBe(false);
     expect(result.redirectUrl).toBe("/elsewhere");
+  });
+});
+
+describe("cookies() in middleware without a request headers context", () => {
+  // Pages Router apps run middleware like this. Next.js builds the request store
+  // from the NextRequest for either router:
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/web/adapter.ts
+  async function readCookies(headers: HeadersInit) {
+    let seen: unknown;
+    const result = await executeMiddleware({
+      isProxy: true,
+      module: {
+        async proxy() {
+          const store = await cookies();
+          seen = { all: store.getAll(), session: store.get("session")?.value };
+          expect(await cookies()).toBe(store);
+        },
+      },
+      request: new Request("http://localhost:3000/dashboard", { headers }),
+    });
+    expect(result.continue).toBe(true);
+    return seen;
+  }
+
+  it("reads the request's cookies", async () => {
+    await expect(readCookies({ cookie: "session=abc; theme=dark" })).resolves.toEqual({
+      all: [
+        { name: "session", value: "abc" },
+        { name: "theme", value: "dark" },
+      ],
+      session: "abc",
+    });
+  });
+
+  it("is empty when the request has none", async () => {
+    await expect(readCookies({})).resolves.toEqual({ all: [], session: undefined });
   });
 });
 
