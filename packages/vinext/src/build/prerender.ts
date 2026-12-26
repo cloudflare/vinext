@@ -2673,6 +2673,11 @@ export async function prerenderApp({
           error: `RSC handler returned ${notFoundRes.status}`,
           fatal: true,
         });
+      } else if (readPrerenderCacheLifeHeader(notFoundRes.headers)?.revalidate === 0) {
+        // A dynamic /_not-found page (its segment config has `revalidate = 0`
+        // or `dynamic = "force-dynamic"`) renders at runtime, as next build
+        // leaves it: no 404.html.
+        await notFoundRes.body?.cancel();
       } else if (notFoundRes.status === 404) {
         const html404 = await notFoundRes.text();
         results.push({

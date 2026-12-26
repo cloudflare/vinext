@@ -9,7 +9,10 @@ import {
   runWithRequestContext,
 } from "../packages/vinext/src/shims/unified-request-context.js";
 import { runWithExecutionContext } from "../packages/vinext/src/shims/request-context.js";
-import { VINEXT_PRERENDER_RENDER_ERROR_HEADER } from "../packages/vinext/src/server/headers.js";
+import {
+  VINEXT_PRERENDER_CACHE_LIFE_HEADER,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+} from "../packages/vinext/src/server/headers.js";
 
 function createStreamFromMarkup(markup: string): ReadableStream<Uint8Array> {
   return new ReadableStream({
@@ -1155,5 +1158,110 @@ describe("app fallback renderer route miss without a component default export", 
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+});
+
+// Next.js's build never prerenders a dynamic /_not-found page: one whose
+// layout or page segment (the root layout and the not-found file, or
+// global-not-found alone) exports `revalidate = 0` or `dynamic =
+// "force-dynamic"` (build/index.ts, reduceAppConfig). The build's prerender
+// leaves it to runtime without rendering it.
+describe("app fallback renderer route miss with a dynamic segment config", () => {
+  function ThrowingLayout(): never {
+    throw new Error("layout error");
+  }
+  const revalidateZeroLayout = { default: ThrowingLayout, revalidate: 0 };
+  const forceDynamicLayout = { default: ThrowingLayout, dynamic: "force-dynamic" };
+  const renderRouteMiss = async (options: Parameters<typeof createRenderer>[0]) => {
+    const { renderer } = createRenderer(options);
+    const response = await renderer.renderNotFound(
+      null,
+      false,
+      new Request("https://example.com/missing"),
+      undefined,
+      undefined,
+      { headers: null, status: null },
+    );
+    return {
+      status: response?.status,
+      cacheLife: response?.headers.get(VINEXT_PRERENDER_CACHE_LIFE_HEADER) ?? null,
+      marker: response?.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) ?? null,
+      body: (await response?.text()) ?? "",
+    };
+  };
+  const leftToRuntime = { status: 404, cacheLife: '{"revalidate":0}', marker: null, body: "" };
+
+  it.each([
+    ["revalidate = 0", revalidateZeroLayout],
+    ['dynamic = "force-dynamic"', forceDynamicLayout],
+  ])("leaves the 404 to runtime under a root layout with %s", async (_, layout) => {
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    try {
+      expect(await renderRouteMiss({ rootLayoutModules: [layout] })).toEqual(leftToRuntime);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("leaves the 404 to runtime when the not-found file has revalidate = 0", async () => {
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    try {
+      expect(
+        await renderRouteMiss({
+          rootLayoutModules: [overrideLayoutModule],
+          rootNotFoundModule: { default: NotFoundBoundary, revalidate: 0 } as TestModule,
+        }),
+      ).toEqual(leftToRuntime);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  // Next.js never prerenders it, so its files aren't checked either.
+  it("leaves the 404 to runtime before checking the not-found file's default export", async () => {
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    try {
+      expect(
+        await renderRouteMiss({
+          rootLayoutModules: [forceDynamicLayout],
+          rootNotFoundModule: { a: 1 } as unknown as TestModule,
+        }),
+      ).toEqual(leftToRuntime);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  // global-not-found replaces the root layout in the /_not-found tree, so only
+  // its own segment config counts.
+  it("reads global-not-found's segment config in place of the root layout's", async () => {
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    try {
+      const globalNotFound = { default: () => React.createElement("html", null, "global") };
+      const staticGlobalNotFound = await renderRouteMiss({
+        rootLayoutModules: [forceDynamicLayout],
+        globalNotFoundModule: globalNotFound,
+      });
+      expect(staticGlobalNotFound.status).toBe(404);
+      expect(staticGlobalNotFound.cacheLife).toBeNull();
+      expect(staticGlobalNotFound.body).toContain("global");
+      expect(
+        await renderRouteMiss({
+          rootLayoutModules: [overrideLayoutModule],
+          globalNotFoundModule: { ...globalNotFound, revalidate: 0 } as TestModule,
+        }),
+      ).toEqual(leftToRuntime);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("renders the 404 outside the build's prerender", async () => {
+    const response = await renderRouteMiss({
+      rootLayoutModules: [{ ...overrideLayoutModule, revalidate: 0 } as TestModule],
+    });
+    expect(response.status).toBe(404);
+    expect(response.cacheLife).toBeNull();
+    expect(response.body).toContain("data-layout");
   });
 });

@@ -1566,6 +1566,10 @@ importers:
 
   tests/fixtures/app-dynamic-root-404-path: {}
 
+  tests/fixtures/app-global-error-layout-error: {}
+
+  tests/fixtures/app-global-error-with-style-import: {}
+
   tests/fixtures/app-isr-post-shell-error: {}
 
   tests/fixtures/app-layout-error: {}

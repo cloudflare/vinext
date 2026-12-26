@@ -7,7 +7,9 @@ import {
   type AppPageBoundaryRoute,
 } from "./app-page-boundary-render.js";
 import { DEFAULT_GLOBAL_ERROR_MODULE } from "./default-global-error-module.js";
+import { NO_STORE_CACHE_CONTROL } from "./cache-control.js";
 import { VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR } from "./headers.js";
+import { applyPrerenderCacheLifeHeader } from "./prerender-cache-life-header.js";
 import {
   DEFAULT_GLOBAL_NOT_FOUND_MODULE,
   withDefaultLayout,
@@ -387,6 +389,27 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
               authInterrupts ? load(appRootSegmentLoaders?.forbidden) : null,
               authInterrupts ? load(appRootSegmentLoaders?.unauthorized) : null,
             ]);
+          const notFoundModule = hasAppRootLayout ? rootNotFoundModule : appNotFoundModule;
+          // Next.js's build leaves a dynamic /_not-found page to runtime. Its
+          // segment config comes from its layouts and its page: the root
+          // layout and the not-found file, or global-not-found alone. A
+          // `revalidate = 0` in any of them makes the reduced revalidate 0
+          // (as `force-dynamic` does outside Cache Components), so the build
+          // never prerenders the page (build/index.ts), and a prerender would
+          // bail out at a `force-dynamic` segment anyway
+          // (createComponentTreeInternal). So a 404 it can't write doesn't
+          // fail the build, even if its render would throw.
+          if (
+            process.env.VINEXT_PRERENDER === "1" &&
+            [...layouts, appLayout, useGlobalNotFound ? null : notFoundModule].some(
+              (module) => module?.dynamic === "force-dynamic" || module?.revalidate === 0,
+            )
+          ) {
+            clearRequestContext();
+            const headers = new Headers({ "Cache-Control": NO_STORE_CACHE_CONTROL });
+            applyPrerenderCacheLifeHeader(headers, { revalidate: 0 });
+            return new Response(null, { status: 404, headers });
+          }
           const rootSegment = (
             modules: readonly (TModule | null | undefined)[],
             convention: "layout" | "error" | "loading" | "not-found" | "forbidden" | "unauthorized",
@@ -395,10 +418,7 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
             ...rootSegment([...layouts, appLayout], "layout"),
             ...rootSegment([rootError], "error"),
             ...rootSegment([rootLoading], "loading"),
-            ...rootSegment(
-              [hasAppRootLayout ? rootNotFoundModule : appNotFoundModule],
-              "not-found",
-            ),
+            ...rootSegment([notFoundModule], "not-found"),
             ...(authInterrupts
               ? [
                   ...rootSegment(
