@@ -1648,6 +1648,47 @@ describe("parallel route supplemental refreshes", () => {
       resolveKeptSlots(AppElementsWire.readMetadata(keptResult).slotBindings),
     );
     expect(nextResult["slot:children:/nested"]).toBe("fresher parent tree");
+    // A named slot the source tree renders, which the client did not keep from
+    // that URL, stays as the current payload shows it, beside the carrier.
+    const sideBinding = (
+      state: "active" | "default",
+      refreshPathAndSearch?: string,
+    ): AppElementsSlotBinding => ({
+      ...(state === "active" ? { activeRouteId: "route:/nested" } : {}),
+      ownerLayoutId: "layout:/nested",
+      ...(refreshPathAndSearch === undefined ? {} : { refreshPathAndSearch }),
+      slotId: "slot:side:/nested",
+      state,
+    });
+    const withSlot = (elements: AppElements, binding: AppElementsSlotBinding): AppElements => {
+      const elementsMetadata = AppElementsWire.readMetadata(elements);
+      return {
+        ...elements,
+        ...AppElementsWire.createMetadataEntries({
+          interceptionContext: null,
+          layoutIds: elementsMetadata.layoutIds,
+          rootLayoutTreePath: "/",
+          routeId: elementsMetadata.routeId,
+          slotBindings: [...elementsMetadata.slotBindings, binding],
+        }),
+      };
+    };
+    const sideResult = mergeRefreshedParallelSlot(
+      { ...withSlot(primary, sideBinding("default")), "slot:side:/nested": "current side" },
+      {
+        ...withSlot(sourcePage, sideBinding("active", "/nested")),
+        "slot:side:/nested": "source side",
+      },
+      new Map([
+        ...keptSlots,
+        ["slot:side:/nested", { intercepted: false, pathAndSearch: "/other" }],
+      ]),
+    );
+    expect(sideResult["slot:children:/nested"]).toBe("fresh parent tree");
+    expect(sideResult["slot:side:/nested"]).toBe("current side");
+    expect(AppElementsWire.readMetadata(sideResult).slotBindings).toContainEqual(
+      sideBinding("default"),
+    );
     // A children slot the render fills directly is never promoted in the
     // carrier's place: the carrier fills the unmatched slot, and the other
     // slot takes its own render.

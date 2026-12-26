@@ -348,10 +348,25 @@ export function mergeRefreshedParallelSlot(
         const parsedSlot = AppElementsWire.parseElementKey(binding.slotId);
         return parsedSlot?.kind === "slot" && parsedSlot.name === "children";
       });
+      // When the state names the URL each slot was kept from, a slot the
+      // source tree renders but the client did not keep from its URL stays as
+      // the current payload shows it, whatever its state, as above: only the
+      // promoted destination takes the carrier.
+      const rejectedSlotIds =
+        keptSlots === null
+          ? null
+          : new Set(
+              refreshedMetadata.slotBindings
+                .map((binding) => binding.slotId)
+                .filter(
+                  (slotId) =>
+                    !refreshedSlotIds.has(slotId) && slotId !== keptPromotion?.destinationSlotId,
+                ),
+            );
       const retainedBindings = currentMetadata.slotBindings.filter((binding) => {
         const parsedSlot = AppElementsWire.parseElementKey(binding.slotId);
         return (
-          binding.state === "active" &&
+          (binding.state === "active" || rejectedSlotIds?.has(binding.slotId) === true) &&
           parsedSlot?.kind === "slot" &&
           !refreshedSlotIds.has(binding.slotId) &&
           Object.hasOwn(currentElements, binding.slotId)
