@@ -84,6 +84,32 @@ describe("next/cache navigation() and prefetch()", () => {
     expect(await res.text()).toContain("navigation content ");
   });
 
+  // Ported from Next.js: packages/next/src/server/request/cache-stages.ts,
+  // which checks isRequestApiAllowedInCurrentPhase before its work unit.
+  it("throws in the after() work of a page render", async () => {
+    Reflect.deleteProperty(globalThis, "__vinextCacheStagesAfterResults");
+    const res = await fetch(`${baseUrl}/after-render`);
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain("after-render");
+
+    // The production server runs in this process, so the page records here.
+    const deadline = Date.now() + 10_000;
+    let results: Record<string, string> | undefined;
+    while (Date.now() < deadline) {
+      results = Reflect.get(globalThis, "__vinextCacheStagesAfterResults");
+      if (results && Object.keys(results).length === 2) break;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    expect(results).toEqual({
+      "prefetch()": expect.stringContaining(
+        "error: Route /after-render used `prefetch()` inside `after()` while rendering. The `prefetch()` function is used to indicate the subsequent code must not run in the app shell",
+      ),
+      "navigation()": expect.stringContaining(
+        "error: Route /after-render used `navigation()` inside `after()` while rendering. The `navigation()` function is used to indicate the subsequent code must only run during an actual navigation",
+      ),
+    });
+  });
+
   it("resolves both in a static prerender", async () => {
     const route = prerenderResult?.routes.find((entry) => entry.route === "/static-navigation");
     expect(route?.status).toBe("rendered");

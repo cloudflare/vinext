@@ -32,6 +32,7 @@ import { handleAppPrerenderEndpoint } from "../packages/vinext/src/server/app-pr
 import { createAppPrerenderStaticParamsResolver } from "../packages/vinext/src/server/app-prerender-static-params.js";
 import {
   VINEXT_PRERENDER_SPECIAL_ERROR_HEADER,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
 } from "../packages/vinext/src/server/headers.js";
 import { safeJsonStringify } from "../packages/vinext/src/server/html.js";
@@ -819,6 +820,66 @@ describe("prerenderApp — RSC extraction", () => {
     } finally {
       await closeServer(server);
       fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // A timed-out "use cache" fill in the fallback RSC render marks its 500 as a
+  // render error, which fails the build like the same error in the HTML render.
+  it("fails the build when the fallback RSC render answers with a marked render error", async () => {
+    const fixtureAppDir = path.resolve(import.meta.dirname, "fixtures/app-use-cache-hanging/app");
+    const outDir = tmpDir("vinext-prerender-rsc-fallback-render-error-");
+    const middlewareHtml = "<html><body>middleware short-circuit</body></html>";
+    let rscRequestCount = 0;
+    const server = createServer((req, res) => {
+      const isRsc = req.headers.rsc === "1" || req.headers.accept === "text/x-component";
+
+      if (req.url === "/__vinext_nonexistent_for_404__") {
+        res.statusCode = 404;
+        res.end("<html><body>not found</body></html>");
+        return;
+      }
+
+      if (isRsc) {
+        rscRequestCount++;
+        res.statusCode = 500;
+        res.setHeader(VINEXT_PRERENDER_RENDER_ERROR_HEADER, "1");
+        res.end("render error");
+        return;
+      }
+
+      res.setHeader("content-type", "text/html");
+      res.end(middlewareHtml);
+    });
+
+    const port = await listen(server);
+    try {
+      const { prerenderApp } = await import("../packages/vinext/src/build/prerender.js");
+      const { appRouter } = await import("../packages/vinext/src/routing/app-router.js");
+      const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
+      const routes = (await appRouter(fixtureAppDir)).filter((r) => r.pattern === "/static");
+      expect(routes).toHaveLength(1);
+      const config = await resolveNextConfig({});
+
+      const prerenderResult = await prerenderApp({
+        mode: "default",
+        rscBundlePath: path.join(outDir, "dist", "server", "index.js"),
+        routes,
+        outDir,
+        config,
+        _prodServer: { port },
+      });
+
+      expect(findRoute(prerenderResult.routes, "/static")).toMatchObject({
+        route: "/static",
+        status: "error",
+        error: "RSC fallback returned 500 for /static",
+        fatal: true,
+      });
+      expect(fs.existsSync(path.join(outDir, "static.rsc"))).toBe(false);
+      expect(rscRequestCount).toBe(1);
+    } finally {
+      await closeServer(server);
+      fs.rmSync(outDir, { recursive: true, force: true });
     }
   });
 });
