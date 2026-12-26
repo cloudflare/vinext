@@ -1011,7 +1011,8 @@ async function applyRewrite(
     if (validationResponse) return validationResponse;
     // Next.js applies middleware's request-header override before any config
     // rewrite, so the external origin receives the post-middleware headers.
-    const { requestWithMiddlewareContextHeaders } = await import("./app-middleware.js");
+    const { requestWithMiddlewareContextHeaders, searchWithRscToken } =
+      await import("./app-middleware.js");
     const proxyRequest = requestWithMiddlewareContextHeaders(
       options.request,
       options.middlewareContext,
@@ -1021,7 +1022,11 @@ async function applyRewrite(
     // middleware headers it staged, though its Set-Cookie patch still puts
     // middleware's cookies ahead of the upstream's.
     const response = withExternalRewriteResponseHeaders(
-      await configMatchers.proxyExternalRequest(proxyRequest, rewritten),
+      await configMatchers.proxyExternalRequest(
+        proxyRequest,
+        rewritten,
+        searchWithRscToken(options.requestContext.query, options.request),
+      ),
       new Headers(),
       options.middlewareContext.headers?.getSetCookie() ?? [],
     );

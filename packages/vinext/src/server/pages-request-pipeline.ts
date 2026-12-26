@@ -413,12 +413,15 @@ export type PagesPipelineDeps = {
   handleApiAppliesStagedHeaders?: boolean;
   /**
    * Optional override for proxying external rewrite destinations.
-   * When supplied, the pipeline calls this instead of proxyExternalRequest(currentRequest, url).
+   * When supplied, the pipeline calls this instead of
+   * proxyExternalRequest(currentRequest, url, search).
    * Receives the pipeline's current request (with post-middleware headers applied) and the
    * external target URL. Dev adapters supply this to forward the original Node req body
    * (which is not included in the pipeline's body-less Web Request).
    */
-  proxyExternal?: ((currentRequest: Request, externalUrl: string) => Promise<Response>) | null;
+  proxyExternal?:
+    | ((currentRequest: Request, externalUrl: string, search: string) => Promise<Response>)
+    | null;
   /**
    * Optional filesystem/static-asset probe supplied by each runtime adapter.
    * Called post-middleware (so middleware can intercept/redirect public files) with the
@@ -555,12 +558,16 @@ export async function runPagesRequest(
     deps.recordCacheability === false ? undefined : markConditionalRewriteCacheability;
 
   // Proxy helper: use deps.proxyExternal when supplied (dev adapter forwards
-  // Node req body), otherwise fall back to proxyExternalRequest(currentReq, url).
+  // Node req body), otherwise fall back to proxyExternalRequest.
   // Accepts a snapshot of the current request so post-middleware headers are included.
-  const proxyExternal = (currentReq: Request, externalUrl: string): Promise<Response> =>
+  const proxyExternal = (
+    currentReq: Request,
+    externalUrl: string,
+    search: string,
+  ): Promise<Response> =>
     deps.proxyExternal
-      ? deps.proxyExternal(currentReq, externalUrl)
-      : proxyExternalRequest(currentReq, externalUrl);
+      ? deps.proxyExternal(currentReq, externalUrl, search)
+      : proxyExternalRequest(currentReq, externalUrl, search);
 
   const url = new URL(request.url);
   let pathname = url.pathname;
@@ -950,7 +957,7 @@ export async function runPagesRequest(
   const proxyConfigRewrite = async (destination: string): Promise<PagesPipelineResult> => ({
     type: "response",
     response: withExternalRewriteResponseHeaders(
-      await proxyExternal(request, destination),
+      await proxyExternal(request, destination, new URL(resolvedUrl, url).search),
       new Headers(),
       middlewareCookies,
     ),
@@ -960,12 +967,12 @@ export async function runPagesRequest(
   // Step 8: External-URL proxy (post-mw rewrite target)
   //
   // A middleware external rewrite keeps the staged headers, as in Next.js,
-  // with the upstream's set over them.
+  // with the upstream's set over them. Its URL carries the whole query.
   if (isExternalUrl(resolvedUrl)) {
     return {
       type: "response",
       response: withExternalRewriteResponseHeaders(
-        await proxyExternal(request, resolvedUrl),
+        await proxyExternal(request, resolvedUrl, ""),
         headersFromRecord(middlewareHeaders),
         middlewareCookies,
       ),
