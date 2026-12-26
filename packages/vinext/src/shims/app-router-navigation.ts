@@ -1468,6 +1468,90 @@ export async function fetchRouteTreeGatedPrefetch(options: {
 }
 
 /**
+ * The loading shell prefetched for a navigation's target, in flight or settled
+ * and still fresh, or null when there is none. The shell carries the route's
+ * head, as Next.js's loading-boundary prefetch asks for the head in the same
+ * request (scheduler.ts), and a navigation shows it until its own metadata
+ * streams in (`Head` in app-router.tsx). The entry stays for later
+ * navigations, as Next.js keeps a head in its segment cache until it is stale.
+ */
+export function findPrefetchedHead(
+  rscUrl: string,
+  interceptionContext: string | null,
+  mountedSlotsHeader: string | null,
+  additionalRscUrls: readonly string[] = [],
+): PrefetchCacheEntry | null {
+  // The requested URL comes first, then the destinations a rewrite maps it
+  // onto, as in `findPrefetchCacheEntryForNavigation`: a fresh shell for an
+  // earlier target wins over one for a later target, whatever their cache
+  // order. Their heads can differ (middleware may set a pathname-dependent
+  // request header that generateMetadata() reads).
+  //
+  // Only a route-tree-only shell, rendered without Partial Prefetching, gains
+  // the head this way. A Cache Components shell renders the route's layouts,
+  // and a dynamic shell renders with empty search params, so its head may not
+  // be the href's; navigation uses those as optimistic shells instead.
+  if (String(process.env.__NEXT_CACHE_COMPONENTS) === "true") return null;
+  const targetPriority = new Map<string, number>();
+  for (const lookupRscUrl of [rscUrl, ...additionalRscUrls]) {
+    const normalized = normalizeRscCacheLookupUrl(lookupRscUrl);
+    if (normalized !== null && !targetPriority.has(normalized)) {
+      targetPriority.set(normalized, targetPriority.size);
+    }
+  }
+  if (targetPriority.size === 0) return null;
+  const cache = getPrefetchCache();
+  let best: { cacheKey: string; entry: PrefetchCacheEntry; priority: number } | null = null;
+  for (const [cacheKey, entry] of cache) {
+    // A loading shell, as Link and router.prefetch() mark it.
+    if (entry.optimisticRouteShell !== true) continue;
+    const source = AppElementsWire.decodeCacheKey(cacheKey);
+    if (source.interceptionContext !== interceptionContext) continue;
+    const normalizedSource = normalizeRscCacheLookupUrl(source.rscUrl);
+    const priority = normalizedSource === null ? undefined : targetPriority.get(normalizedSource);
+    if (priority === undefined) continue;
+    if (!isPrefetchCacheEntryCompatibleWithMountedSlots(entry, mountedSlotsHeader)) continue;
+    if (
+      entry.pending !== undefined ||
+      (entry.snapshot !== undefined && resolvePrefetchCacheEntryExpiresAt(entry) > Date.now())
+    ) {
+      if (best === null || priority < best.priority) best = { cacheKey, entry, priority };
+      if (priority === 0) break;
+      continue;
+    }
+    // A stale shell can sit before a fresh one for another target, which the
+    // navigation also accepts.
+    deletePrefetchCacheEntry(cache, getPrefetchedUrls(), cacheKey, entry, true);
+  }
+  // A stale shell's onInvalidate callback may have cleared the cache meanwhile.
+  if (best !== null && cache.get(best.cacheKey) === best.entry) {
+    // A reused shell is recently used, for the byte budget's LRU eviction.
+    touchPrefetchCacheEntry(cache, best.cacheKey, best.entry);
+    return best.entry;
+  }
+  return null;
+}
+
+/**
+ * Wait for the prefetched shell whose head a navigation shows
+ * (`findPrefetchedHead`). Like `consumePrefetchResponseForNavigation`, it
+ * claims the request while the navigation waits, starting it now when it is
+ * still queued, so a Link that owns it can't cancel it on leaving.
+ */
+export async function waitForPrefetchedHead(
+  entry: PrefetchCacheEntry,
+  isCurrent: () => boolean,
+): Promise<void> {
+  if (entry.pending === undefined) return;
+  const releaseClaim = promoteAppPrefetchFetch(entry.fetchPromise, isCurrent);
+  try {
+    await entry.pending;
+  } finally {
+    releaseClaim();
+  }
+}
+
+/**
  * Whether a prefetch response may be decoded as Flight. A successful response
  * that is not Flight (e.g. a Route Handler's text download) is a miss: decoding
  * its bytes would let text shaped like Flight resource hints insert scripts.
@@ -1552,6 +1636,11 @@ export function prefetchRscResponse(
         entry.snapshot = snapshot;
         entry.size = snapshot.buffer.byteLength;
         adjustPrefetchCacheByteSize(cache, entry.size - previousSize);
+        // A loading shell carries the route's head, which waits on
+        // generateMetadata(), so it may take longer than its stale window.
+        // Like Next.js's resolveStaleAt(now, ...), it stays fresh from when it
+        // arrived, not from when it was requested.
+        if (entry.optimisticRouteShell) entry.timestamp = Date.now();
         const fallbackTtlMs = behavior.fallbackTtlMs ?? PREFETCH_CACHE_TTL;
         // A search-agnostic PPR shell contains no query-dependent dynamic
         // data and is never navigation-consumable. Keep it on the prefetch

@@ -354,6 +354,9 @@ export function ContributionGrid({
     if (!el) return;
     const measure = () => {
       const w = el.clientWidth;
+      // A hidden version panel measures 0; keep the last column count so the
+      // grid doesn't collapse to one column before it is shown again.
+      if (w === 0) return;
       // Each column occupies STRIDE pixels; the last column omits the gap.
       const next = Math.max(1, Math.floor((w + GAP) / STRIDE));
       setCols(next);
