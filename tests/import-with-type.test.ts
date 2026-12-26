@@ -297,6 +297,21 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
       expect(textCode).toContain('export default "hello world\\n";');
       expect(bytesCode).toContain("Uint8Array.from(atob(");
     }, 60_000);
+
+    it("serves a module worker's type: text and type: bytes imports", async () => {
+      const res = await fetch(`${baseUrl}/app/client/text-worker.js?worker_file&type=module`);
+      const code = await res.text();
+      expect(res.status, code.slice(0, 2000)).toBe(200);
+      const urls = [...code.matchAll(/from\s*"([^"]*vinext-import-type[^"]*)"/g)].map(
+        (match) => match[1],
+      );
+      expect(urls, code.slice(0, 2000)).toHaveLength(2);
+      const [textCode, bytesCode] = await Promise.all(
+        urls.map(async (url) => (await fetch(new URL(url, baseUrl))).text()),
+      );
+      expect(textCode).toContain('export default "this is some data\\n";');
+      expect(bytesCode).toContain("Uint8Array.from(atob(");
+    }, 60_000);
   });
 
   describe("production build", () => {
@@ -353,6 +368,20 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
     it("supports type: text and type: bytes in client components", async () => {
       await expectClientPage(baseUrl);
     }, 60_000);
+
+    // Not in the Next.js test: Vite bundles a module worker with its own
+    // plugins (`worker.plugins`), apart from the client build.
+    it("supports type: text and type: bytes in module workers", () => {
+      expect(buildError, String((buildError as Error | undefined)?.message ?? "")).toBeUndefined();
+      const workersDir = path.join(root, "dist/client/_next/static/workers");
+      const workers = fs.readdirSync(workersDir).filter((file) => file.endsWith(".js"));
+      expect(workers).toHaveLength(1);
+      // data.bin as text, and data.txt as bytes.
+      const code = fs.readFileSync(path.join(workersDir, workers[0]), "utf8");
+      expect(code).toContain("this is some data\n");
+      expect(code).toContain(Buffer.from("hello world\n").toString("base64"));
+      expect(code).toContain("Uint8Array.from(atob(");
+    });
   });
 
   describe("transform", () => {
