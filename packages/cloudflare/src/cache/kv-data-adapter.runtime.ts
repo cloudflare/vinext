@@ -38,6 +38,7 @@ import {
   readCacheControlNumberField,
   readCacheTimestamp,
 } from "../utils/cache-control-metadata.js";
+import { isValidCachedValue } from "../utils/incremental-cache-value.js";
 import type { KvDataAdapterOptions } from "./kv-data-adapter.js";
 import { createKvKeySpace, resolveKvExpirationTtlSeconds, type KvKeySpace } from "./kv-key.js";
 import { isStaleTagInvalidation } from "./workers-cache-invalidation.js";
@@ -779,8 +780,6 @@ export class KVCacheHandler implements CacheHandler {
 // Validation helpers
 // ---------------------------------------------------------------------------
 
-const VALID_KINDS = new Set(["FETCH", "APP_PAGE", "PAGES", "APP_ROUTE", "REDIRECT", "IMAGE"]);
-
 /**
  * Validate that a parsed JSON value has the expected KVCacheEntry shape.
  * Returns the validated entry or null if the shape is invalid.
@@ -809,18 +808,7 @@ function validateCacheEntry(raw: unknown): KVCacheEntry | null {
   }
 
   // value must be null or a valid cache value object with a known kind
-  if (obj.value !== null) {
-    if (!obj.value || typeof obj.value !== "object") return null;
-    const value = obj.value as Record<string, unknown>;
-    if (typeof value.kind !== "string" || !VALID_KINDS.has(value.kind)) return null;
-    // Every FETCH reader (fetch cache, unstable_cache, "use cache") reads
-    // `data.headers` and `data.body` unguarded. `data.url` may be missing:
-    // the fetch cache falls back to the request URL.
-    if (value.kind === "FETCH") {
-      if (!isUnknownRecord(value.data)) return null;
-      if (!isUnknownRecord(value.data.headers) || typeof value.data.body !== "string") return null;
-    }
-  }
+  if (obj.value !== null && !isValidCachedValue(obj.value)) return null;
 
   // Serve the same policy the other backends keep in memory (see StoredCacheControl).
   if (obj.cacheControl !== undefined) {

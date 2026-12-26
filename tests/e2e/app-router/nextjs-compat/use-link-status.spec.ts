@@ -11,30 +11,22 @@ test.describe("useLinkStatus navigation ownership", () => {
     await waitForAppRouterHydration(page);
     await expect(page.locator("#post-1-page")).toBeVisible();
 
-    // Keep the link's response pending so it cannot clear its own indicator
-    // before the server action redirects to the home page.
-    let releaseNavigation!: () => void;
-    const navigationGate = new Promise<void>((resolve) => {
-      releaseNavigation = resolve;
-    });
-    await page.route("**/use-link-status/post/2*", async (route) => {
-      await navigationGate;
-      await route.continue().catch(() => {});
-    });
+    // Post 2 renders slowly, so its navigation is still pending when the
+    // server action redirects to the home page. As upstream, its response is
+    // not withheld: like Next.js' action queue, the action waits until the
+    // navigation's response arrives, not until its page has rendered.
+    await page.locator("#post-2-link").click({ noWaitAfter: true });
+    await expect(page.locator("#post-2-loading")).toHaveText("(Loading)");
+    const actionResponse = page.waitForResponse(
+      (response) => response.request().method() === "POST",
+    );
+    await page.locator("#server-action-home-btn").click();
+    await actionResponse;
 
-    try {
-      await page.locator("#post-2-link").click({ noWaitAfter: true });
-      await expect(page.locator("#post-2-loading")).toHaveText("(Loading)");
-      const actionResponse = page.waitForResponse(
-        (response) => response.request().method() === "POST",
-      );
-      await page.locator("#server-action-home-btn").click();
-      await actionResponse;
-      await expect(page.locator("#post-2-loading")).toHaveCount(0, { timeout: 1_000 });
-      await expect(page.locator("#use-link-status-home")).toBeVisible();
-    } finally {
-      releaseNavigation();
-    }
+    // As upstream, retried until the pending state is gone once the server
+    // action returned a redirect.
+    await expect(page.locator("#post-2-loading")).toHaveCount(0);
+    await expect(page.locator("#use-link-status-home")).toBeVisible();
   });
 
   test("imperative navigation clears link-owned pending state", async ({ page }) => {

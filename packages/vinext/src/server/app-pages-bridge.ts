@@ -7,12 +7,18 @@ import {
   resetRouteCacheability,
 } from "vinext/shims/cacheability-classification";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
+import { isPages404SubresourceRequest } from "./http-error-responses.js";
 import { pagesRouteHasPriorityOverAppRoute } from "./hybrid-route-priority.js";
 import { isLocaleRedirect, markLocaleRedirect } from "./pages-i18n.js";
 import type { RuntimePagesDataKind } from "./pages-route-data-kind.js";
 import { cloneRequestWithHeaders, cloneRequestWithUrl } from "./request-pipeline.js";
-import { VINEXT_PAGES_NO_FALLBACK_HEADER, VINEXT_PRERENDER_NOT_FOUND_HEADER } from "./headers.js";
+import {
+  VINEXT_PAGES_NO_FALLBACK_HEADER,
+  VINEXT_PAGES_NOT_FOUND_RENDER_HEADER,
+  VINEXT_PRERENDER_NOT_FOUND_HEADER,
+} from "./headers.js";
 import { pagesNoFallbackHeaderValue } from "./pages-no-fallback.js";
+import { isNextDataJsonResponse } from "./pages-data-route.js";
 import { resetFrameworkRequestRoute } from "./request-tracing.js";
 import { hasPrerenderNotFoundMarker } from "./prerender-not-found.js";
 import { mergeHeaders } from "./worker-utils.js";
@@ -56,6 +62,8 @@ type PagesFallbackRenderOptions = {
   noFallbackRoutes?: readonly string[];
   /** Answer a `fallback: false` rejection with the marked 404, so routing can go on. */
   reportNoFallback?: boolean;
+  /** The request's RSC classification for the /404 check, when the render request's `RSC` differs. */
+  isRscRequest?: boolean;
 };
 
 type PagesRouteMatch = {
@@ -139,6 +147,7 @@ type RenderPagesFallbackOptions = {
 function applyPagesMiddlewareContext(
   response: Response,
   middlewareContext: AppMiddlewareContext,
+  isJsonDataRender: boolean,
 ): Response {
   if (!middlewareContext.headers && middlewareContext.status === null) {
     return response;
@@ -147,10 +156,16 @@ function applyPagesMiddlewareContext(
   const middlewareHeaders: Record<string, string | string[]> = {};
   if (middlewareContext.headers) {
     for (const [key, value] of middlewareContext.headers) {
-      // Only the page handler's own `fallback: false` rejection carries this
-      // internal marker; a copy middleware staged must not turn an ordinary
-      // 404 into one, as the Pages request pipeline also ensures.
-      if (key !== "set-cookie" && key !== VINEXT_PAGES_NO_FALLBACK_HEADER) {
+      // Only the page handler's own `fallback: false` rejection, and its own
+      // /404 or `notFound` render, carry these internal markers; a copy
+      // middleware staged must not turn an ordinary response into one (the
+      // App request handler skips the outer policy for a `plain-text` one),
+      // as the Pages request pipeline also ensures.
+      if (
+        key !== "set-cookie" &&
+        key !== VINEXT_PAGES_NO_FALLBACK_HEADER &&
+        key !== VINEXT_PAGES_NOT_FOUND_RENDER_HEADER
+      ) {
         middlewareHeaders[key] = value;
       }
     }
@@ -160,7 +175,11 @@ function applyPagesMiddlewareContext(
     }
   }
 
-  return mergeHeaders(response, middlewareHeaders, middlewareContext.status ?? undefined);
+  // A page data response with a bodyless status (getServerSideProps set it)
+  // keeps its JSON Content-Type, as in the Pages request pipeline and Next.js.
+  return mergeHeaders(response, middlewareHeaders, middlewareContext.status ?? undefined, {
+    keepOwnBodylessContentType: isJsonDataRender,
+  });
 }
 
 /**
@@ -174,10 +193,19 @@ export function matchPagesFallbackRoute(
   pagesEntry: PagesEntry,
   pathname: string,
   request: Request,
+  // `fallback: false` pages that already rejected the path, which matching
+  // skips as `renderPagesFallback` does.
+  noFallbackRoutes?: ReadonlySet<string>,
 ): PagesRouteMatch | "indeterminate" | null {
   const isApiPathname = pathname.startsWith("/api/") || pathname === "/api";
-  const matchRoute = isApiPathname ? pagesEntry.matchApiRoute : pagesEntry.matchPageRoute;
-  if (typeof matchRoute === "function") return matchRoute(pathname, request);
+  if (isApiPathname && typeof pagesEntry.matchApiRoute === "function") {
+    return pagesEntry.matchApiRoute(pathname, request);
+  }
+  if (!isApiPathname && typeof pagesEntry.matchPageRoute === "function") {
+    return noFallbackRoutes?.size
+      ? pagesEntry.matchPageRoute(pathname, request, noFallbackRoutes)
+      : pagesEntry.matchPageRoute(pathname, request);
+  }
   const handler = isApiPathname ? pagesEntry.handleApiRoute : pagesEntry.renderPage;
   return typeof handler === "function" ? "indeterminate" : null;
 }
@@ -281,7 +309,11 @@ export async function renderPagesFallback(
     // An edge API route's WebSocket upgrade cannot be rebuilt with headers.
     if (isWebSocketUpgradeResponse(pagesApiResponse)) return pagesApiResponse;
     const draftCookie = getDraftModeCookieHeader();
-    return applyDraftModeCookie(
+    // Only the page handler marks a /404 or `notFound` render; a copy the API
+    // route or middleware set must not make the App request handler treat
+    // this response as the plain-text 404. Only a response carrying a copy
+    // loads the marker helpers.
+    const apiResponse = applyDraftModeCookie(
       // A Node-runtime Pages API handler in Next.js writes to the response that
       // already holds middleware's headers, so its challenges replace
       // middleware's rather than joining them.
@@ -290,6 +322,9 @@ export async function renderPagesFallback(
       }),
       draftCookie,
     );
+    if (!apiResponse.headers.has(VINEXT_PAGES_NOT_FOUND_RENDER_HEADER)) return apiResponse;
+    const { takePagesNotFoundRenderMarker } = await import("./pages-not-found-render.js");
+    return takePagesNotFoundRenderMarker(apiResponse).response;
   }
 
   if (typeof pagesEntry.renderPage !== "function") return null;
@@ -362,10 +397,18 @@ export async function renderPagesFallback(
       getRequestExecutionContext() ?? undefined,
       middlewareContext.requestHeaders,
     ] as const;
+    // Next.js's /404 page check counts a request as RSC when it had `RSC: 1`
+    // before middleware or has it after (base-server.ts `handleRSCRequest`
+    // only ever sets `isRSCRequest`), so the page handler gets that
+    // classification when the render request's `RSC` header no longer says it.
+    const renderHasRscHeader = renderRequest.headers.get("rsc") === "1";
+    const pages404IsRscRequest = isRscRequest || renderHasRscHeader;
+    const rscChanged = pages404IsRscRequest !== renderHasRscHeader;
     const renderOptions: PagesFallbackRenderOptions | undefined =
-      isDataRequest || reportsNoFallback
+      isDataRequest || reportsNoFallback || rscChanged
         ? {
             ...(isDataRequest ? { isDataReq: true } : {}),
+            ...(rscChanged ? { isRscRequest: pages404IsRscRequest } : {}),
             ...(reportsNoFallback
               ? {
                   reportNoFallback: true,
@@ -410,8 +453,71 @@ export async function renderPagesFallback(
       void request.body?.cancel().catch(() => {});
       if (!renderRequest.bodyUsed) void renderRequest.body?.cancel().catch(() => {});
     }
+    // The page handler marks every render Next.js's base-server.ts `is404Page`
+    // check applies to (a top-level /404 render that isn't a page data
+    // request, or the 404 a getStaticProps or getServerSideProps `notFound`
+    // answers with), and answers a subresource request for it with the
+    // plain-text 404. Next.js sets that status and content type after
+    // middleware's, so keep middleware's other headers only, as the Pages
+    // request pipeline does. A render a response-stage cache stored from a
+    // document request still carries the marker, which stays on the response
+    // until the App request handler strips it, past any response stage this
+    // bridge runs in. Next.js makes the check before the page runs and before
+    // it answers a conditional request, so a marked render becomes the
+    // plain-text 404 whatever the cache stored (its 304, or a stored redirect,
+    // without its target). Only a marked render for a subresource request
+    // loads the marker helpers.
+    const notFoundRenderHelpers =
+      pagesRes.headers.has(VINEXT_PAGES_NOT_FOUND_RENDER_HEADER) &&
+      isPages404SubresourceRequest(
+        renderRequest.method,
+        renderRequest.headers.get("sec-fetch-dest"),
+        pages404IsRscRequest,
+        false,
+      )
+        ? await import("./pages-not-found-render.js")
+        : null;
+    const notFoundRender = notFoundRenderHelpers?.readPagesNotFoundRender(pagesRes) ?? null;
+    if (notFoundRenderHelpers && notFoundRender !== null) {
+      const { pagesSubresourceNotFoundResponse, withoutStoredPagesRenderHeaders } =
+        notFoundRenderHelpers;
+      const merged = applyPagesMiddlewareContext(
+        withoutStoredPagesRenderHeaders(pagesRes, notFoundRender),
+        {
+          ...middlewareContext,
+          status: null,
+        },
+        // The body is replaced with the plain-text 404 below.
+        false,
+      );
+      merged.body?.cancel().catch(() => {});
+      // The App request handler strips the marker; `plain-text` tells it the
+      // no-store Cache-Control is final, as Next.js sets it after middleware's.
+      const headers = new Headers(merged.headers);
+      headers.set(VINEXT_PAGES_NOT_FOUND_RENDER_HEADER, "plain-text");
+      return applyDraftModeCookie(
+        pagesSubresourceNotFoundResponse(headers, renderRequest.method),
+        getDraftModeCookieHeader(),
+      );
+    }
+    // Next.js answers a getStaticProps or getServerSideProps `notFound` with
+    // 404 after middleware's status (resolve-routes.ts, then pages-handler.ts
+    // `res.statusCode = 404`), so a marked notFound render keeps its own, as
+    // in the Pages request pipeline.
+    const notFoundRenderMarker =
+      pageMatch !== null && pageMatch.route.pattern !== "/404"
+        ? pagesRes.headers.get(VINEXT_PAGES_NOT_FOUND_RENDER_HEADER)
+        : null;
+    const isMarkedNotFoundRender =
+      notFoundRenderMarker === "page" || notFoundRenderMarker === "plain-text";
     const response = applyDraftModeCookie(
-      applyPagesMiddlewareContext(pagesRes, middlewareContext),
+      // Judged from the response, since an entry may have no matcher: `/500`
+      // answers a data URL with its HTML document.
+      applyPagesMiddlewareContext(
+        pagesRes,
+        isMarkedNotFoundRender ? { ...middlewareContext, status: null } : middlewareContext,
+        isDataRequest && isNextDataJsonResponse(pagesRes),
+      ),
       getDraftModeCookieHeader(),
     );
     return isLocaleRedirect(pagesRes) ? markLocaleRedirect(response) : response;

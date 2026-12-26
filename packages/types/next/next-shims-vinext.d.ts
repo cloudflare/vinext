@@ -29,6 +29,15 @@ declare module "next/web-vitals" {
   ): void;
 }
 
+// Next.js canary's cache.d.ts re-exports these from
+// next/dist/server/request/cache-stages; the pinned next doesn't have them yet.
+declare module "next/cache" {
+  /** Resolves once the render reaches the navigation stage. Server Components only. */
+  export function navigation(): Promise<void>;
+  /** Resolves once the render reaches the runtime-prefetch stage. Server Components only. */
+  export function prefetch(): Promise<void>;
+}
+
 declare module "next/navigation" {
   export function useRouter(): import("@vinext/types/next/upstream/dist/shared/lib/app-router-context.shared-runtime").AppRouterInstance & {
     bfcacheId: string;

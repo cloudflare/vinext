@@ -1,5 +1,8 @@
 import {
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER,
+  VINEXT_PRERENDER_RESUMED_ROUTE_HEADER,
+  VINEXT_PRERENDER_REWRITTEN_HEADER,
   VINEXT_ROUTE_MISS_HEADER,
   VINEXT_SPECIAL_ERROR_STATUS_HEADER,
 } from "./headers.js";
@@ -55,7 +58,10 @@ export function mergeMiddlewareResponseHeaders(
     if (
       lowerName === VINEXT_SPECIAL_ERROR_STATUS_HEADER ||
       lowerName === VINEXT_ROUTE_MISS_HEADER ||
-      lowerName === VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER
+      lowerName === VINEXT_PRERENDER_RESUMED_ROUTE_HEADER ||
+      lowerName === VINEXT_PRERENDER_REWRITTEN_HEADER ||
+      lowerName === VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER ||
+      lowerName === VINEXT_PRERENDER_RENDER_ERROR_HEADER
     ) {
       continue;
     }
@@ -175,7 +181,9 @@ export function withExternalRewriteResponseHeaders(
   // The proxied body owns its framing.
   staged.delete("content-length");
   for (const name of new Set(upstream.headers.keys())) {
-    if (name !== "set-cookie") staged.set(name, upstream.headers.get(name) ?? "");
+    // vinext's prerender render error marker, which an upstream can't forge.
+    if (name === "set-cookie" || name === VINEXT_PRERENDER_RENDER_ERROR_HEADER) continue;
+    staged.set(name, upstream.headers.get(name) ?? "");
   }
   const upstreamCookies = upstream.headers.getSetCookie();
   if (upstreamCookies.length > 0) {

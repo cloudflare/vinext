@@ -112,6 +112,8 @@ describe("thin vinext command proxies", () => {
     expect(result.stderr).toContain(`[vinext] ${flag.split("=", 1)[0]} is no longer supported`);
     expect(result.stderr).toContain(guidance);
     expect(result.stderr).not.toContain("Unknown option");
+    // `next build` frames a failed build with this line (next-build.ts).
+    expect(result.stderr.includes("> Build error occurred")).toBe(command === "build");
   });
 
   it("does not change native Vite command errors", () => {
@@ -296,6 +298,7 @@ export default { plugins: [vinext()] };
     expect(result.status).toBe(1);
     expect(result.stderr).toContain("No Vite config was found for this project");
     expect(result.stderr).toContain("Run `vinext init`");
+    expect(result.stderr).toContain("> Build error occurred");
   });
 
   it.each(["--help", "--help=true"])("delegates %s to Vite without requiring a config", (flag) => {
