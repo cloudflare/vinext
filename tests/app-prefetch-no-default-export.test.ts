@@ -113,8 +113,10 @@ describe("prefetch of a page without a default export (dev, cacheComponents)", (
         },
       });
       const body = await res.text();
+      // Only the status: canary's body here is its own dev error
+      // ("The default export is not a React Component", create-component-tree.tsx),
+      // which Vinext's message doesn't match.
       expect(res.status, body.slice(0, 300)).toBe(500);
-      expect(body).toContain("Page has no default export");
     },
     60_000,
   );
