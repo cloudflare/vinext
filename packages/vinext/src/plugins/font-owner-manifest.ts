@@ -1,7 +1,13 @@
 import fs from "node:fs";
 import type { RscPluginManager } from "@vitejs/plugin-rsc";
 import path, { toSlash } from "pathslash";
-import type { DevEnvironment, Plugin, ResolvedConfig, ViteDevServer } from "vite";
+import {
+  isFileLoadingAllowed,
+  type DevEnvironment,
+  type Plugin,
+  type ResolvedConfig,
+  type ViteDevServer,
+} from "vite";
 import type { AppRoute } from "../routing/app-route-graph.js";
 import { safeJsonStringify } from "../server/html.js";
 import { rewriteOutputRootExternals } from "../build/output-root-externals.js";
@@ -14,6 +20,12 @@ import {
   type FontOwnerManifest,
   type ModuleGraphSnapshot,
 } from "../build/font-owner-manifest.js";
+import {
+  devFontCssUrl,
+  fontCssChunkOwner,
+  fontCssOwnerFile,
+  type FontCssStore,
+} from "./font-css.js";
 
 /**
  * The route font manifest of a build: an external import of a file written
@@ -23,7 +35,9 @@ export const FONT_OWNER_MANIFEST_ID = "virtual:vinext-font-owner-manifest";
 /**
  * Dev: `virtual:vinext-font-owners?route=<pattern>` (or `?routeless`, or
  * `?global-not-found`) exports the owner keys of one render, read from the dev
- * module graphs, as {@link DevFontOwners}.
+ * module graphs, as {@link DevFontOwners}. `?stylesheet=<owner key>` exports
+ * the hrefs of a server owner's font stylesheet, as the build's manifest lists
+ * them in `stylesheets`.
  */
 export const DEV_FONT_OWNERS_ID = "virtual:vinext-font-owners";
 
@@ -89,6 +103,13 @@ export function createFontOwnerManifestPlugin(options: {
   getGlobalNotFoundFiles: () => readonly string[];
   /** Keys of the modules the `vinext:font-owner` transform marked. */
   ownerKeys: ReadonlySet<string>;
+  /** The CSS the server owners' font CSS modules hold (see `plugins/font-css.ts`). */
+  fontCssStore?: FontCssStore;
+  /**
+   * Whether a module is a `next/font` loader. An owner's fonts take the place
+   * of its first import of one among its imports.
+   */
+  isFontLoaderModule?: (id: string) => boolean;
 }): Plugin {
   let config: ResolvedConfig;
   let server: ViteDevServer | undefined;
@@ -96,6 +117,11 @@ export function createFontOwnerManifestPlugin(options: {
   // included, which spares most apps the graph snapshots.
   let rscBuild: RscBuildGraph | "no-owners" | null = null;
   let ssrBuild: { graph: ModuleGraphSnapshot; clientReferences: Map<string, string> } | null = null;
+  // The hrefs of each server owner's font stylesheet in the RSC build.
+  let fontStylesheets: Record<string, string[]> = {};
+  // The `renderBuiltUrl` runtime expressions those hrefs stand for, by the
+  // placeholder string that holds each one's place in the manifest.
+  let runtimeHrefs = new Map<string, string>();
   const rscOutputDirs = new Set<string>();
 
   const isOwner = (id: string) => options.ownerKeys.has(fontOwnerKey(config.root, id));
@@ -127,6 +153,36 @@ export function createFontOwnerManifestPlugin(options: {
     return files;
   };
 
+  // The URL of a built server CSS file, as @vitejs/plugin-rsc links server
+  // CSS (`assetsURL`): through `renderBuiltUrl` when one is set, else under
+  // `base`. A `{ runtime }` result is a JavaScript expression the manifest
+  // module evaluates, as plugin-rsc's server resource manifest does: a
+  // placeholder holds its place until `serializeManifest` writes it.
+  const builtCssUrl = (file: string): string => {
+    const rendered = config.experimental?.renderBuiltUrl?.(file, {
+      type: "asset",
+      hostType: "js",
+      ssr: true,
+      hostId: "",
+    });
+    if (typeof rendered === "object" && rendered.runtime) {
+      const placeholder = `__vinext_runtime_href_${runtimeHrefs.size}__`;
+      runtimeHrefs.set(placeholder, rendered.runtime);
+      return placeholder;
+    }
+    return typeof rendered === "string" && rendered ? rendered : config.base + file;
+  };
+
+  // The manifest module's source, with each runtime href's expression in
+  // place of its placeholder.
+  const serializeManifest = (manifest: FontOwnerManifest | null): string => {
+    let json = safeJsonStringify(manifest);
+    for (const [placeholder, runtime] of runtimeHrefs) {
+      json = json.replaceAll(JSON.stringify(placeholder), () => `(${runtime})`);
+    }
+    return `export default ${json};\n`;
+  };
+
   const resolveManifest = (): FontOwnerManifest | null => {
     if (rscBuild === null) return EMPTY_MANIFEST;
     if (rscBuild === "no-owners") {
@@ -134,16 +190,35 @@ export function createFontOwnerManifestPlugin(options: {
       // in, so that build carries every font, as before fonts were scoped.
       return options.ownerKeys.size === 0 ? EMPTY_MANIFEST : null;
     }
-    return buildFontOwnerManifest({
+    const manifest = buildFontOwnerManifest({
       rsc: rscBuild.graph,
       ssr: ssrBuild?.graph ?? new Map(),
       clientReferences: ssrBuild?.clientReferences ?? new Map(),
       isOwner,
       ownerKey: (id) => fontOwnerKey(config.root, id),
+      isFontLoader: options.isFontLoaderModule,
       routes: rscBuild.routes,
       routelessFiles: rscBuild.routelessFiles,
       globalNotFoundFiles: rscBuild.globalNotFoundFiles,
     });
+    if (Object.keys(fontStylesheets).length > 0) manifest.stylesheets = fontStylesheets;
+    return manifest;
+  };
+
+  // Dev: the hrefs of the font stylesheet of the server owner `key`, its CSS
+  // module's URL, once its RSC transform recorded CSS for it.
+  const devFontStylesheets = async (rsc: DevEnvironment, key: string): Promise<string[]> => {
+    const store = options.fontCssStore;
+    if (!store) return [];
+    const ownerFile = fontCssOwnerFile(path.resolve(config.root, key));
+    if (!store.has(ownerFile) && isFileLoadingAllowed(rsc.config, ownerFile)) {
+      try {
+        await rsc.transformRequest(ownerFile);
+      } catch {
+        // The request for it will report the error.
+      }
+    }
+    return store.has(ownerFile) ? [devFontCssUrl(config.root, config.base, ownerFile)] : [];
   };
 
   return {
@@ -178,17 +253,32 @@ export function createFontOwnerManifestPlugin(options: {
       if (id === RESOLVED_FONT_OWNER_MANIFEST_ID) return "export default null";
       if (!id.startsWith(RESOLVED_DEV_FONT_OWNERS_PREFIX) || !server) return;
       const query = new URLSearchParams(id.slice(RESOLVED_DEV_FONT_OWNERS_PREFIX.length));
+      const stylesheetOwner = query.get("stylesheet");
+      if (stylesheetOwner !== null) {
+        const rsc = server.environments.rsc as DevEnvironment | undefined;
+        // Only the RSC entry asks for it, for an owner the font transform marked.
+        if (!rsc || this.environment.name !== "rsc" || !options.ownerKeys.has(stylesheetOwner)) {
+          return "export default [];";
+        }
+        // Its CSS changes with the owner.
+        this.addWatchFile(path.resolve(config.root, stylesheetOwner));
+        return `export default ${JSON.stringify(await devFontStylesheets(rsc, stylesheetOwner))};`;
+      }
       const pattern = query.has("routeless")
         ? ROUTELESS
         : query.has("global-not-found")
           ? GLOBAL_NOT_FOUND
           : query.get("route");
+      // `?stylesheets`: the stylesheets of every server owner, for a render
+      // that carries every font, as the build's manifest lists them all.
+      const everyStylesheet = query.has("stylesheets");
       const files = pattern === null ? undefined : renderFiles().get(pattern);
       const manager = await options.getManager(config);
       const rsc = server.environments.rsc as DevEnvironment | undefined;
       const ssr = server.environments.ssr as DevEnvironment | undefined;
-      // Unknown route or environments: every font, as before fonts were scoped.
-      if (!files || !manager || !rsc || !ssr) return "export default null";
+      if (!manager || !rsc || !ssr || (everyStylesheet && this.environment.name !== "rsc")) {
+        return everyStylesheet ? "export default [];" : "export default null";
+      }
 
       // Editing any module a walk read can change the render's fonts.
       const watch = (file: string | null) => {
@@ -198,29 +288,57 @@ export function createFontOwnerManifestPlugin(options: {
         const serverOwners = new Set<string>();
         const clientOwners = new Set<string>();
         const clientReferences: string[] = [];
-        await walkDevModuleGraph(rsc, roots.map(canonicalizeModuleId), (id, file) => {
-          watch(file);
-          if (manager.clientReferenceMetaMap[id]) {
-            clientReferences.push(id);
-            return false;
-          }
+        // Server owners in the order the build's manifest gives them, each at
+        // its first `next/font` import: their stylesheets are linked in this
+        // order.
+        const placeOwn = (id: string) => {
           if (isOwner(id)) serverOwners.add(fontOwnerKey(config.root, id));
-          return true;
-        });
+        };
+        await walkDevModuleGraph(
+          rsc,
+          roots.map(canonicalizeModuleId),
+          (id, file) => {
+            watch(file);
+            if (manager.clientReferenceMetaMap[id]) {
+              clientReferences.push(id);
+              return false;
+            }
+            return true;
+          },
+          true,
+          placeOwn,
+          (importer, imported) => {
+            if (options.isFontLoaderModule?.(imported)) placeOwn(importer);
+          },
+        );
         await walkDevModuleGraph(ssr, clientReferences, (id, file) => {
           watch(file);
           if (isOwner(id)) clientOwners.add(fontOwnerKey(config.root, id));
           return true;
         });
-        return { server: [...serverOwners].sort(), client: [...clientOwners] };
+        return { server: [...serverOwners], client: [...clientOwners].sort() };
       };
+      if (everyStylesheet) {
+        const owners = new Set<string>();
+        for (const render of renderFiles().values()) {
+          for (const roots of [render.files, ...render.interceptFiles.values()]) {
+            for (const key of (await ownersOf(roots)).server) owners.add(key);
+          }
+        }
+        const hrefs: string[] = [];
+        for (const key of owners) hrefs.push(...(await devFontStylesheets(rsc, key)));
+        return `export default ${JSON.stringify([...new Set(hrefs)])};`;
+      }
+      // Unknown route: every font, as before fonts were scoped.
+      if (!files) return "export default null";
       const own = await ownersOf(files.files);
       const intercepts: Record<string, string[]> = {};
       for (const [interceptionId, interceptFiles] of files.interceptFiles) {
         intercepts[interceptionId] = (await ownersOf(interceptFiles)).server;
       }
       const owners: DevFontOwners = {
-        document: [...new Set([...own.server, ...own.client])].sort(),
+        // Client owners link no stylesheet; a server one keeps its place.
+        document: [...new Set([...own.server, ...own.client])],
         route: own.server,
         intercepts,
       };
@@ -231,7 +349,7 @@ export function createFontOwnerManifestPlugin(options: {
         rscOutputDirs.add(output.dir);
       }
     },
-    async generateBundle() {
+    async generateBundle(_outputOptions, bundle) {
       const manager = await options.getManager(config);
       if (!manager) {
         throw new Error("vinext: failed to access @vitejs/plugin-rsc through getPluginApi().");
@@ -239,6 +357,19 @@ export function createFontOwnerManifestPlugin(options: {
       if (manager.isScanBuild) return;
 
       if (this.environment.name === "rsc") {
+        // The CSS file of each server owner's font CSS chunk, which
+        // @vitejs/plugin-rsc copies to the client output with the other
+        // server CSS (see `plugins/font-css.ts`).
+        fontStylesheets = {};
+        runtimeHrefs = new Map();
+        for (const output of Object.values(bundle)) {
+          if (output.type !== "chunk") continue;
+          const owner = fontCssChunkOwner(output.facadeModuleId);
+          const css = [...(output.viteMetadata?.importedCss ?? [])];
+          if (owner && css.length > 0) {
+            fontStylesheets[fontOwnerKey(config.root, owner)] = css.map(builtCssUrl);
+          }
+        }
         if (options.ownerKeys.size === 0) {
           rscBuild = "no-owners";
           return;
@@ -301,12 +432,14 @@ export function createFontOwnerManifestPlugin(options: {
             await fs.promises.mkdir(outDir, { recursive: true });
             await fs.promises.writeFile(
               path.join(outDir, FONT_OWNER_MANIFEST_FILE),
-              `export default ${safeJsonStringify(manifest)};\n`,
+              serializeManifest(manifest),
             );
           }),
         );
         rscBuild = null;
         ssrBuild = null;
+        fontStylesheets = {};
+        runtimeHrefs = new Map();
         rscOutputDirs.clear();
       },
     },
@@ -327,12 +460,21 @@ async function walkDevModuleGraph(
   roots: readonly string[],
   visit: (id: string, file: string | null) => boolean,
   transformMissing = true,
+  leave?: (id: string) => void,
+  reach?: (importer: string, imported: string) => void,
 ): Promise<void> {
   const visited = new Set<string>();
-  const stack = [...roots];
-  while (stack.length > 0) {
-    const id = stack.pop()!;
-    if (visited.has(id) || id.startsWith("\0")) continue;
+  // Depth first in import order: `reach` sees each static import of a module
+  // it walked through as the walk comes to it, before walking it, and `leave`
+  // sees the module after its static imports, in the order they evaluate. The roots' static
+  // graphs all load before a render, which then loads the dynamic imports, so
+  // those are walked once every root's static graph is, in the order their
+  // importers evaluate. A module runner's transform lists the URLs of a
+  // module's dynamic imports (`dynamicDeps`).
+  const frames: { id: string; imports: string[]; dynamic: string[]; next: number }[] = [];
+  const pending: string[] = [];
+  const enter = async (id: string) => {
+    if (visited.has(id) || id.startsWith("\0")) return;
     visited.add(id);
     let module = environment.moduleGraph.getModuleById(id);
     if (transformMissing && !module?.transformResult && !id.includes("/node_modules/")) {
@@ -343,12 +485,45 @@ async function walkDevModuleGraph(
       }
       module = environment.moduleGraph.getModuleById(id);
     }
-    if (!module) continue;
-    if (!visit(id, module.file)) continue;
+    if (!module) return;
+    if (!visit(id, module.file)) return;
+    // A module it imports both ways evaluates with its static imports.
+    const staticUrls = new Set((module.transformResult?.deps ?? []).map(withoutTimestampQuery));
+    const dynamicUrls = new Set(
+      (module.transformResult?.dynamicDeps ?? [])
+        .map(withoutTimestampQuery)
+        .filter((url) => !staticUrls.has(url)),
+    );
+    const imports: string[] = [];
+    const dynamic: string[] = [];
     for (const imported of module.importedModules) {
-      if (imported.id) stack.push(imported.id);
+      if (imported.id) (dynamicUrls.has(imported.url) ? dynamic : imports).push(imported.id);
     }
-  }
+    frames.push({ id, imports, dynamic, next: 0 });
+  };
+  const walk = async (root: string) => {
+    await enter(root);
+    while (frames.length > 0) {
+      const frame = frames[frames.length - 1]!;
+      if (frame.next < frame.imports.length) {
+        const imported = frame.imports[frame.next++]!;
+        reach?.(frame.id, imported);
+        await enter(imported);
+        continue;
+      }
+      frames.pop();
+      leave?.(frame.id);
+      pending.push(...frame.dynamic);
+    }
+  };
+  for (const root of roots) await walk(root);
+  for (let index = 0; index < pending.length; index++) await walk(pending[index]!);
+}
+
+// A URL without the `t` query Vite adds to one it reloaded, as the module
+// graph keys it.
+function withoutTimestampQuery(url: string): string {
+  return url.replace(/\bt=\d{13}&?\b/, "").replace(/[?&]$/, "");
 }
 
 /**
