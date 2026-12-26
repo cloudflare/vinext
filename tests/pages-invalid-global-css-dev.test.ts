@@ -489,13 +489,14 @@ describe("Invalid Global CSS in an app with middleware and instrumentation (vine
       expect(body).not.toContain("Global CSS cannot be imported");
       expect(data.status).not.toBe(500);
 
-      // Nor for a middleware prefetch of it: /404 has getServerSideProps here,
-      // and keeps vinext's skip response.
+      // Nor for a middleware prefetch of it (/404 has getServerSideProps
+      // here): `next dev` answers a middleware data request for /404 before
+      // compiling it. This only pins that the check doesn't answer it.
       const prefetch = await fetch(`${baseUrl}/_next/data/test-build-id/404.json`, {
         headers: { "x-nextjs-data": "1", "x-middleware-prefetch": "1" },
       });
       expect(await prefetch.text()).not.toContain("Global CSS cannot be imported");
-      expect(prefetch.headers.get("x-middleware-skip")).toBe("1");
+      expect(prefetch.status).not.toBe(500);
     });
   }, 60_000);
 
