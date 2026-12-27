@@ -629,8 +629,8 @@ export async function handleSsr(
     // shows the same document as a warm one, except for those whose modules
     // evaluate asynchronously, which it streams like Next.js. A PPR fallback
     // shell aborts on the next tick, so it loads every reference first. A
-    // client prerender streams them too, and waits for those its payload names
-    // before it aborts (see `wrapClientReferenceRequire`).
+    // client prerender loads the streamed ones only as its payload names them,
+    // and waits for those before it aborts (see `wrapClientReferenceRequire`).
     const resolvedReferences = options?.pprFallbackShellSignal
       ? undefined
       : resolveRouteClientReferences(routeClientReferences, options?.preloadRoutePattern);
@@ -643,9 +643,16 @@ export async function handleSsr(
       options?.scriptNonce,
       assetCrossOrigin,
     );
+    // A client prerender doesn't start the streamed references: as in Next.js,
+    // a module that evaluates asynchronously loads once the Flight client asks
+    // for it, so one the render never names doesn't start imports the
+    // prerender would wait for (see `shims/internal/track-dynamic-import.ts`).
+    const streamedIds = streamedReferences?.streamed;
     await clientReferencePreloader.preload(
-      routeReferences?.references,
-      streamedReferences?.streamed,
+      clientPrerender && streamedIds
+        ? routeReferences?.references.filter((id) => !streamedIds.has(id))
+        : routeReferences?.references,
+      streamedIds,
     );
 
     setNavigationContext(ssrNavigationContext);

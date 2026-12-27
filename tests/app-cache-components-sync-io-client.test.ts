@@ -104,6 +104,11 @@ it("leaves a Client Component that reads the time or waits on io() out of the pr
     expect(unusedImportHtml).not.toContain('id="importer"');
     expect(unusedImportHtml).toContain('<div id="late">late label</div>');
 
+    // So is an import a Client Component's module starts as it loads.
+    const cachedImportHtml = readPrerenderedHtml(root, files, "cached-import");
+    expect(cachedImportHtml).toContain('<div id="cached-import">cached import content</div>');
+    expect(cachedImportHtml).not.toContain('"BAILOUT_TO_CLIENT_SIDE_RENDERING"');
+
     // A module loaded through an import.meta.glob() loader is waited for.
     const globHtml = readPrerenderedHtml(root, files, "glob-lazy");
     expect(globHtml).toContain('<div id="glob-slow">glob slow content</div>');
