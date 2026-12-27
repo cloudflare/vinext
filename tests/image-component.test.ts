@@ -57,11 +57,24 @@ describe("default loader emits /_next/image URLs (issue #1513)", () => {
     );
   });
 
-  async function importWithRouterEnv(basePath: string, trailingSlash: boolean) {
+  async function importWithRouterEnv(
+    basePath: string,
+    trailingSlash: boolean,
+    imagePath?: string,
+    deploymentId?: string,
+  ) {
     vi.stubEnv("__NEXT_ROUTER_BASEPATH", basePath);
     vi.stubEnv("__VINEXT_TRAILING_SLASH", String(trailingSlash));
+    if (imagePath !== undefined) {
+      vi.stubEnv("__VINEXT_IMAGE_PATH", imagePath);
+    }
+    if (deploymentId !== undefined) {
+      vi.stubEnv("__VINEXT_DEPLOYMENT_ID", deploymentId);
+    }
     vi.resetModules();
-    return import("../packages/vinext/src/shims/image.js");
+    const imageMod = await import("../packages/vinext/src/shims/image.js");
+    const legacyMod = await import("../packages/vinext/src/shims/legacy-image.js");
+    return { ...imageMod, LegacyImage: legacyMod.default };
   }
 
   // Ported from Next.js: test/integration/next-image-new/base-path/test/index.test.ts
@@ -90,6 +103,110 @@ describe("default loader emits /_next/image URLs (issue #1513)", () => {
         height: 200,
       });
       expect(props.src).toBe("/prefix/_next/image/?url=%2Fprefix%2Ftest.jpg&w=640&q=75");
+    } finally {
+      vi.unstubAllEnvs();
+      vi.resetModules();
+    }
+  });
+
+  // Ported from Next.js:
+  // test/e2e/routing-server/router/docs-route-selection/docs-route-selection.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/routing-server/router/docs-route-selection/docs-route-selection.test.ts
+  it("advertises custom images.path without auto-prefixing basePath across next/image, getImageProps, and next/legacy/image", async () => {
+    try {
+      const {
+        default: CustomImage,
+        getImageProps: getCustomImageProps,
+        imageOptimizationUrl: customImageOptUrl,
+        LegacyImage: CustomLegacyImage,
+      } = await importWithRouterEnv("/docs", false, "/media/image", "deploy-42");
+
+      expect(customImageOptUrl("/docs/hero.png", 828, 80)).toBe(
+        "/media/image?url=%2Fdocs%2Fhero.png&w=828&q=80&dpl=deploy-42",
+      );
+
+      const { props } = getCustomImageProps({
+        alt: "hero",
+        src: "/docs/hero.png",
+        width: 100,
+        height: 100,
+      });
+      expect(props.src).toBe("/media/image?url=%2Fdocs%2Fhero.png&w=256&q=75&dpl=deploy-42");
+      expect(props.srcSet).toBe(
+        "/media/image?url=%2Fdocs%2Fhero.png&w=128&q=75&dpl=deploy-42 1x, /media/image?url=%2Fdocs%2Fhero.png&w=256&q=75&dpl=deploy-42 2x",
+      );
+
+      const html = ReactDOMServer.renderToString(
+        React.createElement(CustomImage, {
+          alt: "priority hero",
+          src: "/docs/hero.png",
+          width: 100,
+          height: 100,
+          priority: true,
+        }),
+      );
+      expect(html).toContain(
+        'src="/media/image?url=%2Fdocs%2Fhero.png&amp;w=256&amp;q=75&amp;dpl=deploy-42"',
+      );
+      expect(html).toContain(
+        'srcSet="/media/image?url=%2Fdocs%2Fhero.png&amp;w=128&amp;q=75&amp;dpl=deploy-42 1x, /media/image?url=%2Fdocs%2Fhero.png&amp;w=256&amp;q=75&amp;dpl=deploy-42 2x"',
+      );
+      expect(html).toContain('<link rel="preload"');
+      expect(html).toContain(
+        'imageSrcSet="/media/image?url=%2Fdocs%2Fhero.png&amp;w=128&amp;q=75&amp;dpl=deploy-42 1x, /media/image?url=%2Fdocs%2Fhero.png&amp;w=256&amp;q=75&amp;dpl=deploy-42 2x"',
+      );
+      expect(html).not.toContain("/docs/media/image");
+      expect(html).not.toContain("/_next/image");
+
+      const legacyHtml = ReactDOMServer.renderToString(
+        React.createElement(CustomLegacyImage, {
+          alt: "legacy hero",
+          src: "/docs/hero.png",
+          width: 100,
+          height: 100,
+          layout: "intrinsic",
+        }),
+      );
+      expect(legacyHtml).toContain(
+        'src="/media/image?url=%2Fdocs%2Fhero.png&amp;w=256&amp;q=75&amp;dpl=deploy-42"',
+      );
+      expect(legacyHtml).toContain("<noscript>");
+      expect(legacyHtml).not.toContain("/docs/media/image");
+      expect(legacyHtml).not.toContain("/_next/image");
+    } finally {
+      vi.unstubAllEnvs();
+      vi.resetModules();
+    }
+  });
+
+  it("applies trailingSlash to custom images.path without double-slashing and prefixes explicit /_next/image with basePath", async () => {
+    try {
+      const { imageOptimizationUrl: customTrailing } = await importWithRouterEnv(
+        "/docs",
+        true,
+        "/media/image",
+      );
+      expect(customTrailing("/docs/hero.png", 640)).toBe(
+        "/media/image/?url=%2Fdocs%2Fhero.png&w=640&q=75",
+      );
+
+      const { imageOptimizationUrl: customSlashed } = await importWithRouterEnv(
+        "/docs",
+        true,
+        "/media/image/",
+      );
+      expect(customSlashed("/docs/hero.png", 640)).toBe(
+        "/media/image/?url=%2Fdocs%2Fhero.png&w=640&q=75",
+      );
+
+      const { imageOptimizationUrl: explicitDefault } = await importWithRouterEnv(
+        "/docs",
+        false,
+        "/_next/image",
+      );
+      expect(explicitDefault("/docs/hero.png", 640)).toBe(
+        "/docs/_next/image?url=%2Fdocs%2Fhero.png&w=640&q=75",
+      );
     } finally {
       vi.unstubAllEnvs();
       vi.resetModules();

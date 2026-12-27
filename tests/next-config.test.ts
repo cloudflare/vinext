@@ -1413,6 +1413,69 @@ describe("resolveNextConfig image patterns", () => {
       );
     }
   });
+
+  // Mirrors Next.js packages/next/src/server/config.ts:
+  // - only default `/_next/image` is prefixed with `basePath`; custom paths are not
+  // - `trailingSlash: true` appends `/` unless the path is empty or already ends with `/`
+  // - non-string `images.path` fails config validation
+  it("resolves images.path with basePath and trailingSlash and rejects non-strings", async () => {
+    const unset = await resolveNextConfig({ images: { qualities: [75] } }, "/tmp/project");
+    expect(unset.images?.path).toBeUndefined();
+
+    const custom = await resolveNextConfig(
+      { basePath: "/docs", images: { path: "/media/image" } },
+      "/tmp/project",
+    );
+    expect(custom.images?.path).toBe("/media/image");
+
+    const customTrailing = await resolveNextConfig(
+      { basePath: "/docs", trailingSlash: true, images: { path: "/media/image" } },
+      "/tmp/project",
+    );
+    expect(customTrailing.images?.path).toBe("/media/image/");
+
+    const customAlreadySlashed = await resolveNextConfig(
+      { trailingSlash: true, images: { path: "/media/image/" } },
+      "/tmp/project",
+    );
+    expect(customAlreadySlashed.images?.path).toBe("/media/image/");
+
+    const explicitDefaultWithBasePath = await resolveNextConfig(
+      { basePath: "/docs", images: { path: "/_next/image" } },
+      "/tmp/project",
+    );
+    expect(explicitDefaultWithBasePath.images?.path).toBe("/docs/_next/image");
+
+    const explicitDefaultTrailing = await resolveNextConfig(
+      { basePath: "/docs", trailingSlash: true, images: { path: "/_next/image" } },
+      "/tmp/project",
+    );
+    expect(explicitDefaultTrailing.images?.path).toBe("/docs/_next/image/");
+
+    const basePathMatchesPrefix = await resolveNextConfig(
+      { basePath: "/_next", images: { path: "/_next/image" } },
+      "/tmp/project",
+    );
+    expect(basePathMatchesPrefix.images?.path).toBe("/_next/image");
+
+    const emptyPath = await resolveNextConfig(
+      { basePath: "/docs", trailingSlash: true, images: { path: "" } },
+      "/tmp/project",
+    );
+    expect(emptyPath.images?.path).toBe("");
+
+    for (const [value, received] of [
+      [null, "null"],
+      [123, "number"],
+      [true, "boolean"],
+      [{}, "object"],
+    ] as const) {
+      await expect(
+        resolveNextConfig({ images: { path: value as never } }, "/tmp/project"),
+        JSON.stringify(value),
+      ).rejects.toThrow(`Specified images.path should be a string, received ${received}.`);
+    }
+  });
 });
 
 describe("resolveNextConfig alias extraction", () => {

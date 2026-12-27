@@ -4488,6 +4488,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         defines["process.env.__VINEXT_IMAGE_UNOPTIMIZED"] = JSON.stringify(
           String(nextConfig.images?.unoptimized === true),
         );
+        defines["process.env.__VINEXT_IMAGE_PATH"] =
+          nextConfig.images?.path !== undefined
+            ? JSON.stringify(nextConfig.images.path)
+            : "undefined";
         // Build ID — resolved from next.config generateBuildId() or random UUID.
         // Server entries read it, and it namespaces ISR cache keys so a
         // previous deploy's entries are never served. The real value is a

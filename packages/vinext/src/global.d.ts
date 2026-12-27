@@ -496,6 +496,12 @@ declare global {
       __VINEXT_IMAGE_DANGEROUSLY_ALLOW_LOCAL_IP?: string;
 
       /**
+       * Configured `next.config.js` → `images.path` prefix for `next/image` URLs.
+       * `undefined` when unset (falls back to `${basePath}/_next/image`).
+       */
+      __VINEXT_IMAGE_PATH?: string;
+
+      /**
        * Next.js-compatible version string. vinext mirrors Next.js's
        * `process.env.__NEXT_VERSION` define (from
        * `packages/next/src/client/next.ts` line 5) so library code that
