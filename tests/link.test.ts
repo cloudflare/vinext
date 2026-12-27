@@ -38,6 +38,7 @@ import { setI18nContext } from "../packages/vinext/src/shims/i18n-context.js";
 import { addLocalePrefix } from "../packages/vinext/src/utils/domain-locale.js";
 
 import {
+  canonicalizeHrefPathname,
   isAbsoluteOrProtocolRelativeUrl,
   isAbsoluteUrl,
   normalizePathTrailingSlash,
@@ -372,6 +373,84 @@ describe("useLinkStatus", () => {
     }
     ReactDOMServer.renderToString(React.createElement(TestComponent));
   });
+
+  it("returns { pending: false } inside a server-rendered Link, from the Link's own provider", () => {
+    const outside: unknown[] = [];
+    const inside: unknown[] = [];
+    function Inside() {
+      inside.push(useLinkStatus());
+      return React.createElement("span", null, "status");
+    }
+    function Outside() {
+      outside.push(useLinkStatus());
+      return React.createElement(
+        React.Fragment,
+        null,
+        React.createElement(Link, { href: "/about" }, React.createElement(Inside)),
+        React.createElement(Link, { href: "/blog" }, React.createElement(Inside)),
+      );
+    }
+    const html = ReactDOMServer.renderToString(React.createElement(Outside));
+    expect(html).toBe(
+      '<a href="/about"><span>status</span></a><a href="/blog"><span>status</span></a>',
+    );
+    expect(inside).toEqual([{ pending: false }, { pending: false }]);
+    // As on the client, each Link provides its own value rather than the
+    // default or a value shared with other Links.
+    expect(inside[0]).not.toBe(outside[0]);
+    expect(inside[1]).not.toBe(outside[0]);
+    expect(inside[0]).not.toBe(inside[1]);
+  });
+});
+
+describe("Link server render", () => {
+  it("renders the anchor with its props and without handlers or refs", () => {
+    const ref = React.createRef<HTMLAnchorElement>();
+    const html = ReactDOMServer.renderToString(
+      React.createElement(
+        Link,
+        {
+          href: "/about?x=1#top",
+          className: "nav",
+          target: "_self",
+          "aria-label": "About",
+          onClick: () => {},
+          onMouseEnter: () => {},
+          prefetch: false,
+          replace: true,
+          scroll: false,
+          ref,
+        },
+        "About",
+      ),
+    );
+    expect(html).toBe(
+      '<a href="/about?x=1#top" class="nav" target="_self" aria-label="About">About</a>',
+    );
+    expect(ref.current).toBeNull();
+  });
+
+  it("renders legacyBehavior and dangerous hrefs through the full component", () => {
+    const legacy = ReactDOMServer.renderToString(
+      React.createElement(
+        Link,
+        { href: "/about", legacyBehavior: true },
+        React.createElement("a", { className: "legacy" }, "About"),
+      ),
+    );
+    expect(legacy).toBe('<a class="legacy" href="/about">About</a>');
+
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const dangerous = ReactDOMServer.renderToString(
+        // oxlint-disable-next-line no-script-url
+        React.createElement(Link, { href: "javascript:alert(1)", className: "x" }, "x"),
+      );
+      expect(dangerous).toBe('<a class="x">x</a>');
+    } finally {
+      warn.mockRestore();
+    }
+  });
 });
 
 describe("Link App Router prefetch mode", () => {
@@ -423,7 +502,7 @@ describe("Link App Router prefetch mode", () => {
     }
   });
 
-  it("tells invalidation re-prefetches how to replace a dynamically rendered page", () => {
+  it("never renders the page of a dynamically rendered route in an automatic prefetch", () => {
     const originalWindow = globalThis.window;
     (globalThis as any).window = {
       location: {
@@ -462,21 +541,162 @@ describe("Link App Router prefetch mode", () => {
     };
 
     try {
-      const invalidationPrefetch = (href: string) =>
-        resolveAutoAppRoutePrefetch(href).invalidationPrefetch;
-      // Routes whose segment config rules out static generation: without a
-      // loading boundary, nothing replaces a page render.
-      expect(invalidationPrefetch("/dashboard")).toBe("skip");
-      expect(invalidationPrefetch("/dashboard?tab=usage")).toBe("skip");
-      expect(invalidationPrefetch("/products/1")).toBe("skip");
-      expect(invalidationPrefetch("/products/1?tab=reviews")).toBe("skip");
-      expect(invalidationPrefetch("/teams/vercel/dashboard?tab=members")).toBe("skip");
-      // A route with a loading boundary falls back to its loading shell.
-      expect(invalidationPrefetch("/blog/hello?ref=home")).toBe("loading-shell");
-      expect(invalidationPrefetch("/blog/hello")).toBe("loading-shell");
-      // Statically generated routes are unchanged.
-      expect(invalidationPrefetch("/about")).toBeUndefined();
-      expect(invalidationPrefetch("/posts/hello")).toBeUndefined();
+      // Like Next.js's automatic prefetch, a route whose segment config rules
+      // out static generation never has its page rendered: it prefetches a
+      // learning-only loading shell, fresh for the static period, whether or
+      // not it has a loading boundary.
+      for (const href of [
+        "/dashboard",
+        "/dashboard?tab=usage",
+        "/products/1",
+        "/products/1?tab=reviews",
+        "/blog/hello",
+        "/blog/hello?ref=home",
+        "/teams/vercel/dashboard?tab=members",
+      ]) {
+        expect(resolveAutoAppRoutePrefetch(href)).toMatchObject({
+          cacheForNavigation: false,
+          dynamicStaleTime: "ignore",
+          rendersDynamically: true,
+          shouldPrefetch: true,
+        });
+      }
+      // Routes that may be statically generated keep their full prefetch. If
+      // the page turns out dynamic while rendering, the prefetch is kept as
+      // learning-only for the static period.
+      for (const href of ["/about", "/posts/hello"]) {
+        const policy = resolveAutoAppRoutePrefetch(href);
+        expect(policy.cacheForNavigation).toBe(true);
+        expect(policy.dynamicStaleTime).toBe("learning-only");
+        expect(policy.rendersDynamically).toBeUndefined();
+      }
+    } finally {
+      if (originalWindow === undefined) {
+        delete (globalThis as any).window;
+      } else {
+        (globalThis as any).window = originalWindow;
+      }
+    }
+  });
+
+  it("classifies an intercepted prefetch by the intercepting page under its interception context", () => {
+    const originalWindow = globalThis.window;
+    (globalThis as any).window = {
+      location: {
+        href: "http://localhost/feed",
+        origin: "http://localhost",
+      },
+      __VINEXT_LINK_PREFETCH_ROUTES__: [
+        {
+          canPrefetchLoadingShell: false,
+          patternParts: ["photos", ":id"],
+          isDynamic: true,
+          intercepts: [
+            {
+              sourcePatternParts: ["feed"],
+              targetPatternParts: ["photos", ":id"],
+              rendersDynamically: true,
+            },
+          ],
+        },
+        {
+          // A static route that the `/photos/:id` intercept also matches.
+          canPrefetchLoadingShell: false,
+          patternParts: ["photos", "featured"],
+          isDynamic: false,
+          intercepts: [
+            {
+              sourcePatternParts: ["feed"],
+              targetPatternParts: ["photos", ":id"],
+              rendersDynamically: true,
+            },
+            {
+              sourcePatternParts: ["feed"],
+              targetPatternParts: ["photos", "other"],
+            },
+          ],
+        },
+        {
+          canPrefetchLoadingShell: false,
+          patternParts: ["videos", "featured"],
+          isDynamic: false,
+          intercepts: [
+            {
+              sourcePatternParts: ["feed"],
+              targetPatternParts: ["videos", "other"],
+              rendersDynamically: true,
+            },
+          ],
+        },
+        {
+          canPrefetchLoadingShell: false,
+          patternParts: ["posts", ":id"],
+          isDynamic: true,
+          rendersDynamically: true,
+          intercepts: [{ sourcePatternParts: ["feed"], targetPatternParts: ["posts", ":id"] }],
+        },
+        { canPrefetchLoadingShell: false, patternParts: ["feed"], isDynamic: false },
+        {
+          canPrefetchLoadingShell: false,
+          patternParts: ["feed", "recent"],
+          isDynamic: false,
+          rendersDynamically: true,
+        },
+        {
+          canPrefetchLoadingShell: false,
+          patternParts: ["tags", ":id"],
+          isDynamic: true,
+          intercepts: [
+            { sourcePatternParts: [], targetPatternParts: ["tags", ":id"] },
+            {
+              sourcePatternParts: ["feed"],
+              targetPatternParts: ["tags", ":id"],
+              rendersDynamically: true,
+            },
+          ],
+        },
+      ],
+    };
+
+    try {
+      // `ƒ /feed/(..)photos/[id]`: under /feed the modal renders dynamically,
+      // so only the route is learned, whatever the target page is.
+      expect(resolveAutoAppRoutePrefetch("/photos/1", "/feed")).toMatchObject({
+        cacheForNavigation: false,
+        rendersDynamically: true,
+      });
+      expect(resolveAutoAppRoutePrefetch("/photos/1", "/feed/latest").cacheForNavigation).toBe(
+        false,
+      );
+      // Without a matching context the target page renders.
+      for (const context of [null, "/feedback", "/elsewhere"]) {
+        expect(resolveAutoAppRoutePrefetch("/photos/1", context).cacheForNavigation).toBe(true);
+      }
+      // The server matches the canonical target and context, so the escaped
+      // spellings `/%70hotos/1` and `/%66eed` render the modal too.
+      expect(resolveAutoAppRoutePrefetch("/%70hotos/1", "/feed").cacheForNavigation).toBe(false);
+      expect(resolveAutoAppRoutePrefetch("/photos/1", "/%66eed").cacheForNavigation).toBe(false);
+      // Only intercepts whose target matches the URL apply.
+      expect(resolveAutoAppRoutePrefetch("/photos/featured", "/feed").cacheForNavigation).toBe(
+        false,
+      );
+      expect(resolveAutoAppRoutePrefetch("/photos/featured").cacheForNavigation).toBe(true);
+      expect(resolveAutoAppRoutePrefetch("/videos/featured", "/feed").cacheForNavigation).toBe(
+        true,
+      );
+      // `● /feed/(..)posts/[id]`: the modal is static even though the target is not.
+      expect(resolveAutoAppRoutePrefetch("/posts/1", "/feed")).toMatchObject({
+        cacheForNavigation: true,
+        dynamicStaleTime: "learning-only",
+      });
+      expect(resolveAutoAppRoutePrefetch("/posts/1").cacheForNavigation).toBe(false);
+      // The intercepted response renders the dynamic route the context resolves to.
+      expect(resolveAutoAppRoutePrefetch("/posts/1", "/feed/recent").cacheForNavigation).toBe(
+        false,
+      );
+      // Of several matching intercepting pages, any dynamic one counts.
+      expect(resolveAutoAppRoutePrefetch("/tags/1", "/feed").cacheForNavigation).toBe(false);
+      expect(resolveAutoAppRoutePrefetch("/tags/1", "/about").cacheForNavigation).toBe(true);
     } finally {
       if (originalWindow === undefined) {
         delete (globalThis as any).window;
@@ -577,13 +797,18 @@ describe("Link App Router prefetch mode", () => {
         prefetchShellFirst: false,
         shouldPrefetch: true,
       });
+      // A middleware or proxy rewrite can still serve an href the manifest
+      // doesn't match, so it is prefetched as a learning-only shell. Next.js's
+      // createPrefetchURL() (client/components/app-router-utils.ts) only skips
+      // bots, development and external URLs.
       expect(resolveAutoAppRoutePrefetch("/missing")).toEqual({
         cacheForNavigation: false,
-        dynamicStaleTime: "verbatim",
+        dynamicStaleTime: "ignore",
         fallbackTtl: "static",
         prefetchShellFirst: false,
-        shouldPrefetch: false,
+        shouldPrefetch: true,
       });
+      expect(resolveAutoAppRoutePrefetch("https://example.com/about").shouldPrefetch).toBe(false);
     } finally {
       if (originalWindow === undefined) {
         delete (globalThis as any).window;
@@ -1193,6 +1418,14 @@ describe("Link locale handling", () => {
     expect(html).toContain('href="/fr/about"');
   });
 
+  it("locale string recognizes an escaped locale prefix", () => {
+    // `%66` is an unreserved `f`, so the href is already under `fr`.
+    const html = ReactDOMServer.renderToString(
+      React.createElement(Link, { href: "/%66r/about", locale: "fr" } as any, "x"),
+    );
+    expect(html).toContain('href="/fr/about"');
+  });
+
   it("locale does not mangle absolute same-origin URLs", () => {
     // An absolute URL like https://example.com/about should not become
     // /fr/https://example.com/about — locale prefix only applies to paths
@@ -1651,6 +1884,25 @@ describe("toSameOriginPath", () => {
       // Repeated slashes after the first segment are not a host reference.
       expect(toSameOriginPath("http://localhost:3000/a//b")).toBe("/a//b");
     });
+
+    it("decodes unreserved escapes in a same-origin pathname, as a request to it would", () => {
+      expect(toSameOriginPath("http://localhost:3000/%61bout?q=%61#%61")).toBe("/about?q=%61#%61");
+      expect(toSameOriginPath("http://localhost:3000/a%2Fb/caf%C3%A9")).toBe("/a%2Fb/caf%C3%A9");
+      expect(toSameOriginPath("http://localhost:3000/%2F%2Fevil.com/x")).toBe("/%2F%2Fevil.com/x");
+      expect(toSameOriginAppPath("http://localhost:3000/%64ocs/%61bout", "/docs")).toBe("/about");
+    });
+
+    it("canonicalizes only local and same-origin href pathnames", () => {
+      expect(canonicalizeHrefPathname("/%61bout?q=%61#%61")).toBe("/about?q=%61#%61");
+      expect(canonicalizeHrefPathname("%61bout")).toBe("about");
+      expect(canonicalizeHrefPathname("http://localhost:3000/%61bout?q=%61")).toBe(
+        "http://localhost:3000/about?q=%61",
+      );
+      expect(canonicalizeHrefPathname("//localhost:3000/%61bout")).toBe("//localhost:3000/about");
+      for (const href of ["https://example.com/%61bout", "//example.com/%61bout", "?q=%61"]) {
+        expect(canonicalizeHrefPathname(href)).toBe(href);
+      }
+    });
   });
 });
 
@@ -1948,6 +2200,19 @@ describe("normalizePathTrailingSlash", () => {
       expect(normalizePathTrailingSlash("/catch-all/hello.world", true)).toBe(
         "/catch-all/hello.world",
       );
+    });
+
+    // Only the last segment counts, ignoring one terminal slash, and its dot
+    // must be followed by another character.
+    it.each([
+      ["/a...", "/a..."],
+      ["/a.", "/a./"],
+      ["/a./", "/a./"],
+      ["/.x/", "/.x"],
+      ["/a.b//", "/a.b//"],
+      ["/a.b/c", "/a.b/c/"],
+    ])("treats %s as filename-looking or not", (path, expected) => {
+      expect(normalizePathTrailingSlash(path, true)).toBe(expected);
     });
 
     it("returns absolute URLs unchanged", () => {

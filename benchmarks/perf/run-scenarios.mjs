@@ -4,6 +4,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { benchmarkUserEnvironment } from "./benchmark-user.mts";
 import { DEFAULT_PAIRED_ROUNDS, pairedRevisionOrder } from "./pairing.mts";
 import { performanceScenarios, performanceSetup, benchmarkId } from "./scenarios.mjs";
 
@@ -51,7 +52,7 @@ function userForRoot(root) {
 function targetCommand(command, root = targetRoot) {
   const user = userForRoot(root);
   if (!user) return command;
-  return ["sudo", "-E", "-H", "-u", user, "--", ...command];
+  return ["sudo", "-E", "-H", "-u", user, "--", ...benchmarkUserEnvironment, ...command];
 }
 
 function targetEnvironment(environment) {

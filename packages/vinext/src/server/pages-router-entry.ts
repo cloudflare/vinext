@@ -19,8 +19,15 @@ import {
   VINEXT_CACHEABILITY_PROBE_HEADER,
   VINEXT_CACHEABILITY_PROBE_QUERY_PARAM,
 } from "./headers.js";
-import { cloneRequestWithHeaders, cloneRequestWithUrl } from "./request-pipeline.js";
+import {
+  cloneRequestWithHeaders,
+  cloneRequestWithUrl,
+  canonicalRequestUrlView,
+  stripRequestUrlFragment,
+} from "./request-pipeline.js";
 import { validateCdnRequest } from "./cache-control.js";
+import { notFoundResponse } from "./http-error-responses.js";
+import { isSrvxAbsoluteFormTarget } from "./srvx-request-target.js";
 import { runWithExecutionContext, type ExecutionContextLike } from "vinext/shims/request-context";
 
 // @ts-expect-error -- virtual modules resolved by vinext at build time
@@ -100,7 +107,8 @@ async function handleSingleStageRequest(
     const cacheability = await import("./cacheability-request.js");
     const admissionContext = cacheability.createWorkerCacheabilityAdmissionContext(
       ctx,
-      request,
+      // Admit the pathname the request stage routes, so `/%61bout` is `/about`.
+      canonicalRequestUrlView(request),
       __cacheabilityManifest,
       pagesRequestStageBuildId,
       requiresCompletedResponseAdmission,
@@ -128,7 +136,14 @@ export default {
     env?: PagesWorkerEnv,
     ctx?: PagesWorkerExecutionContext,
   ): Promise<Response> {
-    const handle = () => handleSingleStageRequest(request, env, ctx);
+    // Nitro's Node server takes request.url's origin from an absolute-form
+    // request target, which `vinext start` 404s before routing.
+    if (isSrvxAbsoluteFormTarget(request)) return Promise.resolve(notFoundResponse());
+    // Node hosts such as srvx keep a fragment sent on the request line. The
+    // request stage canonicalizes the pathname after CDN validation, which
+    // receives the request as sent.
+    const strippedRequest = stripRequestUrlFragment(request);
+    const handle = () => handleSingleStageRequest(strippedRequest, env, ctx);
     return ctx && typeof ctx.waitUntil === "function"
       ? runWithExecutionContext(ctx as ExecutionContextLike, handle)
       : handle();

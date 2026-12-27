@@ -1240,6 +1240,43 @@ describe("middleware matching for raw data requests", () => {
   });
 });
 
+describe("middleware rewrite to an unreserved-escaped pathname", () => {
+  it("routes the rewrite like a request to its canonical pathname", async () => {
+    const { NextResponse } = await import("../packages/vinext/src/shims/server.js");
+    const result = await executeMiddleware({
+      isProxy: false,
+      module: {
+        default(request: Request) {
+          return NextResponse.rewrite(new URL("/%61bout/caf%C3%A9?x=%61", request.url));
+        },
+      },
+      request: new Request("http://localhost:3000/start"),
+    });
+
+    expect(result.continue).toBe(true);
+    expect(result.rewriteUrl).toBe("/about/caf%C3%A9?x=%61");
+  });
+
+  it("recognizes an unreserved-escaped basePath in the rewrite", async () => {
+    const { NextResponse } = await import("../packages/vinext/src/shims/server.js");
+    const result = await executeMiddleware({
+      basePath: "/docs",
+      hadBasePath: true,
+      isProxy: false,
+      module: {
+        default(request: Request) {
+          return NextResponse.rewrite(new URL("/%64ocs/%61bout", request.url));
+        },
+      },
+      normalizedPathname: "/start",
+      request: new Request("http://localhost:3000/start"),
+    });
+
+    expect(result.rewriteHadBasePath).toBe(true);
+    expect(result.rewriteUrl).toBe("/about");
+  });
+});
+
 describe("middleware rewrite carrying x-middleware-next", () => {
   // next-intl's App Router playground proxy builds a rewrite from the headers
   // of the `NextResponse.next()` its i18n middleware returned, so the response
@@ -1283,6 +1320,92 @@ describe("middleware rewrite carrying x-middleware-next", () => {
 
     expect(result.continue).toBe(false);
     expect(result.redirectUrl).toBe("/elsewhere");
+  });
+});
+
+describe("middleware message headers", () => {
+  // Next.js drops `ipcForbiddenHeaders` and `content-length` from every
+  // middleware response before using its headers, so middleware that copies
+  // the request's headers onto its response can't set what frames the reply:
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/lib/router-utils/resolve-routes.ts
+  const messageHeaders = {
+    "Content-Length": "5",
+    "Content-Encoding": "gzip",
+    "Transfer-Encoding": "chunked",
+    Connection: "close",
+    "Keep-Alive": "timeout=5",
+    Keepalive: "true",
+    "Accept-Encoding": "br",
+    Expect: "100-continue",
+  };
+  const headers = { ...messageHeaders, "x-pathname": "/search" };
+
+  function expectNoMessageHeaders(target: Headers | undefined) {
+    expect(target?.get("x-pathname")).toBe("/search");
+    for (const name of Object.keys(messageHeaders)) {
+      expect(target?.has(name)).toBe(false);
+    }
+  }
+
+  async function run(
+    handler: (request: Request) => Response | Promise<Response>,
+    isDataRequest?: boolean,
+  ) {
+    return executeMiddleware({
+      isProxy: false,
+      isDataRequest,
+      module: { default: handler },
+      request: new Request("http://localhost:3000/search"),
+    });
+  }
+
+  it("does not stage them from NextResponse.next()", async () => {
+    const { NextResponse } = await import("../packages/vinext/src/shims/server.js");
+    const result = await run(() => NextResponse.next({ headers }));
+
+    expect(result.continue).toBe(true);
+    expectNoMessageHeaders(result.responseHeaders);
+  });
+
+  it("does not stage them from NextResponse.rewrite()", async () => {
+    const { NextResponse } = await import("../packages/vinext/src/shims/server.js");
+    const result = await run((request) =>
+      NextResponse.rewrite(new URL("/rewritten", request.url), { headers }),
+    );
+
+    expect(result.continue).toBe(true);
+    expect(result.rewriteUrl).toBe("/rewritten");
+    expectNoMessageHeaders(result.responseHeaders);
+  });
+
+  it("drops them from a redirect", async () => {
+    const { NextResponse } = await import("../packages/vinext/src/shims/server.js");
+    const result = await run((request) =>
+      NextResponse.redirect(new URL("/elsewhere", request.url), { headers }),
+    );
+
+    expect(result.redirectUrl).toBe("/elsewhere");
+    expectNoMessageHeaders(result.responseHeaders);
+    expectNoMessageHeaders(result.response?.headers);
+  });
+
+  it("drops them from a data request's soft redirect", async () => {
+    const { NextResponse } = await import("../packages/vinext/src/shims/server.js");
+    const result = await run(
+      (request) => NextResponse.redirect(new URL("/elsewhere", request.url), { headers }),
+      true,
+    );
+
+    expect(result.response?.headers.get("x-nextjs-redirect")).toBe("/elsewhere");
+    expectNoMessageHeaders(result.response?.headers);
+  });
+
+  it("drops them from middleware's own response", async () => {
+    const result = await run(() => new Response("blocked", { status: 403, headers }));
+
+    expect(result.continue).toBe(false);
+    expectNoMessageHeaders(result.response?.headers);
+    await expect(result.response?.text()).resolves.toBe("blocked");
   });
 });
 

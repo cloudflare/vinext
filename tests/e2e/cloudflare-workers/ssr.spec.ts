@@ -86,8 +86,9 @@ test.describe("Cloudflare Workers SSR", () => {
     expect(encoded.status()).toBe(404);
     expect(await encoded.text()).not.toContain("Protected admin content");
 
+    // An unreserved escape is canonicalized, so middleware guards `/admin`.
     const encodedStatic = await getRawPath("/%61dmin");
-    expect(encodedStatic.status).toBe(404);
+    expect(encodedStatic.status).toBe(403);
     expect(encodedStatic.body).not.toContain("Protected admin content");
   });
 

@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
+import { toSlash } from "pathslash";
 import rsc from "@vitejs/plugin-rsc";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { createBuilder } from "vite";
@@ -300,9 +301,11 @@ export default function Page() {
   });
 
   it("keeps offline-computable action ids harmless by enforcing route ownership", async () => {
-    const normalizedActionPath = path.relative(
-      fixtureRoot,
-      await fs.realpath(path.join(fixtureRoot, "app/admin/actions.ts")),
+    const normalizedActionPath = toSlash(
+      path.relative(
+        await fs.realpath(fixtureRoot),
+        await fs.realpath(path.join(fixtureRoot, "app/admin/actions.ts")),
+      ),
     );
     const offlineActionId = `${createHash("sha256").update(normalizedActionPath).digest("hex").slice(0, 12)}#deleteEverything`;
 
@@ -351,7 +354,7 @@ export default function Page() {
       }),
     );
     expect(responses.some((response) => response.status === 200)).toBe(true);
-    expect(responses.every((response) => response.status === 200 || response.status === 404)).toBe(
+    expect(responses.every((response) => response.status === 200 || response.status === 409)).toBe(
       true,
     );
     for (const response of responses) {
@@ -368,7 +371,7 @@ export default function Page() {
     const response = await handler(actionRequest("/", actionIds.goTo, ["/admin/secret"]));
     const body = await response.text();
 
-    expect(response.status).toBe(303);
+    expect(response.status).toBe(200);
     expect(response.headers.get("x-action-redirect")).toBe("/admin/secret");
     expect(body).not.toContain("ADMIN_SECRET_MARKER_42");
     expect(body).toBe("");
@@ -383,7 +386,9 @@ export default function Page() {
 
   it("fails closed for unknown action ids", async () => {
     const response = await handler(actionRequest("/", "000000000000#missing", []));
-    expect(response.status).toBe(404);
+    // A well-formed id that isn't in this build is unavailable: 409.
+    expect(response.status).toBe(409);
+    expect(response.headers.get("x-nextjs-action-not-found")).toBe("1");
   });
 
   it("forwards dynamic-route owners through middleware using a concrete pathname", async () => {
@@ -405,7 +410,57 @@ export default function Page() {
   it("stops recursive forwarding after an owner-route middleware rewrite", async () => {
     const loopActionId = findActionId(builtSource, "$$hoist_0_loopAction");
     const response = await handler(actionRequest("/", loopActionId, []));
-    expect([200, 404]).toContain(response.status);
+    expect([200, 409]).toContain(response.status);
     expect(await response.text()).not.toContain("LOOP_ACTION_EXECUTED");
   });
+});
+
+describe("production server actions on Windows", () => {
+  // Vite resolves the root to its on-disk spelling (`C:`); vinext must agree or every action 404s.
+  it.runIf(process.platform === "win32")(
+    "runs an action when the project root has a lowercase drive letter",
+    async () => {
+      const root = await fs.mkdtemp(path.join(os.tmpdir(), "vinext-action-lowercase-drive-"));
+      try {
+        await fs.symlink(path.resolve("node_modules"), path.join(root, "node_modules"));
+        const files = {
+          "package.json": '{"type":"module"}\n',
+          "app/layout.tsx":
+            "export default function Layout({ children }) { return <html><body>{children}</body></html>; }\n",
+          "app/actions.ts":
+            "'use server';\nexport async function ping() { return \"PING_ACTION_EXECUTED\"; }\n",
+          "app/page.tsx":
+            'import { ping } from "./actions";\nexport default function Page() { return <form action={ping}><button>ping</button></form>; }\n',
+        };
+        for (const [relativePath, contents] of Object.entries(files)) {
+          await fs.mkdir(path.dirname(path.join(root, relativePath)), { recursive: true });
+          await fs.writeFile(path.join(root, relativePath), contents);
+        }
+        const lowercaseDriveRoot = root[0].toLowerCase() + root.slice(1);
+
+        const builder = await createBuilder({
+          root: lowercaseDriveRoot,
+          configFile: false,
+          plugins: [
+            vinext({ appDir: lowercaseDriveRoot, rsc: false }),
+            rsc({ entries: RSC_ENTRIES }),
+          ],
+          logLevel: "silent",
+        });
+        await builder.buildApp();
+
+        const serverDir = path.join(root, "dist", "server");
+        const pingActionId = findActionId(await readBuiltJavaScript(serverDir), "ping");
+        const server = await import(pathToFileURL(path.join(serverDir, "index.js")).href);
+        const response = await (server.default as BuiltHandler)(
+          actionRequest("/", pingActionId, []),
+        );
+        expect(response.status).toBe(200);
+        expect(await response.text()).toContain("PING_ACTION_EXECUTED");
+      } finally {
+        await fs.rm(root, { recursive: true, force: true });
+      }
+    },
+    120_000,
+  );
 });

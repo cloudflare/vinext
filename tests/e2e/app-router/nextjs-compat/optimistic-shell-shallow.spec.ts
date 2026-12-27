@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { waitForAppRouterHydration } from "../../helpers";
+import { waitForAppRouterHydration, waitForResponseEnd } from "../../helpers";
 
 const BASE = "http://localhost:4174";
 const ROOT = "/nextjs-compat/optimistic-shell-shallow";
@@ -20,7 +20,7 @@ async function prepareOptimisticShell(page: Page, id: string): Promise<() => voi
     const router = Reflect.get(window, "next") as { router: { prefetch(href: string): void } };
     router.router.prefetch(href);
   }, `${ROOT}/slow/1`);
-  await (await prefetchResponse).finished();
+  await waitForResponseEnd(page, await prefetchResponse);
   // The template is learned once the prefetch cache entry settles.
   await page.waitForTimeout(500);
 

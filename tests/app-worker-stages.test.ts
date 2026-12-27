@@ -18,6 +18,7 @@ import {
   VINEXT_PARAMS_HEADER,
   VINEXT_PRERENDER_READINESS_HEADER,
   VINEXT_RENDERED_PATH_AND_SEARCH_HEADER,
+  VINEXT_ROUTE_MISS_HEADER,
 } from "../packages/vinext/src/server/headers.js";
 import { markFrameworkLinkHeaders } from "../packages/vinext/src/server/app-response-header-provenance.js";
 import { setFrameworkRequestRoute } from "../packages/vinext/src/server/request-tracing.js";
@@ -234,6 +235,7 @@ describe("App Worker response stage", () => {
               resolvedUrl: "/posts/one",
               resourceKind: "page",
               scriptNonce: null,
+              sharedAcrossHosts: false,
             };
 
       await handleResponseStage(
@@ -349,6 +351,48 @@ describe("App Worker response stage", () => {
     }
   });
 
+  it("returns a dynamicParams = false rejection to the request stage unprobed", async () => {
+    // The request stage routes on past the rejection, so a cacheability probe
+    // classifies the route that answers, as for a Pages `fallback: false` one.
+    const pageStage = {
+      ...notFoundStage,
+      bypassInterceptionContextCache: false,
+      cacheability: { policyHeaders: null, probeMode: "probe", resolvedRoutePathname: "/closed/x" },
+      cachePathname: "/closed/x",
+      canUseCanonicalLoadingShell: false,
+      interceptionContext: null,
+      interceptionId: null,
+      kind: "app-page" as const,
+      matchKind: "request" as const,
+      params: { slug: "x" },
+      routePattern: "/closed/:slug",
+      routePathname: "/closed/x",
+    } satisfies AppWorkerResponseStageProps;
+    const render = (props: AppWorkerResponseStageProps) => {
+      stages.renderResponse.mockImplementationOnce(
+        async () =>
+          new Response(null, { status: 404, headers: { [VINEXT_ROUTE_MISS_HEADER]: "1" } }),
+      );
+      return handleResponseStage(
+        new Request("https://example.com/closed/x"),
+        undefined,
+        undefined,
+        props,
+        async () => new Response("request-stage"),
+        { cache: "bypass" },
+      );
+    };
+
+    const rejection = await render({ ...pageStage, reportRouteMiss: true });
+    expect(rejection.status).toBe(404);
+    expect(rejection.headers.get(VINEXT_ROUTE_MISS_HEADER)).toBe("1");
+
+    // Without a route to resume to, the 404 is the request's answer.
+    const answer = await render(pageStage);
+    expect(answer.headers.has(VINEXT_ROUTE_MISS_HEADER)).toBe(false);
+    await expect(answer.json()).resolves.toMatchObject({ status: 404 });
+  });
+
   it("rejects matched-stage payloads missing interception cache-safety fields", () => {
     const matchedStage = {
       ...notFoundStage,
@@ -375,7 +419,9 @@ describe("App Worker response stage", () => {
     expect(isAppWorkerResponseStageProps(withoutInterceptionId)).toBe(false);
   });
 
-  it("rejects response-stage payloads from the previous protocol", async () => {
+  // A Response Store data entry replays the stored props of the build that
+  // wrote it; one from an older protocol is incompatible, not invalid.
+  it("rejects response-stage payloads from the previous protocol as incompatible", async () => {
     const response = await handleResponseStage(
       new Request("https://example.com/missing"),
       undefined,
@@ -385,7 +431,7 @@ describe("App Worker response stage", () => {
       { cache: "shared" },
     );
 
-    expect(response.status).toBe(400);
+    expect(response.status).toBe(409);
     expect(stages.ensureInstrumentation).not.toHaveBeenCalled();
     expect(stages.renderResponse).not.toHaveBeenCalled();
   });

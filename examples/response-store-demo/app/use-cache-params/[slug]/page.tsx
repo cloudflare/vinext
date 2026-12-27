@@ -2,7 +2,7 @@ import { cacheLife } from "next/cache";
 import { connection } from "next/server";
 
 async function getCachedParamsValue(params: Promise<{ slug: string }>): Promise<string> {
-  "use cache";
+  "use cache: remote";
   cacheLife({ revalidate: 1, expire: 60 });
   const { slug } = await params;
   return `${slug}:${crypto.randomUUID()}`;

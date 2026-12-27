@@ -3,18 +3,20 @@
 // Runs against a Cloudflare production build of tests/fixtures/cf-next-intl with
 // NEXT_PUBLIC_USE_CASE=domains.
 import {chromium, expect, test as it} from '@playwright/test';
-import {getPort} from './utils';
+import {getPort, waitForHydration} from './utils';
 
 it('can use config based on the default locale on an unknown domain', async ({
   page
 }) => {
   await page.goto('/');
+  await waitForHydration(page);
   await expect(page.getByRole('heading', {name: 'Home'})).toBeVisible();
   await expect(page).toHaveURL('/');
   await page.getByRole('link', {name: 'Client page'}).click();
   await expect(page).toHaveURL('/client');
 
   await page.goto('/');
+  await waitForHydration(page);
   await page.getByRole('link', {name: 'Switch to German'}).click();
   await expect(page).toHaveURL('/de');
 });
@@ -40,6 +42,7 @@ it('can use a secondary locale unprefixed if the domain has specified it as the 
   );
 
   await page.goto('http://example.de');
+  await waitForHydration(page);
   await expect(page).toHaveURL('http://example.de'); // (no redirect)
   await expect(page.getByRole('heading', {name: 'Start'})).toBeVisible();
   await page.getByRole('link', {name: 'Client-Seite'}).click();

@@ -14,6 +14,9 @@ import {
   resolveNextConfig,
   type ResolvedNextConfig,
 } from "../packages/vinext/src/config/next-config.js";
+import { parseCacheLifeProfiles } from "../packages/vinext/src/utils/cache-life-profiles.js";
+import type vinext from "../packages/vinext/src/index.js";
+import type { NextConfig as VinextNextConfig } from "../packages/vinext/src/index.js";
 import {
   PHASE_PRODUCTION_BUILD,
   PHASE_DEVELOPMENT_SERVER,
@@ -226,6 +229,54 @@ describe("deprecated config warnings", () => {
     ]);
   });
 
+  it("keeps redirect and rewrite sources as written apart from the locale-prefixed ones", async () => {
+    const config = await resolveNextConfig({
+      i18n: { locales: ["en", "fr"], defaultLocale: "en" },
+      redirects: async () => [{ source: "/old/:slug", destination: "/new", permanent: false }],
+      rewrites: async () => ({
+        beforeFiles: [{ source: "/before", destination: "/x" }],
+        afterFiles: [],
+        fallback: [{ source: "/fallback", destination: "/y" }],
+      }),
+    });
+
+    expect(config.redirects.map((redirect) => redirect.source)).toContain("/en/old/:slug");
+    expect(config.unprocessedCustomRoutes).toEqual({
+      redirects: [{ source: "/old/:slug", destination: "/new", permanent: false }],
+      rewrites: {
+        beforeFiles: [{ source: "/before", destination: "/x" }],
+        afterFiles: [],
+        fallback: [{ source: "/fallback", destination: "/y" }],
+      },
+    });
+  });
+
+  it("resolves typedRoutes", async () => {
+    await expect(resolveNextConfig({})).resolves.toMatchObject({ typedRoutes: false });
+    await expect(resolveNextConfig(null)).resolves.toMatchObject({ typedRoutes: false });
+    await expect(resolveNextConfig({ typedRoutes: true })).resolves.toMatchObject({
+      typedRoutes: true,
+    });
+  });
+
+  // Next.js stabilised typedRoutes and still reads the experimental key,
+  // copying it over the top-level one with a warning
+  // (warnOptionHasBeenMovedOutOfExperimental in packages/next/src/server/config.ts).
+  it("moves the legacy experimental.typedRoutes over the top-level key", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    await expect(
+      resolveNextConfig({ typedRoutes: false, experimental: { typedRoutes: true } }),
+    ).resolves.toMatchObject({ typedRoutes: true });
+    await expect(
+      resolveNextConfig({ typedRoutes: true, experimental: { typedRoutes: null } }),
+    ).resolves.toMatchObject({ typedRoutes: true });
+
+    expect(warn.mock.calls.map(([message]) => message)).toEqual([
+      "`experimental.typedRoutes` has been moved to `typedRoutes`. Please update your next.config.js file accordingly.",
+    ]);
+  });
+
   it("keeps the top-level skipTrailingSlashRedirect when the legacy key is nullish", async () => {
     // A config file name no other test warns for, so warn-once cannot hide a warning.
     const root = makeTempDir();
@@ -251,6 +302,32 @@ describe("deprecated config warnings", () => {
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  it("moves the legacy experimental.cacheComponents over the top-level key", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    await expect(
+      resolveNextConfig({ experimental: { cacheComponents: true } as never }),
+    ).resolves.toMatchObject({ cacheComponents: true });
+    await expect(
+      resolveNextConfig({
+        cacheComponents: true,
+        experimental: { cacheComponents: false } as never,
+      }),
+    ).resolves.toMatchObject({ cacheComponents: false });
+    for (const legacy of [undefined, null]) {
+      await expect(
+        resolveNextConfig({
+          cacheComponents: true,
+          experimental: { cacheComponents: legacy } as never,
+        }),
+      ).resolves.toMatchObject({ cacheComponents: true });
+    }
+
+    expect(warn.mock.calls.map(([message]) => message)).toEqual([
+      "`experimental.cacheComponents` has been moved to `cacheComponents`. Please update your next.config.js file accordingly.",
+    ]);
   });
 
   it("resolves both URL-normalization option names", async () => {
@@ -1205,6 +1282,137 @@ describe("resolveNextConfig image patterns", () => {
       config.images?.remotePatterns,
     );
   });
+
+  // Mirrors Next.js server/config.ts: statically imported images stay allowed
+  // whatever `images.localPatterns` lists, and an unset list is left for the
+  // image endpoint's default.
+  it("appends the static-import pattern to configured local patterns", async () => {
+    const config = await resolveNextConfig(
+      { images: { localPatterns: [{ pathname: "/photos/**", search: "" }] } },
+      "/tmp/project",
+    );
+    expect(config.images?.localPatterns).toEqual([
+      { pathname: "/photos/**", search: "" },
+      { pathname: "/_next/static/media/**", search: "" },
+    ]);
+
+    const listed = await resolveNextConfig(
+      { images: { localPatterns: [{ pathname: "/_next/static/media/**", search: "" }] } },
+      "/tmp/project",
+    );
+    expect(listed.images?.localPatterns).toEqual([
+      { pathname: "/_next/static/media/**", search: "" },
+    ]);
+
+    const empty = await resolveNextConfig({ images: { localPatterns: [] } }, "/tmp/project");
+    expect(empty.images?.localPatterns).toEqual([
+      { pathname: "/_next/static/media/**", search: "" },
+    ]);
+  });
+
+  it("reads local pattern fields from any object Next.js's schema accepts", async () => {
+    // Next.js's zod schema reads fields by property access, so class
+    // instances and inherited fields count.
+    class Pattern {
+      pathname = "/photos/**";
+      search = "";
+    }
+    const inherited = Object.create({ pathname: "/inherited/**" }) as object;
+    const config = await resolveNextConfig(
+      { images: { localPatterns: [new Pattern(), inherited] as never } },
+      "/tmp/project",
+    );
+    expect(config.images?.localPatterns).toEqual([
+      { pathname: "/photos/**", search: "" },
+      { pathname: "/inherited/**" },
+      { pathname: "/_next/static/media/**", search: "" },
+    ]);
+  });
+
+  it("leaves unset local patterns unset", async () => {
+    const config = await resolveNextConfig({ images: { qualities: [75] } }, "/tmp/project");
+    expect(config.images?.localPatterns).toBeUndefined();
+  });
+
+  it("rejects local patterns that are not an array", async () => {
+    await expect(
+      resolveNextConfig(
+        { images: { localPatterns: { pathname: "/photos/**" } as never } },
+        "/tmp/project",
+      ),
+    ).rejects.toThrow("Specified images.localPatterns should be an Array received object.");
+    for (const [value, type] of [
+      [null, "null"],
+      [false, "boolean"],
+      ["", "string"],
+    ] as const) {
+      await expect(
+        resolveNextConfig({ images: { localPatterns: value as never } }, "/tmp/project"),
+      ).rejects.toThrow(`Specified images.localPatterns should be an Array received ${type}.`);
+    }
+  });
+
+  it("rejects malformed local pattern entries instead of allowing every source", async () => {
+    // A sparse hole serializes to `null` in the runtime config.
+    const sparse: unknown[] = [];
+    sparse.length = 1;
+    for (const localPatterns of [
+      [null],
+      ["/photos/**"],
+      [{ pathname: 1 }],
+      [{ pathname: "/a", host: "x" }],
+      [new URL("https://example.com/photos/**")],
+      [new Date()],
+      [new Map()],
+      [Promise.resolve()],
+      [Object.assign(() => {}, { pathname: "/a" })],
+      sparse,
+    ]) {
+      await expect(
+        resolveNextConfig({ images: { localPatterns: localPatterns as never } }, "/tmp/project"),
+        JSON.stringify(localPatterns),
+      ).rejects.toThrow("Specified images.localPatterns[0] should be an object");
+    }
+    await expect(
+      resolveNextConfig(
+        { images: { localPatterns: Array.from({ length: 26 }, () => ({ pathname: "/a" })) } },
+        "/tmp/project",
+      ),
+    ).rejects.toThrow("at most 25 entries");
+  });
+
+  // Next.js validates images.maximumRedirects as
+  // `z.number().int().min(0).max(20).optional()` (packages/next/src/server/config-schema.ts),
+  // and an `images` schema error is fatal (normalizeNextConfigZodErrors in
+  // packages/next/src/server/config.ts).
+  it("keeps a valid images.maximumRedirects and rejects any other value", async () => {
+    for (const value of [0, 3, 20]) {
+      const config = await resolveNextConfig(
+        { images: { maximumRedirects: value } },
+        "/tmp/project",
+      );
+      expect(config.images?.maximumRedirects).toBe(value);
+    }
+    const unset = await resolveNextConfig({ images: { qualities: [75] } }, "/tmp/project");
+    expect(unset.images?.maximumRedirects).toBeUndefined();
+
+    for (const [value, received] of [
+      ["invalid", "string"],
+      [null, "null"],
+      [Number.NaN, "NaN"],
+      [Number.POSITIVE_INFINITY, "Infinity"],
+      [-1, "-1"],
+      [1.5, "1.5"],
+      [21, "21"],
+    ] as const) {
+      await expect(
+        resolveNextConfig({ images: { maximumRedirects: value as never } }, "/tmp/project"),
+        String(value),
+      ).rejects.toThrow(
+        `Specified images.maximumRedirects should be an integer from 0 to 20, received ${received}.`,
+      );
+    }
+  });
 });
 
 describe("resolveNextConfig alias extraction", () => {
@@ -2085,6 +2293,49 @@ describe("resolveNextConfig serverExternalPackages", () => {
     expect(resolved.serverExternalPackages).toEqual(["payload"]);
   });
 
+  it("reads outputFileTracingIncludes and outputFileTracingExcludes", async () => {
+    const resolved = await resolveNextConfig({
+      outputFileTracingIncludes: { "/": ["./node_modules/@types/node/**"], "/empty": [] },
+      outputFileTracingExcludes: { "*": ["node_modules/@swc/core-linux-x64-gnu"] },
+    });
+    expect(resolved.outputFileTracingIncludes).toEqual({ "/": ["./node_modules/@types/node/**"] });
+    expect(resolved.outputFileTracingExcludes).toEqual({
+      "*": ["node_modules/@swc/core-linux-x64-gnu"],
+    });
+  });
+
+  it("lets the legacy experimental tracing keys win, as Next.js copies them over", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const resolved = await resolveNextConfig({
+      outputFileTracingIncludes: { "/": ["./top-level/**"] },
+      experimental: {
+        outputFileTracingIncludes: { "/legacy": ["./legacy/**"] },
+        outputFileTracingExcludes: { "*": ["node_modules/@swc/core-linux-x64-gnu"] },
+      },
+    });
+    expect(resolved.outputFileTracingIncludes).toEqual({ "/legacy": ["./legacy/**"] });
+    expect(resolved.outputFileTracingExcludes).toEqual({
+      "*": ["node_modules/@swc/core-linux-x64-gnu"],
+    });
+    // warnOptionHasBeenMovedOutOfExperimental in Next.js's server/config.ts.
+    expect(warn.mock.calls.map(([message]) => message)).toEqual([
+      "`experimental.outputFileTracingIncludes` has been moved to `outputFileTracingIncludes`. Please update your next.config.js file accordingly.",
+      "`experimental.outputFileTracingExcludes` has been moved to `outputFileTracingExcludes`. Please update your next.config.js file accordingly.",
+    ]);
+  });
+
+  it("keeps the top-level tracing keys when the legacy ones are null or undefined", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const resolved = await resolveNextConfig({
+      outputFileTracingIncludes: { "/": ["./top-level/**"] },
+      outputFileTracingExcludes: { "*": ["./excluded/**"] },
+      experimental: { outputFileTracingIncludes: undefined, outputFileTracingExcludes: null },
+    });
+    expect(resolved.outputFileTracingIncludes).toEqual({ "/": ["./top-level/**"] });
+    expect(resolved.outputFileTracingExcludes).toEqual({ "*": ["./excluded/**"] });
+    expect(warn).not.toHaveBeenCalled();
+  });
+
   it("preserves transpilePackages for default external precedence", async () => {
     const resolved = await resolveNextConfig({
       transpilePackages: ["typescript", "shiki"],
@@ -2244,6 +2495,75 @@ describe("resolveNextConfig crossOrigin", () => {
   });
 });
 
+describe("resolveNextConfig experimental.sri", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("leaves SRI off by default", async () => {
+    expect((await resolveNextConfig(null)).subresourceIntegrityAlgorithm).toBeUndefined();
+    expect((await resolveNextConfig({})).subresourceIntegrityAlgorithm).toBeUndefined();
+  });
+
+  it("reads the algorithms Next.js accepts", async () => {
+    for (const algorithm of ["sha256", "sha384", "sha512"] as const) {
+      const resolved = await resolveNextConfig({ experimental: { sri: { algorithm } } });
+      expect(resolved.subresourceIntegrityAlgorithm).toBe(algorithm);
+    }
+  });
+
+  it("leaves SRI off without an algorithm, as Next.js does", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const resolved = await resolveNextConfig({ experimental: { sri: {} } });
+    expect(resolved.subresourceIntegrityAlgorithm).toBeUndefined();
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("warns about an algorithm Next.js's config schema rejects and keeps it, as webpack does", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const resolved = await resolveNextConfig({
+      experimental: { sri: { algorithm: "md5" as "sha256" } },
+    });
+
+    expect(resolved.subresourceIntegrityAlgorithm).toBe("md5");
+    expect(warn).toHaveBeenCalledOnce();
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining("Invalid next.config options detected"),
+    );
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('"experimental.sri"'));
+  });
+
+  it("keeps a truthy non-string algorithm so the build fails on it, as webpack's createHash does", async () => {
+    for (const algorithm of [1, () => "sha256", Symbol("sha256"), 1n, { name: "sha256" }]) {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const resolved = await resolveNextConfig({
+        experimental: { sri: { algorithm: algorithm as unknown as "sha256" } },
+      });
+      expect(resolved.subresourceIntegrityAlgorithm).toBe(`[${typeof algorithm}]`);
+      expect(warn).toHaveBeenCalledOnce();
+      warn.mockRestore();
+    }
+  });
+
+  it("warns and leaves SRI off when no algorithm can be read or it is falsy, as webpack does", async () => {
+    for (const sri of [
+      "sha256",
+      { algorithm: null },
+      { algorithm: false },
+      { algorithm: 0 },
+      { algorithm: "" },
+    ]) {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const resolved = await resolveNextConfig({
+        experimental: { sri: sri as { algorithm?: "sha256" } },
+      });
+      expect(resolved.subresourceIntegrityAlgorithm).toBeUndefined();
+      expect(warn).toHaveBeenCalledOnce();
+      warn.mockRestore();
+    }
+  });
+});
+
 describe("resolveNextConfig scrollRestoration", () => {
   it("defaults scrollRestoration to false", async () => {
     const resolved = await resolveNextConfig({});
@@ -2311,6 +2631,80 @@ describe("resolveNextConfig gestureTransition", () => {
   });
 });
 
+describe("resolveNextConfig cachedNavigations", () => {
+  it("defaults experimental.cachedNavigations to false", async () => {
+    const resolved = await resolveNextConfig({ cacheComponents: true });
+    expect(resolved.cachedNavigations).toBe(false);
+  });
+
+  it("reads experimental.cachedNavigations alongside cacheComponents", async () => {
+    const resolved = await resolveNextConfig({
+      cacheComponents: true,
+      experimental: { cachedNavigations: true },
+    });
+    expect(resolved.cachedNavigations).toBe(true);
+  });
+
+  it("keeps cachedNavigations off without cacheComponents", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const resolved = await resolveNextConfig({
+        experimental: { cachedNavigations: true },
+      });
+      expect(resolved.cachedNavigations).toBe(false);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});
+
+describe("resolveNextConfig useCache", () => {
+  // Next.js copies cacheComponents into an unset experimental.useCache
+  // (packages/next/src/server/config.ts).
+  it("defaults experimental.useCache to cacheComponents", async () => {
+    expect((await resolveNextConfig({})).useCache).toBe(false);
+    expect((await resolveNextConfig({ cacheComponents: true })).useCache).toBe(true);
+  });
+
+  it("reads an explicit experimental.useCache and warns that it is deprecated", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect((await resolveNextConfig({ experimental: { useCache: true } })).useCache).toBe(true);
+      expect((await resolveNextConfig({ experimental: { useCache: false } })).useCache).toBe(false);
+      expect(warn).toHaveBeenCalledWith(
+        "`experimental.useCache` is deprecated. Please use the top-level `cacheComponents` option instead in next.config.js.",
+      );
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("warns that experimental.useCache is not needed with cacheComponents", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const resolved = await resolveNextConfig({
+        cacheComponents: true,
+        experimental: { useCache: true },
+      });
+      expect(resolved.useCache).toBe(true);
+      expect(warn).toHaveBeenCalledWith(
+        '`experimental.useCache` is no longer needed, because `cacheComponents` already enables the `"use cache"` directive. You can remove it from next.config.js.',
+      );
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  // Next.js test: test/unit/isolated/config.test.ts, "experimental.useCache config"
+  it("rejects disabling experimental.useCache with cacheComponents", async () => {
+    await expect(
+      resolveNextConfig({ cacheComponents: true, experimental: { useCache: false } }),
+    ).rejects.toThrow(
+      '`experimental.useCache` cannot be disabled when `cacheComponents` is enabled, because Cache Components relies on the `"use cache"` directive. Please remove it from next.config.js.',
+    );
+  });
+});
+
 describe("resolveNextConfig appNavFailHandling", () => {
   it("defaults experimental.appNavFailHandling to false", async () => {
     const resolved = await resolveNextConfig({});
@@ -2336,6 +2730,113 @@ describe("resolveNextConfig globalNotFound", () => {
       experimental: { globalNotFound: true },
     });
     expect(resolved.globalNotFound).toBe(true);
+  });
+});
+
+// Next.js reads `adapterPath` (moved out of `experimental`) and defaults it to
+// NEXT_ADAPTER_PATH (packages/next/src/server/config-shared.ts, server/config.ts).
+// vinext doesn't run Deployment Adapters, so it warns once and carries on.
+describe("resolveNextConfig adapterPath", () => {
+  const OLD_ENV = process.env.NEXT_ADAPTER_PATH;
+  const adapterWarning = (source: string) =>
+    `[vinext] ${source} is not supported and will be ignored: Next.js Deployment Adapters don't run under vinext, so the adapter's modifyConfig and onBuildComplete hooks are not called. ` +
+    "Deploy with vinext's Cloudflare Workers, standalone output or Nitro targets instead.";
+
+  beforeEach(() => {
+    delete process.env.NEXT_ADAPTER_PATH;
+  });
+
+  afterEach(() => {
+    if (OLD_ENV !== undefined) process.env.NEXT_ADAPTER_PATH = OLD_ENV;
+    else delete process.env.NEXT_ADAPTER_PATH;
+    vi.restoreAllMocks();
+  });
+
+  it("does not warn when no adapter is configured", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    await resolveNextConfig({});
+    await resolveNextConfig(null);
+    process.env.NEXT_ADAPTER_PATH = "";
+    await resolveNextConfig({ adapterPath: "", experimental: { adapterPath: undefined } });
+
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  // Runs before any adapter warning is emitted, since each warns only once per
+  // process and a wrongly chosen source would otherwise be hidden.
+  it("lets an explicit empty value override the other sources", async () => {
+    // Next.js keeps a non-nullish `adapterPath: ""` over the NEXT_ADAPTER_PATH
+    // default, copies a non-nullish `experimental.adapterPath` over the
+    // top-level key, and loads no adapter when the result is empty.
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    process.env.NEXT_ADAPTER_PATH = "./my-adapter.mjs";
+
+    await resolveNextConfig({ adapterPath: "" });
+    await resolveNextConfig({ experimental: { adapterPath: "" } });
+    await resolveNextConfig({ adapterPath: "./other.mjs", experimental: { adapterPath: "" } });
+
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("warns once for adapterPath and still resolves the config", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    // A nullish experimental.adapterPath falls through to the top-level key:
+    // Next.js drops null/undefined config values before applying defaults.
+    await expect(
+      resolveNextConfig({
+        adapterPath: "./my-adapter.mjs",
+        experimental: { adapterPath: null } as never,
+        basePath: "/docs",
+      }),
+    ).resolves.toMatchObject({ basePath: "/docs" });
+    await resolveNextConfig({ adapterPath: "./my-adapter.mjs" });
+
+    expect(warn.mock.calls.map(([message]) => message)).toEqual([
+      adapterWarning('next.config option "adapterPath"'),
+    ]);
+  });
+
+  it("warns for the legacy experimental.adapterPath", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    await expect(
+      resolveNextConfig({ experimental: { adapterPath: "./my-adapter.mjs" } }),
+    ).resolves.toMatchObject({ basePath: "" });
+
+    expect(warn.mock.calls.map(([message]) => message)).toEqual([
+      adapterWarning('next.config option "experimental.adapterPath"'),
+    ]);
+  });
+
+  it("warns once for NEXT_ADAPTER_PATH, with or without a config file", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    process.env.NEXT_ADAPTER_PATH = "./my-adapter.mjs";
+
+    await expect(resolveNextConfig(null)).resolves.toMatchObject({ basePath: "" });
+    await expect(resolveNextConfig({ basePath: "/docs" })).resolves.toMatchObject({
+      basePath: "/docs",
+    });
+
+    expect(warn.mock.calls.map(([message]) => message)).toEqual([
+      adapterWarning("environment variable NEXT_ADAPTER_PATH"),
+    ]);
+  });
+
+  it("falls through a nullish adapterPath to NEXT_ADAPTER_PATH", async () => {
+    // Next.js drops null/undefined config values before applying defaults.
+    // A fresh module, so the warning already emitted above isn't deduplicated.
+    vi.resetModules();
+    const fresh = await import("../packages/vinext/src/config/next-config.js");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    process.env.NEXT_ADAPTER_PATH = "./my-adapter.mjs";
+
+    await fresh.resolveNextConfig({ adapterPath: null } as never);
+
+    expect(warn.mock.calls.map(([message]) => message)).toEqual([
+      adapterWarning("environment variable NEXT_ADAPTER_PATH"),
+    ]);
   });
 });
 
@@ -2604,6 +3105,125 @@ describe("resolveNextConfig expireTime", () => {
   });
 });
 
+// Ported from Next.js: packages/next/src/server/config.ts, which defaults an
+// unset `experimental.useCacheTimeout` to 90% of `staticPageGenerationTimeout`
+// (default 60).
+describe("resolveNextConfig use cache timeouts", () => {
+  it("defaults to 60s and 90% of it", async () => {
+    for (const config of [null, {}]) {
+      const resolved = await resolveNextConfig(config);
+      expect(resolved.staticPageGenerationTimeout).toBe(60);
+      expect(resolved.useCacheTimeout).toBe(54);
+    }
+  });
+
+  it("derives useCacheTimeout from a configured staticPageGenerationTimeout", async () => {
+    const resolved = await resolveNextConfig({ staticPageGenerationTimeout: 10 });
+    expect(resolved.staticPageGenerationTimeout).toBe(10);
+    expect(resolved.useCacheTimeout).toBe(9);
+  });
+
+  it("keeps a configured useCacheTimeout as is", async () => {
+    const resolved = await resolveNextConfig({
+      staticPageGenerationTimeout: 10,
+      experimental: { useCacheTimeout: 60 },
+    });
+    expect(resolved.staticPageGenerationTimeout).toBe(10);
+    expect(resolved.useCacheTimeout).toBe(60);
+  });
+
+  // Next.js's config schema only warns about these, and server/config.ts
+  // derives useCacheTimeout only when it is undefined.
+  it("keeps zero and negative configured values as is", async () => {
+    const zero = await resolveNextConfig({ staticPageGenerationTimeout: 0 });
+    expect(zero.staticPageGenerationTimeout).toBe(0);
+    expect(zero.useCacheTimeout).toBe(0);
+
+    const negative = await resolveNextConfig({
+      staticPageGenerationTimeout: 10,
+      experimental: { useCacheTimeout: -1 },
+    });
+    expect(negative.staticPageGenerationTimeout).toBe(10);
+    expect(negative.useCacheTimeout).toBe(-1);
+  });
+
+  // `z.number()` and `z.number().positive()` accept `Infinity`.
+  it("keeps Infinity as is", async () => {
+    const derived = await resolveNextConfig({ staticPageGenerationTimeout: Infinity });
+    expect(derived.staticPageGenerationTimeout).toBe(Infinity);
+    expect(derived.useCacheTimeout).toBe(Infinity);
+
+    const explicit = await resolveNextConfig({ experimental: { useCacheTimeout: Infinity } });
+    expect(explicit.staticPageGenerationTimeout).toBe(60);
+    expect(explicit.useCacheTimeout).toBe(Infinity);
+  });
+
+  // Next.js's schema only warns about NaN, and server/config.ts derives
+  // `useCacheTimeout` only when it is unset, so NaN reaches the timer.
+  it("keeps a configured NaN, which Next.js's schema only warns about", async () => {
+    const resolved = await resolveNextConfig({
+      staticPageGenerationTimeout: NaN,
+      experimental: { useCacheTimeout: NaN },
+    });
+    expect(resolved.staticPageGenerationTimeout).toBeNaN();
+    expect(resolved.useCacheTimeout).toBeNaN();
+
+    const derived = await resolveNextConfig({ staticPageGenerationTimeout: NaN });
+    expect(derived.useCacheTimeout).toBeNaN();
+  });
+
+  // Next.js keeps a non-number its schema only warns about, and its timer
+  // arithmetic coerces it. Its defaults apply to `undefined` and `null` only.
+  it("coerces a configured non-number and treats null as unset", async () => {
+    const strings = await resolveNextConfig({
+      staticPageGenerationTimeout: "0",
+      experimental: { useCacheTimeout: "0" },
+    } as unknown as Parameters<typeof resolveNextConfig>[0]);
+    expect(strings.staticPageGenerationTimeout).toBe(0);
+    expect(strings.useCacheTimeout).toBe(0);
+
+    const derived = await resolveNextConfig({
+      staticPageGenerationTimeout: "10",
+    } as unknown as Parameters<typeof resolveNextConfig>[0]);
+    expect(derived.useCacheTimeout).toBe(9);
+
+    const unset = await resolveNextConfig({
+      staticPageGenerationTimeout: null,
+      experimental: { useCacheTimeout: null },
+    } as unknown as Parameters<typeof resolveNextConfig>[0]);
+    expect(unset.staticPageGenerationTimeout).toBe(60);
+    expect(unset.useCacheTimeout).toBe(54);
+  });
+
+  // Next.js's `defaultConfig` (config-shared.ts) has
+  // `staticPageGenerationTimeout: 60`, which a function-form config receives.
+  it("passes the staticPageGenerationTimeout default to a function-form config", async () => {
+    const config = await loadNextConfig(
+      path.join(import.meta.dirname, "fixtures/next-config-function-default-timeout"),
+      PHASE_PRODUCTION_BUILD,
+    );
+    expect(config?.staticPageGenerationTimeout).toBe(120);
+    const resolved = await resolveNextConfig(config);
+    expect(resolved.staticPageGenerationTimeout).toBe(120);
+    expect(resolved.useCacheTimeout).toBe(108);
+  });
+
+  it("types experimental.useCacheTimeout as seconds in vinext's NextConfig", () => {
+    const config: VinextNextConfig = { experimental: { useCacheTimeout: 30 } };
+    // @ts-expect-error useCacheTimeout is a number of seconds.
+    const invalid: VinextNextConfig = { experimental: { useCacheTimeout: "30" } };
+    // The plugin's inline `nextConfig` takes the same type.
+    const inline: NonNullable<Parameters<typeof vinext>[0]>["nextConfig"] = {
+      experimental: { useCacheTimeout: 30 },
+    };
+    const invalidInline: NonNullable<Parameters<typeof vinext>[0]>["nextConfig"] = {
+      // @ts-expect-error useCacheTimeout is a number of seconds.
+      experimental: { useCacheTimeout: "30" },
+    };
+    expect([config, invalid, inline, invalidInline]).toHaveLength(4);
+  });
+});
+
 describe("resolveNextConfig reactMaxHeadersLength", () => {
   it("defaults to the Next.js default of 6000", async () => {
     const resolved = await resolveNextConfig(null);
@@ -2680,6 +3300,7 @@ describe("detectNextIntlConfig", () => {
       basePath: "",
       trailingSlash: false,
       skipTrailingSlashRedirect: false,
+      typedRoutes: false,
       compress: true,
       skipProxyUrlNormalize: false,
       typescript: {},
@@ -2688,15 +3309,22 @@ describe("detectNextIntlConfig", () => {
       resolveExtensions: null,
       serverResolveExtensions: null,
       cacheComponents: false,
+      cachedNavigations: false,
+      useCache: false,
       appNavFailHandling: false,
       gestureTransition: false,
       prefetchInlining: false,
       redirects: [],
       rewrites: { beforeFiles: [], afterFiles: [], fallback: [] },
+      unprocessedCustomRoutes: {
+        redirects: [],
+        rewrites: { beforeFiles: [], afterFiles: [], fallback: [] },
+      },
       headers: [],
       images: undefined,
       i18n: null,
       mdx: null,
+      nextIntlCatalogLoader: null,
       aliases: {},
       allowedDevOrigins: [],
       serverActionsAllowedOrigins: [],
@@ -2704,18 +3332,25 @@ describe("detectNextIntlConfig", () => {
       optimizePackageImports: [],
       transpilePackages: [],
       turbopackTranspilePackages: ["geist"],
+      includeExternalCssImports: false,
       inlineCss: false,
+      nextScriptWorkers: false,
       globalNotFound: false,
+      authInterrupts: false,
       serverActionsBodySizeLimit: 1 * 1024 * 1024,
       serverActionsBodySizeLimitLabel: "1 MB",
       htmlLimitedBots: undefined,
       serverExternalPackages: [],
+      outputFileTracingIncludes: {},
+      outputFileTracingExcludes: {},
       cacheHandler: undefined,
       cacheMaxMemorySize: undefined,
       hashSalt: "",
       enablePrerenderSourceMaps: true,
       appShells: false,
       expireTime: 31_536_000,
+      staticPageGenerationTimeout: 60,
+      useCacheTimeout: 54,
       reactMaxHeadersLength: 6000,
       buildId: "test-build-id",
       deploymentId: undefined,
@@ -2723,15 +3358,18 @@ describe("detectNextIntlConfig", () => {
       removeConsole: false,
       disableOptimizedLoading: false,
       crossOrigin: undefined,
+      subresourceIntegrityAlgorithm: undefined,
       reactStrictMode: null,
       scrollRestoration: false,
       compilerDefine: {},
       compilerDefineServer: {},
+      relay: null,
       instrumentationClientInject: [],
       instrumentationClientRouteManifest: undefined,
       instrumentationServerValueInjections: {},
       clientTraceMetadata: undefined,
       staleTimes: { dynamic: 0, static: 300 },
+      cacheLife: parseCacheLifeProfiles(undefined),
       useLightningcss: false,
       lightningCssFeatures: { include: 0, exclude: 0 },
       ...overrides,
@@ -2902,6 +3540,130 @@ describe("resolveNextConfig next-intl auto-detection", () => {
     const config = await resolveNextConfig(rawConfig, tmpDir);
     // Should use the explicit webpack alias, not auto-detected
     expect(config.aliases["next-intl/config"]).toBe(canonical(tmpDir, "custom/intl.ts"));
+  });
+});
+
+// https://github.com/cloudflare/vinext/issues/4303
+describe("resolveNextConfig next-intl catalog loader", () => {
+  const root = path.resolve(import.meta.dirname, "fixtures", "cf-next-intl-example");
+
+  async function importCreateNextIntlPlugin() {
+    const pluginPath = createRequire(path.join(root, "package.json")).resolve("next-intl/plugin");
+    return (await import(pathToFileURL(pluginPath).href)).default;
+  }
+
+  it("keeps the catalog loader rule createNextIntlPlugin adds for experimental.messages", async () => {
+    const createNextIntlPlugin = await importCreateNextIntlPlugin();
+    const messages = { path: "./messages", format: "json", precompile: true };
+    const config = await resolveNextConfig(
+      createNextIntlPlugin({ experimental: { messages } })({}),
+      root,
+    );
+    expect(config.nextIntlCatalogLoader).toEqual({
+      include: [path.join(root, "messages")],
+      test: /\.json$/,
+      options: { messages },
+    });
+  });
+
+  // next-intl 4.12+ accepts several `messages.path` entries and passes them to
+  // webpack as an `include` array (getNextConfig.js in next-intl 4.14.9).
+  it("keeps every catalog directory of an array include", async () => {
+    const messages = { path: ["./messages", "./shared/messages"], format: "po" };
+    const include = [path.join(root, "messages"), path.join(root, "shared/messages")];
+    const config = await resolveNextConfig(
+      {
+        webpack: (webpackConfig: any) => {
+          webpackConfig.module.rules.push({
+            test: /\.po$/,
+            include,
+            use: [{ loader: "next-intl/extractor/catalogLoader", options: { messages } }],
+            type: "javascript/auto",
+          });
+          return webpackConfig;
+        },
+      },
+      root,
+    );
+    expect(config.nextIntlCatalogLoader).toEqual({
+      include,
+      test: /\.po$/,
+      options: { messages },
+    });
+  });
+
+  // With `TURBOPACK` set, next-intl adds no webpack hook, only a Turbopack rule.
+  it("keeps the catalog loader rule when next-intl only configures Turbopack", async () => {
+    const createNextIntlPlugin = await importCreateNextIntlPlugin();
+    const messages = { path: "./messages", format: "json", precompile: true };
+    const previous = process.env.TURBOPACK;
+    process.env.TURBOPACK = "1";
+    let nextConfig;
+    try {
+      nextConfig = createNextIntlPlugin({ experimental: { messages } })({});
+    } finally {
+      if (previous === undefined) delete process.env.TURBOPACK;
+      else process.env.TURBOPACK = previous;
+    }
+    expect(nextConfig.webpack).toBeUndefined();
+    const config = await resolveNextConfig(nextConfig, root);
+    expect(config.nextIntlCatalogLoader).toEqual({
+      include: [canonical(root, "messages")],
+      test: /\.json$/,
+      options: { messages },
+    });
+  });
+
+  // next-intl 4.12+ lists several catalog paths in the Turbopack condition.
+  it("keeps every catalog directory of a Turbopack rule", async () => {
+    const messages = { path: ["./messages", "./shared/messages"], format: "po" };
+    const config = await resolveNextConfig(
+      {
+        turbopack: {
+          rules: {
+            "*.po": {
+              loaders: [{ loader: "next-intl/extractor/catalogLoader", options: { messages } }],
+              condition: { path: "{./messages,./shared/messages}/**/*" },
+              as: "*.js",
+            },
+          },
+        },
+      },
+      root,
+    );
+    expect(config.nextIntlCatalogLoader).toEqual({
+      include: [canonical(root, "messages"), canonical(root, "shared/messages")],
+      test: /\.po$/,
+      options: { messages },
+    });
+  });
+
+  it("warns when the precompile alias has no catalog loader", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const config = await resolveNextConfig(
+        {
+          turbopack: {
+            resolveAlias: {
+              "use-intl/format-message": "./node_modules/use-intl/dist/format-only.js",
+            },
+          },
+        },
+        root,
+      );
+      expect(config.nextIntlCatalogLoader).toBeNull();
+      expect(warn).toHaveBeenCalledWith(
+        expect.stringContaining("`experimental.messages.precompile` is enabled"),
+      );
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("has no catalog loader without experimental.messages", async () => {
+    const createNextIntlPlugin = await importCreateNextIntlPlugin();
+    const config = await resolveNextConfig(createNextIntlPlugin()({}), root);
+    expect(config.nextIntlCatalogLoader).toBeNull();
   });
 });
 
@@ -3435,7 +4197,7 @@ describe("resolveNextConfig staleTimes (#1490)", () => {
   it("falls back to defaults when staleTimes contains negative values", async () => {
     // Negative values are rejected at resolution time so we don't pass them
     // downstream to `resolvePrefetchCacheTtl`, where they'd be re-validated.
-    // Matches the `seconds < 0` guard in `shims/navigation.ts`.
+    // Matches the `seconds < 0` guard in `shims/app-router-navigation.ts`.
     const resolved = await resolveNextConfig({
       experimental: { staleTimes: { dynamic: -5, static: -1 } },
     });

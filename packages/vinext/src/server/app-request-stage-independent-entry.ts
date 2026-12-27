@@ -20,7 +20,7 @@ import { applyCdnResponseIdentityHeaders, validateCdnRequest } from "./cache-con
 // @ts-expect-error -- virtual module resolved by vinext
 import { registerConfiguredImageOptimizer } from "virtual:vinext-image-adapters";
 import type { DispatchAppWorkerResponseStage } from "./app-worker-stages.js";
-import { getImageOptimizer, readImageOptimizationSignal } from "./image-optimization.js";
+import { readImageOptimizationSignal } from "./image-optimization.js";
 import { createStaticAssetRequest, resolveStaticAssetSignal } from "./worker-utils.js";
 import { resolveClientBuildFile } from "./client-build-files.js";
 import { assetPrefixPathname } from "../utils/asset-prefix.js";
@@ -34,7 +34,9 @@ import {
   VINEXT_CACHEABILITY_PROBE_HEADER,
   VINEXT_CACHEABILITY_PROBE_QUERY_PARAM,
   VINEXT_EXPECTED_WORKER_VERSION_HEADER,
+  VINEXT_PAGES_NO_FALLBACK_HEADER,
   VINEXT_PRERENDER_SECRET_HEADER,
+  VINEXT_ROUTE_MISS_HEADER,
   VINEXT_REVALIDATE_HOST_HEADER,
   RSC_HEADER,
 } from "./headers.js";
@@ -59,10 +61,6 @@ type AppRequestStageContext = ExecutionContextLike & VinextRequestStageContext;
 const clientBuildFiles: ReadonlySet<string> = new Set(__clientBuildFiles);
 const assetPathPrefix = assetPrefixPathname(__assetPrefix);
 
-// An image source is served only as a public file, so it never renders a page.
-const rejectResponseStage: DispatchAppWorkerResponseStage = () =>
-  Promise.resolve(new Response(null, { status: 404 }));
-
 export function handleRequestStage(
   request: Request,
   env: AppRequestStageEnv | undefined,
@@ -80,7 +78,7 @@ export function handleRequestStage(
         ),
       getStatus: (response) => response?.status,
       headers: request.headers,
-      isRsc: url.pathname.endsWith(".rsc") || request.headers.get(RSC_HEADER) === "1",
+      isRsc: request.headers.get(RSC_HEADER) === "1",
       method: request.method,
       target: url.pathname + url.search,
     });
@@ -152,9 +150,6 @@ async function handleRequest(
   }
 
   const url = new URL(request.url);
-  // The image endpoint runs through middleware and rewrites like any request;
-  // the handler then signals that the Worker may serve the image itself.
-  const servesImages = Boolean(assets) && getImageOptimizer() !== null;
   const protocolRelativeGuard = guardProtocolRelativeUrl(url.pathname, url.search);
   if (protocolRelativeGuard) return protocolRelativeGuard;
   try {
@@ -198,8 +193,30 @@ async function handleRequest(
     props,
     options,
   ) => {
-    responseStageDispatched = true;
     const response = dispatchResponseStage(stageRequest, props, options);
+    // A Pages `fallback: false` or App dynamicParams = false rejection is
+    // internal transport: routing resumes and something else answers, which
+    // may never reach the response stage.
+    if (props.kind === "hybrid-pages" && props.noFallbackRoutes) {
+      return response.then((rendered) => {
+        if (!(rendered.status === 404 && rendered.headers.has(VINEXT_PAGES_NO_FALLBACK_HEADER))) {
+          responseStageDispatched = true;
+        }
+        return rendered;
+      });
+    }
+    if (
+      (props.kind === "app-page" || props.kind === "app-route-handler") &&
+      props.reportRouteMiss
+    ) {
+      return response.then((rendered) => {
+        if (!(rendered.status === 404 && rendered.headers.has(VINEXT_ROUTE_MISS_HEADER))) {
+          responseStageDispatched = true;
+        }
+        return rendered;
+      });
+    }
+    responseStageDispatched = true;
     return props.kind === "app-full-request"
       ? response.then(consumeFrameworkRequestRoute)
       : response;
@@ -216,9 +233,13 @@ async function handleRequest(
     );
   const result = await runWithExecutionContext(ctx, handle);
   let response = result;
-  const imageSignal = servesImages ? readImageOptimizationSignal(response) : null;
+  // The image endpoint runs through middleware and rewrites like any request;
+  // the handler then signals that the Worker may serve the image itself.
+  // Without an optimizer the Worker serves the source unoptimized, as the
+  // Pages Router Worker and the Node server do.
+  const imageSignal = assets ? readImageOptimizationSignal(response) : null;
   if (imageSignal && assets) {
-    const { fetchSignalledPublicFile, serveWorkerImageOptimization } =
+    const { resolvePipelineImageSource, serveWorkerImageOptimization } =
       await import("./worker-image-optimization.js");
     response = await serveWorkerImageOptimization(
       request,
@@ -230,11 +251,19 @@ async function handleRequest(
         basePath: __basePath,
         assetPathPrefix,
         clientBuildFiles,
-        // The source runs outside this request's cacheability probe.
-        fetchPublicFile: async (sourceRequest) =>
-          fetchSignalledPublicFile(
+        // The source runs outside this request's cacheability probe, and a
+        // Route Handler or page that serves it renders in the response stage.
+        fetchPipelineSource: async (sourceRequest) =>
+          resolvePipelineImageSource(
             await runWithExecutionContext(requestCtx, () =>
-              requestRscHandler(sourceRequest, requestCtx, rejectResponseStage, null, false, null),
+              requestRscHandler(
+                sourceRequest,
+                requestCtx,
+                dispatchResponseStage,
+                null,
+                false,
+                null,
+              ),
             ),
             sourceRequest,
             assets,

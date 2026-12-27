@@ -11,13 +11,17 @@ import {
 } from "./ast-utils.js";
 import { canonicalizeFilePath, isPathInsideOrEqual, stripViteModuleQuery } from "../utils/path.js";
 import { packageNameFromSpecifier } from "../utils/package-name.js";
+import { isUnknownRecord } from "../utils/record.js";
 import { isServerEnvironment } from "./environment.js";
 
 type PagesNodeExternalsOptions = {
   getRoot: () => string;
   getPagesDir: () => string | null;
   getAliases: () => Readonly<Record<string, string>>;
+  // Trailing `/*` tsconfig patterns, keyed by prefix.
   getTsconfigAliases: () => Readonly<Record<string, string>>;
+  // tsconfig keys without `*`, which match only the exact specifier.
+  getTsconfigExactAliases: () => Readonly<Record<string, string>>;
   getBundledPackages: () => ReadonlySet<string>;
   isEnabled: () => boolean;
 };
@@ -56,9 +60,8 @@ function canNodeImport(file: string): boolean {
   const packageJson = findPackageJson(file);
   if (!packageJson) return false;
   try {
-    return (
-      (JSON.parse(fs.readFileSync(packageJson, "utf8")) as { type?: unknown }).type === "module"
-    );
+    const parsed: unknown = JSON.parse(fs.readFileSync(packageJson, "utf8"));
+    return isUnknownRecord(parsed) && parsed.type === "module";
   } catch {
     return false;
   }
@@ -240,7 +243,8 @@ export function createPagesNodeExternalsPlugin(options: PagesNodeExternalsOption
 
         if (
           matchesAlias(id, options.getAliases()) ||
-          matchesAlias(id, options.getTsconfigAliases())
+          matchesAlias(id, options.getTsconfigAliases()) ||
+          Object.hasOwn(options.getTsconfigExactAliases(), id)
         ) {
           const aliased = await this.resolve(id, importer, { skipSelf: true });
           if (aliased && !aliased.external) {

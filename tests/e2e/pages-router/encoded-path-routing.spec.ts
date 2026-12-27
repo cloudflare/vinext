@@ -27,20 +27,22 @@ function getRawPath(
   });
 }
 
-test("keeps raw Pages route, middleware, slash, and header identity in dev", async () => {
+// The unreserved `%61` is canonicalized at the request boundary, so the alias
+// is `/about` for routing, middleware, slash redirects, and config headers.
+test("canonicalizes unreserved escapes for Pages route, middleware, slash, and header identity in dev", async () => {
   const literal = await getRawPath("/about");
   expect(literal.status).toBe(200);
   expect(literal.headers["x-page-header"]).toBe("about-page");
 
   const alias = await getRawPath("/%61bout");
-  expect(alias.status).toBe(404);
-  expect(alias.body).not.toContain("About");
-  expect(alias.headers["x-mw-pathname"]).toBe("/%61bout");
-  expect(alias.headers["x-page-header"]).toBeUndefined();
+  expect(alias.status).toBe(200);
+  expect(alias.body).toContain("About");
+  expect(alias.headers["x-mw-pathname"]).toBe("/about");
+  expect(alias.headers["x-page-header"]).toBe("about-page");
 
   const slash = await getRawPath("/%61bout/");
   expect(slash.status).toBe(308);
-  expect(slash.location).toBe("/%61bout");
+  expect(slash.location).toBe("/about");
 });
 
 test("canonicalizes WHATWG dot segments before Pages dev routing and config", async () => {

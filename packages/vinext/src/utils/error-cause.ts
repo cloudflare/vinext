@@ -53,6 +53,7 @@ export function flattenErrorCauses(err: unknown): void {
       writable: false,
     });
   } catch {
+    // A frozen or non-extensible error can't be marked; leave it as is.
     return;
   }
 

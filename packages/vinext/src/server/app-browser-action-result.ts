@@ -104,6 +104,20 @@ export async function normalizeServerActionThrownValue(
   return data;
 }
 
+/**
+ * Settle an action call with its result: the returned value, or a throw of the
+ * value it failed with. Runs even when the response hands the page to a hard
+ * navigation, which does not always replace the document.
+ */
+export async function resolveServerActionReturnValue(
+  returnValue: AppBrowserServerActionResult<unknown>["returnValue"] | undefined,
+): Promise<unknown> {
+  if (!returnValue) return undefined;
+  // A failed action's thrown value may still be settling.
+  if (!returnValue.ok) throw await returnValue.data;
+  return returnValue.data;
+}
+
 export function shouldSyncServerActionHttpFallbackHead<TRoot>(
   result: AppBrowserServerActionResult<TRoot> | TRoot,
 ): boolean {
@@ -183,55 +197,5 @@ export function createServerActionInitiationSnapshot<TRouterState>(options: {
     navigationId: options.navigationId,
     path: url.pathname + url.search,
     routerState: options.routerState,
-  };
-}
-
-type DiscardedServerActionRefreshScheduler = {
-  markNavigationSettled(): void;
-  markNavigationStart(): void;
-  schedule(): void;
-};
-
-type DiscardedServerActionRefreshSchedulerOptions = {
-  queueTask?: (callback: () => void) => void;
-  runRefresh: () => void;
-};
-
-export function createDiscardedServerActionRefreshScheduler(
-  options: DiscardedServerActionRefreshSchedulerOptions,
-): DiscardedServerActionRefreshScheduler {
-  const queueTask = options.queueTask ?? queueMicrotask;
-  let activeNavigationCount = 0;
-  let flushQueued = false;
-  let refreshPending = false;
-
-  function flush(): void {
-    flushQueued = false;
-    if (!refreshPending || activeNavigationCount > 0) return;
-
-    refreshPending = false;
-    options.runRefresh();
-  }
-
-  function queueFlush(): void {
-    if (flushQueued) return;
-    flushQueued = true;
-    queueTask(flush);
-  }
-
-  return {
-    markNavigationSettled() {
-      if (activeNavigationCount > 0) {
-        activeNavigationCount -= 1;
-      }
-      queueFlush();
-    },
-    markNavigationStart() {
-      activeNavigationCount += 1;
-    },
-    schedule() {
-      refreshPending = true;
-      queueFlush();
-    },
   };
 }

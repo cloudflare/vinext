@@ -10,6 +10,7 @@ import { VINEXT_PRERENDER_ROUTE_PARAMS_HEADER } from "./headers.js";
 import type { VinextCacheabilityProbeMode } from "./multi-stage.js";
 import type { TrustedPrerenderState } from "./prerender-route-params.js";
 import { attachRequestCfMetadata } from "./request-pipeline.js";
+import { decodePercentEncodedUnreserved } from "../routing/utils.js";
 import { restoreImageOptimizationSignalFromTransport } from "./image-optimization.js";
 import { restoreStaticFileSignalFromTransport } from "./static-file-signal.js";
 
@@ -31,10 +32,13 @@ export function appRequestUsesFullResponseGraph(
   request: Request,
   options: Pick<
     AppRequestStageDispatchOptions,
-    "basePath" | "draftModeSecret" | "probeMode" | "trustedPrerenderState"
+    "basePath" | "draftModeSecret" | "prerenderDiscovery" | "probeMode" | "trustedPrerenderState"
   >,
 ): boolean {
   if (request.method !== "GET" && request.method !== "HEAD") return true;
+  // Authenticated discovery, readiness included, is answered by the response
+  // stage, whatever spelling of its reserved path the request used.
+  if (options.prerenderDiscovery) return true;
   if (
     request.headers
       .get("upgrade")
@@ -55,11 +59,12 @@ export function appRequestUsesFullResponseGraph(
     return true;
   }
 
-  const url = new URL(request.url);
+  // The pathname routing sees, so `/__v%69next/` is the reserved namespace too.
+  const canonicalPathname = decodePercentEncodedUnreserved(new URL(request.url).pathname);
   const pathname =
-    options.basePath && url.pathname.startsWith(options.basePath + "/")
-      ? url.pathname.slice(options.basePath.length)
-      : url.pathname;
+    options.basePath && canonicalPathname.startsWith(options.basePath + "/")
+      ? canonicalPathname.slice(options.basePath.length)
+      : canonicalPathname;
   return pathname.startsWith("/__vinext/");
 }
 

@@ -6,12 +6,13 @@ import { http, HttpResponse } from "msw";
 import { server } from "./_msw/server.js";
 import vinext from "../packages/vinext/src/index.js";
 import {
+  createGoogleFontsPlugin,
+  generateGoogleFontsVirtualModule,
   parseStaticObjectLiteral,
-  _findBalancedObject as findBalancedObject,
-  _findCallEnd as findCallEnd,
   _rewriteCachedFontCssToServedUrls as rewriteCachedFontCssToServedUrls,
 } from "../packages/vinext/src/plugins/fonts.js";
 import type { Plugin } from "vite-plus";
+import { createFontCssStore } from "../packages/vinext/src/plugins/font-css.js";
 
 // ── Helpers ───────────────────────────────────────────────────
 
@@ -1141,8 +1142,7 @@ describe("vinext:google-fonts plugin", () => {
   });
 
   it("self-hosts font calls whose string values contain brace characters", async () => {
-    // Ensures _findBalancedObject doesn't treat '}' inside a string value as
-    // the end of the options object.
+    // A '}' inside a string value must not end the options object.
     const plugin = getGoogleFontsPlugin();
     const root = path.join(import.meta.dirname, ".test-font-root-brace-string");
     initPlugin(plugin, { command: "build", root });
@@ -1161,6 +1161,59 @@ describe("vinext:google-fonts plugin", () => {
       expect(result).not.toBeNull();
       expect(result.code).toContain("selfHostedCSS");
       expect(result.code).not.toMatch(/,\s*,/);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("self-hosts font calls whose options contain a comment with a quote", async () => {
+    // An apostrophe inside a comment must not start a string literal that
+    // runs past the options object's closing brace.
+    const plugin = getGoogleFontsPlugin();
+    const root = path.join(import.meta.dirname, ".test-font-root-comment-quote");
+    initPlugin(plugin, { command: "build", root });
+
+    mockGoogleFontsCSS("@font-face { font-family: 'Figtree'; src: url(/figtree.woff2); }");
+
+    try {
+      const transform = unwrapHook(plugin.transform);
+      const code = [
+        `import { Figtree } from 'next/font/google';`,
+        `const figtree = Figtree({`,
+        `  subsets: ['latin'],`,
+        `  display: 'swap',`,
+        `  /* Not next/font's generated fallback: ... */`,
+        `  adjustFontFallback: false,`,
+        `  variable: '--font-figtree',`,
+        `});`,
+      ].join("\n");
+
+      const result = await transform.call(plugin, code, "/app/layout.tsx");
+      expect(result).not.toBeNull();
+      expect(result.code).toContain("selfHostedCSS");
+      expect(result.code).not.toMatch(/,\s*,/);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("separates the payload from an option that follows a CR-terminated line comment", async () => {
+    const plugin = getGoogleFontsPlugin();
+    const root = path.join(import.meta.dirname, ".test-font-root-comment-cr");
+    initPlugin(plugin, { command: "build", root });
+
+    mockGoogleFontsCSS("@font-face { font-family: 'Inter'; src: url(/inter.woff2); }");
+
+    try {
+      const transform = unwrapHook(plugin.transform);
+      const code = [
+        `import { Inter } from 'next/font/google';`,
+        `const inter = Inter({ subsets: ["latin"], // c\r display: "swap" });`,
+      ].join("\n");
+
+      const result = await transform.call(plugin, code, "/app/layout.tsx");
+      expect(result).not.toBeNull();
+      expect(result.code).toMatch(/display: "swap"\s*, _vinext: \{ font: \{ selfHostedCSS/);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
@@ -1267,6 +1320,46 @@ describe("vinext:google-fonts plugin", () => {
     );
   });
 
+  it("takes the local name of a string-literal import name as the font", async () => {
+    // Next.js's font transform uses the local binding's name whenever the
+    // imported name isn't an identifier, so `{ "Inter" as Foo }` is a font
+    // named `Foo`, which validation rejects.
+    const plugin = getGoogleFontsPlugin();
+    initPlugin(plugin, { command: "build", root: import.meta.dirname });
+    const transform = unwrapHook(plugin.transform);
+    const code = [
+      `import { "Inter" as Foo } from 'next/font/google';`,
+      `const f = Foo({ weight: '400', subsets: ['latin'] });`,
+    ].join("\n");
+    await expect(transform.call(plugin, code, "/app/layout.tsx")).rejects.toThrow(
+      /Unknown font `Foo`/,
+    );
+  });
+
+  it("imports a string-literal import name under its local name from the virtual module", async () => {
+    // Next.js loads `{ "Roboto" as Inter }` as the font `Inter`, so the
+    // statement must import `Inter`, the name the virtual module exports.
+    const plugin = getGoogleFontsPlugin();
+    initPlugin(plugin, { command: "serve" });
+    const transform = unwrapHook(plugin.transform);
+    const code = [
+      `import { "Roboto" as Inter, Lora } from 'next/font/google';`,
+      `export const inter = Inter({ subsets: ['latin'] });`,
+    ].join("\n");
+    const result = await transform.call(plugin, code, "/app/layout.tsx");
+    expect(result).not.toBeNull();
+    expect(result.code).toContain(
+      `import { Inter as Inter, Lora } from "virtual:vinext-google-fonts?fonts=Inter%2CLora";`,
+    );
+    expect(result.code).not.toContain(`"Roboto"`);
+    const virtualModule = generateGoogleFontsVirtualModule(
+      "virtual:vinext-google-fonts?fonts=Inter%2CLora",
+      "/shims/font-google-base.js",
+    );
+    expect(virtualModule).toContain(`export const Inter =`);
+    expect(virtualModule).not.toContain(`export const Roboto =`);
+  });
+
   it("throws a build error when a static font is called without an explicit weight (regression for #885)", async () => {
     // Anton has only weight '400' and no variable face, so calling it
     // without weight should error at build time. Pre-port vinext silently
@@ -1360,6 +1453,406 @@ describe("vinext:google-fonts plugin", () => {
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  // ── AST-based matching ───────────────────────────────────────
+
+  it("rewrites an import that does not start its line", async () => {
+    const plugin = getGoogleFontsPlugin();
+    initPlugin(plugin, { command: "serve" });
+    const transform = unwrapHook(plugin.transform);
+    const code = `"use client"; import { Inter } from 'next/font/google';\nexport { Inter };`;
+    const result = await transform.call(plugin, code, "/app/fonts.ts");
+    expect(result).not.toBeNull();
+    expect(result.code).toContain(
+      `"use client"; import { Inter } from "virtual:vinext-google-fonts?fonts=Inter";`,
+    );
+  });
+
+  it("leaves import and re-export text inside strings and comments alone", async () => {
+    const plugin = getGoogleFontsPlugin();
+    initPlugin(plugin, { command: "serve" });
+    const transform = unwrapHook(plugin.transform);
+    const code = [
+      "const doc = `",
+      `export { Inter } from 'next/font/google'`,
+      `import { Roboto } from 'next/font/google'`,
+      "`;",
+      `/*`,
+      `export { Lora } from 'next/font/google'`,
+      `*/`,
+    ].join("\n");
+    const result = await transform.call(plugin, code, "/app/docs.ts");
+    expect(result).toBeNull();
+  });
+
+  it("keeps type-only imports and specifiers as they are", async () => {
+    const plugin = getGoogleFontsPlugin();
+    initPlugin(plugin, { command: "serve" });
+    const transform = unwrapHook(plugin.transform);
+    const code = [
+      `import { type NextFont, Inter, getSSRFontStyles } from 'next/font/google';`,
+      `import type { Roboto } from 'next/font/google';`,
+      `export { type Lora, Inter as Body } from 'next/font/google';`,
+    ].join("\n");
+    const result = await transform.call(plugin, code, "/app/fonts.ts");
+    expect(result).not.toBeNull();
+    expect(result.code).toBe(
+      [
+        `import { type NextFont, Inter, getSSRFontStyles } from "virtual:vinext-google-fonts?fonts=Inter&utilities=getSSRFontStyles";`,
+        `import type { Roboto } from 'next/font/google';`,
+        `export { type Lora, Inter as Body } from "virtual:vinext-google-fonts?fonts=Inter";`,
+      ].join("\n"),
+    );
+  });
+
+  it("does not take a named `{ default as fonts }` import as the default proxy", async () => {
+    // Next.js's font transform takes only a default specifier without a
+    // function name; `{ default as fonts }` is a named import, and a member
+    // call on it (`fonts.Inter(...)`) is not a loader call.
+    const plugin = getGoogleFontsPlugin();
+    const root = path.join(import.meta.dirname, ".test-font-root-default-named");
+    initPlugin(plugin, { command: "build", root });
+
+    const fetchMock = mockGoogleFontsCSS(
+      "@font-face { font-family: 'Inter'; src: url(/inter.woff2); }",
+    );
+
+    try {
+      const transform = unwrapHook(plugin.transform);
+      const code = [
+        `import { default as fonts, Roboto } from 'next/font/google';`,
+        `export const inter = fonts.Inter({ weight: '400', subsets: ['latin'] });`,
+      ].join("\n");
+      const result = await transform.call(plugin, code, "/app/layout.tsx");
+      expect(result).not.toBeNull();
+      // No `default=1`: the virtual module doesn't export `default`, so the
+      // named import fails to resolve instead of becoming a proxy.
+      expect(result.code).toContain(
+        `import { default as fonts, Roboto } from "virtual:vinext-google-fonts?fonts=Roboto";`,
+      );
+      expect(result.code).toContain(
+        `export const inter = fonts.Inter({ weight: '400', subsets: ['latin'] });`,
+      );
+      expect(result.code).not.toContain("_vinext");
+      expect(fetchMock.count()).toBe(0);
+
+      // A statement naming only `default` is pointed at the virtual module
+      // too, rather than left to the shim, whose default export is a proxy.
+      const onlyDefault = [
+        `import { default as fonts } from 'next/font/google';`,
+        `export { default as googleFonts } from 'next/font/google';`,
+        `export const inter = fonts.Inter({ weight: '400', subsets: ['latin'] });`,
+      ].join("\n");
+      const onlyDefaultResult = await transform.call(plugin, onlyDefault, "/app/layout.tsx");
+      expect(onlyDefaultResult.code).toBe(
+        [
+          `import { default as fonts } from "virtual:vinext-google-fonts?";`,
+          `export { default as googleFonts } from "virtual:vinext-google-fonts?";`,
+          `export const inter = fonts.Inter({ weight: '400', subsets: ['latin'] });`,
+        ].join("\n"),
+      );
+      // A real default import beside it doesn't bring the proxy back: the
+      // named `default` stays unexported, and `fonts.Inter(...)` is left.
+      const mixed = [
+        `import fonts, { default as other, Roboto } from 'next/font/google';`,
+        `export const inter = fonts.Inter({ weight: '400', subsets: ['latin'] });`,
+      ].join("\n");
+      const mixedResult = await transform.call(plugin, mixed, "/app/layout.tsx");
+      expect(mixedResult.code).toBe(
+        [
+          `import fonts, { default as other, Roboto } from "virtual:vinext-google-fonts?fonts=Roboto";`,
+          `export const inter = fonts.Inter({ weight: '400', subsets: ['latin'] });`,
+        ].join("\n"),
+      );
+      expect(fetchMock.count()).toBe(0);
+
+      for (const id of [
+        "virtual:vinext-google-fonts?",
+        "virtual:vinext-google-fonts?fonts=Roboto",
+      ]) {
+        const virtualModule = generateGoogleFontsVirtualModule(id, "/shims/font-google.js");
+        expect(virtualModule).not.toBeNull();
+        expect(virtualModule).not.toMatch(/\bdefault\b/);
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("appends the payload to the options without rewriting the rest of the call", async () => {
+    const plugin = getGoogleFontsPlugin();
+    const root = path.join(import.meta.dirname, ".test-font-root-append");
+    initPlugin(plugin, { command: "build", root });
+
+    mockGoogleFontsCSS("@font-face { font-family: 'Inter'; src: url(/inter.woff2); }");
+
+    try {
+      const transform = unwrapHook(plugin.transform);
+      const code = [
+        `import { Inter } from 'next/font/google';`,
+        `const inter = Inter( { weight: '400', subsets: ['latin'] } );`,
+      ].join("\n");
+      const result = await transform.call(plugin, code, "/app/layout.tsx");
+      expect(result).not.toBeNull();
+      expect(result.code).toMatch(
+        /const inter = Inter\( \{ weight: '400', subsets: \['latin'\] , _vinext: \{ font: \{ selfHostedCSS: .*\} \}\} \);/,
+      );
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves calls of a local that shadows the imported font alone", async () => {
+    const plugin = getGoogleFontsPlugin();
+    const root = path.join(import.meta.dirname, ".test-font-root-shadowed");
+    initPlugin(plugin, { command: "build", root });
+
+    mockGoogleFontsCSS("@font-face { font-family: 'Inter'; src: url(/inter.woff2); }");
+
+    try {
+      const transform = unwrapHook(plugin.transform);
+      const code = [
+        `import { Inter } from 'next/font/google';`,
+        `import fonts from 'next/font/google';`,
+        `const inter = Inter({ weight: '400', subsets: ['latin'] });`,
+        `function shadowed(Inter, fonts) {`,
+        `  return [Inter({ weight: '400' }), fonts.Inter({ weight: '400' })];`,
+        `}`,
+      ].join("\n");
+      const result = await transform.call(plugin, code, "/app/layout.tsx");
+      expect(result).not.toBeNull();
+      expect(result.code.match(/selfHostedCSS/g)?.length).toBe(1);
+      expect(result.code).toContain(
+        `return [Inter({ weight: '400' }), fonts.Inter({ weight: '400' })];`,
+      );
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves loader call text inside strings and comments alone", async () => {
+    const plugin = getGoogleFontsPlugin();
+    const root = path.join(import.meta.dirname, ".test-font-root-call-text");
+    initPlugin(plugin, { command: "build", root });
+
+    const fonts = mockGoogleFontsCSS(
+      "@font-face { font-family: 'Inter'; src: url(/inter.woff2); }",
+    );
+
+    try {
+      const transform = unwrapHook(plugin.transform);
+      const code = [
+        `import { Inter } from 'next/font/google';`,
+        `// const inter = Inter({ weight: '400', subsets: ['latin'] });`,
+        `const example = "Inter({ weight: '400', subsets: ['latin'] })";`,
+      ].join("\n");
+      const result = await transform.call(plugin, code, "/app/layout.tsx");
+      expect(result).not.toBeNull();
+      expect(result.code).not.toContain("selfHostedCSS");
+      expect(fonts.count()).toBe(0);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves a call holding only the owner key vinext:font-owner adds to the runtime", async () => {
+    // vinext:font-owner gives a Google loader called without options a
+    // parenthesized object holding only its key. Anton is a static font, so
+    // validating that call would throw for its missing weight.
+    const plugin = getGoogleFontsPlugin();
+    initPlugin(plugin, { command: "build", root: import.meta.dirname });
+    const transform = unwrapHook(plugin.transform);
+    const code = [
+      `import { Anton } from 'next/font/google';`,
+      `const anton = Anton(({ _vinextOwner: "app/layout.tsx" }));`,
+    ].join("\n");
+    const result = await transform.call(plugin, code, "/app/layout.tsx");
+    expect(result).not.toBeNull();
+    expect(result.code).toContain(`Anton(({ _vinextOwner: "app/layout.tsx" }))`);
+    expect(result.code).not.toContain("selfHostedCSS");
+  });
+});
+
+describe("Google font CSS modules", () => {
+  const root = path.join(import.meta.dirname, ".test-font-root-css-module");
+
+  afterEach(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it("records a server module's calls in source order across named and member calls", async () => {
+    // The runtime path registered each call's rules as it ran; the CSS module
+    // keeps that order, though the transform matches member calls after named
+    // ones.
+    const store = createFontCssStore();
+    const plugin = createGoogleFontsPlugin("/shims/font-google.js", "/shims", { store });
+    initPlugin(plugin, { command: "build", root });
+    mockGoogleFontsCSS("@font-face { font-family: 'Test'; src: url(/test.woff2); }");
+
+    const transform = unwrapHook(plugin.transform);
+    const owner = "app/layout.tsx";
+    const code = [
+      `import fonts, { Inter } from 'next/font/google';`,
+      `const mono = fonts.Roboto_Mono({ weight: '400', subsets: ['latin'], _vinextOwner: ${JSON.stringify(owner)} });`,
+      `const inter = Inter({ weight: '400', subsets: ['latin'], _vinextOwner: ${JSON.stringify(owner)} });`,
+    ].join("\n");
+    const ownerFile = path.join(root, owner);
+    const result = await transform.call(
+      { environment: { name: "rsc", config: { root, build: {} } } },
+      code,
+      ownerFile,
+    );
+    expect(result?.code).toContain("cssModule");
+
+    const css = store.get(toSlash(ownerFile))?.get("google") ?? "";
+    const mono = css.indexOf("__font_roboto_mono_");
+    const inter = css.indexOf("__font_inter_");
+    expect(mono).toBeGreaterThan(-1);
+    expect(inter).toBeGreaterThan(mono);
+  });
+
+  it("names its generated bindings apart from the owner's own", async () => {
+    // A module may declare any binding; the preload imports it is given must
+    // not redeclare one.
+    const store = createFontCssStore();
+    const plugin = createGoogleFontsPlugin("/shims/font-google.js", "/shims", { store });
+    initPlugin(plugin, { command: "build", root });
+    mockGoogleFontsCSS(
+      "/* latin */\n@font-face { font-family: 'Inter'; src: url(https://fonts.gstatic.com/s/inter/v1/a.woff2) format('woff2'); }",
+    );
+    mockGoogleFontFiles();
+
+    const transform = unwrapHook(plugin.transform);
+    const owner = "app/layout.tsx";
+    const code = [
+      `import { Inter } from 'next/font/google';`,
+      `const __vinext_google_font_preload_0 = 2;`,
+      `const inter = Inter({ weight: '400', subsets: ['latin'], _vinextOwner: ${JSON.stringify(owner)} });`,
+    ].join("\n");
+    const result = await transform.call(
+      { environment: { name: "rsc", config: { root, build: {} } } },
+      code,
+      path.join(root, owner),
+    );
+
+    expect(result?.code).toContain("cssModule");
+    expect(result?.code).toMatch(/import __vinext_google_font_preload_0_ from /);
+  });
+
+  it("names the cached files by valid CSS URLs from an owner outside a root with spaces", async () => {
+    // An owner outside the root (a workspace package) reaches the cache
+    // through the root's own path, here with a space and parentheses in it,
+    // which an unquoted `url()` can't hold.
+    const spacedRoot = path.join(import.meta.dirname, ".test-font-root css (module)");
+    const ownerFile = path.join(import.meta.dirname, ".test-font-outside-owner", "fonts.ts");
+    try {
+      const store = createFontCssStore();
+      const plugin = createGoogleFontsPlugin("/shims/font-google.js", "/shims", { store });
+      initPlugin(plugin, { command: "build", root: spacedRoot });
+      mockGoogleFontsCSS(
+        "/* latin */\n@font-face { font-family: 'Inter'; src: url(https://fonts.gstatic.com/s/inter/v1/a.woff2) format('woff2'); }",
+      );
+      mockGoogleFontFiles();
+
+      const code = [
+        `import { Inter } from 'next/font/google';`,
+        `const inter = Inter({ weight: '400', subsets: ['latin'], _vinextOwner: "../fonts.ts" });`,
+      ].join("\n");
+      await unwrapHook(plugin.transform).call(
+        { environment: { name: "rsc", config: { root: spacedRoot, build: {} } } },
+        code,
+        ownerFile,
+      );
+
+      const css = store.get(toSlash(ownerFile))?.get("google") ?? "";
+      // Each `url(` must open a quoted string or a URL token: no whitespace,
+      // quotes or parentheses unescaped (CSS Syntax §4.3.6).
+      const urls = [...css.matchAll(/url\(/g)].map(({ index }) => {
+        const match = /^url\((?:"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'|([^\s"'()\\]*))\)/.exec(
+          css.slice(index),
+        );
+        expect(match, css.slice(index, index + 120)).not.toBeNull();
+        return (match![1] ?? match![2] ?? match![3]).replace(/\\(.)/g, "$1");
+      });
+      expect(urls).toHaveLength(1);
+      expect(fs.existsSync(path.resolve(path.dirname(ownerFile), urls[0]))).toBe(true);
+    } finally {
+      fs.rmSync(spacedRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Google font files copied to _vinext_fonts", () => {
+  const root = path.join(import.meta.dirname, ".test-font-root-served-files");
+
+  afterEach(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const transformIn = async (
+    plugin: ReturnType<typeof createGoogleFontsPlugin>,
+    environment: string,
+    owner: string | null,
+  ) => {
+    mockGoogleFontsCSS(
+      "/* latin */\n@font-face { font-family: 'Inter'; src: url(https://fonts.gstatic.com/s/inter/v1/a.woff2) format('woff2'); }",
+    );
+    mockGoogleFontFiles();
+    const ownerOption = owner ? `, _vinextOwner: ${JSON.stringify(owner)}` : "";
+    const code = [
+      `import { Inter } from 'next/font/google';`,
+      `const inter = Inter({ weight: '400', subsets: ['latin']${ownerOption} });`,
+    ].join("\n");
+    return unwrapHook(plugin.transform).call(
+      { environment: { name: environment, config: { root, build: {} } } },
+      code,
+      path.join(root, owner ?? "pages/index.tsx"),
+    );
+  };
+  const writeBundleIn = (
+    plugin: ReturnType<typeof createGoogleFontsPlugin>,
+    environment: string,
+    dir?: string,
+  ) =>
+    unwrapHook(plugin.writeBundle).call(
+      { environment: { name: environment, config: { build: {} } } },
+      { dir },
+    );
+  const servedFiles = (dir: string) =>
+    fs.existsSync(dir)
+      ? fs.readdirSync(dir, { recursive: true }).filter((file) => String(file).endsWith(".woff2"))
+      : [];
+
+  it("copies the files of runtime calls only, not those of CSS module calls", async () => {
+    // A CSS module call's files ship as Vite assets: copying them too would
+    // ship each twice.
+    const plugin = createGoogleFontsPlugin("/shims/font-google.js", "/shims", {
+      store: createFontCssStore(),
+    });
+    initPlugin(plugin, { command: "build", root });
+    expect((await transformIn(plugin, "rsc", "app/layout.tsx"))?.code).toContain("cssModule");
+    const clientOut = path.join(root, "dist", "client");
+    await writeBundleIn(plugin, "client", clientOut);
+    expect(servedFiles(path.join(clientOut, "_next", "static", "_vinext_fonts"))).toEqual([]);
+
+    // A call left with the runtime, transformed after the client build (the
+    // SSR build), is copied into the client output.
+    expect((await transformIn(plugin, "ssr", null))?.code).not.toContain("cssModule");
+    await writeBundleIn(plugin, "ssr", path.join(root, "dist", "server"));
+    expect(servedFiles(path.join(clientOut, "_next", "static", "_vinext_fonts"))).toHaveLength(1);
+  });
+
+  it("copies an auxiliary build's files to the directory it is given", async () => {
+    // The hybrid Pages server build has no client build of its own.
+    const servedDir = path.join(root, "dist", "client", "_next", "static", "_vinext_fonts");
+    const plugin = createGoogleFontsPlugin("/shims/font-google.js", "/shims", undefined, {
+      dir: servedDir,
+    });
+    initPlugin(plugin, { command: "build", root });
+    await transformIn(plugin, "ssr", null);
+    await writeBundleIn(plugin, "ssr", path.join(root, "dist", "server"));
+    expect(servedFiles(servedDir)).toHaveLength(1);
   });
 });
 
@@ -1796,86 +2289,5 @@ describe("parseStaticObjectLiteral", () => {
   it("returns null for non-object expressions", () => {
     const result = parseStaticObjectLiteral(`"just a string"`);
     expect(result).toBeNull();
-  });
-});
-
-// ── _findBalancedObject / _findCallEnd unit tests ─────────────
-
-describe("_findBalancedObject", () => {
-  it("returns [start, end] for a simple flat object", () => {
-    const code = `{ a: 1 }`;
-    expect(findBalancedObject(code, 0)).toEqual([0, code.length]);
-  });
-
-  it("handles nested objects", () => {
-    const code = `{ outer: { inner: 1 } }`;
-    expect(findBalancedObject(code, 0)).toEqual([0, code.length]);
-  });
-
-  it("stops at the correct closing brace, ignoring braces in single-quoted strings", () => {
-    const code = `{ key: 'val }' }`;
-    expect(findBalancedObject(code, 0)).toEqual([0, code.length]);
-  });
-
-  it("stops at the correct closing brace, ignoring braces in double-quoted strings", () => {
-    const code = `{ key: "font {bold}" }`;
-    expect(findBalancedObject(code, 0)).toEqual([0, code.length]);
-  });
-
-  it("handles backslash escapes inside strings", () => {
-    const code = String.raw`{ key: "a \"quoted\" {value}" }`;
-    expect(findBalancedObject(code, 0)).toEqual([0, code.length]);
-  });
-
-  it("ignores braces inside template literals", () => {
-    const code = "{ key: `val {x}` }";
-    expect(findBalancedObject(code, 0)).toEqual([0, code.length]);
-  });
-
-  it("ignores braces inside template literal ${...} interpolations", () => {
-    // The '}' inside ${nested} must not end the string scan prematurely
-    const val = "val ${nested}";
-    const code = "{ key: `" + val + "` }";
-    expect(findBalancedObject(code, 0)).toEqual([0, code.length]);
-  });
-
-  it("returns null when no opening brace is found", () => {
-    expect(findBalancedObject(`foo`, 0)).toBeNull();
-  });
-
-  it("returns null for an unbalanced object", () => {
-    expect(findBalancedObject(`{ a: 1`, 0)).toBeNull();
-  });
-
-  it("skips leading whitespace before the opening brace", () => {
-    const code = `   { a: 1 }`;
-    const result = findBalancedObject(code, 0);
-    expect(result).not.toBeNull();
-    expect(result![0]).toBe(3); // points to '{'
-    expect(result![1]).toBe(code.length);
-  });
-});
-
-describe("_findCallEnd", () => {
-  it("returns index after ')' when it immediately follows objEnd", () => {
-    const code = `foo({})`;
-    // '{}' spans indices 4-5; objEnd (just after '}') is 6; ')' is at 6
-    expect(findCallEnd(code, 6)).toBe(7);
-  });
-
-  it("skips whitespace before ')'", () => {
-    const code = `foo({}\n)`;
-    // objEnd is 6; whitespace at 6; ')' at 7
-    expect(findCallEnd(code, 6)).toBe(code.length);
-  });
-
-  it("returns null when next non-whitespace is not ')'", () => {
-    const code = `foo({}, extra)`;
-    // objEnd is 6; next non-whitespace is ',' not ')'
-    expect(findCallEnd(code, 6)).toBeNull();
-  });
-
-  it("returns null at end of string", () => {
-    expect(findCallEnd(`{`, 1)).toBeNull();
   });
 });

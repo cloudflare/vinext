@@ -28,9 +28,11 @@ import {
   getUnconsumedMiddlewareRequestHeaders,
 } from "../utils/middleware-request-headers.js";
 import type { PathKey } from "../utils/path-to-regexp.js";
+import { isFetchForbiddenStandIn } from "../server/fetch-forbidden-method.js";
 import { compileConfigSource, execConfigSource, matchConfigPattern } from "./config-source.js";
 import { requestContextFromRequest, type RequestContext } from "./request-context.js";
 import { isExternalUrl } from "../utils/external-url.js";
+import { canonicalizeLocalDestination } from "../routing/utils.js";
 import { attachRequestCfMetadata } from "../server/request-pipeline.js";
 import {
   substituteDestinationParams,
@@ -269,18 +271,15 @@ const REQUEST_HOP_BY_HOP_HEADERS = new Set([
   "upgrade",
 ]);
 
+/**
+ * Strip the fixed request hop-by-hop list. Fields the client nominates in
+ * `Connection` are forwarded, like Next.js: the headers here already include
+ * middleware's request overrides, so honouring the client's list would let it
+ * drop headers middleware set.
+ */
 function stripHopByHopRequestHeaders(headers: Headers): void {
-  const connectionTokens = (headers.get("connection") || "")
-    .split(",")
-    .map((value) => value.trim().toLowerCase())
-    .filter(Boolean);
-
   for (const header of REQUEST_HOP_BY_HOP_HEADERS) {
     headers.delete(header);
-  }
-
-  for (const token of connectionTokens) {
-    headers.delete(token);
   }
 }
 
@@ -444,13 +443,15 @@ function matchSingleCondition(
     case "query": {
       const queryValues = ctx.query.getAll(condition.key);
       if (queryValues.length === 0) return null;
-      // Next.js checks presence against the parsed value before selecting the
-      // last array element for a value regex. A duplicate key is represented
-      // as a truthy array even when its final value is empty.
+      // Next.js checks presence against the parsed value, and a duplicate key
+      // is a truthy array even when its values are empty.
       if (!condition.value && queryValues.length > 1) return _emptyParams();
-      // Node parses duplicate query keys as an array and Next.js matchHas
-      // explicitly tests its final value (`value.slice(-1)[0]`).
-      return _matchConditionValue(queryValues[queryValues.length - 1], condition.value);
+      // A value condition tests the first duplicate, the one
+      // `URLSearchParams.get()` returns to middleware, route handlers and
+      // `request.nextUrl`, so the condition and the destination agree on
+      // which value the request carries. This deliberately differs from
+      // Next.js `matchHas`, which tests the last duplicate value.
+      return _matchConditionValue(queryValues[0], condition.value);
     }
     case "host": {
       if (condition.value !== undefined) return _matchConditionValue(ctx.host, condition.value);
@@ -735,10 +736,14 @@ export function matchRewrite(
         ...conditionParams,
       };
       // Collapse protocol-relative URLs (e.g. //evil.com from decoded %2F in catch-all params).
-      return substituteAndSanitizeRewriteDestination(
-        serializeRewriteDestinationTemplate(rewrite.destination),
-        rewriteParams,
-        unmatched.filter((key) => !(key in conditionParams)),
+      // A local destination is routed like a request to it, whose unreserved
+      // escapes are decoded at the request boundary.
+      return canonicalizeLocalDestination(
+        substituteAndSanitizeRewriteDestination(
+          serializeRewriteDestinationTemplate(rewrite.destination),
+          rewriteParams,
+          unmatched.filter((key) => !(key in conditionParams)),
+        ),
       );
     }
   }
@@ -1156,8 +1161,10 @@ const LOCATION_STRIPPED_RE = /^[\u0000- ]+|[\u0000- ]+$|[\t\n\r]/g;
 // oxlint-disable-next-line no-control-regex -- C0 controls are the point
 const LOCATION_UNSAFE_RE = /[\u0000-\u0008\u000A-\u001F\u007F]|[^\u0000-\u007F]/gu;
 // encodeURIComponent throws on a lone UTF-16 surrogate; the URL parser
-// serializes it as U+FFFD.
-const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+// serializes it as U+FFFD. A valid pair matches first and is kept, so any other
+// surrogate match is a lone one. No lookbehind: this module reaches the client,
+// and a bundler cannot lower one for a target without it (Safari below 16.4).
+const SURROGATE_RE = /[\uD800-\uDBFF][\uDC00-\uDFFF]|[\uD800-\uDFFF]/g;
 
 /**
  * Percent-encode what a config-redirect `Location` header cannot carry.
@@ -1171,7 +1178,7 @@ const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF
  */
 export function encodeRedirectLocation(location: string): string {
   return location
-    .replace(LONE_SURROGATE_RE, "\uFFFD")
+    .replace(SURROGATE_RE, (surrogate) => (surrogate.length === 2 ? surrogate : "\uFFFD"))
     .replace(LOCATION_UNSAFE_RE, encodeURIComponent);
 }
 
@@ -1196,6 +1203,13 @@ export async function proxyExternalRequest(
   request: Request,
   externalUrl: string,
 ): Promise<Response> {
+  // On Node a TRACE, TRACK or CONNECT request is carried under a stand-in
+  // method, since fetch() can't send the real one. Answer it with the same
+  // 405 a route handler gives rather than forward the stand-in upstream.
+  if (isFetchForbiddenStandIn(request.method)) {
+    return new Response(null, { status: 405 });
+  }
+
   // Build the full external URL, preserving query parameters from the original request
   const originalUrl = new URL(request.url);
   // A param substituted into the destination host can make it invalid (see
@@ -1219,6 +1233,9 @@ export async function proxyExternalRequest(
 
   // Forward the request with appropriate headers
   const headers = new Headers(request.headers);
+  // The inbound Host after any middleware request-header override. Like
+  // Next.js, a Host that middleware dropped forwards as an empty value.
+  const requestHost = headers.get("host") ?? "";
   // Set Host to the external target (required for correct routing)
   headers.set("host", targetUrl.host);
   // Remove headers that should not be forwarded to external services.
@@ -1228,6 +1245,9 @@ export async function proxyExternalRequest(
   // proxy and backend (defense-in-depth against request smuggling,
   // ref: CVE GHSA-ggv3-7p47-pfv8).
   stripHopByHopRequestHeaders(headers);
+  // Like Next.js, replace the client's X-Forwarded-Host with the inbound Host
+  // so the upstream never sees a forwarded host this proxy did not vouch for.
+  headers.set("x-forwarded-host", requestHost);
   // Next.js forwards truthy x-middleware-request-* values that were not
   // consumed by an override list under their literal names. Other middleware
   // protocol controls must not escape to the external origin.
@@ -1421,8 +1441,10 @@ function collectHeaderHasParams(
       if (condition.type !== "host") params[condition.key.replace(/[^A-Za-z]/g, "")] = value;
       continue;
     }
+    // Capture from the duplicate query value matchSingleCondition tested (the
+    // first; Next.js `matchHas` captures from the last).
     const match = _cachedConditionRegex(condition.value)?.exec(
-      Array.isArray(value) ? value[value.length - 1] : value,
+      Array.isArray(value) ? value[0] : value,
     );
     if (!match) continue;
     if (match.groups) {

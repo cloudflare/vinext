@@ -4,6 +4,7 @@ import {
   attachFrameworkRequestRoute,
   captureFrameworkRequestRoute,
   consumeFrameworkRequestRoute,
+  resetFrameworkRequestRoute,
   setFrameworkRequestRoute,
   traceFrameworkRequest,
 } from "../packages/vinext/src/server/request-tracing.js";
@@ -181,6 +182,22 @@ describe("framework request tracing", () => {
     ]);
   });
 
+  it("names a TRACE request's span for TRACE, not its Fetch stand-in", async () => {
+    spans.length = 0;
+    await traceFrameworkRequest({
+      callback: async () => new Response(null, { status: 405 }),
+      getStatus: (response) => response?.status,
+      headers: new Headers(),
+      method: "VINEXT-FORBIDDEN-TRACE",
+      target: "/api/status",
+    });
+
+    expect(spans).toHaveLength(1);
+    expect(spans[0]?.name).toBe("TRACE");
+    expect(spans[0]?.attributes["http.method"]).toBe("TRACE");
+    expect(spans[0]?.attributes["next.span_name"]).toBe("TRACE");
+  });
+
   it("keeps the first matched route when rendering a fallback", async () => {
     spans.length = 0;
     await traceRequest(async () => {
@@ -282,6 +299,23 @@ describe("framework request tracing", () => {
       },
       name: "GET /products/[id]",
     });
+  });
+
+  it("reports a reset route to a response stage whose render then fails", async () => {
+    const routes: (string | undefined)[] = [];
+    await expect(
+      captureFrameworkRequestRoute(
+        async () => {
+          setFrameworkRequestRoute("/products/[id]");
+          resetFrameworkRequestRoute();
+          throw new Error("fallback render failed");
+        },
+        (route) => routes.push(route),
+      ),
+    ).rejects.toThrow("fallback render failed");
+
+    // The failed render's 500 doesn't name the rejected route.
+    expect(routes).toEqual(["/products/[id]", undefined]);
   });
 
   it("preserves RSC classification when a response stage returns only the route", async () => {

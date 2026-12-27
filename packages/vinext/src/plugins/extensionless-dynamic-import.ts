@@ -14,7 +14,12 @@ import { createTransformCache } from "./transform-cache.js";
 import { magicStringTransformResult } from "./transform-result.js";
 import { NODE_MODULES_PATH_RE } from "../utils/path.js";
 import { isUnknownRecord } from "../utils/record.js";
-import { escapeRegExp } from "../utils/regex.js";
+import {
+  escapeRegExp,
+  exactRegExpLiteral,
+  prefixRegExpLiteral,
+  queryAwareExactRegExpLiteral,
+} from "../utils/regex.js";
 
 const MODULE_EXTENSIONS = [".mjs", ".js", ".mts", ".ts", ".jsx", ".tsx", ".json"];
 type ExtensionlessImport = {
@@ -240,6 +245,7 @@ function resolvePackageImport(
   if (matchedExport === null) return null;
 
   const { keyMatch, exportValue } = matchedExport;
+  const packageRoot = resolveRealDirectory(packageInfo.packageRoot);
   for (const target of resolveExportTargets(exportValue, exportConditions)) {
     if (!target.startsWith("./")) continue;
     const targetParts = decodePackageTarget(target);
@@ -249,13 +255,13 @@ function resolvePackageImport(
     const decodedCapture = decodeRequestCapturePattern(keyMatch.capture);
     if (decodedCapture === null) continue;
     const absoluteGlob = path.resolve(
-      packageInfo.packageRoot,
+      packageRoot,
       `${targetPrefix.slice(2)}${decodedCapture}${targetSuffix}`,
     );
-    const absolutePrefix = path.resolve(packageInfo.packageRoot, targetPrefix.slice(2));
+    const absolutePrefix = path.resolve(packageRoot, targetPrefix.slice(2));
     if (
-      !isWithinPackage(packageInfo.packageRoot, absoluteGlob) ||
-      !isWithinPackage(packageInfo.packageRoot, absolutePrefix)
+      !isWithinPackage(packageRoot, absoluteGlob) ||
+      !isWithinPackage(packageRoot, absolutePrefix)
     ) {
       continue;
     }
@@ -370,8 +376,28 @@ function aliasesMayMatch(aliases: readonly Alias[], requestPattern: string): boo
   const requestPrefix = requestPattern.slice(0, requestPattern.indexOf("*"));
   return aliases.some((alias) => {
     const { find } = alias;
-    // Arbitrary regular-expression/template intersection is not decidable.
-    if (find instanceof RegExp) return !isViteInternalAlias(alias);
+    if (find instanceof RegExp) {
+      // Exact tsconfig `paths` keys are anchored literals: `^key$`.
+      const literal = exactRegExpLiteral(find);
+      if (literal !== null) return matchesTemplatePattern(requestPattern, literal);
+      // Exact tsconfig `paths` keys: `^key(?=[?#]|$)` matches `key`, `key?*`
+      // and `key#*`, and the dynamic part can supply the `?` or `#`.
+      const queryAwareLiteral = queryAwareExactRegExpLiteral(find);
+      if (queryAwareLiteral !== null) {
+        return (
+          matchesTemplatePattern(requestPattern, queryAwareLiteral) ||
+          wildcardPatternsMayIntersect(requestPattern, `${queryAwareLiteral}?*`) ||
+          wildcardPatternsMayIntersect(requestPattern, `${queryAwareLiteral}#*`)
+        );
+      }
+      // Declaration-only wildcard keys match below a literal prefix: `^key/`.
+      const prefix = prefixRegExpLiteral(find);
+      if (prefix !== null) {
+        return requestPrefix.startsWith(prefix) || prefix.startsWith(requestPrefix);
+      }
+      // Arbitrary regular-expression/template intersection is not decidable.
+      return !isViteInternalAlias(alias);
+    }
     if (matchesTemplatePattern(requestPattern, find)) return true;
     const aliasPrefix = `${find}/`;
     return requestPrefix.startsWith(aliasPrefix) || aliasPrefix.startsWith(requestPrefix);
@@ -527,7 +553,8 @@ function findPackageInfo(
 
 function readPackageJson(filename: string): PackageJson | null {
   try {
-    return JSON.parse(fs.readFileSync(filename, "utf8")) as PackageJson;
+    const packageJson: unknown = JSON.parse(fs.readFileSync(filename, "utf8"));
+    return isUnknownRecord(packageJson) ? packageJson : null;
   } catch {
     return null;
   }
@@ -621,7 +648,10 @@ function buildPackageGlobPatterns(
 }
 
 function resolveImporterDirectory(id: string): string {
-  const directory = path.dirname(id.split(/[?#]/, 1)[0]);
+  return resolveRealDirectory(path.dirname(id.split(/[?#]/, 1)[0]));
+}
+
+function resolveRealDirectory(directory: string): string {
   try {
     return toSlash(fs.realpathSync.native(directory));
   } catch {

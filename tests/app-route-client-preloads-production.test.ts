@@ -3,7 +3,7 @@ import path from "node:path";
 import { createBuilder } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture } from "./helpers.js";
+import { createIsolatedFixture, removeIsolatedFixtureSync } from "./helpers.js";
 
 const FIXTURE_SOURCE_DIR = path.resolve(
   import.meta.dirname,
@@ -90,7 +90,7 @@ describe("App Router production SSR route client reference preloads", () => {
 
   afterAll(() => {
     server?.close();
-    fs.rmSync(fixtureDir, { recursive: true, force: true });
+    removeIsolatedFixtureSync(fixtureDir);
   });
 
   // Client CSS file names are hash-only (`css/[hash].css`), so find files by
@@ -205,6 +205,204 @@ describe("App Router production SSR route client reference preloads", () => {
     expect(warmStylesheets).toEqual(stylesheets);
   });
 
+  // Issue #3728. Next.js 16 (webpack and Turbopack) links the page's CSS, its
+  // Client Components' included, in the shell of both routes. Another route
+  // (/loading-css/lazy-viewer) imports the viewer through next/dynamic.
+  it.each([
+    ["/loading-css/async-page", false],
+    ["/loading-css/async-loading", true],
+  ])(
+    "links the stylesheet of a page's client component in the shell, under loading.js or not (%s)",
+    async (route, showsFallback) => {
+      const href = cssHref("--loading-css-viewer");
+      for (const label of ["cold", "warm"]) {
+        const { first, html } = await readStream(`${baseUrl}${route}`);
+        expect(html, label).toContain('data-testid="loading-css-viewer"');
+        // Under loading.js the shell flushes before the page renders.
+        expect(first.includes('data-testid="loading-css-fallback"'), label).toBe(showsFallback);
+        expect(first.includes('data-testid="loading-css-viewer"'), label).toBe(!showsFallback);
+        // Not only a late preload, which reveals the content unstyled.
+        const stylesheets = (html.match(/<link\b[^>]*\brel="stylesheet"[^>]*>/g) ?? []).filter(
+          (tag) => tag.includes(`href="${href}"`),
+        );
+        expect(stylesheets, label).toHaveLength(1);
+        expect(stylesheets[0], label).toContain('crossorigin=""');
+        expect(first, label).toContain(stylesheets[0]);
+      }
+    },
+  );
+
+  it("links a page's client component stylesheets in import order, under loading.js", async () => {
+    const firstHref = cssHref("--loading-css-cascade-first");
+    const secondHref = cssHref("--loading-css-cascade-second");
+    expect(firstHref).not.toBe(secondHref);
+    for (const label of ["cold", "warm"]) {
+      const { first, html } = await readStream(`${baseUrl}/loading-css/cascade`);
+      expect(first, label).toContain('data-testid="loading-css-cascade-fallback"');
+      expect(html, label).toContain('data-testid="loading-css-cascade-second"');
+      // The route's not-found boundary preloads Second first; the page
+      // imports it last, so its rule wins.
+      const hrefs = stylesheetHrefs(first);
+      expect(hrefs.indexOf(firstHref), label).toBeGreaterThanOrEqual(0);
+      expect(hrefs.indexOf(secondHref), label).toBeGreaterThan(hrefs.indexOf(firstHref));
+      expect(winningRule(first, ".loading-css-cascade"), label).toBe("second");
+    }
+  });
+
+  // Issue #4735. Next.js 16.2.7 (webpack and Turbopack) links the CSS of a
+  // segment as React reaches it: in the shell for the async layout's, but
+  // only in the loading.js boundary's reveal for the page's below it, so the
+  // fallback paints without waiting for it.
+  it("links a page's client component stylesheet below an async layout in the boundary's reveal", async () => {
+    const panelHref = cssHref("--loading-css-async-layout-panel");
+    const noteHref = cssHref("--loading-css-async-layout-note");
+    expect(panelHref).not.toBe(noteHref);
+    for (const label of ["cold", "warm"]) {
+      const { first, html } = await readStream(`${baseUrl}/loading-css/async-layout/inner`);
+      // The shell flushes with the fallback before the async layout resolves.
+      expect(first, label).toContain('data-testid="loading-css-async-layout-fallback"');
+      expect(first, label).not.toContain('data-testid="loading-css-async-layout-panel"');
+      expect(html, label).toContain('data-testid="loading-css-async-layout-panel"');
+      // The async layout's own CSS still blocks the shell.
+      expect(stylesheetHrefs(first), label).toContain(noteHref);
+      expect(stylesheetHrefs(html), label).not.toContain(panelHref);
+      // React holds the boundary's reveal until the page's CSS loads, linked
+      // with the CSP nonce, as Next.js links a segment's CSS.
+      const reveal = html.match(/\$RR\("[^"]*","[^"]*",(\[\[.*?\]\])\)/)?.[1];
+      expect(reveal, label).toBeDefined();
+      expect(JSON.parse(reveal!), label).toEqual([
+        [panelHref, "vite-rsc/client-reference", "crossorigin", "", "nonce", "vinext-test-nonce"],
+      ]);
+    }
+  });
+
+  // A parallel slot's layout is its own segment in Next.js, so the slot
+  // page's CSS below an async @slot/layout.tsx also waits for the reveal.
+  it("links a slot page's client component stylesheet below an async slot layout in the boundary's reveal", async () => {
+    const panelHref = cssHref("--loading-css-async-slot-panel");
+    for (const label of ["cold", "warm"]) {
+      const { first, html } = await readStream(`${baseUrl}/loading-css/async-slot`);
+      expect(first, label).toContain('data-testid="loading-css-async-slot-fallback"');
+      expect(first, label).not.toContain('data-testid="loading-css-async-slot-panel"');
+      expect(html, label).toContain('data-testid="loading-css-async-slot-main"');
+      expect(html, label).toContain('data-testid="loading-css-async-slot-panel"');
+      expect(stylesheetHrefs(html), label).not.toContain(panelHref);
+      const reveals = Array.from(
+        html.matchAll(/\$RR\("[^"]*","[^"]*",(\[\[.*?\]\])\)/g),
+        (match) => JSON.parse(match[1]!) as string[][],
+      );
+      expect(
+        reveals.flat().map((stylesheet) => stylesheet[0]),
+        label,
+      ).toEqual([panelHref]);
+    }
+  });
+
+  // A loading.js fallback can render a streamed component the page below
+  // the async layout imports too. Its stylesheet then links with the shell
+  // the fallback paints in, as before, not with the boundary's reveal.
+  it("links a streamed component's stylesheet in the shell when the loading.js fallback renders it", async () => {
+    const href = cssHref("--loading-css-shared-spinner");
+    const url = `${baseUrl}/loading-css/async-layout-shared/inner`;
+    // A cold render waits for the fallback's component before its shell.
+    const cold = await readStream(url);
+    expect(cold.html).toContain('data-testid="loading-css-shared-page"');
+    expect(stylesheetHrefs(cold.first)).toContain(href);
+    for (const label of ["warm", "warm again"]) {
+      const { first, html } = await readStream(url);
+      expect(first, label).toContain('data-testid="loading-css-shared-spinner"');
+      expect(first, label).not.toContain('data-testid="loading-css-shared-page"');
+      expect(html, label).toContain('data-testid="loading-css-shared-page"');
+      expect(stylesheetHrefs(first), label).toContain(href);
+    }
+  });
+
+  it("links no stylesheet of the page or layouts a parent not-found boundary replaces", async () => {
+    const hrefs = [cssHref("--loading-css-missing-layout"), cssHref("--loading-css-missing-page")];
+    for (const label of ["cold", "warm"]) {
+      const response = await fetch(`${baseUrl}/loading-css/missing`);
+      expect(response.status, label).toBe(404);
+      const html = await response.text();
+      expect(html, label).toContain('data-testid="not-found-note"');
+      for (const href of hrefs) expect(html, label).not.toContain(`href="${href}"`);
+    }
+  });
+
+  it("links no stylesheet of a slot page its own not-found boundary replaces", async () => {
+    const mainHref = cssHref("--loading-css-slot-main");
+    const panelHref = cssHref("--loading-css-slot-panel");
+    expect(mainHref).not.toBe(panelHref);
+    for (const label of ["cold", "warm"]) {
+      const response = await fetch(`${baseUrl}/loading-css/slot`);
+      const html = await response.text();
+      expect(html, label).toContain('data-testid="slot-panel-not-found"');
+      expect(html, label).toContain('data-testid="slot-main-note"');
+      // The route's page still renders, and links its stylesheet.
+      expect(stylesheetHrefs(html), label).toContain(mainHref);
+      expect(html, label).not.toContain(`href="${panelHref}"`);
+    }
+  });
+
+  it("links no stylesheet of the route in the error document a shell error sends", async () => {
+    const href = cssHref("--shell-error-note");
+    for (const label of ["cold", "warm"]) {
+      const response = await fetch(`${baseUrl}/shell-error`);
+      expect(response.status, label).toBe(500);
+      const html = await response.text();
+      expect(html, label).toContain("__next_error__");
+      // The page imports the note, but doesn't render it here.
+      expect(html, label).not.toContain(`href="${href}"`);
+    }
+  });
+
+  // The stylesheets a document ends with once hydrated: its own, then those of
+  // each module chunk its Flight data names, which the client reference loader
+  // appends to <head> as React loads the chunk, whether the reference renders
+  // or not (an unrendered boundary's row is in the data too).
+  const hydratedStylesheetHrefs = (html: string): string[] => {
+    const { appClientReferenceChunks } = JSON.parse(
+      fs.readFileSync(
+        path.join(fixtureDir, "dist", "client", "vinext-client-entry-manifest.json"),
+        "utf8",
+      ),
+    ) as { appClientReferenceChunks: { modules: { file: string; css: string[] }[] } };
+    const cssByFile = new Map(appClientReferenceChunks.modules.map(({ file, css }) => [file, css]));
+    const hrefs = stylesheetHrefs(html);
+    for (const match of html.matchAll(/\\?"m\/([^"\\]+\.js)/g)) {
+      for (const css of cssByFile.get(match[1]!) ?? []) {
+        const href = css.startsWith("/") ? css : `/${css}`;
+        if (!hrefs.includes(href)) hrefs.push(href);
+      }
+    }
+    return hrefs;
+  };
+
+  // The page imports a client component it renders only with `?note`; its
+  // not-found boundary renders another, whose global rule has the same
+  // specificity. The page's rule must win once the document hydrates.
+  it("keeps a page's client component rule ahead of its unrendered not-found boundary's", async () => {
+    const files = new Map(clientCssFiles().map(({ href, css }) => [href, css]));
+    for (const [label, query] of [
+      ["cold", ""],
+      ["warm", ""],
+      ["rendered", "?note"],
+    ]) {
+      const response = await fetch(`${baseUrl}/loading-css/grouped${query}`);
+      expect(response.status, label).toBe(200);
+      const html = await response.text();
+      expect(html.includes('data-testid="loading-css-grouped-note"'), label).toBe(query !== "");
+      let winner: string | undefined;
+      for (const href of hydratedStylesheetHrefs(html)) {
+        for (const match of (files.get(href) ?? "").matchAll(
+          /\.loading-css-grouped\s*\{[^}]*--css-group-winner:\s*(\w+)/g,
+        )) {
+          winner = match[1];
+        }
+      }
+      expect(winner, label).toBe("page");
+    }
+  });
+
   it("streams a client component that awaits at its top level, as Next.js does", async () => {
     const read = () => readStream(`${baseUrl}/streamed`);
 
@@ -311,6 +509,36 @@ describe("App Router production SSR route client reference preloads", () => {
     expect(hrefs.indexOf(slowHref)).toBeGreaterThan(hrefs.indexOf(fastHref));
   });
 
+  // The Flight client may read a client reference just after React writes
+  // the shell's head, before the stream transform splices the streamed
+  // links in. React can then only preload what that read links, so the
+  // splice must still link it. Whether a read lands there depends on timing,
+  // so this renders the page many times.
+  it("links streamed and later components' stylesheets in the head when a reference is read just after the shell", async () => {
+    const panelHref = cssHref(".race-panel");
+    const lateHref = cssHref(".race-late");
+    expect(panelHref).not.toBe(lateHref);
+    const failures: string[] = [];
+    for (let delay = 0; delay <= 4; delay++) {
+      for (let attempt = 0; attempt < 8; attempt++) {
+        const html = await (await fetch(`${baseUrl}/streamed-race?delay=${delay}`)).text();
+        expect(html).toContain('data-testid="race-panel"');
+        expect(html).toContain('data-testid="race-late"');
+        const headHrefs = stylesheetHrefs(html.slice(0, html.indexOf("</head>")));
+        expect(new Set(headHrefs).size).toBe(headHrefs.length);
+        const missing = [
+          ["panel", panelHref],
+          ["late", lateHref],
+        ].filter(([, href]) => !headHrefs.includes(href!));
+        if (missing.length > 0) {
+          const names = missing.map(([name]) => name).join(", ");
+          failures.push(`delay=${delay} attempt=${attempt}: ${names}`);
+        }
+      }
+    }
+    expect(failures).toEqual([]);
+  });
+
   it.each([
     // Turbopack's order: the component imported last wins (webpack's build
     // lets the top-level-await one win here).
@@ -402,6 +630,65 @@ describe("App Router production SSR route client reference preloads", () => {
       const preload = modulepreloadTags(html).filter((tag) => tag.includes(`href="${href}"`));
       expect(preload, route).toHaveLength(1);
       expect(preload[0], route).toContain('fetchPriority="low"');
+    }
+  });
+
+  it("names each client reference's chunks in its Flight row, not in the browser entry", async () => {
+    // The browser entry once held a loader per client component in the app
+    // (#4179): every page downloaded them all, and an added component changed
+    // the entry's hash. As in Next.js, each reference's Flight row names the
+    // chunks it loads instead.
+    const clientDir = path.join(fixtureDir, "dist", "client");
+    const { appBrowserEntry, appClientReferenceChunks } = JSON.parse(
+      fs.readFileSync(path.join(clientDir, "vinext-client-entry-manifest.json"), "utf8"),
+    ) as {
+      appBrowserEntry: string;
+      appClientReferenceChunks?: {
+        references: Record<string, number>;
+        modules: { file: string }[];
+      };
+    };
+    expect(appClientReferenceChunks).toBeDefined();
+    const moduleFiles = appClientReferenceChunks!.modules.map((module) => module.file);
+    expect(moduleFiles.length).toBeGreaterThan(1);
+    const buildManifest = JSON.parse(
+      fs.readFileSync(path.join(clientDir, ".vite", "manifest.json"), "utf8"),
+    ) as Record<string, { file: string; imports?: string[] }>;
+    const queue = Object.keys(buildManifest).filter(
+      (key) => buildManifest[key]!.file === appBrowserEntry,
+    );
+    expect(queue).toHaveLength(1);
+    const eager = new Set<string>();
+    for (let key = queue.shift(); key !== undefined; key = queue.shift()) {
+      const chunk = buildManifest[key]!;
+      if (eager.has(chunk.file)) continue;
+      eager.add(chunk.file);
+      queue.push(...(chunk.imports ?? []));
+    }
+    // plugin-rsc's reference loaders: `"6a092ae781cf":async()=>{...}`.
+    // The minifier drops the quotes of keys that start with a letter.
+    const loader = /[{,]"?[0-9a-f]{12}"?:async\(\)=>/;
+    for (const file of eager) {
+      expect(moduleFiles, file).not.toContain(file);
+      const code = fs.readFileSync(path.join(clientDir, file), "utf8");
+      expect(code, file).not.toMatch(loader);
+      for (const moduleFile of moduleFiles) {
+        expect(code, file).not.toContain(path.posix.basename(moduleFile));
+      }
+    }
+
+    // The document's Flight data names the module chunk of each reference the
+    // page renders, which SSR modulepreloads.
+    for (const route of ["/", "/streamed/also"]) {
+      const html = await (await fetch(`${baseUrl}${route}`)).text();
+      expect(html, route).not.toContain("__VINEXT_CLIENT_REFERENCE_REGISTRY__");
+      const named = [...html.matchAll(/\\?"m\/([^"\\]+\.js)/g)].map((match) => match[1]!);
+      expect(named.length, route).toBeGreaterThan(0);
+      const preloads = modulepreloadHrefs(html);
+      for (const file of named) {
+        expect(moduleFiles, route).toContain(file);
+        expect(preloads, route).toContain(`/${file}`);
+      }
     }
   });
 

@@ -9,9 +9,12 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import {
   APP_FIXTURE_DIR,
   EXTERNAL_REWRITE_HEADER_CASES,
+  EXTERNAL_REWRITE_PATHS,
   expectRepeatedSlashRedirects,
   fetchHtml,
+  fetchRsc,
   requestExternalRewriteHeaders,
+  requestExternalRewriteWithConnectionTokens,
   startFixtureServer,
 } from "./helpers.js";
 import { createExternalStoreFixture } from "./use-sync-external-store-fixture.js";
@@ -20,6 +23,10 @@ import vinext from "../packages/vinext/src/index.js";
 const ROOT_LAYOUT_NOT_FOUND_REDIRECT_FIXTURE_DIR = path.resolve(
   import.meta.dirname,
   "./fixtures/root-layout-not-found-redirect",
+);
+const MULTIPLE_ROOT_LAYOUTS_FIXTURE_DIR = path.resolve(
+  import.meta.dirname,
+  "./fixtures/app-multiple-root-layouts",
 );
 
 function decodeHtmlText(text: string): string {
@@ -179,6 +186,17 @@ describe("App Router integration", () => {
     expect(html).toContain("<p>cached layout with marker-named slots</p>");
   });
 
+  // Ported from Next.js: test/e2e/app-dir/use-cache/use-cache.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/use-cache/use-cache.test.ts
+  it('dedupes React.cache inside "use cache" across its body and rendered components', async () => {
+    const { res, html } = await fetchHtml(baseUrl, "/use-cache-react-cache");
+    expect(res.status).toBe(200);
+    const a = html.match(/<p id="a">([^<]+)<\/p>/)?.[1];
+    const b = html.match(/<p id="b">([^<]+)<\/p>/)?.[1];
+    expect(a).toBeTruthy();
+    expect(b).toBe(a);
+  });
+
   it("loads the current source App Router request handler in source-checkout tests", async () => {
     const response = await fetch(`${baseUrl}/`);
     expect(response.status).toBe(200);
@@ -307,9 +325,7 @@ describe("App Router integration", () => {
   //   .nextjs-ref/packages/next/src/client/components/app-router-headers.ts L17
   //   export const RSC_CONTENT_TYPE_HEADER = 'text/x-component' as const
   it("uses text/x-component for the RSC Content-Type with no charset suffix", async () => {
-    const res = await fetch(`${baseUrl}/about.rsc`, {
-      headers: { Accept: "text/x-component", RSC: "1" },
-    });
+    const res = await fetchRsc(baseUrl, "/about");
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toBe("text/x-component");
   });
@@ -326,8 +342,8 @@ describe("App Router integration", () => {
     expect(html).toContain("Old School Pages Directory");
   });
 
-  it("returns RSC stream for .rsc requests", async () => {
-    const res = await fetch(`${baseUrl}/.rsc`);
+  it("returns RSC stream for RSC requests", async () => {
+    const res = await fetchRsc(baseUrl, "/");
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toContain("text/x-component");
 
@@ -336,10 +352,21 @@ describe("App Router integration", () => {
     expect(text.length).toBeGreaterThan(0);
   });
 
+  // As in Next.js, `.rsc` is an ordinary part of the pathname, not a transport
+  // suffix, so it does not select the `/about` page.
+  it("does not route a .rsc suffix to the page without it", async () => {
+    const document = await fetch(`${baseUrl}/about.rsc`);
+    expect(document.status).toBe(404);
+    expect(document.headers.get("content-type")).toContain("text/html");
+    await document.arrayBuffer();
+
+    const rsc = await fetchRsc(baseUrl, "/about.rsc");
+    expect(rsc.status).toBe(404);
+    expect(await rsc.text()).not.toContain("About");
+  });
+
   it("returns flat payload metadata for app route RSC responses", async () => {
-    const res = await fetch(`${baseUrl}/dashboard.rsc`, {
-      headers: { Accept: "text/x-component" },
-    });
+    const res = await fetchRsc(baseUrl, "/dashboard");
     const rscText = await res.text();
     if (res.status !== 200) {
       throw new Error(rscText);
@@ -390,11 +417,13 @@ describe("App Router integration", () => {
     expect(html).toContain("Increment");
   });
 
-  // Verifies that "use client" modules from packages with internal submodules
-  // (re-exported through the package entry) share the same module instance in
-  // the browser. Without the client-reference-dedup plugin, the RSC proxy
-  // imports from the raw file path while client code uses pre-bundled deps,
-  // causing React context providers to be duplicated (createContext runs twice).
+  // Verifies that a context provider and consumer from a package whose
+  // "use client" code lives in an internal submodule (re-exported through the
+  // package entry) see each other during SSR. This only checks the server-
+  // rendered HTML: it says nothing about duplicate module instances in the
+  // browser. In dev, packages that keep client components in unexported files
+  // need `optimizeDeps.exclude` for that; the opt-in clientReferenceDedup
+  // plugin leaves such internals on their original path.
   it("renders context provider/consumer from package with internal 'use client' submodule", async () => {
     const { res, html } = await fetchHtml(baseUrl, "/context-dedup-test");
     expect(res.status).toBe(200);
@@ -862,7 +891,7 @@ describe("App Router integration", () => {
 
   it("renders intercepted photo modal on RSC navigation from feed", async () => {
     // RSC request simulates client-side navigation
-    const res = await fetch(`${baseUrl}/photos/42.rsc`, {
+    const res = await fetchRsc(baseUrl, "/photos/42", {
       headers: {
         Accept: "text/x-component",
         "X-Vinext-Interception-Context": "/feed",
@@ -875,9 +904,10 @@ describe("App Router integration", () => {
     // The RSC payload should contain the intercepted modal content
     expect(rscPayload).toContain("Photo Modal");
     expect(rscPayload).toContain("photo-modal");
-    // It should also contain the feed page content (the source route)
-    expect(rscPayload).toContain("Photo Feed");
-    expect(rscPayload).toContain("feed-page");
+    // Like Next.js, the client keeps the feed page beneath the modal instead
+    // of the server rendering it again.
+    expect(rscPayload).not.toContain("Photo Feed");
+    expect(rscPayload).toContain('"__retainedElementIds":["page:/feed"');
     expect(rscPayload).toContain("__interceptionContext");
     expect(rscPayload).toContain("/feed");
     const nul = String.fromCharCode(0);
@@ -923,7 +953,7 @@ describe("App Router integration", () => {
     // must NOT fire the interception, matching Next.js' rewrite semantics —
     // see app-rsc-route-matching.ts and the source-pathname filtering tests
     // in app-rsc-route-matching.test.ts.
-    const res = await fetch(`${baseUrl}/team/42/settings.rsc`, {
+    const res = await fetchRsc(baseUrl, "/team/42/settings", {
       headers: {
         Accept: "text/x-component",
         "X-Vinext-Interception-Context": "/team/42/members",
@@ -936,21 +966,21 @@ describe("App Router integration", () => {
     // The RSC payload should contain the intercepted settings modal with the actual team ID
     expect(rscPayload).toContain("Settings Modal");
     expect(rscPayload).toContain("settings-modal");
-    // The source route (members page) should render with the actual teamId value.
-    // The source page component receives params from pickRouteParams.
-    expect(rscPayload).toContain("members-page");
+    // The client keeps the members page it shows, bound to the actual teamId
+    // value by the identity the payload gives it.
+    expect(rscPayload).not.toContain("members-page");
+    expect(rscPayload).toContain('"__retainedElementIds":["page:/team/42/members"');
+    expect(rscPayload).toContain('\\"teamId|42|d\\"');
     // The literal pattern string ":teamId" must NOT appear as a param value anywhere
     expect(rscPayload).not.toContain('":teamId"');
   });
 
   it("does NOT fire intercept on direct RSC request without interception context", async () => {
     // Mirrors Next.js: interception rewrites only fire when the Next-URL
-    // header matches the intercepting-route regex. A direct `.rsc` fetch
+    // header matches the intercepting-route regex. A direct RSC fetch
     // with no source pathname must render the underlying page.
     // https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/generate-interception-routes-rewrites.ts
-    const res = await fetch(`${baseUrl}/team/42/settings.rsc`, {
-      headers: { Accept: "text/x-component" },
-    });
+    const res = await fetchRsc(baseUrl, "/team/42/settings");
     expect(res.status).toBe(200);
 
     const rscPayload = await res.text();
@@ -964,7 +994,7 @@ describe("App Router integration", () => {
     // so its sourceMatchPattern is /team/:teamId/members. A source pathname
     // outside that prefix (e.g. `/feed`) must not satisfy the rewrite header
     // and the underlying settings page should render.
-    const res = await fetch(`${baseUrl}/team/42/settings.rsc`, {
+    const res = await fetchRsc(baseUrl, "/team/42/settings", {
       headers: {
         Accept: "text/x-component",
         "X-Vinext-Interception-Context": "/feed",
@@ -1177,6 +1207,19 @@ describe("App Router integration", () => {
     },
   );
 
+  // Next.js forwards the fields a client names in Connection, so the client
+  // can neither drop middleware's request headers nor fail the proxy.
+  it.each(EXTERNAL_REWRITE_PATHS)(
+    "keeps request headers the client names in Connection for %s",
+    async (requestPath) => {
+      expect(await requestExternalRewriteWithConnectionTokens(baseUrl, requestPath)).toEqual({
+        status: 200,
+        middlewareRequestHeader: "1",
+        clientNominatedHeader: "1",
+      });
+    },
+  );
+
   // Next.js stages next.config headers before middleware: a config Set-Cookie
   // precedes the response's own cookies, and middleware's cookie replaces it.
   it.each([
@@ -1226,6 +1269,93 @@ describe("App Router integration", () => {
     expect(html).toContain("404 - Page Not Found");
     expect(html).toContain("does not exist");
     expect(html).toContain('<html lang="en">');
+  });
+
+  // Ported from Next.js: test/e2e/app-dir/not-found-non-document-dynamic
+  // (router-server.ts answers with `isNonHtmlSecFetchDest()`, Next.js 16.5).
+  it("returns a plain-text 404 for subresource requests to unmatched routes", async () => {
+    for (const dest of ["image", "font", "manifest", "script", "style"]) {
+      for (const method of ["GET", "HEAD"]) {
+        // A next.config rule sets a public Cache-Control on this path. In dev,
+        // Vite's asset plugin answers a script request for an asset extension
+        // (below), so the script request asks for a path without one.
+        const pathname = dest === "script" ? "missing" : "missing.png";
+        const res = await fetch(`${baseUrl}/subresource-404/${pathname}`, {
+          method,
+          headers: { "sec-fetch-dest": dest },
+        });
+        expect(res.status, `${method} ${dest}`).toBe(404);
+        expect(res.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+        expect(res.headers.get("cache-control")).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
+        expect(await res.text()).toBe(method === "GET" ? "Not Found" : "");
+      }
+    }
+
+    // Documents, frames and fetch() requests still get the not-found page.
+    for (const dest of ["document", "iframe", "empty"]) {
+      const res = await fetch(`${baseUrl}/does-not-exist`, { headers: { "sec-fetch-dest": dest } });
+      expect(res.status, dest).toBe(404);
+      expect(await res.text()).toContain("404 - Page Not Found");
+    }
+
+    // As in Next.js, the request headers middleware leaves decide.
+    const added = await fetch(`${baseUrl}/subresource-404/mw-add-dest.png`);
+    expect(added.status).toBe(404);
+    expect(added.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await added.text()).toBe("Not Found");
+    const deleted = await fetch(`${baseUrl}/subresource-404/mw-delete-dest.png`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(deleted.status).toBe(404);
+    expect(await deleted.text()).toContain("404 - Page Not Found");
+    // As in Next.js's 404 case, the status and content type win over a
+    // middleware next() status and headers; its other headers stay.
+    const overridden = await fetch(`${baseUrl}/subresource-404/mw-status.png`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(overridden.status).toBe(404);
+    expect(overridden.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(overridden.headers.get("x-subresource-mw")).toBe("1");
+    expect(await overridden.text()).toBe("Not Found");
+
+    // Next.js routes a dynamicParams = false rejection on to the same 404
+    // case (NoFallbackError). Here fallback rewrites remain, so routing
+    // resumes past the rejected page and route handler before the miss.
+    for (const pathname of [
+      "/encoded-parity/static/unlisted",
+      "/metadata-static-params/unlisted-draft/data",
+    ]) {
+      const rejected = await fetch(`${baseUrl}${pathname}`, {
+        headers: { "sec-fetch-dest": "image" },
+      });
+      expect(rejected.status, pathname).toBe(404);
+      expect(rejected.headers.get("content-type"), pathname).toBe("text/plain; charset=utf-8");
+      expect(await rejected.text()).toBe("Not Found");
+    }
+    const rejectedDocument = await fetch(`${baseUrl}/encoded-parity/static/unlisted`, {
+      headers: { "sec-fetch-dest": "document" },
+    });
+    expect(rejectedDocument.status).toBe(404);
+    expect(await rejectedDocument.text()).toContain("404 - Page Not Found");
+
+    // Vite dev only: its asset plugin answers a script request for an asset
+    // extension with the asset's URL module before vinext sees it. It renders
+    // no page; production sends the plain-text 404 (production server test).
+    const viteAsset = await fetch(`${baseUrl}/subresource-404/missing.png`, {
+      headers: { "sec-fetch-dest": "script" },
+    });
+    expect(viteAsset.status).toBe(200);
+    expect(viteAsset.headers.get("content-type")).toBe("text/javascript");
+    expect(await viteAsset.text()).toMatch(
+      /^export default "\/@fs\/subresource-404\/missing\.png"/,
+    );
+
+    // A matched route is not affected.
+    const matched = await fetch(`${baseUrl}/about`, { headers: { "sec-fetch-dest": "image" } });
+    expect(matched.status).toBe(200);
+    expect(matched.headers.get("content-type")).toContain("text/html");
   });
 
   it("notFound() from Server Component returns 404", async () => {
@@ -1367,19 +1497,21 @@ describe("App Router integration", () => {
     const { res, html } = await fetchHtml(baseUrl, "/missing-use-client-react-hook");
     expect(res.status).toBe(500);
     // The error message should be clear and actionable
-    expect(html).toContain("useState()");
+    expect(html).toContain("useState only works in Client Components");
     expect(html).toContain("Client Components");
     expect(html).toContain("use client");
     // Should NOT contain the actual page content (it errored before rendering)
     expect(html).not.toContain("Missing use client react hook test");
   });
 
-  it("error boundary catches string thrown in Server Component", async () => {
+  it("answers a string thrown in a Server Component with the error document", async () => {
+    // Like Next.js, the browser renders error.tsx from the error document's
+    // payload, which carries the thrown string in development.
     const { res, html } = await fetchHtml(baseUrl, "/throw-string-test");
-    expect(res.status).toBe(200);
-    expect(textContentByTestId(html, "string-error-message")).toBe(
-      "this is a test string thrown in a server component",
-    );
+    expect(res.status).toBe(500);
+    expect(html).toContain('<html id="__next_error__"');
+    expect(html).toContain("this is a test string thrown in a server component");
+    expect(html).not.toContain(`data-testid="string-error-message"`);
   });
 
   it("redirect() from Server Component returns redirect response", async () => {
@@ -1391,11 +1523,26 @@ describe("App Router integration", () => {
     expect(location).toContain("/about");
   });
 
+  // Next.js: packages/next/src/client/components/redirect.ts getRedirectError()
+  // throws `new Error(REDIRECT_ERROR_CODE)` ("NEXT_REDIRECT") and keeps the URL
+  // in the digest only. Code that rethrows on that message must still redirect.
+  it.each([
+    ["redirect()", "/redirect-message-test", 307],
+    ["permanentRedirect()", "/redirect-message-test/permanent", 308],
+  ])("%s throws an error whose message is exactly NEXT_REDIRECT", async (_, pathname, status) => {
+    const res = await fetch(`${baseUrl}${pathname}`, { redirect: "manual" });
+    const body = await res.text();
+    // The page renders the caught message when it isn't "NEXT_REDIRECT".
+    expect(body.match(/id="redirect-message">([^<]*)</)?.[1] ?? null).toBeNull();
+    expect(res.status).toBe(status);
+    expect(new URL(res.headers.get("location") ?? "", baseUrl).pathname).toBe("/about");
+  });
+
   // Issue #1529: an RSC client navigation that hits a next.config.js redirect
   // must keep the cache-busting `_rsc` query on the redirect Location so the
   // browser's auto-followed request to the destination is still treated as an
   // RSC fetch. The vinext client addresses RSC navigations via the `RSC: 1`
-  // header + `?_rsc=` query (not a `.rsc` suffix), so we replicate that shape.
+  // header + `?_rsc=` query, so we replicate that shape.
   it("preserves the _rsc query on config-redirect Location for RSC navigations (#1529)", async () => {
     const res = await fetch(`${baseUrl}/old-about?_rsc=abc123`, {
       redirect: "manual",
@@ -1408,6 +1555,21 @@ describe("App Router integration", () => {
     expect(location).toContain("_rsc=abc123");
   });
 
+  // Issue #5186: the RSC navigation keeps the original request query on the
+  // config-redirect Location, as a document request does, so `<Link>` and a
+  // full page load to the same URL land on the same destination.
+  it("preserves the original request query on config-redirect Location for RSC navigations (#5186)", async () => {
+    const res = await fetch(`${baseUrl}/old-about?x=1&_rsc=abc123`, {
+      redirect: "manual",
+      headers: { Accept: "text/x-component", RSC: "1" },
+    });
+    expect(res.status).toBe(308);
+    const location = new URL(res.headers.get("location") ?? "", baseUrl);
+    expect(location.pathname).toBe("/about");
+    expect(location.searchParams.get("x")).toBe("1");
+    expect(location.searchParams.has("_rsc")).toBe(true);
+  });
+
   // Ported from Next.js: test/e2e/app-dir/rsc-redirect/rsc-redirect.test.ts
   // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/rsc-redirect/rsc-redirect.test.ts
   //
@@ -1415,13 +1577,11 @@ describe("App Router integration", () => {
   // navigation request, Next.js returns HTTP 200 with the redirect instruction
   // encoded in the RSC flight payload. The status code must be 200 because the
   // client uses `redirect: 'manual'` fetch semantics when validating
-  // cache-busting; a raw 307 would break that flow. vinext addresses RSC
-  // payloads via the `.rsc` suffix (not the `Rsc` header — see
-  // app-rsc-request-normalization.ts), so we hit `.rsc` directly here.
+  // cache-busting; a raw 307 would break that flow.
   //
   // See: https://github.com/cloudflare/vinext/issues/1347
   it("redirect() from Server Component returns 200 + flight payload for RSC navigations", async () => {
-    const res = await fetch(`${baseUrl}/redirect-test.rsc`, {
+    const res = await fetchRsc(baseUrl, "/redirect-test", {
       redirect: "manual",
       headers: { Accept: "text/x-component" },
     });
@@ -1430,25 +1590,60 @@ describe("App Router integration", () => {
     const text = await res.text();
     // The redirect must be embedded in the flight payload so the client router
     // can detect it and navigate. Match Next.js's encoding: the NEXT_REDIRECT
-    // digest is serialized as part of the React error chunk.
-    expect(text).toContain("NEXT_REDIRECT");
-    expect(text).toContain("/about");
+    // digest is serialized as part of the React error chunk. The URL is only
+    // in the digest: the error's message is exactly "NEXT_REDIRECT".
+    expect(text).toContain("NEXT_REDIRECT;replace;/about;307;");
   });
 
   it("permanentRedirect() from Server Component returns 200 + flight payload for RSC navigations", async () => {
-    const res = await fetch(`${baseUrl}/permanent-redirect-test.rsc`, {
+    const res = await fetchRsc(baseUrl, "/permanent-redirect-test", {
       redirect: "manual",
       headers: { Accept: "text/x-component" },
     });
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toContain("text/x-component");
     const text = await res.text();
-    expect(text).toContain("NEXT_REDIRECT");
-    expect(text).toContain("/about");
     // The digest preserves the 308 status code so the client knows it's a
     // permanent redirect. Mirrors Next.js's `redirect()` vs
     // `permanentRedirect()` distinction in the flight payload encoding.
-    expect(text).toContain("308");
+    expect(text).toContain("NEXT_REDIRECT;replace;/about;308;");
+  });
+
+  // Libraries such as next-safe-action carry a copy of Next.js's
+  // isRedirectError, which reads the digest's five parts
+  // (`NEXT_REDIRECT;<type>;<url>;<status>;`), and rethrow only what it accepts.
+  // Next.js: packages/next/src/client/components/redirect.ts and
+  // redirect-error.ts.
+  it("redirect() is recognized by a copy of Next.js's isRedirectError in a render", async () => {
+    const res = await fetch(`${baseUrl}/redirect-error-copy-test?render=1`, {
+      redirect: "manual",
+    });
+    expect(res.status).toBe(307);
+    expect(new URL(res.headers.get("location")!, baseUrl).pathname).toBe("/about");
+  });
+
+  it("redirect() is recognized by a copy of Next.js's isRedirectError in a Server Action, with type push", async () => {
+    const html = await (await fetch(`${baseUrl}/redirect-error-copy-test`)).text();
+    const actionId = [...html.matchAll(/name="\$ACTION_ID_([^"]+)"/g)]
+      .map((match) => match[1])
+      .find((id) => id.endsWith("#safeRedirectAction"));
+    expect(actionId).toBeDefined();
+    const res = await fetch(`${baseUrl}/redirect-error-copy-test`, {
+      method: "POST",
+      headers: {
+        Accept: "text/x-component",
+        "Content-Type": "text/plain;charset=UTF-8",
+        "Next-Action": actionId!,
+        Origin: baseUrl,
+      },
+      body: "[]",
+      redirect: "manual",
+    });
+    await res.body?.cancel();
+    expect({
+      redirect: res.headers.get("x-action-redirect"),
+      type: res.headers.get("x-action-redirect-type"),
+    }).toEqual({ redirect: "/about", type: "push" });
   });
 
   // Ported from Next.js:
@@ -1459,15 +1654,14 @@ describe("App Router integration", () => {
   // becoming an HTTP-level 307. See:
   //   https://github.com/cloudflare/vinext/issues/1347
   it("redirect() from generateMetadata returns 200 with flight redirect payload (RSC)", async () => {
-    const res = await fetch(`${baseUrl}/metadata-redirect-test.rsc`, {
+    const res = await fetchRsc(baseUrl, "/metadata-redirect-test", {
       redirect: "manual",
       headers: { Accept: "text/x-component" },
     });
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toContain("text/x-component");
     const text = await res.text();
-    expect(text).toContain("NEXT_REDIRECT");
-    expect(text).toContain("/about");
+    expect(text).toContain("NEXT_REDIRECT;replace;/about;307;");
   });
 
   it("redirect() from generateMetadata returns an HTML refresh for SSR document requests", async () => {
@@ -1498,6 +1692,34 @@ describe("App Router integration", () => {
 
     expect(res.status).toBe(307);
     expect(res.headers.get("location")).toContain("/about");
+  });
+
+  // "/.//other.invalid/landing" names the pathname "//other.invalid/landing" on
+  // this origin. The redirect header, Flight digest and refresh meta tag must
+  // keep it a path: sent as "//other.invalid/landing", the client resolves it
+  // as a protocol-relative URL on another host. Next.js sends the target as
+  // written.
+  it("keeps a layout redirect() to a path starting with /.// on the app origin (RSC)", async () => {
+    const res = await fetchRsc(baseUrl, "/nextjs-compat/redirect-dot-segment/layout-redirect", {
+      redirect: "manual",
+      headers: { Accept: "text/x-component" },
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-vinext-rsc-redirect")).toBe("/.//other.invalid/landing");
+    const text = await res.text();
+    expect(text).toContain("NEXT_REDIRECT;replace;/.//other.invalid/landing;307;");
+    expect(text).not.toContain(";//other.invalid");
+  });
+
+  it("keeps a metadata redirect() to a path starting with /.// on the app origin (document)", async () => {
+    const res = await fetch(`${baseUrl}/nextjs-compat/redirect-dot-segment/metadata-redirect`, {
+      redirect: "manual",
+    });
+    expect(res.status).toBe(200);
+    const text = await res.text();
+    expect(text).toContain(
+      '<meta id="__next-page-redirect" http-equiv="refresh" content="1;url=/.//other.invalid/landing"/>',
+    );
   });
 
   // ── Next.js 15+ async params/searchParams ──
@@ -1791,6 +2013,94 @@ describe("App Router integration", () => {
     expect(html).toMatch(/property="og:type".*content="website"/);
   });
 
+  // Next.js renders these in lib/metadata/metadata.tsx; pagination resolves
+  // against metadataBase like alternates (resolvePagination in resolve-basics.ts).
+  it("renders abstract, classification, link rel lists, pagination, facebook and pinterest metadata", async () => {
+    const res = await fetch(`${baseUrl}/metadata-extra-fields`);
+    expect(res.status).toBe(200);
+
+    const html = await res.text();
+    expect(html).toContain("<title>Metadata Extra Fields</title>");
+    for (const tag of [
+      '<meta name="abstract" content="Page abstract"/>',
+      '<meta name="classification" content="Page classification"/>',
+      '<link rel="archives" href="https://example.com/archives"/>',
+      '<link rel="assets" href="https://example.com/assets"/>',
+      '<link rel="bookmarks" href="https://example.com/bookmarks"/>',
+      '<link rel="bookmarks" href="https://example.com/bookmarks/2"/>',
+      '<link rel="prev" href="https://example.com/metadata-extra-fields?page=1"/>',
+      '<link rel="next" href="https://example.com/metadata-extra-fields?page=3"/>',
+      '<meta property="fb:app_id" content="12345678"/>',
+      '<meta property="fb:admins" content="120"/>',
+      '<meta property="fb:admins" content="122"/>',
+      '<meta property="pinterest-rich-pin" content="true"/>',
+    ]) {
+      expect(html, `missing ${tag}`).toContain(tag);
+    }
+  });
+
+  it("passes archives, assets, bookmarks and facebook admins to generateMetadata's parent as arrays", async () => {
+    // Next.js resolves them as it accumulates (resolveAsArrayOrUndefined,
+    // resolveFacebook in resolve-metadata.ts); the layout sets single strings.
+    const res = await fetch(`${baseUrl}/metadata-extra-fields/parent`);
+    expect(res.status).toBe(200);
+
+    // generateMetadata's tags may stream into the body as plain HTML
+    // (`<meta …>`) rather than render in the head (`<meta …/>`), so match
+    // the tags without their closing characters.
+    const html = await res.text();
+    expect(html).toContain(
+      '<meta name="parent-assets" content="https://example.com/layout-assets"',
+    );
+    expect(html).toContain('<meta name="parent-facebook-admins" content="100"');
+    expect(html).toContain('<link rel="assets" href="https://example.com/layout-assets"');
+    expect(html).toContain('<meta property="fb:admins" content="100"');
+  });
+
+  // Next.js resolves alternates, openGraph.url and images, twitter.images,
+  // pagination and itunes per segment, against that segment's own
+  // metadataBase (mergeMetadata in
+  // packages/next/src/lib/metadata/resolve-metadata.ts), so the page's
+  // metadataBase never moves the layout's URLs.
+  it("resolves a layout's metadata URLs against its own metadataBase", async () => {
+    const res = await fetch(`${baseUrl}/metadata-segment-base`);
+    expect(res.status).toBe(200);
+
+    const html = await res.text();
+    for (const tag of [
+      '<link rel="canonical" href="https://parent.example/metadata-segment-base"/>',
+      '<link rel="alternate" hrefLang="de-DE" href="https://parent.example/de/metadata-segment-base"/>',
+      '<meta property="og:url" content="https://parent.example/og"/>',
+      '<meta property="og:image" content="https://parent.example/og.png"/>',
+      '<meta name="twitter:image" content="https://parent.example/tw.png"/>',
+      '<link rel="prev" href="https://parent.example/metadata-segment-base?page=1"/>',
+      '<meta name="apple-itunes-app" content="app-id=123456789, app-argument=https://parent.example/app"/>',
+    ]) {
+      expect(html, `missing ${tag}`).toContain(tag);
+    }
+    expect(html).not.toMatch(/(?:href|content)="[^"]*https:\/\/child\.example/);
+  });
+
+  it("passes a layout's resolved metadata URLs to generateMetadata's parent", async () => {
+    const res = await fetch(`${baseUrl}/metadata-segment-base/parent`);
+    expect(res.status).toBe(200);
+
+    // generateMetadata's tags may stream into the body as plain HTML, so
+    // match them without their closing characters.
+    const html = await res.text();
+    for (const tag of [
+      '<meta name="parent-canonical" content="https://parent.example/metadata-segment-base/parent"',
+      '<meta name="parent-og-url" content="https://parent.example/og"',
+      '<meta name="parent-previous" content="https://parent.example/metadata-segment-base?page=1"',
+      '<meta name="parent-app-argument" content="https://parent.example/app"',
+      '<meta name="parent-og-image" content="https://parent.example/og.png"',
+      '<meta name="parent-twitter-image" content="https://parent.example/tw.png"',
+      '<link rel="canonical" href="https://parent.example/metadata-segment-base/parent"',
+    ]) {
+      expect(html, `missing ${tag}`).toContain(tag);
+    }
+  });
+
   it("renders viewport metadata (export const viewport) as head elements", async () => {
     const res = await fetch(`${baseUrl}/metadata-test`);
     expect(res.status).toBe(200);
@@ -1810,12 +2120,10 @@ describe("App Router integration", () => {
   });
 
   it("RSC stream for metadata-test page includes metadata head tags", async () => {
-    // The .rsc endpoint returns the RSC payload (serialized React tree).
+    // An RSC request returns the RSC payload (serialized React tree).
     // When the client deserializes and renders this, MetadataHead should produce
     // <title> and <meta> tags that React 19 hoists to <head>.
-    const res = await fetch(`${baseUrl}/metadata-test.rsc`, {
-      headers: { Accept: "text/x-component" },
-    });
+    const res = await fetchRsc(baseUrl, "/metadata-test");
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toContain("text/x-component");
 
@@ -1828,12 +2136,8 @@ describe("App Router integration", () => {
 
   it("different pages have different metadata in RSC responses", async () => {
     // Fetch RSC for home page and metadata-test page
-    const homeRes = await fetch(`${baseUrl}/.rsc`, {
-      headers: { Accept: "text/x-component" },
-    });
-    const metaRes = await fetch(`${baseUrl}/metadata-test.rsc`, {
-      headers: { Accept: "text/x-component" },
-    });
+    const homeRes = await fetchRsc(baseUrl, "/");
+    const metaRes = await fetchRsc(baseUrl, "/metadata-test");
 
     const homeRsc = await homeRes.text();
     const metaRsc = await metaRes.text();
@@ -1966,6 +2270,16 @@ describe("App Router integration", () => {
     expect(cacheControl).toBeNull();
   });
 
+  it("classes a document dynamic when a Client Component calls noStore() during SSR", async () => {
+    // noStore() runs while SSR renders the Client Component, so only the SSR
+    // scope records the usage; the done script must still report it.
+    const res = await fetch(`${baseUrl}/client-no-store-test`);
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain("Client noStore value");
+    expect(html).toContain('"initialCacheKind":"dynamic"');
+  });
+
   it("export const dynamic = 'force-static' sets long-lived Cache-Control", async () => {
     const res = await fetch(`${baseUrl}/static-test`);
     expect(res.status).toBe(200);
@@ -2022,6 +2336,8 @@ describe("App Router integration", () => {
   it("dynamicParams = false returns 404 for unknown params", async () => {
     const res = await fetch(`${baseUrl}/products/999`);
     expect(res.status).toBe(404);
+    // The route's own tree's not-found: app/not-found.tsx.
+    expect(await res.text()).toContain("404 - Page Not Found");
   });
 
   it("dynamicParams defaults to true (allows any params)", async () => {
@@ -2050,9 +2366,12 @@ describe("App Router integration", () => {
     expect(unknown.status).toBe(404);
   });
 
-  it("returns 404 when dynamicParams = false has no generateStaticParams sources", async () => {
+  // Next.js builds no paths for a route without generateStaticParams, so its
+  // dynamicParams = false rejects nothing.
+  it("renders any params when dynamicParams = false has no generateStaticParams sources", async () => {
     const res = await fetch(`${baseUrl}/layout-segment-config/no-gsp/anything`);
-    expect(res.status).toBe(404);
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain('data-testid="layout-segment-config-no-gsp"');
   });
 
   it("passes parent-only params to nested generateStaticParams during dynamicParams validation", async () => {
@@ -2132,7 +2451,7 @@ describe("App Router integration", () => {
     expect(html).toContain('data-testid="dynamic-error-css-module"');
     expect(html).toContain("</html>");
 
-    const rsc = await fetch(`${baseUrl}${pathname}.rsc`, { headers: { RSC: "1" } });
+    const rsc = await fetchRsc(baseUrl, pathname);
     expect(rsc.status).toBe(200);
     expect(await readBody(rsc)).toContain('"data-testid":"dynamic-error-css-module"');
   });
@@ -2255,15 +2574,27 @@ describe("App Router integration", () => {
     const rscGlob = (rscEntries as string[]).join(",");
     const ssrGlob = (ssrEntries as string[]).join(",");
     const clientGlob = (clientEntries as string[]).join(",");
-    expect(rscGlob).toMatch(/app\/\*\*\/\*\.\{tsx,ts,jsx,js\}/);
-    expect(ssrGlob).toMatch(/app\/\*\*\/\*\.\{tsx,ts,jsx,js\}/);
-    expect(clientGlob).toMatch(/app\/\*\*\/\*\.\{tsx,ts,jsx,js\}/);
+    // `.ts` leaves skip TypeScript declaration files, which are never route
+    // modules (Next.js build/route-discovery.ts).
+    for (const entries of [rscEntries, ssrEntries, clientEntries]) {
+      expect(entries).toEqual(
+        expect.arrayContaining(["app/**/*.{tsx,jsx,js}", "app/**/!(.*|*.d).ts"]),
+      );
+    }
     expect(rscGlob).toContain("instrumentation.ts");
     expect(rscGlob).toContain("instrumentation-client.ts");
     expect(ssrGlob).toContain("instrumentation.ts");
     expect(ssrGlob).toContain("instrumentation-client.ts");
     expect(clientGlob).toContain("instrumentation.ts");
     expect(clientGlob).toContain("instrumentation-client.ts");
+    // Pages Router modules render in ssr and hydrate in client, never in rsc.
+    for (const entries of [ssrEntries, clientEntries]) {
+      expect(entries).toEqual(
+        expect.arrayContaining(["pages/**/*.{tsx,jsx,js}", "pages/**/!(.*|*.d).ts"]),
+      );
+    }
+    expect(rscEntries).not.toContain("pages/**/*.{tsx,jsx,js}");
+    expect(rscEntries).not.toContain("pages/**/!(.*|*.d).ts");
   });
 
   it("pre-includes framework dependencies in optimizeDeps.include to avoid late discovery", () => {
@@ -2322,12 +2653,16 @@ describe("App Router integration", () => {
 
     const optimizedDependencies =
       rscEnvironment.depsOptimizer?.metadata.depInfoList.map((dep) => dep.id) ?? [];
-    expect(optimizedDependencies).toContain("react-server-dom-webpack/static.edge");
+    // plugin-rsc selects its vendored runtime unless the package.json at the
+    // working directory declares react-server-dom-webpack; the repo root does not.
+    expect(optimizedDependencies).toContain(
+      "@vitejs/plugin-rsc/vendor/react-server-dom/static.edge",
+    );
   });
 
   // ── CSRF protection for server actions ───────────────────────────────
   it("rejects server action POST with mismatched Origin header (CSRF protection)", async () => {
-    const res = await fetch(`${baseUrl}/actions.rsc`, {
+    const res = await fetchRsc(baseUrl, "/actions", {
       method: "POST",
       headers: {
         "x-rsc-action": "fake-action-id",
@@ -2341,7 +2676,7 @@ describe("App Router integration", () => {
   });
 
   it("rejects server action POST with invalid Origin header (CSRF protection)", async () => {
-    const res = await fetch(`${baseUrl}/actions.rsc`, {
+    const res = await fetchRsc(baseUrl, "/actions", {
       method: "POST",
       headers: {
         "x-rsc-action": "fake-action-id",
@@ -2355,7 +2690,7 @@ describe("App Router integration", () => {
   it("allows server action POST with matching Origin header", async () => {
     // Ported from Next.js: test/e2e/app-dir/no-server-actions/no-server-actions.test.ts
     // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/no-server-actions/no-server-actions.test.ts
-    const res = await fetch(`${baseUrl}/actions.rsc`, {
+    const res = await fetchRsc(baseUrl, "/actions", {
       method: "POST",
       headers: {
         "x-rsc-action": "nonexistent-action",
@@ -2365,14 +2700,54 @@ describe("App Router integration", () => {
       },
       body: "[]",
     });
-    expect(res.status).toBe(404);
+    // `nonexistent-action` isn't shaped like a Server Action id: 400.
+    expect(res.status).toBe(400);
     expect(res.headers.get("x-nextjs-action-not-found")).toBe("1");
-    expect(await res.text()).toBe("Server action not found.");
+    expect(await res.text()).toBe("Invalid Server Action request.");
+  });
+
+  // Ported from Next.js: test/e2e/app-dir/actions-unrecognized/actions-unrecognized.test.ts
+  // ("should error when POSTing a urlencoded action to a nonexistent page").
+  // Next.js doesn't support URL-encoded fetch actions and answers them with the
+  // not-found page before it classifies the action id.
+  it.each(["/non-existent-route", "/actions"])(
+    "answers a URL-encoded fetch action to %s with the not-found page",
+    async (pathname) => {
+      const res = await fetch(`${baseUrl}${pathname}`, {
+        method: "POST",
+        headers: {
+          "next-action": "123",
+          "content-type": "application/x-www-form-urlencoded",
+        },
+        body: "foo=bar",
+      });
+      expect(res.status).toBe(404);
+      expect(res.headers.get("x-nextjs-action-not-found")).toBeNull();
+      expect(res.headers.get("content-type")).toMatch(/^text\/html/);
+      await res.text();
+    },
+  );
+
+  // Next.js answers an RSC request before it calls the action handler, so a
+  // URL-encoded fetch action with `RSC: 1` gets its page's Flight response.
+  it("answers a URL-encoded RSC fetch action with the page's Flight response", async () => {
+    const res = await fetchRsc(baseUrl, "/actions", {
+      method: "POST",
+      headers: {
+        "next-action": "123",
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body: "foo=bar",
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-nextjs-action-not-found")).toBeNull();
+    expect(res.headers.get("content-type")).toMatch(/^text\/x-component/);
+    await res.text();
   });
 
   it("allows server action POST without Origin header (non-fetch navigation)", async () => {
     // Requests without an Origin header should be allowed through.
-    const res = await fetch(`${baseUrl}/actions.rsc`, {
+    const res = await fetchRsc(baseUrl, "/actions", {
       method: "POST",
       headers: {
         "x-rsc-action": "nonexistent-action",
@@ -2380,7 +2755,7 @@ describe("App Router integration", () => {
       },
       body: "[]",
     });
-    expect(res.status).toBe(404);
+    expect(res.status).toBe(400);
     expect(res.headers.get("x-nextjs-action-not-found")).toBe("1");
   });
 
@@ -2390,7 +2765,7 @@ describe("App Router integration", () => {
       "secondAliasedAction",
       "$$vinext_cache_custom",
     ]) {
-      const res = await fetch(`${baseUrl}/actions.rsc`, {
+      const res = await fetchRsc(baseUrl, "/actions", {
         method: "POST",
         headers: {
           "Content-Type": "text/plain",
@@ -2442,16 +2817,16 @@ describe("App Router integration", () => {
         headers: { "Content-Type": "text/plain;charset=UTF-8", "Next-Action": actionId },
         body: JSON.stringify(["victim"]),
       });
-      expect(fetchAction.status).toBe(404);
+      expect(fetchAction.status).toBe(409);
       expect(fetchAction.headers.get("x-nextjs-action-not-found")).toBe("1");
       expect(await fetchAction.text()).not.toContain(secret);
 
-      const rscAction = await fetch(`${baseUrl}/use-cache-hidden-reference.rsc`, {
+      const rscAction = await fetchRsc(baseUrl, "/use-cache-hidden-reference", {
         method: "POST",
         headers: { "Content-Type": "text/plain", "x-rsc-action": actionId },
         body: JSON.stringify(["victim"]),
       });
-      expect(rscAction.status).toBe(404);
+      expect(rscAction.status).toBe(409);
       expect(rscAction.headers.get("x-nextjs-action-not-found")).toBe("1");
       expect(await rscAction.text()).not.toContain(secret);
 
@@ -2463,28 +2838,22 @@ describe("App Router integration", () => {
         headers: { Origin: baseUrl, Host: new URL(baseUrl).host },
         body: form,
       });
-      // The hoisted name is no longer exported, so React's decodeAction fails
-      // to resolve it. Like Next.js for an unknown progressive action, that
-      // surfaces as a 500 rather than running anything.
-      if (actionId.endsWith("#$$hoist_0_readInlineRecord")) {
-        expect(formAction.status).toBe(500);
-      } else {
-        expect(formAction.status).toBe(404);
-        expect(formAction.headers.get("x-nextjs-action-not-found")).toBe("1");
-      }
+      // Including the hoisted name, which its module no longer exports: like
+      // Next.js' areAllActionIdsValid(), the id is checked before decoding.
+      expect(formAction.status).toBe(409);
+      expect(formAction.headers.get("x-nextjs-action-not-found")).toBe("1");
       expect(await formAction.text()).not.toContain(secret);
     }
   });
 
   it("returns action-not-found for an MPA form POST to a page with no decodable action", async () => {
-    // Ported from Next.js: test/e2e/app-dir/no-server-actions/no-server-actions.test.ts
-    // ("should error when triggering an MPA action on an app with no server actions")
-    //
     // A multipart form POST to a *page* route is always a server-action
-    // attempt. When the body carries no action reference, it must surface as
-    // Next.js' 404 + x-nextjs-action-not-found rather than rendering the page.
-    // This exercises the entry-side route classification (matchRoute +
-    // __loadPage / __loadRouteHandler markers) end-to-end. See issue #1340.
+    // attempt. When the body carries no action reference, Next.js'
+    // areAllActionIdsValid() rejects it as an invalid request (400 +
+    // x-nextjs-action-not-found) rather than rendering the page. This
+    // exercises the entry-side route classification (matchRoute + __loadPage /
+    // __loadRouteHandler markers) end-to-end. See issue #1340.
+    // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/action-handler.ts
     const body = new FormData();
     body.append("test", "value");
     const res = await fetch(`${baseUrl}/about`, {
@@ -2492,9 +2861,113 @@ describe("App Router integration", () => {
       headers: { Origin: baseUrl, Host: new URL(baseUrl).host },
       body,
     });
-    expect(res.status).toBe(404);
+    expect(res.status).toBe(400);
     expect(res.headers.get("x-nextjs-action-not-found")).toBe("1");
-    expect(await res.text()).toBe("Server action not found.");
+    expect(res.headers.get("content-type")).toMatch(/^text\/plain/);
+    expect(await res.text()).toBe("Invalid Server Action request.");
+  });
+
+  // Ported from Next.js:
+  // test/e2e/app-dir/actions-unrecognized/actions-unrecognized.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/actions-unrecognized/actions-unrecognized.test.ts
+  // test/e2e/app-dir/no-server-actions/no-server-actions.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/no-server-actions/no-server-actions.test.ts
+  // A malformed action id is a 400; a well-formed id that isn't in the current
+  // deployment is a 409. Dev ids are `<module URL>#<export>`, and any
+  // 42-character id (Next.js' own format, `'0'.repeat(42)` in those tests) is
+  // well-formed too.
+  describe("unrecognized Server Action ids", () => {
+    const unavailableActionId = "/app/actions/does-not-exist.ts#missingAction";
+    const nextjsFormatActionId = "0".repeat(42);
+    const malformedActionId = "123";
+
+    it.each([
+      { idType: "malformed", actionId: malformedActionId, status: 400 },
+      // plugin-rsc splits ids at every `#`, so an empty module or an extra
+      // separator can't name an action.
+      { idType: "empty-module", actionId: "#submit", status: 400 },
+      {
+        idType: "extra-separator",
+        actionId: "/app/actions/actions.ts#incrementLikes#x",
+        status: 400,
+      },
+      { idType: "well-formed but unavailable", actionId: unavailableActionId, status: 409 },
+      { idType: "Next.js-format but unavailable", actionId: nextjsFormatActionId, status: 409 },
+      // 42 characters, so plausible as in Next.js, but plugin-rsc would load
+      // it as `/app/actions/actions.ts#incrementLikes`: it must not run.
+      {
+        idType: "Next.js-length extra-separator",
+        actionId: "/app/actions/actions.ts#incrementLikes#xyz",
+        status: 409,
+      },
+    ])("rejects a fetch action with a $idType id", async ({ actionId, status }) => {
+      for (const request of [
+        { contentType: "text/plain;charset=UTF-8", body: "[]" as BodyInit },
+        { contentType: undefined, body: new FormData() as BodyInit },
+      ]) {
+        const res = await fetch(`${baseUrl}/about`, {
+          method: "POST",
+          headers: {
+            "Next-Action": actionId,
+            ...(request.contentType ? { "Content-Type": request.contentType } : undefined),
+          },
+          body: request.body,
+        });
+        expect(res.status).toBe(status);
+        expect(res.headers.get("x-nextjs-action-not-found")).toBe("1");
+        expect(res.headers.get("content-type")).toMatch(/^text\/plain/);
+        expect(await res.text()).toBe(
+          status === 400 ? "Invalid Server Action request." : "Server Action unavailable.",
+        );
+      }
+    });
+
+    it.each([
+      { idType: "malformed", actionId: malformedActionId, status: 400 },
+      { idType: "well-formed but unavailable", actionId: unavailableActionId, status: 409 },
+      { idType: "Next.js-format but unavailable", actionId: nextjsFormatActionId, status: 409 },
+    ])("rejects an MPA action with a $idType id", async ({ actionId, status }) => {
+      const form = new FormData();
+      form.append(`$ACTION_ID_${actionId}`, "");
+      const res = await fetch(`${baseUrl}/about`, {
+        method: "POST",
+        headers: { Origin: baseUrl, Host: new URL(baseUrl).host },
+        body: form,
+      });
+      expect(res.status).toBe(status);
+      expect(res.headers.get("x-nextjs-action-not-found")).toBe("1");
+      expect(res.headers.get("content-type")).toMatch(/^text\/plain/);
+      expect(await res.text()).toBe(
+        status === 400 ? "Invalid Server Action request." : "Server Action unavailable.",
+      );
+    });
+
+    it.each([
+      { idType: "malformed", actionId: malformedActionId, status: 400 },
+      { idType: "well-formed but unavailable", actionId: unavailableActionId, status: 409 },
+      { idType: "Next.js-format but unavailable", actionId: nextjsFormatActionId, status: 409 },
+      // The module exists, but doesn't export the named action.
+      {
+        idType: "missing-export",
+        actionId: "/app/actions/actions.ts#missingAction",
+        status: 409,
+      },
+    ])("rejects a bound MPA action with a $idType id", async ({ actionId, status }) => {
+      const form = new FormData();
+      form.append("$ACTION_REF_1", "");
+      form.append("$ACTION_1:0", JSON.stringify({ id: actionId, bound: "$@1" }));
+      form.append("$ACTION_1:1", "[]");
+      const res = await fetch(`${baseUrl}/about`, {
+        method: "POST",
+        headers: { Origin: baseUrl, Host: new URL(baseUrl).host },
+        body: form,
+      });
+      expect(res.status).toBe(status);
+      expect(res.headers.get("x-nextjs-action-not-found")).toBe("1");
+      expect(await res.text()).toBe(
+        status === 400 ? "Invalid Server Action request." : "Server Action unavailable.",
+      );
+    });
   });
 
   // Next.js only runs Server Action handling for App pages, so a Route
@@ -2555,10 +3028,10 @@ describe("App Router integration", () => {
     const body = new FormData();
     body.set("0", '["$Q0"]');
 
-    const res = await fetch(`${baseUrl}/actions.rsc`, {
+    const res = await fetchRsc(baseUrl, "/actions", {
       method: "POST",
       headers: {
-        "x-rsc-action": "nonexistent-action",
+        "x-rsc-action": "/app/actions/does-not-exist.ts#staleAction",
         Origin: baseUrl,
         Host: new URL(baseUrl).host,
       },
@@ -2566,13 +3039,13 @@ describe("App Router integration", () => {
       signal: AbortSignal.timeout(5_000),
     });
 
-    expect(res.status).toBe(404);
+    expect(res.status).toBe(409);
     expect(res.headers.get("x-nextjs-action-not-found")).toBe("1");
-    expect(await res.text()).toBe("Server action not found.");
+    expect(await res.text()).toBe("Server Action unavailable.");
   });
 
   it("blocks server action POST with Origin 'null' (CSRF via sandboxed context)", async () => {
-    const res = await fetch(`${baseUrl}/actions.rsc`, {
+    const res = await fetchRsc(baseUrl, "/actions", {
       method: "POST",
       headers: {
         "x-rsc-action": "nonexistent-action",
@@ -2590,7 +3063,7 @@ describe("App Router integration", () => {
     // Sending both Origin: evil.com and X-Forwarded-Host: evil.com should
     // still be rejected. The origin check must only use the Host header,
     // not X-Forwarded-Host.
-    const res = await fetch(`${baseUrl}/actions.rsc`, {
+    const res = await fetchRsc(baseUrl, "/actions", {
       method: "POST",
       headers: {
         "x-rsc-action": "fake-action-id",
@@ -2618,7 +3091,7 @@ describe("App Router integration", () => {
   });
 
   it("blocks RSC stream requests with cross-origin Origin header", async () => {
-    const res = await fetch(`${baseUrl}/about.rsc`, {
+    const res = await fetchRsc(baseUrl, "/about", {
       headers: {
         Origin: "https://evil.com",
         Host: new URL(baseUrl).host,
@@ -2667,6 +3140,67 @@ describe("App Router integration", () => {
   it("allows page requests without Origin header", async () => {
     const res = await fetch(`${baseUrl}/`);
     expect(res.status).toBe(200);
+  });
+});
+
+// Ported from Next.js: router-server.ts handles the NoFallbackError a
+// dynamicParams = false rejection throws (app-page-runtime.ts, app-route.ts)
+// by routing on, and a subresource request reaching its 404 case gets the
+// plain-text 404 (`isNonHtmlSecFetchDest()`).
+describe("App Router dynamicParams = false rejections of subresource requests", () => {
+  let server: ViteDevServer;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    // No fallback rewrites, so the rejecting route answers the miss itself.
+    ({ server, baseUrl } = await startFixtureServer(MULTIPLE_ROOT_LAYOUTS_FIXTURE_DIR, {
+      appRouter: true,
+    }));
+  }, 30000);
+
+  afterAll(async () => {
+    await server?.close();
+  });
+
+  it("returns a plain-text 404 without rendering the not-found page", async () => {
+    for (const pathname of ["/closed/unlisted", "/closed-data/unlisted"]) {
+      for (const method of ["GET", "HEAD"]) {
+        const res = await fetch(`${baseUrl}${pathname}`, {
+          method,
+          headers: { "sec-fetch-dest": "image" },
+        });
+        expect(res.status, `${method} ${pathname}`).toBe(404);
+        expect(res.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+        expect(res.headers.get("cache-control")).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
+        expect(await res.text()).toBe(method === "GET" ? "Not Found" : "");
+      }
+
+      // A document still gets the not-found page.
+      const document = await fetch(`${baseUrl}${pathname}`, {
+        headers: { "sec-fetch-dest": "document" },
+      });
+      expect(document.status, pathname).toBe(404);
+      expect(await document.text()).toContain("app not found");
+    }
+
+    // As in Next.js's 404 case, the status and content type win over a
+    // middleware next() status and headers; its other headers stay.
+    for (const pathname of ["/closed/mw-status", "/closed-data/mw-status"]) {
+      const res = await fetch(`${baseUrl}${pathname}`, { headers: { "sec-fetch-dest": "image" } });
+      expect(res.status, pathname).toBe(404);
+      expect(res.headers.get("content-type"), pathname).toBe("text/plain; charset=utf-8");
+      expect(res.headers.get("x-subresource-mw"), pathname).toBe("1");
+      expect(await res.text()).toBe("Not Found");
+    }
+
+    // A listed param is not affected.
+    const listed = await fetch(`${baseUrl}/closed-data/listed`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(listed.status).toBe(200);
+    expect(await listed.text()).toBe("closed data listed");
   });
 });
 
@@ -2751,10 +3285,7 @@ describe("App Router route-miss root layout redirects", () => {
   // redirect propagates through renderToReadableStream's onError into the
   // lazily-consumed flight stream rather than the status line.
   it("encodes a route-miss root layout redirect into the flight payload for RSC requests", async () => {
-    // vinext routes RSC navigations by the `.rsc` suffix (see
-    // app-rsc-request-normalization.ts), matching the existing rsc-redirect
-    // tests above.
-    const res = await fetch(`${baseUrl}/random-content.rsc`, {
+    const res = await fetchRsc(baseUrl, "/random-content", {
       redirect: "manual",
       headers: {
         "x-vinext-root-layout-redirect": "1",
@@ -2777,7 +3308,7 @@ describe("App Router route-miss root layout redirects", () => {
   // and the client router shows the boundary. A redirect() in that boundary
   // travels the same way.
   it("streams a matched-route not-found boundary's redirect in the RSC flight", async () => {
-    const res = await fetch(`${baseUrl}/gated.rsc`, {
+    const res = await fetchRsc(baseUrl, "/gated", {
       redirect: "manual",
       headers: {
         "x-vinext-gated-notfound-redirect": "1",
@@ -2794,7 +3325,7 @@ describe("App Router route-miss root layout redirects", () => {
   });
 
   it("streams a matched-route not-found boundary in the RSC flight", async () => {
-    const res = await fetch(`${baseUrl}/gated.rsc`, {
+    const res = await fetchRsc(baseUrl, "/gated", {
       redirect: "manual",
       headers: { Accept: "text/x-component" },
     });
@@ -2806,23 +3337,28 @@ describe("App Router route-miss root layout redirects", () => {
     expect(body).toContain("Gated Not Found");
   });
 
-  // A generateMetadata() redirect from a fallback boundary must honor the same
-  // streaming-vs-blocking rule as matched pages: streaming-capable document
-  // requests get a 200 meta-refresh, html-limited bots get the blocking 307.
-  // Proves the fallback path threads serveStreamingMetadata (previously it
-  // always defaulted to streaming, even for bots).
-  it("serves a 200 meta-refresh for a fallback-boundary metadata redirect on streaming document requests", async () => {
+  // A redirect() from the generateMetadata() of the not-found boundary of a
+  // matched route that threw notFound() is dropped. Next.js renders that
+  // response as an error shell, whose metadata has no MetadataOutlet, so
+  // Next.js 16.2.7 (Turbopack, `next start`) answers 404 with no meta refresh
+  // for a streaming browser and no Location for an HTML-limited bot alike. A
+  // route miss renders the not-found tree as the page, so a redirect from its
+  // metadata still applies there.
+  it("drops a fallback-boundary metadata redirect on streaming document requests", async () => {
     const res = await fetch(`${baseUrl}/gated`, {
       redirect: "manual",
       headers: { "x-vinext-gated-metadata-redirect": "1" },
     });
 
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(404);
+    expect(res.headers.get("location")).toBeNull();
     expect(res.headers.get("content-type")).toContain("text/html");
-    expect(await res.text()).toContain("/result");
+    const html = await res.text();
+    expect(html).toContain("Gated Not Found");
+    expect(html).not.toMatch(/http-equiv="refresh"/);
   });
 
-  it("serves a blocking 307 for a fallback-boundary metadata redirect to html-limited bots", async () => {
+  it("drops a fallback-boundary metadata redirect for html-limited bots", async () => {
     const res = await fetch(`${baseUrl}/gated`, {
       redirect: "manual",
       headers: {
@@ -2831,8 +3367,11 @@ describe("App Router route-miss root layout redirects", () => {
       },
     });
 
-    expect(res.status).toBe(307);
-    expect(new URL(res.headers.get("location")!, baseUrl).pathname).toBe("/result");
+    expect(res.status).toBe(404);
+    expect(res.headers.get("location")).toBeNull();
+    const html = await res.text();
+    expect(html).toContain("Gated Not Found");
+    expect(html).not.toMatch(/http-equiv="refresh"/);
   });
 });
 
@@ -2927,7 +3466,7 @@ describe("App Router public files whose route starts with basePath in dev", () =
   });
 
   // Next.js routes `_next/data` by the raw page path, like the page request:
-  // an encoded locale names no locale and dynamic params decode once.
+  // a reserved-escaped spelling stays raw and dynamic params decode once.
   it("routes Pages data requests by the raw page path behind basePath and i18n", async () => {
     const html = await (await fetch(`${baseUrl}/docs/pages-to-app/x`)).text();
     const buildId = html.match(/"buildId":"([^"]+)"/)?.[1];
@@ -2940,18 +3479,20 @@ describe("App Router public files whose route starts with basePath in dev", () =
       expect((await res.json()).pageProps, page).toEqual({ params: { slug: "a%61" } });
     }
 
+    // Unreserved escapes are canonicalized at the request boundary, so
+    // `%66r` is the `fr` locale, `%70ages` the `pages` segment, and
+    // `_next/%64ata` the `_next/data` prefix, for middleware and routing alike.
     for (const page of ["%66r/pages-to-app/a", "%70ages-to-app/a"]) {
       const res = await fetch(dataUrl(page));
-      expect(res.status, page).toBeLessThan(500);
-      expect(await res.text(), page).not.toContain("pageProps");
+      expect(res.status, page).toBe(200);
+      expect((await res.json()).pageProps, page).toEqual({ params: { slug: "a" } });
     }
 
-    // An encoded `_next/data` prefix is an ordinary page path, as in production.
     const encodedPrefix = await fetch(
       `${baseUrl}/docs/_next/%64ata/${buildId}/pages-to-app/a.json`,
     );
-    expect(encodedPrefix.status).toBe(404);
-    expect(await encodedPrefix.text()).not.toContain("pageProps");
+    expect(encodedPrefix.status).toBe(200);
+    expect((await encodedPrefix.json()).pageProps).toEqual({ params: { slug: "a" } });
   });
 
   // Next.js parses every rewrite destination as a URL, so the static
@@ -3092,4 +3633,50 @@ describe("optional external store dependency warnings", () => {
     },
     30000,
   );
+});
+
+describe("App Router dev with plugin-rsc's vendored Flight runtime", () => {
+  // https://github.com/cloudflare/vinext/issues/4270
+  it("prebundles the vendored static renderer without a react-server-dom-webpack include", async () => {
+    const root = await createExternalStoreFixture("absent");
+    await fsp.unlink(path.join(root, "node_modules/react-server-dom-webpack"));
+    const warnings: string[] = [];
+    const logger = createLogger("warn");
+    logger.warn = (message) => {
+      warnings.push(stripVTControlCharacters(message));
+    };
+    logger.warnOnce = (message) => logger.warn(message);
+    let server: ViteDevServer | undefined;
+    try {
+      server = await createServer({
+        root,
+        configFile: false,
+        cacheDir: path.join(root, ".vite"),
+        customLogger: logger,
+        plugins: [vinext({ appDir: root })],
+        server: { host: "127.0.0.1", port: 0 },
+      });
+      await server.listen();
+      const address = server.httpServer!.address();
+      if (!address || typeof address === "string") throw new Error("Missing fixture address");
+      const response = await fetch(`http://127.0.0.1:${address.port}/`);
+      expect(response.status).toBe(200);
+      expect(await response.text()).toContain("No external store dependency");
+
+      const rscEnvironment = server.environments.rsc;
+      await rscEnvironment.depsOptimizer?.scanProcessing;
+      await rscEnvironment.waitForRequestsIdle();
+      const optimizedDependencies =
+        rscEnvironment.depsOptimizer?.metadata.depInfoList.map((dep) => dep.id) ?? [];
+      expect(optimizedDependencies).toContain(
+        "@vitejs/plugin-rsc/vendor/react-server-dom/static.edge",
+      );
+      expect(warnings.filter((warning) => warning.includes("react-server-dom-webpack"))).toEqual(
+        [],
+      );
+    } finally {
+      await server?.close();
+      await fsp.rm(root, { recursive: true, force: true });
+    }
+  }, 30000);
 });

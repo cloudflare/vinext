@@ -136,6 +136,37 @@ describe("App Router next.config.js features (dev server integration)", () => {
     });
   });
 
+  // Next.js sends a Route Handler's own Cache-Control as is, whatever URL
+  // reached it: packages/next/src/build/templates/app-route.ts only fills it
+  // in when the handler set none.
+  it.each([
+    ["requested directly", "/api/rewrite-cache-control"],
+    ["reached through a beforeFiles rewrite", "/rewrite-cache-control/before"],
+    ["reached through an afterFiles rewrite", "/rewrite-cache-control/after"],
+  ])("keeps a Route Handler's own Cache-Control %s", async (_label, pathname) => {
+    const res = await fetch(`${baseUrl}${pathname}`);
+    expect(res.status).toBe(200);
+    await expect(res.json()).resolves.toEqual([]);
+    expect(res.headers.get("cache-control")).toBe("public, max-age=3600");
+  });
+
+  it("keeps a rewritten Route Handler's automatic OPTIONS response uncached", async () => {
+    const res = await fetch(`${baseUrl}/rewrite-cache-control/before`, { method: "OPTIONS" });
+    expect(res.status).toBe(204);
+    expect(res.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+  });
+
+  it("keeps a rewritten Route Handler without a policy of its own uncached", async () => {
+    const res = await fetch(`${baseUrl}/after-files-upload`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("special-header")).toBe("vinext is great");
+    expect(res.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+  });
+
   it("applies custom headers from next.config.js on API routes", async () => {
     const res = await fetch(`${baseUrl}/api/hello`);
     expect(res.headers.get("x-custom-header")).toBe("vinext-app");
@@ -174,20 +205,22 @@ describe("App Router next.config.js features (dev server integration)", () => {
     expect(res.redirected).toBe(false);
   });
 
-  // ── Config source literals retain raw request identity ──
-  // Next.js parity: resolve-routes.ts matches custom routes against curPathname.
+  // ── Config sources see unreserved escapes canonicalized ──
+  // `%61` and `%6F` are RFC 3986 unreserved characters, decoded at the request
+  // boundary so an encoded alias cannot skip a rule its decoded spelling takes.
+  // Reserved escapes keep their raw identity (resolve-routes.ts curPathname).
   // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/lib/router-utils/resolve-routes.ts
 
-  it("does not match a percent-encoded redirect source alias", async () => {
+  it("matches a percent-encoded unreserved redirect source alias", async () => {
     const res = await fetch(`${baseUrl}/%6Fld-%61bout`, { redirect: "manual" });
-    expect(res.status).toBe(404);
-    expect(res.headers.get("location")).toBeNull();
+    expect(res.status).toBe(308);
+    expect(res.headers.get("location")).toContain("/about");
   });
 
-  it("does not match a percent-encoded header source alias", async () => {
+  it("matches a percent-encoded unreserved header source alias", async () => {
     const res = await fetch(`${baseUrl}/%61bout`);
-    expect(res.status).toBe(404);
-    expect(res.headers.get("x-page-header")).toBeNull();
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-page-header")).toBe("about-page");
   });
 
   it("encoded slashes stay within a single segment for config header matching", async () => {
@@ -195,9 +228,9 @@ describe("App Router next.config.js features (dev server integration)", () => {
     expect(res.headers.get("x-custom-header")).toBeNull();
   });
 
-  it("does not match a percent-encoded rewrite source alias", async () => {
+  it("matches a percent-encoded unreserved rewrite source alias", async () => {
     const res = await fetch(`${baseUrl}/rewrite-%61bout`);
-    expect(res.status).toBe(404);
-    expect(await res.text()).not.toContain("About");
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain("About");
   });
 });

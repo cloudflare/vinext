@@ -3,12 +3,21 @@ import {
   resolveModuleViewport,
   type Metadata,
   type ResolvedViewport,
+  type Viewport,
 } from "vinext/shims/metadata";
-import type { AppPageParams } from "./app-page-boundary.js";
+import { isStaticGenerationAccessError } from "vinext/shims/internal/headers-state";
+import { resolveAppPageParentHttpAccessBoundary, type AppPageParams } from "./app-page-boundary.js";
+import { resolveAppPageSpecialError } from "./app-page-execution.js";
 import {
+  getParallelRouteModules,
+  getSlotPageSegments,
+  placeAppPageSegmentFiles,
+  resolveSlotFileStartDepth,
   resolveOrderedAppPageMetadata,
   type ActiveParallelRouteHeadInput,
   type AppPageHeadModule,
+  type AppPageMergedDirectories,
+  type AppPageSegmentFileStep,
   type ApplyAppPageFileBasedMetadata,
   type OrderedAppPageMetadataSource,
 } from "./app-page-head.js";
@@ -38,9 +47,26 @@ type ResolveHttpAccessFallbackMetadataOptions<
   applyFileBasedMetadata?: ApplyAppPageFileBasedMetadata;
   basePath?: string;
   fallbackOnFileMetadataError?: boolean;
+  fileMetadataParams?: AppPageParams;
+  fileMetadataRouteSegments?: readonly string[] | null;
   metadataRoutes: readonly MetadataFileRoute[];
+  /** The route's pathname, which `./` metadata URLs and URL-object alternates resolve against. */
+  pathname?: string;
   routePath: string;
+  /** Configured next.config `trailingSlash`. */
+  trailingSlash?: boolean;
 };
+
+/**
+ * The branch a fallback leaf closes: `children`, with its page's directory,
+ * a slot, with its slotSegments, or a slot showing its default, whose
+ * branch has no files.
+ */
+type FallbackLeafBranch =
+  | { kind: "children"; segments: readonly string[] }
+  /** `pageSegments` are the folders from the slot root to its page. */
+  | { kind: "slot"; segments: readonly string[]; pageSegments: readonly string[] }
+  | { kind: "default" };
 
 function isPresent<T>(value: T | null | undefined): value is T {
   return value !== null && value !== undefined;
@@ -59,16 +85,31 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
   fallbackLeafMode: "final" | "snapshot",
 ): OrderedAppPageMetadataSource<TModule>[] {
   const routeSegments = options.routeSegments ?? [];
+  // Each source's directory in the app tree, where the opengraph-image and
+  // twitter-image files Next.js merges into a later `parent` are, and each
+  // branch's start: the route's at the app root, a slot's just above its
+  // `@name` folder (`slotSegments`), or higher when the branches before it
+  // didn't merge every folder above that one.
   const plan: (
-    | { kind: "source"; source: OrderedAppPageMetadataSource<TModule> }
-    | { kind: "fallback-leaf" }
-  )[] = [];
+    | { kind: "branch"; params?: AppPageParams; slotSegments?: readonly string[] }
+    | {
+        directory: readonly string[] | null;
+        kind: "source";
+        source: OrderedAppPageMetadataSource<TModule>;
+      }
+    | {
+        branch: FallbackLeafBranch;
+        kind: "fallback-leaf";
+        leafDirectory: readonly string[] | null;
+      }
+  )[] = [{ kind: "branch" }];
 
   for (const [index, layoutModule] of options.layoutModules.entries()) {
     if (!isPresent(layoutModule)) continue;
 
     const treePosition = options.layoutTreePositions?.[index] ?? 0;
     plan.push({
+      directory: routeSegments.slice(0, treePosition),
       kind: "source",
       source: {
         includeWhenEmpty: true,
@@ -86,29 +127,53 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
   let activeBoundaryModule = options.boundaryModule;
   let activeBoundaryParams = options.boundaryParams;
   let activeBoundaryRouteSegments = options.boundaryRouteSegments ?? [];
-  const appendFallbackLeaf = () => {
+  // The boundary's own directory in the app tree, whose image files every
+  // leaf carries. A slot's not-found sits in the slot's branch, below its
+  // `@name` folder, so its routeSegments alone don't place it.
+  let activeBoundarySegments: readonly string[] = activeBoundaryRouteSegments;
+  // A slot's convention fills its own directory's files with its own params,
+  // whichever branch's leaf it is appended at.
+  let activeBoundarySlotParams: AppPageParams | undefined;
+  // A leaf stays in the branch it closes whichever convention fills it, so a
+  // file image of the children branch never ranks after the slot's. The head
+  // has no page items, so the leaf stands in for its branch's: that branch's
+  // images merge just before it, and their metadataBase never comes from it.
+  // Every leaf also carries the image files of the boundary's own directory,
+  // as Next.js's errorMetadataItem does (see file-based-metadata).
+  const createBoundarySource = (
+    module: TModule,
+    branch: FallbackLeafBranch,
+  ): OrderedAppPageMetadataSource<TModule> => ({
+    fallbackLeaf: branch.kind,
+    includeWhenEmpty: true,
+    module,
+    moduleRoute: createAppMetadataModuleRoute(activeBoundaryRouteSegments, options.errorConvention),
+    params: activeBoundaryParams,
+    routeSegments: activeBoundaryRouteSegments,
+    boundarySegments: activeBoundarySegments,
+    ...(branch.kind === "default" ? {} : { leafBranchSegments: branch.segments }),
+    ...(branch.kind === "slot" ? { slotPageSegments: branch.pageSegments } : {}),
+  });
+  // `leafDirectory` is the branch's leaf, whose directories Next.js walks
+  // before the convention it appends there.
+  const appendFallbackLeaf = (
+    branch: FallbackLeafBranch,
+    leafDirectory: readonly string[] | null,
+  ) => {
     if (fallbackLeafMode === "final") {
-      plan.push({ kind: "fallback-leaf" });
+      plan.push({ branch, kind: "fallback-leaf", leafDirectory });
       return;
     }
     if (!activeBoundaryModule) return;
     plan.push({
+      directory: activeBoundarySegments,
       kind: "source",
-      source: {
-        includeWhenEmpty: true,
-        module: activeBoundaryModule,
-        moduleRoute: createAppMetadataModuleRoute(
-          activeBoundaryRouteSegments,
-          options.errorConvention,
-        ),
-        params: activeBoundaryParams,
-        routeSegments: activeBoundaryRouteSegments,
-      },
+      source: createBoundarySource(activeBoundaryModule, branch),
     });
   };
 
   if (!options.primaryParallelBranch) {
-    appendFallbackLeaf();
+    appendFallbackLeaf({ kind: "children", segments: routeSegments }, routeSegments);
   }
 
   const parallelBranches = [
@@ -124,15 +189,25 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
     const parallelRouteSegments = parallelRoute.routeSegments ?? routeSegments;
     const parallelModuleRoutePrefix = parallelRoute.moduleRoutePrefixSegments ?? [];
     const parallelModuleRouteSegments = parallelRoute.moduleRouteSegments ?? parallelRouteSegments;
-    const layoutModules = [
-      ...(parallelRoute.layoutModules ?? []),
-      parallelRoute.layoutModule,
-    ].filter(isPresent);
+    const slotPageSegments = getSlotPageSegments(parallelRoute, routeSegments);
+    // An unmatched slot is Next.js's `__DEFAULT__` node, without the slot's
+    // layouts, so they take no part in the fallback's head.
+    const layoutModules = getParallelRouteModules(parallelRoute);
     const layoutTreePositions = parallelRoute.layoutTreePositions ?? [];
     const layoutParams = parallelRoute.layoutParams ?? [];
+    // Without its place in the tree, none of the branch's directories is
+    // known, and an unmatched slot's layouts merge no files.
+    const slotSegments = parallelRoute.slotSegments ?? null;
+    const placesFiles = slotSegments !== null && parallelRoute.pageModule != null;
+    // A slot's files fill their URLs with its own params, as its page's.
+    plan.push({
+      kind: "branch",
+      ...(slotSegments ? { params: parallelParams, slotSegments } : {}),
+    });
 
     for (const [index, layoutModule] of layoutModules.entries()) {
       plan.push({
+        directory: placesFiles ? (parallelRoute.layoutDirectories?.[index] ?? null) : null,
         kind: "source",
         source: {
           includeWhenEmpty: true,
@@ -152,6 +227,13 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
               parallelParams,
             ),
           routeSegments: parallelRouteSegments,
+          // A slot's routeSegments are relative to it, so file-based metadata
+          // places its sources by the slot's own place in the tree.
+          ...(parallelRoute.slotSegments ? { slotSegments: parallelRoute.slotSegments } : {}),
+          ...(slotPageSegments ? { slotPageSegments } : {}),
+          ...(parallelRoute.slotTreePositions?.[index] === undefined
+            ? {}
+            : { slotTreePosition: parallelRoute.slotTreePositions[index] }),
         },
       });
     }
@@ -162,26 +244,127 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
         ...parallelModuleRoutePrefix,
         ...parallelModuleRouteSegments,
       ];
+      activeBoundarySegments =
+        branch.notFoundSegments ?? parallelRoute.slotSegments ?? activeBoundaryRouteSegments;
+      activeBoundarySlotParams = slotSegments ? activeBoundaryParams : undefined;
     }
-    appendFallbackLeaf();
+    // An unmatched slot renders its default.tsx as Next.js's `__DEFAULT__`
+    // segment, without the slot directory's files, so its leaf ranks none.
+    // A sibling intercept stands in for `children`.
+    appendFallbackLeaf(
+      !parallelRoute.pageModule
+        ? { kind: "default" }
+        : parallelRoute.slotSegments
+          ? {
+              kind: "slot",
+              segments: parallelRoute.slotSegments,
+              pageSegments: slotPageSegments ?? [],
+            }
+          : branch === options.primaryParallelBranch
+            ? { kind: "children", segments: routeSegments }
+            : { kind: "default" },
+      placesFiles ? (parallelRoute.pageDirectory ?? null) : null,
+    );
   }
 
-  return plan.flatMap((item) => {
-    if (item.kind === "source") return [item.source];
-    if (!activeBoundaryModule) return [];
-    return [
-      {
-        includeWhenEmpty: true,
-        module: activeBoundaryModule,
-        moduleRoute: createAppMetadataModuleRoute(
-          activeBoundaryRouteSegments,
-          options.errorConvention,
-        ),
-        params: activeBoundaryParams,
-        routeSegments: activeBoundaryRouteSegments,
-      },
-    ];
-  });
+  const sources: OrderedAppPageMetadataSource<TModule>[] = [];
+  // One branch's sources, with where each merges its files.
+  let run: {
+    /** The params of the convention's own directory, when it is a slot's. */
+    afterParams?: AppPageParams;
+    source: OrderedAppPageMetadataSource<TModule>;
+    step: AppPageSegmentFileStep;
+  }[] = [];
+  let startDepth = -1;
+  // The directories the runs so far merged their files.
+  let mergedDirectories: AppPageMergedDirectories = new Set();
+  let runParams: AppPageParams | undefined;
+  const placeRun = () => {
+    const placed = placeAppPageSegmentFiles(
+      run.map((entry) => entry.step),
+      startDepth,
+      mergedDirectories,
+    );
+    const { files } = placed;
+    mergedDirectories = placed.merged;
+    run.forEach(({ afterParams, source }, index) => {
+      const sourceFiles = files[index];
+      sources.push({
+        ...source,
+        ...(sourceFiles
+          ? {
+              files: {
+                ...sourceFiles,
+                ...(runParams ? { params: runParams } : {}),
+                ...(afterParams ? { afterParams } : {}),
+              },
+            }
+          : {}),
+        // Every source of a slot's run, whichever convention fills its leaf.
+        ...(runParams ? { slotFileParams: runParams } : {}),
+      });
+    });
+    run = [];
+  };
+  for (const item of plan) {
+    if (item.kind === "branch") {
+      placeRun();
+      startDepth = resolveSlotFileStartDepth(item.slotSegments, mergedDirectories);
+      runParams = item.params;
+    } else if (item.kind === "source") {
+      run.push({ source: item.source, step: { directory: item.directory } });
+    } else if (activeBoundaryModule) {
+      // In final mode, every leaf appends the deepest convention on the walk.
+      run.push({
+        ...(activeBoundarySlotParams ? { afterParams: activeBoundarySlotParams } : {}),
+        source: createBoundarySource(activeBoundaryModule, item.branch),
+        step: {
+          beforeDirectory: resolveFallbackLeafDirectory(item.leafDirectory, activeBoundarySegments),
+          directory: activeBoundarySegments,
+        },
+      });
+    } else if (item.leafDirectory) {
+      // Without a convention, Next.js's walk still merges the leaf's
+      // directories (collectMetadata pushes every segment's files), so a
+      // later source's `parent` sees them: a source with no metadata of its
+      // own carries them, as the page's segment would. It still closes its
+      // branch in the final head, so an active slot's files stay in it.
+      run.push({
+        source: {
+          fallbackLeaf: item.branch.kind,
+          includeWhenEmpty: true,
+          ...(item.branch.kind === "default" ? {} : { leafBranchSegments: item.branch.segments }),
+          ...(item.branch.kind === "slot" ? { slotPageSegments: item.branch.pageSegments } : {}),
+          module: {} as TModule,
+          moduleRoute: createAppMetadataModuleRoute(item.leafDirectory, options.errorConvention),
+          params: runParams ?? options.params,
+          routeSegments: item.leafDirectory,
+        },
+        step: { beforeDirectory: item.leafDirectory, directory: item.leafDirectory },
+      });
+    }
+  }
+  placeRun();
+  return sources;
+}
+
+/**
+ * The directory down to which Next.js's walk merges files before a fallback
+ * leaf: the branch's leaf, or the convention's own directory below it, which
+ * the walk passes too. One below it through a `@slot` folder is in another
+ * branch, such as a slot's convention appended at the route's leaf.
+ */
+function resolveFallbackLeafDirectory(
+  leafDirectory: readonly string[] | null,
+  boundaryDirectory: readonly string[] | null,
+): readonly string[] | null {
+  return leafDirectory &&
+    boundaryDirectory &&
+    boundaryDirectory.length > leafDirectory.length &&
+    leafDirectory.every((segment, index) => boundaryDirectory[index] === segment) &&
+    !boundaryDirectory.slice(leafDirectory.length).some((segment) => segment.startsWith("@"))
+    ? boundaryDirectory
+    : leafDirectory;
 }
 
 export function createHttpAccessFallbackMetadataPlan<TModule extends AppPageHeadModule>(
@@ -197,12 +380,147 @@ export function resolveHttpAccessFallbackMetadata<TModule extends AppPageHeadMod
     applyFileBasedMetadata: options.applyFileBasedMetadata,
     basePath: options.basePath,
     fallbackOnFileMetadataError: options.fallbackOnFileMetadataError,
+    fileMetadataParams: options.fileMetadataParams,
+    fileMetadataRouteSegments: options.fileMetadataRouteSegments,
     metadataRoutes: options.metadataRoutes,
     params: options.params,
+    pathname: options.pathname,
     routePath: options.routePath,
     routeSegments: options.routeSegments,
     sources: createHttpAccessFallbackMetadataPlan(options),
+    trailingSlash: options.trailingSlash,
   });
+}
+
+type RouteNotFoundHeadPlanRoute<TModule extends AppPageHeadModule> = {
+  layouts?: readonly (TModule | null | undefined)[];
+  layoutTreePositions?: readonly number[] | null;
+  notFound?: TModule | null;
+  notFounds?: readonly (TModule | null | undefined)[] | null;
+  notFoundTreePosition?: number | null;
+  routeSegments?: readonly string[] | null;
+  segmentNotFoundTreePositions?: readonly number[] | null;
+};
+
+/**
+ * The not-found head a route's own head falls back to. Like Next.js's
+ * metadata tree, every HTTP access signal from generateMetadata() or
+ * generateViewport() resolves through the not-found convention, whichever
+ * signal the route's render threw.
+ */
+export function createRouteNotFoundHeadPlanOptions<TModule extends AppPageHeadModule>(options: {
+  parallelBranches: readonly ActiveParallelRouteHeadInput<TModule>[];
+  params: AppPageParams;
+  primaryParallelBranch: ActiveParallelRouteHeadInput<TModule> | null;
+  rootNotFoundModule?: TModule | null;
+  route: RouteNotFoundHeadPlanRoute<TModule>;
+}): HttpAccessFallbackMetadataPlanOptions<TModule> {
+  const { route } = options;
+  const routeSegments = route.routeSegments ?? [];
+  const layoutModules = route.layouts ?? [];
+  let boundaryModule = route.notFound ?? null;
+  let boundaryTreePosition = boundaryModule ? route.notFoundTreePosition : null;
+  if (!boundaryModule) {
+    const parentBoundary = resolveAppPageParentHttpAccessBoundary({
+      layoutIndex: layoutModules.length,
+      // Segment data already holds the not-found files of the route's own
+      // tree. The manifest's root file stands in only without it: with several
+      // root layouts it can belong to another root layout's tree.
+      rootNotFoundModule: route.segmentNotFoundTreePositions ? null : options.rootNotFoundModule,
+      routeNotFoundModules: route.notFounds,
+      statusCode: 404,
+    });
+    boundaryModule = parentBoundary.module;
+    boundaryTreePosition =
+      parentBoundary.layoutIndex === null
+        ? null
+        : route.layoutTreePositions?.[parentBoundary.layoutIndex];
+  }
+  return {
+    boundaryModule,
+    boundaryParams:
+      boundaryModule && boundaryTreePosition != null
+        ? resolveAppPageSegmentParams(routeSegments, boundaryTreePosition, options.params)
+        : {},
+    boundaryRouteSegments: routeSegments.slice(0, boundaryTreePosition ?? 0),
+    errorConvention: "not-found",
+    layoutModules,
+    layoutTreePositions: route.layoutTreePositions,
+    parallelBranches: options.parallelBranches,
+    params: options.params,
+    primaryParallelBranch: options.primaryParallelBranch,
+    routeSegments: route.routeSegments ?? null,
+  };
+}
+
+/**
+ * Settle each branch of a route's head on its own, as Next.js's MetadataTree
+ * and ViewportTree do: an HTTP access signal from generateMetadata() keeps the
+ * resolved viewport and resolves the metadata through the not-found
+ * convention, and the same holds the other way round. Any other error leaves
+ * that branch empty; the route's render reports it where it renders.
+ *
+ * A `dynamic = "error"` access error leaves its branch empty too, but
+ * `accessError` keeps it, whether the route's head or the not-found head it
+ * recovers through threw it: Next.js fails such a render even where its
+ * metadata trees drop the error, so a fallback without the route's outlet
+ * rethrows it.
+ */
+export function recoverAppPageRouteHead<TModule extends AppPageHeadModule>(
+  head: { metadata: Promise<Metadata | null>; viewport: Promise<ResolvedViewport> },
+  options: Omit<
+    ResolveHttpAccessFallbackMetadataOptions<TModule>,
+    keyof HttpAccessFallbackMetadataPlanOptions<TModule>
+  > & {
+    resolvePlanOptions: () => HttpAccessFallbackMetadataPlanOptions<TModule>;
+  },
+): {
+  accessError: Promise<Error | null>;
+  metadata: Promise<Metadata | null>;
+  /** `null` when the branch failed: like Next.js's, the head then has no viewport tags. */
+  viewport: Promise<Viewport | null>;
+} {
+  const { resolvePlanOptions, ...metadataOptions } = options;
+  type Settled<T> = { accessError: Error | null; value: T };
+  const settleEmpty = <T>(error: unknown, empty: T): Settled<T> => ({
+    accessError: isStaticGenerationAccessError(error) ? error : null,
+    value: empty,
+  });
+  const recover = <T>(
+    branch: Promise<T>,
+    recoverBranch: () => Promise<T>,
+    empty: T,
+  ): Promise<Settled<T>> =>
+    branch.then(
+      (value) => ({ accessError: null, value }),
+      (error: unknown) =>
+        resolveAppPageSpecialError(error)?.kind === "http-access-fallback"
+          ? recoverBranch().then(
+              (value) => ({ accessError: null, value }),
+              (recoveryError: unknown) => settleEmpty(recoveryError, empty),
+            )
+          : settleEmpty(error, empty),
+    );
+  const metadata = recover<Metadata | null>(
+    head.metadata,
+    () => resolveHttpAccessFallbackMetadata({ ...metadataOptions, ...resolvePlanOptions() }),
+    null,
+  );
+  // Next.js's Viewport renders null for a failed branch, not its defaults.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/metadata.tsx (createMetadataComponents)
+  const viewport = recover<Viewport | null>(
+    head.viewport,
+    () => resolveHttpAccessFallbackViewport(resolvePlanOptions()),
+    null,
+  );
+  return {
+    accessError: Promise.all([metadata, viewport]).then(
+      ([metadataResult, viewportResult]) =>
+        metadataResult.accessError ?? viewportResult.accessError,
+    ),
+    metadata: metadata.then((result) => result.value),
+    viewport: viewport.then((result) => result.value),
+  };
 }
 
 export async function resolveHttpAccessFallbackViewport<TModule extends AppPageHeadModule>(

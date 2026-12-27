@@ -16,6 +16,8 @@ export type FetchDedupeEntry = {
   key: string;
   promise: Promise<Response>;
   response: Response | null;
+  /** Callers that joined this entry and are still waiting for its response. */
+  waiters: number;
 };
 
 // ---------------------------------------------------------------------------
@@ -24,13 +26,22 @@ export type FetchDedupeEntry = {
 // multi-environment module instances.
 // ---------------------------------------------------------------------------
 export type FetchCacheState = {
-  cacheableFetchUrls: Set<string>;
   currentRequestTags: string[];
   currentFetchSoftTags: string[];
   currentFetchCacheMode: FetchCacheMode | null;
   currentFetchRevalidate: number | null;
   currentForceDynamicFetchDefault: boolean;
+  /**
+   * Pages Router preview/draft render. App Router draft state is read from the
+   * headers context instead; Pages renders don't have one.
+   */
+  isDraftMode: boolean;
   dynamicFetchUrls: Set<string>;
+  /**
+   * URLs fetched with no explicit cache config (tags alone aren't one), which
+   * a cacheComponents prerender leaves hanging in Next.js.
+   */
+  uncachedFetchUrls: Set<string>;
   refreshStaleFetchesInForeground: boolean;
   isFetchDedupeActive: boolean;
   currentFetchDedupeEntries: Map<string, FetchDedupeEntry[]>;
@@ -51,13 +62,14 @@ export const fetchCacheAls = getOrCreateAls<FetchCacheState>("vinext.fetchCache.
 
 function createFetchCacheState(): FetchCacheState {
   return {
-    cacheableFetchUrls: new Set<string>(),
     currentRequestTags: [],
     currentFetchSoftTags: [],
     currentFetchCacheMode: null,
     currentFetchRevalidate: null,
     currentForceDynamicFetchDefault: false,
+    isDraftMode: false,
     dynamicFetchUrls: new Set<string>(),
+    uncachedFetchUrls: new Set<string>(),
     refreshStaleFetchesInForeground: false,
     isFetchDedupeActive: false,
     currentFetchDedupeEntries: new Map(),
@@ -135,17 +147,17 @@ export function getCurrentFetchSoftTags(): string[] {
 export function runWithDetachedFetchObservations<T>(fn: () => Promise<T>): Promise<T> {
   if (isInsideUnifiedScope()) {
     return runWithUnifiedStateMutation((uCtx) => {
-      uCtx.cacheableFetchUrls = new Set<string>();
       uCtx.currentRequestTags = [];
       uCtx.dynamicFetchUrls = new Set<string>();
+      uCtx.uncachedFetchUrls = new Set<string>();
     }, fn);
   }
   return fetchCacheAls.run(
     {
       ...getFetchCacheState(),
-      cacheableFetchUrls: new Set<string>(),
       currentRequestTags: [],
       dynamicFetchUrls: new Set<string>(),
+      uncachedFetchUrls: new Set<string>(),
     },
     fn,
   );

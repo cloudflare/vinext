@@ -1,4 +1,4 @@
-import { describe, expect, it, afterEach } from "vite-plus/test";
+import { describe, expect, it, afterEach, vi } from "vite-plus/test";
 import type { CachedRouteValue } from "../packages/vinext/src/shims/cache.js";
 import {
   applyRouteHandlerMiddlewareContext,
@@ -8,7 +8,9 @@ import {
   buildRouteHandlerCachedResponse,
   finalizeRouteHandlerResponse,
   markRouteHandlerCacheMiss,
+  stripAppRouteHandlerRouteMissMarker,
 } from "../packages/vinext/src/server/app-route-handler-response.js";
+import { VINEXT_ROUTE_MISS_HEADER } from "../packages/vinext/src/server/headers.js";
 import { setCdnCacheAdapter } from "../packages/vinext/src/shims/cdn-cache.js";
 import {
   CloudflareCdnCacheAdapter,
@@ -70,6 +72,19 @@ describe("app route handler response helpers", () => {
     expect(result.headers.get("x-response")).toBe("middleware-copy");
     expect(result.headers.get("x-middleware")).toBe("mw");
     await expect(result.text()).resolves.toBe("hello");
+  });
+
+  it("keeps a redirect's own status over middleware's", () => {
+    // Next.js sets middleware's status before the handler runs; the handler's
+    // redirect sets its 307/308 afterwards.
+    const result = applyRouteHandlerMiddlewareContext(
+      new Response(null, { status: 308, headers: { location: "/about" } }),
+      { headers: new Headers({ "x-middleware": "mw" }), status: 404 },
+    );
+
+    expect(result.status).toBe(308);
+    expect(result.headers.get("location")).toBe("/about");
+    expect(result.headers.get("x-middleware")).toBe("mw");
   });
 
   it("merges Vary and places middleware Set-Cookie before the response's own", async () => {
@@ -179,6 +194,30 @@ describe("app route handler response helpers", () => {
     expect(staleHead.headers.get("x-nextjs-cache")).toBe("STALE");
     expect(staleHead.headers.get("cache-control")).toBe("s-maxage=0, stale-while-revalidate");
     await expect(staleHead.text()).resolves.toBe("");
+  });
+
+  // Next.js's sendResponse drops these from every route handler Response, so a
+  // stored entry whose body fetch() decoded replays without them too.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/send-response.ts
+  it("replays a cached route response without its stored framing headers", async () => {
+    const cachedValue = buildCachedRouteValue("decoded body", {
+      "content-type": "text/plain",
+      "content-encoding": "gzip",
+      "content-length": "4",
+      "transfer-encoding": "chunked",
+    });
+
+    const response = buildRouteHandlerCachedResponse(cachedValue, {
+      cacheState: "HIT",
+      isHead: false,
+      revalidateSeconds: 60,
+    });
+
+    expect(response.headers.get("content-type")).toBe("text/plain");
+    expect(response.headers.has("content-encoding")).toBe(false);
+    expect(response.headers.has("content-length")).toBe(false);
+    expect(response.headers.has("transfer-encoding")).toBe(false);
+    await expect(response.text()).resolves.toBe("decoded body");
   });
 
   it.each([204, 205, 304])("replays cached status %s without a body", async (status) => {
@@ -330,6 +369,79 @@ describe("app route handler response helpers", () => {
     await expect(result.text()).resolves.toBe("");
   });
 
+  it("cancels the GET body it drops for an auto-implemented HEAD", () => {
+    // Auto-HEAD runs GET, so the handler's stream producer has already
+    // started. Dropping the body without cancelling it leaves the producer
+    // running (and queueing) after the HEAD response has completed.
+    const cancel = vi.fn();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(16).fill(65));
+      },
+      cancel,
+    });
+
+    const result = finalizeRouteHandlerResponse(new Response(body), {
+      pendingCookies: [],
+      draftCookie: null,
+      isHead: true,
+    });
+
+    expect(result.body).toBeNull();
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it("drops a returned response's framing headers", async () => {
+    // Node's fetch() decodes a gzip body but keeps the upstream framing headers.
+    const response = new Response("decoded body", {
+      status: 201,
+      statusText: "Created",
+      headers: {
+        "content-type": "text/plain",
+        "content-encoding": "gzip",
+        "content-length": "4",
+      },
+    });
+
+    const result = finalizeRouteHandlerResponse(response, {
+      pendingCookies: [],
+      draftCookie: null,
+      isHead: false,
+    });
+
+    expect(result.status).toBe(201);
+    expect(result.statusText).toBe("Created");
+    expect(result.headers.get("content-type")).toBe("text/plain");
+    expect(result.headers.has("content-encoding")).toBe(false);
+    expect(result.headers.has("content-length")).toBe(false);
+    await expect(result.text()).resolves.toBe("decoded body");
+  });
+
+  it("keeps a returned response's framing headers on Workers", async () => {
+    // workerd passes a fetched body through still encoded while its
+    // Content-Encoding is kept, and frames the body itself.
+    vi.stubGlobal("WebSocketPair", class WebSocketPair {});
+    try {
+      const response = new Response("encoded body", {
+        headers: { "content-encoding": "gzip", "content-length": "4" },
+      });
+      const finalized = finalizeRouteHandlerResponse(response, {
+        pendingCookies: [],
+        draftCookie: null,
+        isHead: false,
+      });
+      expect(finalized).toBe(response);
+
+      const replayed = buildRouteHandlerCachedResponse(
+        buildCachedRouteValue("decoded body", { "content-encoding": "gzip" }),
+        { cacheState: "HIT", isHead: false, revalidateSeconds: 60 },
+      );
+      expect(replayed.headers.get("content-encoding")).toBe("gzip");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("uses mutable cookies as fallbacks and keeps returned response cookies final", async () => {
     // Matches Next.js appendMutableCookies:
     // packages/next/src/server/web/spec-extension/adapters/request-cookies.ts
@@ -457,6 +569,44 @@ describe("app route handler response helpers", () => {
     expect(response.headers.get("cache-control")).toBe(
       "private, no-cache, no-store, max-age=0, must-revalidate",
     );
+  });
+});
+
+describe("stripAppRouteHandlerRouteMissMarker", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("rebuilds an immutable response from the response itself", async () => {
+    const original = new Response("proxied", {
+      headers: { [VINEXT_ROUTE_MISS_HEADER]: "1", link: "</a.css>; rel=preload" },
+      status: 203,
+      statusText: "Proxied",
+    });
+    original.headers.delete = () => {
+      throw new TypeError("immutable");
+    };
+    // Workerd copies cf, webSocket and encodeBody only from a Response init.
+    const inits: unknown[] = [];
+    const NativeResponse = Response;
+    vi.stubGlobal(
+      "Response",
+      class extends NativeResponse {
+        constructor(body?: BodyInit | null, init?: ResponseInit) {
+          inits.push(init);
+          super(body, init);
+        }
+      },
+    );
+
+    const stripped = stripAppRouteHandlerRouteMissMarker(original);
+
+    expect(inits).toEqual([original]);
+    expect(stripped.headers.has(VINEXT_ROUTE_MISS_HEADER)).toBe(false);
+    expect(stripped.headers.get("link")).toBe("</a.css>; rel=preload");
+    expect(stripped.status).toBe(203);
+    expect(stripped.statusText).toBe("Proxied");
+    await expect(stripped.text()).resolves.toBe("proxied");
   });
 });
 

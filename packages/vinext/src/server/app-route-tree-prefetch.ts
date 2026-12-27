@@ -11,9 +11,12 @@ import {
 } from "./app-rsc-cache-busting.js";
 import { getDeploymentId } from "../utils/deployment-id.js";
 
+const SUBTREE_HAS_PARTIAL_PREFETCHING = 0b10;
 const PARENT_INLINED_INTO_SELF = 0b100000;
 const INLINED_INTO_CHILD = 0b1000000;
 const HEAD_INLINED_INTO_SELF = 0b10000000;
+const HEAD_OUTLINED = 0b100000000;
+const PREFETCH_DISABLED = 0b10000000000;
 
 const PAGE_SEGMENT = "__PAGE__";
 const SLOT_SEGMENT = "(__SLOT__)";
@@ -39,14 +42,25 @@ type AppRouteTreePrefetchSlot = {
   layout?: unknown;
   layoutIndex?: number;
   name: string;
+  /** Route segments from the root to the folder that owns the slot. */
+  ownerTreePosition?: number | null;
   page?: unknown;
+  /**
+   * The folders from the slot root to its active page, route groups and
+   * `@children` included: the coordinates of configLayoutTreePositions.
+   */
+  pageDirectorySegments?: readonly string[] | null;
   routeSegments?: readonly string[] | null;
 };
 
 export type AppRouteTreePrefetchRoute = {
+  /** Set on a slot sub-route; `"default"` when its children render a default. */
+  childrenSlot?: { state: string } | null;
   layoutTreePositions?: readonly number[];
   layouts?: readonly unknown[];
   page?: unknown;
+  /** Set when the page is a layout-only route's default. */
+  pageIsDefault?: boolean;
   routeSegments: readonly string[];
   slots?: Readonly<Record<string, AppRouteTreePrefetchSlot>> | null;
 };
@@ -74,6 +88,11 @@ export type PrefetchInliningConfig =
 type ResolvedPrefetchInliningConfig = Exclude<PrefetchInliningConfig, false>;
 
 type MutableTreePrefetch = TreePrefetch & {
+  /**
+   * A default rendered in place of a page. Next.js's loader tree holds it as
+   * a `__DEFAULT__` segment, never a page, so it can't take the head.
+   */
+  isDefault?: true;
   prefetchSize: number | null;
   slots: null | Record<string, MutableTreePrefetch>;
 };
@@ -86,7 +105,16 @@ export function isRouteTreePrefetchRequest(request: Request): boolean {
   );
 }
 
-function createNode(segment: string, module: unknown): MutableTreePrefetch {
+/**
+ * `configModule` is the module whose segment config sets the node's hints:
+ * the layout or page, never a parallel route's default, as Next.js reads only
+ * `layout` or `page` (computeSegmentPrefetchHints).
+ */
+function createNode(
+  segment: string,
+  module: unknown,
+  configModule: unknown = module,
+): MutableTreePrefetch {
   const { name, param } = routeTreeSegment(segment);
   const measuredSize = estimatePrefetchSize(module);
   const virtualSegmentSize =
@@ -97,9 +125,48 @@ function createNode(segment: string, module: unknown): MutableTreePrefetch {
     name,
     param,
     prefetchSize: measuredSize ?? virtualSegmentSize,
-    prefetchHints: 0,
+    prefetchHints: segmentConfigPrefetchHints(configModule),
     slots: null,
   };
+}
+
+/**
+ * Hints that come from the segment's own module config.
+ *
+ * Ported from Next.js: computeSegmentPrefetchHints in
+ * packages/next/src/server/app-render/create-transport-tree-from-loader-tree.ts.
+ * `prefetch = "force-disabled"` marks this segment only; its descendants
+ * prefetch normally. `"partial"` sets SubtreeHasPartialPrefetching, which
+ * propagateSubtreeHints carries up to every ancestor. vinext's client still
+ * prefetches such a route statically, like `"auto"`.
+ */
+function segmentConfigPrefetchHints(module: unknown): number {
+  if (typeof module !== "object" || module === null) return 0;
+  const prefetch = (module as { prefetch?: unknown }).prefetch;
+  if (prefetch === "force-disabled") return PREFETCH_DISABLED;
+  if (prefetch === "partial") return SUBTREE_HAS_PARTIAL_PREFETCHING;
+  return 0;
+}
+
+/**
+ * Fold each child's subtree bits into its parent. Ported from Next.js:
+ * propagateSubtreeBits in packages/next/src/shared/lib/app-router-types.ts.
+ */
+function propagateSubtreeHints(node: MutableTreePrefetch): void {
+  for (const child of Object.values(node.slots ?? {})) {
+    propagateSubtreeHints(child);
+    node.prefetchHints |= child.prefetchHints & SUBTREE_HAS_PARTIAL_PREFETCHING;
+  }
+}
+
+function createPageNode(
+  module: unknown,
+  configModule: unknown,
+  isDefault: boolean,
+): MutableTreePrefetch {
+  const node = createNode(PAGE_SEGMENT, module, configModule);
+  if (isDefault) node.isDefault = true;
+  return node;
 }
 
 function ensureSlots(node: MutableTreePrefetch): Record<string, MutableTreePrefetch> {
@@ -209,28 +276,64 @@ async function buildTree(route: AppRouteTreePrefetchRoute): Promise<MutableTreeP
     current = child;
   }
 
-  addChild(current, "children", createNode(PAGE_SEGMENT, route.page));
+  // A slot sub-route's children render a default, or nothing at all when
+  // unmatched (Next.js's builtin default), a layout-only route renders its
+  // folder's default, and a layout-only slot owner has no page module: none
+  // of them is a page.
+  const childrenIsDefault =
+    route.page === null ||
+    route.page === undefined ||
+    route.pageIsDefault === true ||
+    route.childrenSlot?.state === "default" ||
+    route.childrenSlot?.state === "unmatched";
+  addChild(
+    current,
+    "children",
+    createPageNode(route.page, childrenIsDefault ? null : route.page, childrenIsDefault),
+  );
 
   for (const slot of Object.values(route.slots ?? {})) {
+    // The slot hangs from the segment of the folder that owns it, which may
+    // have no layout of its own (an `@panel` beside `dashboard/page.tsx`
+    // under only the root layout), so the owner's position wins over its
+    // nearest layout's.
     const ownerPosition =
-      slot.layoutIndex === undefined || slot.layoutIndex < 0
-        ? route.routeSegments.length
-        : (route.layoutTreePositions?.[slot.layoutIndex] ?? route.routeSegments.length);
+      typeof slot.ownerTreePosition === "number"
+        ? slot.ownerTreePosition
+        : slot.layoutIndex === undefined || slot.layoutIndex < 0
+          ? route.routeSegments.length
+          : (route.layoutTreePositions?.[slot.layoutIndex] ?? route.routeSegments.length);
     const owner = nodesByPosition.get(ownerPosition) ?? current;
-    const slotRoot = createNode(SLOT_SEGMENT, slot.layout);
+    // An unmatched slot is Next.js's lone `__DEFAULT__` node, holding only
+    // its default (next-app-loader's setSyntheticDefault), so the slot's
+    // layout sets no hints there.
+    const slotIsActive = slot.page !== null && slot.page !== undefined;
+    const slotRoot = createNode(SLOT_SEGMENT, slot.layout, slotIsActive ? slot.layout : null);
     let slotCurrent = slotRoot;
     const slotConfigLayoutsByPosition = modulesByTreePosition(
       slot.configLayouts,
       slot.configLayoutTreePositions,
     );
-    const slotRouteSegments = slot.routeSegments ?? [];
+    // Each route group is its own loader-tree segment, even where the slot's
+    // routeSegments leave it out (a root page inside a group), so the slot's
+    // layouts are placed by its page's folders.
+    const slotRouteSegments =
+      slot.pageDirectorySegments?.map((segment) =>
+        segment === "@children" ? SLOT_SEGMENT : segment,
+      ) ??
+      slot.routeSegments ??
+      [];
     for (const [index, segment] of slotRouteSegments.entries()) {
       const position = index + 1;
       const child = createNode(segment, slotConfigLayoutsByPosition.get(position));
       addChild(slotCurrent, "children", child);
       slotCurrent = child;
     }
-    addChild(slotCurrent, "children", createNode(PAGE_SEGMENT, slot.page ?? slot.default));
+    addChild(
+      slotCurrent,
+      "children",
+      createPageNode(slot.page ?? slot.default, slot.page, !slotIsActive),
+    );
     addChild(owner, slot.name, slotRoot);
   }
 
@@ -243,9 +346,16 @@ function computePrefetchHints(
   headInlineState: { inlined: boolean },
   config: ResolvedPrefetchInliningConfig,
 ): number {
-  const currentGzipSize = node.prefetchSize;
+  // A segment with static prefetching disabled has no static response of its
+  // own. It contributes no bytes and passes its parent's offer through to its
+  // children, but can't end a bundle chain itself. Ported from Next.js:
+  // collectPrefetchHintsImpl in
+  // packages/next/src/server/app-render/collect-segment-data.tsx
+  const isStaticPrefetchDisabled = (node.prefetchHints & PREFETCH_DISABLED) !== 0;
+  const currentGzipSize = isStaticPrefetchDisabled ? null : node.prefetchSize;
   const sizeToInline =
     currentGzipSize !== null && currentGzipSize < config.maxSize ? currentGzipSize : null;
+  const sizeToOfferChild = isStaticPrefetchDisabled ? parentGzipSize : sizeToInline;
 
   let didInlineIntoChild = false;
   let acceptingChildInlinedBytes = 0;
@@ -254,7 +364,7 @@ function computePrefetchHints(
 
   for (const child of Object.values(node.slots ?? {})) {
     hasChildren = true;
-    const childParentSize = didInlineIntoChild ? null : sizeToInline;
+    const childParentSize = didInlineIntoChild ? null : sizeToOfferChild;
     const childInlinedBytes = computePrefetchHints(child, childParentSize, headInlineState, config);
 
     if ((child.prefetchHints & PARENT_INLINED_INTO_SELF) !== 0) {
@@ -275,11 +385,12 @@ function computePrefetchHints(
   }
 
   let inlinedBytes = didInlineIntoChild ? acceptingChildInlinedBytes : smallestChildInlinedBytes;
-  const isBundleTerminal = !didInlineIntoChild;
+  const isBundleTerminal = !didInlineIntoChild && !isStaticPrefetchDisabled;
   if (
     !headInlineState.inlined &&
     isBundleTerminal &&
     node.name === PAGE_SEGMENT &&
+    !node.isDefault &&
     inlinedBytes + HEAD_INLINE_SIZE < config.maxBundleSize
   ) {
     hints |= HEAD_INLINED_INTO_SELF;
@@ -288,7 +399,10 @@ function computePrefetchHints(
   }
 
   if (parentGzipSize !== null) {
-    if (inlinedBytes + parentGzipSize < config.maxBundleSize) {
+    // A disabled segment only passes its parent through: a child must have
+    // accepted the data for it to count as inlined here.
+    const canAcceptParent = !isStaticPrefetchDisabled || didInlineIntoChild;
+    if (canAcceptParent && inlinedBytes + parentGzipSize < config.maxBundleSize) {
       hints |= PARENT_INLINED_INTO_SELF;
       inlinedBytes += parentGzipSize;
     }
@@ -328,12 +442,21 @@ export async function createRouteTreePrefetchResponse(
   options: RouteTreePrefetchResponseOptions = {},
 ): Promise<Response> {
   const tree = await buildTree(route);
+  propagateSubtreeHints(tree);
+  const headInlineState = { inlined: false };
   computePrefetchHints(
     tree,
     null,
-    { inlined: false },
+    headInlineState,
     resolvePrefetchInliningConfig(options.prefetchInlining),
   );
+  if (options.prefetchInlining && !headInlineState.inlined) {
+    // No page could take the head (e.g. every page has prefetching
+    // disabled), so the client fetches it separately, as in Next.js's
+    // collectPrefetchHints. Next.js computes head hints only with
+    // prefetch inlining enabled.
+    tree.prefetchHints |= HEAD_OUTLINED;
+  }
   const headers = new Headers({
     "Cache-Control": "no-store",
     "Content-Type": VINEXT_RSC_CONTENT_TYPE,

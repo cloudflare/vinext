@@ -8,7 +8,7 @@ We use [OpenCode](https://opencode.ai) with Opus 4.8 at high reasoning effort fo
 
 ## Before you open a PR
 
-1. **Run the test suite.** `pnpm test` runs Vitest. `pnpm run test:e2e` runs Playwright.
+1. **Run targeted tests locally.** Use `pnpm test <test-file>` for relevant Vitest tests and `PLAYWRIGHT_PROJECT=<name> pnpm run test:e2e` for a Playwright project. See [Running Tests](AGENTS.md#running-tests) for details; CI runs the full suite.
 2. **Add tests for new functionality.** Unit tests go in `tests/*.test.ts`. Browser-level tests go in `tests/e2e/`.
 3. **Run the static checks.** `pnpm run check` runs formatting, linting, and type checks via Vite+.
 4. **Read `AGENTS.md`.** It has the architecture context, key gotchas, and development workflow that will save you (and your AI) time.

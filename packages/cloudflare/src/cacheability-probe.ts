@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
+  CACHEABILITY_RENDER_ERROR_REASON,
   cacheabilityManifestRouteKey,
   cacheabilityRequestIdentity,
   cacheabilityRoutePathname,
@@ -20,11 +21,12 @@ import {
   VINEXT_PRERENDER_SECRET_HEADER,
 } from "vinext/internal/server/headers";
 import { VINEXT_CDN_BUILD_ID_HEADER } from "./cache/cdn-build-id.js";
-import type { CdnWarmTarget } from "./cdn-warm.js";
+import { buildWarmupUrl, type CdnWarmTarget } from "./cdn-warm.js";
 import {
   cacheabilityManifestByteLimitError,
   MAX_CACHEABILITY_MANIFEST_BYTES,
 } from "./cacheability-manifest-limits.js";
+import { isUnknownRecord } from "./utils/cache-control-metadata.js";
 
 export const DEFAULT_CACHEABILITY_PROBE_PHASE_TIMEOUT_MS = 120_000;
 export const DEFAULT_CACHEABILITY_PROBE_RETRIES = 2;
@@ -140,8 +142,11 @@ function isRetryableProbeHttpStatus(status: number): boolean {
   return status === 404 || status === 408 || status === 429 || status >= 502;
 }
 
-export function readPrerenderSecret(root: string): string {
-  const manifestPath = path.join(root, "dist", "server", "vinext-server.json");
+export function readPrerenderSecret(
+  root: string,
+  serverDir = path.join(root, "dist", "server"),
+): string {
+  const manifestPath = path.join(serverDir, "vinext-server.json");
   const parsed = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as unknown;
   const secret =
     parsed && typeof parsed === "object" && !Array.isArray(parsed)
@@ -149,7 +154,7 @@ export function readPrerenderSecret(root: string): string {
       : undefined;
   if (typeof secret !== "string" || secret.length === 0) {
     throw new Error(
-      "Cannot probe staged Worker cacheability because dist/server/vinext-server.json does not contain a prerender secret. Rebuild the app before deploying.",
+      `Cannot probe staged Worker cacheability because ${path.relative(root, manifestPath)} does not contain a prerender secret. Rebuild the app before deploying.`,
     );
   }
   return secret;
@@ -182,11 +187,43 @@ async function readProbeEnvelope(response: Response): Promise<ProbePayload> {
     reader.releaseLock();
   }
 
+  let payload: unknown;
   try {
-    return JSON.parse(Buffer.concat(chunks, bytes).toString("utf8")) as ProbePayload;
+    payload = JSON.parse(Buffer.concat(chunks, bytes).toString("utf8"));
   } catch {
     throw new Error("probe returned invalid JSON");
   }
+  // An envelope that doesn't match is rejected as invalid, like one without a version.
+  return isProbePayload(payload) ? payload : {};
+}
+
+function isProbePayload(value: unknown): value is ProbePayload {
+  if (!isUnknownRecord(value)) return false;
+  const {
+    dynamicUsage,
+    explicitConfigCachePolicy,
+    phaseTimedOut,
+    rendererStatic,
+    retryable,
+    scope,
+    status,
+    terminal,
+    version,
+  } = value;
+  return (
+    (dynamicUsage === undefined || dynamicUsage === true) &&
+    (explicitConfigCachePolicy === undefined || explicitConfigCachePolicy === true) &&
+    (phaseTimedOut === undefined || typeof phaseTimedOut === "boolean") &&
+    (rendererStatic === undefined || typeof rendererStatic === "boolean") &&
+    (retryable === undefined || retryable === true) &&
+    (scope === undefined || scope === "identity" || scope === "pattern") &&
+    (status === undefined || typeof status === "number") &&
+    (terminal === undefined || terminal === true) &&
+    (version === undefined || typeof version === "number") &&
+    ["kind", "pattern", "reason", "routePathname", "state"].every(
+      (key) => value[key] === undefined || typeof value[key] === "string",
+    )
+  );
 }
 
 async function probeTarget(options: {
@@ -233,7 +270,7 @@ async function probeTarget(options: {
     let timedOutBy: "phase" | "request" | null = null;
     let retryUntilDeadline = false;
     try {
-      const url = new URL(options.target.pathname, options.targetUrl);
+      const url = buildWarmupUrl(options.targetUrl, options.target.pathname);
       url.searchParams.set(VINEXT_CACHEABILITY_PROBE_QUERY_PARAM, `${probeId}-${attempt}`);
       const request = (async () => {
         const response = await options.fetchImpl(url, {
@@ -346,6 +383,8 @@ export async function probeStagedWorkerCacheability(options: {
   retries?: number;
   retryDelayMs?: number;
   root: string;
+  /** Holds vinext-server.json: `<build.outDir>/server`, `dist/server` by default. */
+  serverDir?: string;
   targets: readonly CdnWarmTarget[];
   targetUrl: string;
   timeoutMs?: number;
@@ -354,7 +393,7 @@ export async function probeStagedWorkerCacheability(options: {
   /** @internal Apply stricter artifact bounds for focused coordinator tests. */
   manifestLimits?: { maxBytes?: number };
 }): Promise<CacheabilityProbeResult> {
-  const secret = readPrerenderSecret(options.root);
+  const secret = readPrerenderSecret(options.root, options.serverDir);
   const concurrency = Math.max(1, options.concurrency ?? 25);
   const retries = Math.max(0, options.retries ?? DEFAULT_CACHEABILITY_PROBE_RETRIES);
   const retryDelayMs = Math.max(
@@ -645,7 +684,7 @@ export async function probeStagedWorkerCacheability(options: {
       return "done";
     }
     const target = group.primary;
-    const request = new Request(new URL(target.pathname, options.targetUrl), {
+    const request = new Request(buildWarmupUrl(options.targetUrl, target.pathname), {
       headers: target.headers,
     });
     const identity = cacheabilityRequestIdentity(request);
@@ -715,8 +754,10 @@ export async function probeStagedWorkerCacheability(options: {
     if (
       result.state === "probe-failed" &&
       result.kind === "app-page" &&
-      result.status! >= 500 &&
-      result.reason === `route returned HTTP ${result.status}` &&
+      // A render error after the shell streamed with a 200 fails the page as
+      // one before it does.
+      ((result.status! >= 500 && result.reason === `route returned HTTP ${result.status}`) ||
+        result.reason === CACHEABILITY_RENDER_ERROR_REASON) &&
       target.route &&
       // A route the request stage may not move to, or a move without its
       // concrete pathname, fails as any other resolution below.

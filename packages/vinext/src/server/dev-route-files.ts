@@ -1,7 +1,11 @@
 import path from "pathslash";
 import type { ValidFileMatcher } from "../routing/file-matcher.js";
 import { isPathInside } from "../utils/path.js";
-import { matchMetadataFileBaseName, METADATA_FILE_MAP } from "./metadata-routes.js";
+import {
+  matchMetadataFile,
+  matchMetadataFileBaseName,
+  METADATA_FILE_MAP,
+} from "./metadata-routes.js";
 
 const APP_ROUTER_STRUCTURE_FILES = [
   "page",
@@ -52,7 +56,7 @@ function isRootGlobalError(parts: readonly string[], matcher: ValidFileMatcher):
   return baseName === "global-error" && matcher.extensionRegex.test(fileName);
 }
 
-function isMetadataRouteFile(parts: readonly string[]): boolean {
+function isMetadataRouteFile(parts: readonly string[], pageExtensions: readonly string[]): boolean {
   const fileName = parts[parts.length - 1];
   if (!fileName) return false;
 
@@ -68,15 +72,10 @@ function isMetadataRouteFile(parts: readonly string[]): boolean {
     );
   }
 
-  const { baseName, extension } = stripLastExtension(fileName);
-  if (!extension) return false;
-
   const routePrefix = visibleRoutePrefix(parts);
   for (const [metaType, config] of Object.entries(METADATA_FILE_MAP)) {
-    if (!matchMetadataFileBaseName(metaType, baseName)) continue;
-    if (!config.nestable && routePrefix !== "") return false;
-    if (config.staticExtensions.includes(extension)) return true;
-    if (config.dynamicExtensions.includes(extension)) return true;
+    if (!config.nestable && routePrefix !== "") continue;
+    if (matchMetadataFile(metaType, fileName, pageExtensions)) return true;
   }
 
   return false;
@@ -98,6 +97,6 @@ export function shouldInvalidateAppRouteFile(
   return (
     isAppRouterStructureFile(fileName, matcher) ||
     isRootGlobalError(parts, matcher) ||
-    isMetadataRouteFile(parts)
+    isMetadataRouteFile(parts, matcher.extensions)
   );
 }

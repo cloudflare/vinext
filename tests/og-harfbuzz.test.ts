@@ -34,11 +34,19 @@ function createTransform(command: "build" | "serve", root: string): TransformHan
     root,
     command,
   });
-  const { handler } = plugin.transform as { handler: TransformHandler };
+  if (!plugin.transform || typeof plugin.transform === "function") {
+    throw new Error("Expected transform handler");
+  }
+  const { handler } = plugin.transform;
   const error = (message: string): never => {
     throw new Error(message);
   };
-  return (code, id, environment) => handler.call({ environment, error }, code, id);
+  return (code, id, environment) =>
+    handler.call({ environment, error } as never, code, id, {
+      moduleType: "js",
+      rawId: id,
+      attributes: {},
+    }) as ReturnType<TransformHandler>;
 }
 
 let copyCount = 0;
@@ -84,7 +92,9 @@ register(
     encodeURIComponent(\`
       import { fileURLToPath, pathToFileURL } from "node:url";
       export async function resolve(specifier, context, next) {
-        if (/^[A-Za-z]:[\\\\\\\\/]/.test(specifier)) specifier = pathToFileURL(specifier).href;
+        if (/^[A-Za-z]:[\\\\\\\\/]/.test(specifier)) {
+          specifier = specifier.replace(/^[^?]+/, (file) => pathToFileURL(file).href);
+        }
         return next(specifier, context);
       }
       export async function load(url, context, next) {

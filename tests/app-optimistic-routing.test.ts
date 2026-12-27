@@ -1,16 +1,21 @@
 import { describe, expect, it } from "vite-plus/test";
-import { createElement, Suspense } from "react";
+import { createElement, isValidElement, Suspense } from "react";
 import {
   AppElementsWire,
   APP_PREFETCH_LOADING_SHELL_MARKER_KEY,
+  APP_STREAMING_METADATA_BODY_ID_PREFIX,
+  readOptimisticStateKeyRebinder,
   type AppElements,
 } from "../packages/vinext/src/server/app-elements.js";
 import {
   canCommitOptimisticRouteTemplate,
   createOptimisticRouteElements,
   createOptimisticRouteTemplate,
+  createOptimisticRouteTemplateStore,
   getOptimisticPrefetchSourceKey,
   getOptimisticRouteTemplateKey,
+  isOptimisticRoutePredictionMismatch,
+  keepOptimisticStreamingMetadata,
   matchOptimisticRouteManifestRoute,
   resolveOptimisticNavigationParamsForHref,
   resolveOptimisticNavigationPayload,
@@ -22,7 +27,9 @@ import type {
   RouteManifestRoute,
   RouteManifestSlotBinding,
 } from "../packages/vinext/src/routing/app-route-graph.js";
+import { resolveAppPageNavigationParams } from "../packages/vinext/src/server/app-page-navigation-params.js";
 import {
+  createBfcacheChildSegmentStateKey,
   createNestedBfcacheSlotSegmentId,
   deriveBfcacheSegmentIdentity,
 } from "../packages/vinext/src/server/bfcache-identity.js";
@@ -125,6 +132,7 @@ function createBlogElements(): AppElements {
       interceptionContext: null,
       layoutIds: ["layout:/"],
       rootLayoutTreePath: "/",
+      routeGraphId: "route:/blog/:slug",
       routeId,
     }),
     [pageId]: createElement("article", null, "Post 1"),
@@ -136,14 +144,18 @@ function createBlogElements(): AppElements {
   };
 }
 
-function createBlogLoadingShellElements(): AppElements {
-  const routeId = AppElementsWire.encodeRouteId("/blog/post-1", null);
-  const pageId = AppElementsWire.encodePageId("/blog/post-1", null);
+function createBlogLoadingShellElements(
+  renderedPath = "/blog/post-1",
+  routeGraphId = "route:/blog/:slug",
+): AppElements {
+  const routeId = AppElementsWire.encodeRouteId(renderedPath, null);
+  const pageId = AppElementsWire.encodePageId(renderedPath, null);
   return {
     ...AppElementsWire.createMetadataEntries({
       interceptionContext: null,
       layoutIds: ["layout:/"],
       rootLayoutTreePath: "/",
+      routeGraphId,
       routeId,
     }),
     [APP_PREFETCH_LOADING_SHELL_MARKER_KEY]: "LoadingBoundary",
@@ -171,6 +183,7 @@ function createSettingsLoadingShellElements(): AppElements {
       interceptionContext: null,
       layoutIds: ["layout:/"],
       rootLayoutTreePath: "/",
+      routeGraphId: "route:/settings",
       routeId,
     }),
     [APP_PREFETCH_LOADING_SHELL_MARKER_KEY]: "LoadingBoundary",
@@ -186,7 +199,7 @@ describe("App Router optimistic routing", () => {
     expect(
       matchOptimisticRouteManifestRoute({
         basePath: "",
-        href: "/blog/post-1.rsc?_rsc=abc",
+        href: "/blog/post-1?_rsc=abc",
         routeManifest: routes,
       }),
     ).toMatchObject({
@@ -257,7 +270,7 @@ describe("App Router optimistic routing", () => {
     const template = createOptimisticRouteTemplate({
       basePath: "",
       elements,
-      href: "/blog/post-1.rsc?_rsc=abc",
+      href: "/blog/post-1?_rsc=abc",
       interceptionContext: null,
       mountedSlotsHeader: null,
       routeManifest,
@@ -296,6 +309,149 @@ describe("App Router optimistic routing", () => {
     expect(navigationPayload?.elements[pageId]).not.toBe(elements[pageId]);
   });
 
+  // Learns a template for `learnedHref`, which `routeGraphId` renders, whose
+  // page identity is keyed by `segmentKeys`, then renders it optimistically
+  // for `targetHref`.
+  function reifyLearnedTemplate(options: {
+    learnedHref: string;
+    routeGraphId: string;
+    routeManifest: RouteManifest;
+    segmentKeys: (href: string) => readonly string[];
+    targetHref: string;
+  }) {
+    const routeId = AppElementsWire.encodeRouteId(options.learnedHref, null);
+    const pageId = AppElementsWire.encodePageId(options.learnedHref, null);
+    const pageIdentity = (href: string) =>
+      deriveBfcacheSegmentIdentity({
+        boundSegmentKey: JSON.stringify(options.segmentKeys(href)),
+        graphId: "page",
+        kind: "page",
+        rootBoundaryId: null,
+      });
+    const elements: AppElements = {
+      ...AppElementsWire.createMetadataEntries({
+        bfcacheSegmentIdentities: { [pageId]: pageIdentity(options.learnedHref) },
+        interceptionContext: null,
+        layoutIds: ["layout:/"],
+        rootLayoutTreePath: "/",
+        routeGraphId: options.routeGraphId,
+        routeId,
+      }),
+      [pageId]: createElement("article", null, "Page"),
+      [routeId]: createElement(
+        Suspense,
+        { fallback: createElement("p", null, "Loading...") },
+        createElement("section", null, "Page slot"),
+      ),
+    };
+    const template = createOptimisticRouteTemplate({
+      basePath: "",
+      elements,
+      href: options.learnedHref,
+      interceptionContext: null,
+      mountedSlotsHeader: null,
+      routeManifest: options.routeManifest,
+    });
+    if (template === null) throw new Error("Expected optimistic route template");
+
+    const payload = resolveOptimisticNavigationPayload({
+      basePath: "",
+      href: options.targetHref,
+      interceptionContext: null,
+      mountedSlotsHeader: null,
+      routeManifest: options.routeManifest,
+      templates: new Map([
+        [
+          getOptimisticRouteTemplateKey({
+            interceptionContext: null,
+            mountedSlotsHeader: null,
+            routeId: template.routeId,
+          }),
+          template,
+        ],
+      ]),
+    });
+    if (payload === null) throw new Error("Expected optimistic payload");
+    expect(AppElementsWire.readMetadata(payload.elements).bfcacheSegmentIdentities).toEqual({
+      [pageId]: pageIdentity(options.targetHref),
+    });
+    return { elements, pageId, pageIdentity, payload, routeId, template };
+  }
+
+  it("rebinds a learned template's BFCache state keys to the target params", () => {
+    // Like Next.js's reifyRouteTree: a template learned from /blog/post-1 keys
+    // /blog/post-2's segments by post-2, so its optimistic segments don't take
+    // over post-1's retained entry.
+    const { elements, pageId, pageIdentity, payload, routeId, template } = reifyLearnedTemplate({
+      learnedHref: "/blog/post-1",
+      routeGraphId: "route:/blog/:slug",
+      routeManifest: blogManifest(),
+      segmentKeys: (href) => ["blog", `slug|${href.slice("/blog/".length)}|d`],
+      targetHref: "/blog/post-2",
+    });
+    // A level without a layout keeps a fixed key inside the learned tree. The
+    // shell carries the function that rebinds it.
+    const rebind = readOptimisticStateKeyRebinder(payload.elements);
+    expect(
+      rebind?.(createBfcacheChildSegmentStateKey(JSON.stringify(["blog", "slug|post-1|d"]))),
+    ).toBe(createBfcacheChildSegmentStateKey(JSON.stringify(["blog", "slug|post-2|d"])));
+    // The learned template itself is unchanged.
+    expect(AppElementsWire.readMetadata(template.elements).bfcacheSegmentIdentities).toEqual({
+      [pageId]: pageIdentity("/blog/post-1"),
+    });
+    // Its own URL keeps the learned keys.
+    const ownElements = createOptimisticRouteElements(template);
+    expect(ownElements[routeId]).toBe(elements[routeId]);
+    expect(readOptimisticStateKeyRebinder(ownElements)).toBeNull();
+  });
+
+  it("rebinds an optional catch-all that matches nothing in either direction", () => {
+    const routeManifest = manifest([
+      route({
+        id: "route:/docs/:parts*",
+        isDynamic: true,
+        paramNames: ["parts"],
+        pattern: "/docs/:parts*",
+        patternParts: ["docs", ":parts*"],
+      }),
+    ]);
+    // An optional catch-all that matches nothing binds "".
+    const segmentKeys = (href: string) => ["docs", `parts|${href.slice("/docs/".length)}|oc`];
+    reifyLearnedTemplate({
+      learnedHref: "/docs",
+      routeGraphId: "route:/docs/:parts*",
+      routeManifest,
+      segmentKeys,
+      targetHref: "/docs/a/b",
+    });
+    reifyLearnedTemplate({
+      learnedHref: "/docs/a/b",
+      routeGraphId: "route:/docs/:parts*",
+      routeManifest,
+      segmentKeys,
+      targetHref: "/docs",
+    });
+  });
+
+  it("rebinds params whose names hold the token separator", () => {
+    const routeManifest = manifest([
+      route({
+        id: "route:/blog/:a|b",
+        isDynamic: true,
+        paramNames: ["a|b"],
+        pattern: "/blog/:a|b",
+        patternParts: ["blog", ":a|b"],
+      }),
+    ]);
+    reifyLearnedTemplate({
+      learnedHref: "/blog/post-1",
+      routeGraphId: "route:/blog/:a|b",
+      routeManifest,
+      segmentKeys: (href) => ["blog", `a|b|${href.slice("/blog/".length)}|d`],
+      targetHref: "/blog/post-2",
+    });
+  });
+
   it("includes active parallel slot params in optimistic navigation payloads", () => {
     // Mirrors the immediate pre-dynamic-render assertion in Next.js:
     // test/e2e/app-dir/parallel-route-navigations/parallel-route-navigations.test.ts
@@ -326,12 +482,15 @@ describe("App Router optimistic routing", () => {
         },
       ],
     );
-    const elements = createBlogLoadingShellElements();
+    const elements = createBlogLoadingShellElements(
+      "/vercel/sub/folder",
+      "route:/:teamID/sub/:folder",
+    );
     const template = createOptimisticRouteTemplate({
       allowLoadingShell: true,
       basePath: "",
       elements,
-      href: "/vercel/sub/folder.rsc",
+      href: "/vercel/sub/folder",
       interceptionContext: null,
       mountedSlotsHeader: null,
       routeManifest,
@@ -395,6 +554,7 @@ describe("App Router optimistic routing", () => {
         interceptionContext: null,
         layoutIds: ["layout:/", "layout:/blog"],
         rootLayoutTreePath: "/",
+        routeGraphId: "route:/blog/:slug",
         routeId,
       }),
       [childrenSlotId]: createElement("article", null, "Post 1"),
@@ -408,7 +568,7 @@ describe("App Router optimistic routing", () => {
     const template = createOptimisticRouteTemplate({
       basePath: "",
       elements,
-      href: "/blog/post-1.rsc",
+      href: "/blog/post-1",
       interceptionContext: null,
       mountedSlotsHeader: null,
       routeManifest,
@@ -420,6 +580,192 @@ describe("App Router optimistic routing", () => {
     );
   });
 
+  it("does not learn a template from a payload a rewrite rendered for another route", () => {
+    // app/[locale]/[...rest], app/[locale]/datasets/[id] and
+    // app/[locale]/accounts/[id]/reports, with middleware rewriting `/x` to
+    // `/ja/x`. Next.js learns no pattern from a URL that doesn't match the
+    // route tree it rendered (discoverKnownRoutePart in
+    // segment-cache/optimistic-routes.ts).
+    const routeManifest = manifest([
+      route({
+        id: "route:/:locale/:rest+",
+        isDynamic: true,
+        paramNames: ["locale", "rest"],
+        pattern: "/:locale/:rest+",
+        patternParts: [":locale", ":rest+"],
+      }),
+      route({
+        id: "route:/:locale/datasets/:id",
+        isDynamic: true,
+        paramNames: ["locale", "id"],
+        pattern: "/:locale/datasets/:id",
+        patternParts: [":locale", "datasets", ":id"],
+      }),
+      route({
+        id: "route:/:locale/accounts/:id/reports",
+        isDynamic: true,
+        paramNames: ["locale", "id"],
+        pattern: "/:locale/accounts/:id/reports",
+        patternParts: [":locale", "accounts", ":id", "reports"],
+      }),
+    ]);
+    // `/datasets/x` reads as `[locale]=datasets` + `[...rest]`, but the server
+    // rendered `/ja/datasets/x`.
+    const learn = (elements: AppElements, allowLoadingShell: boolean) =>
+      createOptimisticRouteTemplate({
+        allowLoadingShell,
+        basePath: "",
+        elements,
+        href: "/datasets/x",
+        interceptionContext: null,
+        mountedSlotsHeader: null,
+        routeManifest,
+      });
+    const renderedRouteId = AppElementsWire.encodeRouteId("/ja/datasets/x", null);
+    const metadata = AppElementsWire.createMetadataEntries({
+      interceptionContext: null,
+      layoutIds: ["layout:/"],
+      rootLayoutTreePath: "/",
+      routeGraphId: "route:/:locale/datasets/:id",
+      routeId: renderedRouteId,
+    });
+    const pageId = AppElementsWire.encodePageId("/ja/datasets/x", null);
+
+    const loadingShell = learn(
+      {
+        ...metadata,
+        [APP_PREFETCH_LOADING_SHELL_MARKER_KEY]: "LoadingBoundary",
+        [pageId]: null,
+        [renderedRouteId]: createElement("p", null, "Loading dataset..."),
+      },
+      true,
+    );
+    const fullPrefetch = learn(
+      {
+        ...metadata,
+        [pageId]: createElement("article", null, "Dataset x"),
+        [renderedRouteId]: createElement(
+          Suspense,
+          { fallback: createElement("p", null, "Loading dataset...") },
+          createElement("main", null, "Page slot"),
+        ),
+      },
+      false,
+    );
+    expect(loadingShell?.routeId ?? null).toBeNull();
+    expect(fullPrefetch?.routeId ?? null).toBeNull();
+
+    // So a navigation to `/accounts/a/reports`, which also reads as
+    // `[...rest]`, gets no shell.
+    const templates = new Map<string, OptimisticRouteTemplate>();
+    for (const template of [loadingShell, fullPrefetch]) {
+      if (template === null) continue;
+      templates.set(
+        getOptimisticRouteTemplateKey({
+          interceptionContext: null,
+          mountedSlotsHeader: null,
+          routeId: template.routeId,
+        }),
+        template,
+      );
+    }
+    expect(
+      resolveOptimisticNavigationPayload({
+        basePath: "",
+        href: "/accounts/a/reports",
+        interceptionContext: null,
+        mountedSlotsHeader: null,
+        routeManifest,
+        templates,
+      })?.template.routeId ?? null,
+    ).toBeNull();
+  });
+
+  it("learns a template from a payload a rewrite rendered for the same route", () => {
+    // Next.js checks only static segments against the URL, so a rewrite to
+    // other params of the same route still teaches its pattern.
+    const template = createOptimisticRouteTemplate({
+      allowLoadingShell: true,
+      basePath: "/docs",
+      elements: createBlogLoadingShellElements("/blog/post-2"),
+      href: "/docs/blog/post-1?_rsc=abc",
+      interceptionContext: null,
+      mountedSlotsHeader: null,
+      routeManifest: blogManifest(),
+    });
+
+    expect(template?.routeId).toBe("route:/blog/:slug");
+    expect(template?.params).toEqual({ slug: "post-1" });
+  });
+
+  it("reads a rewritten payload's route from the server, past a static dead end", () => {
+    // The server renders `/dashboard/settings/profile` with the catch-all, as
+    // it falls back from the static `settings` branch.
+    const template = createOptimisticRouteTemplate({
+      allowLoadingShell: true,
+      basePath: "",
+      elements: createBlogLoadingShellElements(
+        "/dashboard/settings/profile",
+        "route:/dashboard/:catchall+",
+      ),
+      href: "/dashboard/foo",
+      interceptionContext: null,
+      mountedSlotsHeader: null,
+      routeManifest: dashboardManifestWithoutProfile(),
+    });
+
+    expect(template?.routeId).toBe("route:/dashboard/:catchall+");
+    expect(template?.params).toEqual({ catchall: ["foo"] });
+  });
+
+  it("reads a rewritten payload's route from the server, not its route path", () => {
+    const routeManifest = manifest([
+      route({ id: "route:/a", isDynamic: false, pattern: "/a", patternParts: ["a"] }),
+      route({
+        id: "route:/:slug",
+        isDynamic: true,
+        paramNames: ["slug"],
+        pattern: "/:slug",
+        patternParts: [":slug"],
+      }),
+    ]);
+    // `/[slug]` serves `/%2561`, whose route path the server decoded once to
+    // `/%61`. That is not the static `/a`.
+    const learn = (href: string) =>
+      createOptimisticRouteTemplate({
+        allowLoadingShell: true,
+        basePath: "",
+        elements: createBlogLoadingShellElements("/%61", "route:/:slug"),
+        href,
+        interceptionContext: null,
+        mountedSlotsHeader: null,
+        routeManifest,
+      });
+
+    expect(learn("/b")?.routeId).toBe("route:/:slug");
+    expect(learn("/a")?.routeId ?? null).toBeNull();
+  });
+
+  it("does not learn a template from a payload that names no route", () => {
+    // Like a payload a boundary rendered, such as a not-found page.
+    const elements = Object.fromEntries(
+      Object.entries(createBlogLoadingShellElements()).filter(
+        ([key]) => key !== AppElementsWire.keys.routeGraphId,
+      ),
+    );
+    const template = createOptimisticRouteTemplate({
+      allowLoadingShell: true,
+      basePath: "",
+      elements,
+      href: "/blog/post-1",
+      interceptionContext: null,
+      mountedSlotsHeader: null,
+      routeManifest: blogManifest(),
+    });
+
+    expect(template).toBeNull();
+  });
+
   it("does not learn routes without a loading boundary", () => {
     const routeManifest = blogManifest();
     const routeId = AppElementsWire.encodeRouteId("/blog/post-1", null);
@@ -428,6 +774,7 @@ describe("App Router optimistic routing", () => {
         interceptionContext: null,
         layoutIds: ["layout:/"],
         rootLayoutTreePath: "/",
+        routeGraphId: "route:/blog/:slug",
         routeId,
       }),
       [routeId]: createElement("main", null, "No loading boundary"),
@@ -437,7 +784,7 @@ describe("App Router optimistic routing", () => {
       createOptimisticRouteTemplate({
         basePath: "",
         elements,
-        href: "/blog/post-1.rsc",
+        href: "/blog/post-1",
         interceptionContext: null,
         mountedSlotsHeader: null,
         routeManifest,
@@ -449,7 +796,7 @@ describe("App Router optimistic routing", () => {
         allowLoadingShell: true,
         basePath: "",
         elements: { ...elements, [routeId]: null },
-        href: "/blog/post-1.rsc",
+        href: "/blog/post-1",
         interceptionContext: null,
         mountedSlotsHeader: null,
         routeManifest,
@@ -461,7 +808,7 @@ describe("App Router optimistic routing", () => {
         allowLoadingShell: true,
         basePath: "",
         elements: { ...elements, [AppElementsWire.encodePageId("/blog/post-1", null)]: null },
-        href: "/blog/post-1.rsc",
+        href: "/blog/post-1",
         interceptionContext: null,
         mountedSlotsHeader: null,
         routeManifest,
@@ -477,7 +824,7 @@ describe("App Router optimistic routing", () => {
       createOptimisticRouteTemplate({
         basePath: "",
         elements,
-        href: "/blog/post-1.rsc",
+        href: "/blog/post-1",
         interceptionContext: null,
         mountedSlotsHeader: null,
         routeManifest,
@@ -488,7 +835,7 @@ describe("App Router optimistic routing", () => {
       allowLoadingShell: true,
       basePath: "",
       elements,
-      href: "/blog/post-1.rsc",
+      href: "/blog/post-1",
       interceptionContext: null,
       mountedSlotsHeader: null,
       routeManifest,
@@ -506,7 +853,7 @@ describe("App Router optimistic routing", () => {
       allowLoadingShell: true,
       basePath: "",
       elements: createSettingsLoadingShellElements(),
-      href: "/settings.rsc",
+      href: "/settings",
       interceptionContext: null,
       mountedSlotsHeader: null,
       routeManifest,
@@ -562,6 +909,7 @@ describe("App Router optimistic routing", () => {
         interceptionContext: null,
         layoutIds: [rootLayoutId, sharedLayoutId],
         rootLayoutTreePath: "/",
+        routeGraphId: "route:/projects/:projectId/activity",
         routeId: "route:/projects/alpha/activity",
       }),
       [APP_PREFETCH_LOADING_SHELL_MARKER_KEY]: "LoadingBoundary",
@@ -684,6 +1032,7 @@ describe("App Router optimistic routing", () => {
         interceptionContext: null,
         layoutIds: [rootLayoutId],
         rootLayoutTreePath: "/",
+        routeGraphId: "route:/docs/:parts+",
         routeId: "route:/docs/source",
       }),
       [APP_PREFETCH_LOADING_SHELL_MARKER_KEY]: "LoadingBoundary",
@@ -791,6 +1140,7 @@ describe("App Router optimistic routing", () => {
           interceptionContext: null,
           layoutIds: [rootLayoutId],
           rootLayoutTreePath: "/",
+          routeGraphId: "route:/:slug",
           routeId: `route:/${sourceSlug}`,
         }),
         [APP_PREFETCH_LOADING_SHELL_MARKER_KEY]: "LoadingBoundary",
@@ -847,6 +1197,213 @@ describe("App Router optimistic routing", () => {
     expect(createTemplate("beta", true).omittedBfcacheSegmentIds).toEqual([]);
   });
 
+  it("reifies an omitted slot page level for the target params", () => {
+    const rootLayoutId = AppElementsWire.encodeLayoutId("/");
+    const sidebarSlotId = AppElementsWire.encodeSlotId("sidebar", "/");
+    // The level below [slug], keyed by the page it renders.
+    const pageSegmentId = createNestedBfcacheSlotSegmentId(sidebarSlotId, 2);
+    const routeId = "route:/:slug";
+    const routeManifest = manifest(
+      [
+        route({
+          id: routeId,
+          isDynamic: true,
+          paramNames: ["slug"],
+          pattern: "/:slug",
+          patternParts: [":slug"],
+          slotIds: [sidebarSlotId],
+        }),
+      ],
+      [
+        {
+          defaultId: null,
+          id: `${routeId}::${sidebarSlotId}`,
+          ownerLayoutId: rootLayoutId,
+          routeId,
+          routeSegments: ["[slug]"],
+          slotId: sidebarSlotId,
+          slotParamNames: ["slug"],
+          slotPatternParts: [":slug"],
+          state: "active",
+        },
+      ],
+      [
+        {
+          id: rootLayoutId,
+          paramNames: [],
+          patternParts: [],
+          rootBoundaryId: null,
+          treePath: "/",
+        },
+      ],
+    );
+    const identityFor = (slug: string) =>
+      deriveBfcacheSegmentIdentity({
+        activeRouteGraphId: null,
+        boundSegmentKey: JSON.stringify([`slug|${slug}|d`, "__PAGE__"]),
+        interceptionTargetRouteGraphId: null,
+        kind: "slot",
+        ownerLayoutGraphId: rootLayoutId,
+        slotGraphId: sidebarSlotId,
+        state: "active",
+      });
+    const currentElements: AppElements = {
+      ...AppElementsWire.createMetadataEntries({
+        bfcacheSegmentIdentities: { [pageSegmentId]: identityFor("alpha") },
+        interceptionContext: null,
+        layoutIds: [rootLayoutId],
+        rootLayoutTreePath: "/",
+        routeId: "route:/alpha",
+      }),
+      [pageSegmentId]: null,
+      [rootLayoutId]: createElement("div", null, "root"),
+    };
+    const template = createOptimisticRouteTemplate({
+      allowLoadingShell: true,
+      basePath: "",
+      elements: {
+        ...AppElementsWire.createMetadataEntries({
+          bfcacheSegmentIdentities: { [pageSegmentId]: identityFor("beta") },
+          interceptionContext: null,
+          layoutIds: [rootLayoutId],
+          rootLayoutTreePath: "/",
+          routeGraphId: routeId,
+          routeId: "route:/beta",
+        }),
+        [APP_PREFETCH_LOADING_SHELL_MARKER_KEY]: "LoadingBoundary",
+        [pageSegmentId]: null,
+        [rootLayoutId]: createElement("div", null, "root"),
+        "page:/:slug": null,
+        "route:/beta": createElement("div", null, "Slot loading"),
+      },
+      href: "/beta",
+      interceptionContext: null,
+      mountedSlotsHeader: "sidebar",
+      routeManifest,
+    });
+    if (template === null) throw new Error("Expected optimistic route template");
+    expect(template.omittedBfcacheSegmentIds).toEqual([pageSegmentId]);
+
+    const canCommit = (slug: string) =>
+      canCommitOptimisticRouteTemplate({
+        currentElements,
+        currentLayoutIds: [rootLayoutId],
+        currentParams: { slug: "alpha" },
+        routeManifest,
+        targetRouteParams: { slug },
+        targetUrlParts: [slug],
+        template,
+      });
+    expect(canCommit("alpha")).toBe(false);
+    expect(canCommit("gamma")).toBe(true);
+  });
+
+  it("does not commit a shell over a page a hidden BFCache entry retains", () => {
+    const rootLayoutId = AppElementsWire.encodeLayoutId("/");
+    const pageId = "page:/rooms/:id";
+    const routeId = "route:/rooms/:id";
+    const routeManifest = manifest(
+      [
+        route({
+          id: routeId,
+          isDynamic: true,
+          paramNames: ["id"],
+          pattern: "/rooms/:id",
+          patternParts: ["rooms", ":id"],
+        }),
+      ],
+      [],
+      [
+        {
+          id: rootLayoutId,
+          paramNames: [],
+          patternParts: [],
+          rootBoundaryId: null,
+          treePath: "/",
+        },
+      ],
+    );
+    const identityFor = (id: string) =>
+      deriveBfcacheSegmentIdentity({
+        boundSegmentKey: JSON.stringify(["rooms", `id|${id}|d`]),
+        graphId: pageId,
+        kind: "page",
+        rootBoundaryId: null,
+      });
+    const elementsFor = (id: string, extra: AppElements) => ({
+      ...AppElementsWire.createMetadataEntries({
+        bfcacheSegmentIdentities: { [pageId]: identityFor(id) },
+        interceptionContext: null,
+        layoutIds: [rootLayoutId],
+        rootLayoutTreePath: "/",
+        routeGraphId: routeId,
+        routeId: `route:/rooms/${id}`,
+      }),
+      [rootLayoutId]: createElement("div", null, "root"),
+      ...extra,
+    });
+    // Room b is shown, learned from b's loading-shell prefetch.
+    const currentElements = elementsFor("b", { [pageId]: createElement("p", null, "Room b") });
+    const template = createOptimisticRouteTemplate({
+      allowLoadingShell: true,
+      basePath: "",
+      elements: elementsFor("b", {
+        [APP_PREFETCH_LOADING_SHELL_MARKER_KEY]: "LoadingBoundary",
+        [pageId]: null,
+        "route:/rooms/b": createElement("p", null, "Loading room"),
+      }),
+      href: "/rooms/b",
+      interceptionContext: null,
+      mountedSlotsHeader: null,
+      routeManifest,
+    });
+    if (template === null) throw new Error("Expected optimistic route template");
+    const templates = new Map([
+      [
+        getOptimisticRouteTemplateKey({
+          interceptionContext: null,
+          mountedSlotsHeader: null,
+          routeId: template.routeId,
+        }),
+        template,
+      ],
+    ]);
+
+    // Room a's page is retained in a hidden entry.
+    const retained = new Set([identityFor("a"), identityFor("b")]);
+    const canCommit = (id: string, shownElements?: AppElements) => {
+      const payload = resolveOptimisticNavigationPayload({
+        basePath: "",
+        href: `/rooms/${id}`,
+        interceptionContext: null,
+        mountedSlotsHeader: null,
+        routeManifest,
+        templates,
+      });
+      if (payload === null) throw new Error("Expected optimistic navigation payload");
+      return canCommitOptimisticRouteTemplate({
+        currentElements,
+        currentLayoutIds: [rootLayoutId],
+        currentParams: { id: "b" },
+        isBfcacheIdentityRetained: (identity) => retained.has(identity),
+        routeManifest,
+        shownElements,
+        targetElements: payload.elements,
+        targetRouteParams: payload.routeParams,
+        targetUrlParts: payload.urlParts,
+        template: payload.template,
+      });
+    };
+    expect(canCommit("a")).toBe(false);
+    expect(canCommit("c")).toBe(true);
+    // The shown page's identity never blocks its own shell.
+    expect(canCommit("b")).toBe(true);
+    // Once an earlier shell in the navigation shows room c, room b is hidden.
+    const shownC = elementsFor("c", { [pageId]: null });
+    expect(canCommit("b", shownC)).toBe(false);
+    expect(canCommit("c", shownC)).toBe(true);
+  });
+
   it("reifies omitted empty slot branches", () => {
     const rootLayoutId = AppElementsWire.encodeLayoutId("/");
     const sidebarSlotId = AppElementsWire.encodeSlotId("sidebar", "/");
@@ -897,6 +1454,7 @@ describe("App Router optimistic routing", () => {
       interceptionContext: null,
       layoutIds: [rootLayoutId],
       rootLayoutTreePath: "/",
+      routeGraphId: routeId,
       routeId,
     });
     const currentElements: AppElements = {
@@ -941,7 +1499,7 @@ describe("App Router optimistic routing", () => {
       allowLoadingShell: true,
       basePath: "",
       elements: createBlogLoadingShellElements(),
-      href: "/blog/post-1.rsc",
+      href: "/blog/post-1",
       interceptionContext: null,
       mountedSlotsHeader: "modal",
       routeManifest,
@@ -950,7 +1508,7 @@ describe("App Router optimistic routing", () => {
       allowLoadingShell: true,
       basePath: "",
       elements: createBlogLoadingShellElements(),
-      href: "/blog/post-2.rsc",
+      href: "/blog/post-2",
       interceptionContext: null,
       mountedSlotsHeader: "drawer",
       routeManifest,
@@ -1002,7 +1560,7 @@ describe("App Router optimistic routing", () => {
   });
 
   it("scopes prefetch source learning by current router context", () => {
-    const cacheKey = "/blog/post-1.rsc\0/feed";
+    const cacheKey = "/blog/post-1\0/feed";
 
     expect(
       getOptimisticPrefetchSourceKey({
@@ -1040,7 +1598,7 @@ describe("App Router optimistic routing", () => {
       allowLoadingShell: true,
       basePath: "",
       elements,
-      href: "/blog/post-1.rsc",
+      href: "/blog/post-1",
       interceptionContext: "/feed",
       mountedSlotsHeader: null,
       routeManifest,
@@ -1057,5 +1615,397 @@ describe("App Router optimistic routing", () => {
         templates: new Map(),
       }),
     ).toBeNull();
+  });
+});
+
+describe("optimistic route template store", () => {
+  function storedTemplate(routeId: string): OptimisticRouteTemplate {
+    return {
+      elements: {},
+      mountedSlotsHeader: null,
+      omittedBfcacheSegmentIds: [],
+      omittedLayoutIds: [],
+      pageElementIds: [],
+      params: {},
+      routeId,
+    };
+  }
+
+  function deferredLearning() {
+    let resolve!: (template: OptimisticRouteTemplate) => void;
+    const learned = new Promise<OptimisticRouteTemplate>((done) => {
+      resolve = done;
+    });
+    return {
+      learnTemplate: async () => {
+        const template = await learned;
+        return { key: template.routeId, template };
+      },
+      resolve,
+    };
+  }
+
+  it("keeps a learned template and its source until cleared", async () => {
+    const store = createOptimisticRouteTemplateStore();
+    const template = storedTemplate("route:/posts/[id]");
+
+    await store.learn("source:/posts/1", async () => ({ key: template.routeId, template }));
+
+    expect(store.templates.get(template.routeId)).toBe(template);
+    expect(store.hasSource("source:/posts/1")).toBe(true);
+
+    store.clear();
+
+    expect(store.templates.size).toBe(0);
+    expect(store.hasSource("source:/posts/1")).toBe(false);
+  });
+
+  it("does not let a learning started before a clear repopulate the store", async () => {
+    const store = createOptimisticRouteTemplateStore();
+    const learning = deferredLearning();
+
+    const pending = store.learn("source:/posts/1", learning.learnTemplate);
+    expect(store.hasSource("source:/posts/1")).toBe(true);
+
+    store.clear();
+    expect(store.pendingLearning()).toEqual([]);
+    learning.resolve(storedTemplate("route:/posts/[id]"));
+    await pending;
+
+    expect(store.templates.size).toBe(0);
+    expect(store.hasSource("source:/posts/1")).toBe(false);
+  });
+
+  it("keeps a source learned again after a clear while the earlier learning settles", async () => {
+    const store = createOptimisticRouteTemplateStore();
+    const earlier = deferredLearning();
+    const later = deferredLearning();
+    const template = storedTemplate("route:/posts/[id]");
+
+    const earlierPending = store.learn("source:/posts/1", earlier.learnTemplate);
+    store.clear();
+    const laterPending = store.learn("source:/posts/1", later.learnTemplate);
+
+    earlier.resolve(storedTemplate("route:/posts/[id]"));
+    await earlierPending;
+    expect(store.pendingLearning()).toEqual([laterPending]);
+
+    later.resolve(template);
+    await laterPending;
+    expect(store.templates.get(template.routeId)).toBe(template);
+    expect(store.hasSource("source:/posts/1")).toBe(true);
+  });
+
+  it("stops predicting a retired route and never learns it again", async () => {
+    // Next.js marks the pattern with hasDynamicRewrite (markRouteEntryAsDynamicRewrite
+    // in segment-cache/cache.ts), and discoverKnownRoutePart keeps that pattern.
+    const store = createOptimisticRouteTemplateStore();
+    const retired = storedTemplate("route:/:locale/datasets/:id");
+    const other = storedTemplate("route:/posts/[id]");
+    await store.learn("source:/en/datasets/x", async () => ({ key: "retired", template: retired }));
+    await store.learn("source:/en/datasets/x+slots", async () => ({
+      key: "retired-with-slots",
+      template: retired,
+    }));
+    await store.learn("source:/posts/1", async () => ({ key: "other", template: other }));
+
+    store.retire(retired.routeId, store.getRetirementEpoch());
+
+    expect([...store.templates.keys()]).toEqual(["other"]);
+    expect(store.hasSource("source:/en/datasets/x")).toBe(true);
+
+    // Nor from the same prefetch learned again after a clear (a refresh or a
+    // server action), which Next.js's known routes survive too.
+    store.clear();
+    await store.learn("source:/en/datasets/x", async () => ({ key: "retired", template: retired }));
+    expect(store.templates.size).toBe(0);
+    expect(store.hasSource("source:/en/datasets/x")).toBe(true);
+
+    // An HMR refresh resets them, as Next.js's resetKnownRoutes does.
+    store.clear();
+    store.forgetRetiredRoutes();
+    await store.learn("source:/en/datasets/x", async () => ({ key: "retired", template: retired }));
+    expect(store.templates.get("retired")).toBe(retired);
+  });
+
+  it("drops a learning of a retired route that was in flight", async () => {
+    const store = createOptimisticRouteTemplateStore();
+    const learning = deferredLearning();
+    const pending = store.learn("source:/en/datasets/x", learning.learnTemplate);
+
+    store.retire("route:/:locale/datasets/:id", store.getRetirementEpoch());
+    learning.resolve(storedTemplate("route:/:locale/datasets/:id"));
+    await pending;
+
+    expect(store.templates.size).toBe(0);
+  });
+
+  it("ignores a retirement predicted before an HMR refresh reset the retired routes", async () => {
+    const store = createOptimisticRouteTemplateStore();
+    const template = storedTemplate("route:/:locale/datasets/:id");
+    await store.learn("source:/en/datasets/x", async () => ({ key: "datasets", template }));
+    const epochBeforeHmr = store.getRetirementEpoch();
+
+    // The navigation's payload resolves after the HMR refresh.
+    store.clear();
+    store.forgetRetiredRoutes();
+    store.retire(template.routeId, epochBeforeHmr);
+
+    await store.learn("source:/en/datasets/x", async () => ({ key: "datasets", template }));
+    expect(store.templates.get("datasets")).toBe(template);
+  });
+});
+
+describe("isOptimisticRoutePredictionMismatch", () => {
+  // app/[locale]/[...rest] and app/[locale]/datasets/[id], with middleware
+  // rewriting `/x` to `/ja/x`.
+  const payload = (renderedPathname: string, routeGraphId: string | null): AppElements =>
+    AppElementsWire.createMetadataEntries({
+      interceptionContext: null,
+      layoutIds: ["layout:/"],
+      rootLayoutTreePath: "/",
+      routeGraphId,
+      routeId: AppElementsWire.encodeRouteId(renderedPathname, null),
+    });
+  const datasetRoute = "route:/:locale/datasets/:id";
+
+  it("flags a payload a rewrite rendered with another route than the predicted one", () => {
+    // `/accounts/datasets/y` reads as `[locale]=accounts` + `datasets/[id]`,
+    // but the server rendered `/ja/accounts/datasets/y` with `[...rest]`.
+    expect(
+      isOptimisticRoutePredictionMismatch({
+        elements: payload("/ja/accounts/datasets/y", "route:/:locale/:rest+"),
+        predictedRouteId: datasetRoute,
+        predictedRouteParamNames: ["locale", "id"],
+        predictedParams: { locale: "accounts", id: "y" },
+        renderedParams: { locale: "ja", rest: ["accounts", "datasets", "y"] },
+      }),
+    ).toBe(true);
+  });
+
+  it("flags a payload a rewrite rendered with the predicted route but other params", () => {
+    // `/xx/datasets/y` reads as `[locale]=xx`, but middleware rewrote it to
+    // `/ja/datasets/y`: same route, another param value. Next.js marks the
+    // pattern too (doSegmentsMatch compares param values).
+    expect(
+      isOptimisticRoutePredictionMismatch({
+        elements: payload("/ja/datasets/y", datasetRoute),
+        predictedRouteId: datasetRoute,
+        predictedRouteParamNames: ["locale", "id"],
+        predictedParams: { locale: "xx", id: "y" },
+        renderedParams: { locale: "ja", id: "y" },
+      }),
+    ).toBe(true);
+    expect(
+      isOptimisticRoutePredictionMismatch({
+        elements: payload("/xx/datasets/y", datasetRoute),
+        predictedRouteId: datasetRoute,
+        predictedRouteParamNames: ["locale", "id"],
+        predictedParams: { locale: "xx", id: "y" },
+        renderedParams: { locale: "xx" },
+      }),
+    ).toBe(true);
+    expect(
+      isOptimisticRoutePredictionMismatch({
+        elements: payload("/docs/a/c", "route:/docs/:slug+"),
+        predictedRouteId: "route:/docs/:slug+",
+        predictedRouteParamNames: ["slug"],
+        predictedParams: { slug: ["a", "b"] },
+        renderedParams: { slug: ["a", "c"] },
+      }),
+    ).toBe(true);
+  });
+
+  it("compares an optional catch-all the URL leaves empty", () => {
+    const docsRoute = "route:/docs/:slug*";
+    const check = (
+      predictedParams: Record<string, string | string[]>,
+      renderedParams: Record<string, string | string[]>,
+    ) =>
+      isOptimisticRoutePredictionMismatch({
+        elements: payload("/docs", docsRoute),
+        predictedRouteId: docsRoute,
+        predictedRouteParamNames: ["slug"],
+        predictedParams,
+        renderedParams,
+      });
+    // `/docs` rewritten to `/docs/a`, and `/docs/a` rewritten to `/docs` (the
+    // server sends no params header then, which the caller reads as `{}`).
+    expect(check({}, { slug: ["a"] })).toBe(true);
+    expect(check({ slug: ["a"] }, {})).toBe(true);
+    expect(check({}, {})).toBe(false);
+    expect(check({}, { slug: [] })).toBe(false);
+  });
+
+  it("accepts a payload the predicted route rendered with the predicted params", () => {
+    for (const pathname of ["/en/datasets/y", "/rewritten/en/datasets/y"]) {
+      expect(
+        isOptimisticRoutePredictionMismatch({
+          elements: payload(pathname, datasetRoute),
+          predictedRouteId: datasetRoute,
+          predictedRouteParamNames: ["locale", "id"],
+          predictedParams: { locale: "en", id: "y" },
+          // A parallel slot's params can ride along; they aren't compared.
+          renderedParams: { locale: "en", id: "y", tab: "info" },
+        }),
+      ).toBe(false);
+    }
+    expect(
+      isOptimisticRoutePredictionMismatch({
+        elements: payload("/docs/a/b", "route:/docs/:slug+"),
+        predictedRouteId: "route:/docs/:slug+",
+        predictedRouteParamNames: ["slug"],
+        predictedParams: { slug: ["a", "b"] },
+        renderedParams: { slug: ["a", "b"] },
+      }),
+    ).toBe(false);
+  });
+
+  it("compares a route param a parallel slot overrides with the slot's value", () => {
+    // app/[id]/[...rest] with an active slot whose pattern also captures
+    // `id`, one segment later: for `/a/b/c` the route reads `id=a`, the slot
+    // `id=b`, and the server's X-Vinext-Params carries the slot's value.
+    const slotRoute = "route:/:id/:rest+";
+    const slotId = "slot:/@slot";
+    const slotPatternParts = [":other", ":id", ":catchAll+"];
+    const slotParamNames = ["other", "id", "catchAll"];
+    const routeManifest = manifest(
+      [
+        route({
+          id: slotRoute,
+          isDynamic: true,
+          paramNames: ["id", "rest"],
+          pattern: "/:id/:rest+",
+          patternParts: [":id", ":rest+"],
+          slotIds: [slotId],
+        }),
+      ],
+      [
+        {
+          defaultId: null,
+          id: `${slotRoute}::${slotId}`,
+          ownerLayoutId: "layout:/",
+          routeId: slotRoute,
+          routeSegments: ["[other]", "[id]", "[...catchAll]"],
+          slotId,
+          slotParamNames,
+          slotPatternParts,
+          state: "active",
+        },
+      ],
+    );
+    const serverRoute = {
+      params: ["id", "rest"],
+      slots: { [slotId]: { page: { default: () => null }, slotParamNames, slotPatternParts } },
+    };
+    const predictedParams = resolveOptimisticNavigationParamsForHref({
+      basePath: "",
+      href: "/a/b/c",
+      routeManifest,
+    });
+    if (predictedParams === null) throw new Error("expected a route match");
+    const renderedParams = resolveAppPageNavigationParams(
+      serverRoute,
+      { id: "a", rest: ["b", "c"] },
+      "/a/b/c",
+      null,
+    );
+    expect(renderedParams.id).toBe("b");
+
+    const check = (rendered: Record<string, string | string[]>) =>
+      isOptimisticRoutePredictionMismatch({
+        elements: payload("/a/b/c", slotRoute),
+        predictedRouteId: slotRoute,
+        predictedRouteParamNames: ["id", "rest"],
+        predictedParams,
+        renderedParams: rendered,
+      });
+    expect(check(renderedParams)).toBe(false);
+    // A rewrite to `/a/z/c` still changes the slot's `id`.
+    expect(
+      check(
+        resolveAppPageNavigationParams(serverRoute, { id: "a", rest: ["z", "c"] }, "/a/z/c", null),
+      ),
+    ).toBe(true);
+  });
+
+  it("says nothing about what the payload doesn't name", () => {
+    // No matched route: only the params are compared.
+    expect(
+      isOptimisticRoutePredictionMismatch({
+        elements: payload("/ja/accounts/datasets/y", null),
+        predictedRouteId: datasetRoute,
+        predictedRouteParamNames: ["locale", "id"],
+        predictedParams: { locale: "accounts", id: "y" },
+        renderedParams: null,
+      }),
+    ).toBe(false);
+    // No params header: only the route is compared.
+    expect(
+      isOptimisticRoutePredictionMismatch({
+        elements: payload("/ja/datasets/y", datasetRoute),
+        predictedRouteId: datasetRoute,
+        predictedRouteParamNames: ["locale", "id"],
+        predictedParams: { locale: "xx", id: "y" },
+        renderedParams: null,
+      }),
+    ).toBe(false);
+  });
+});
+
+describe("keepOptimisticStreamingMetadata", () => {
+  const metadataId = `${APP_STREAMING_METADATA_BODY_ID_PREFIX}route:/blog/post-2`;
+
+  it("renders the payload's streamed metadata with the shell's as its fallback", () => {
+    const shellMetadata = createElement("title", null, "Prefetched");
+    const payloadMetadata = createElement("title", null, "Streamed");
+    const payload: AppElements = { [metadataId]: payloadMetadata, "page:/blog/post-2": "page" };
+
+    const kept = keepOptimisticStreamingMetadata(payload, { [metadataId]: shellMetadata }, "7");
+
+    expect(kept).not.toBe(payload);
+    expect(kept["page:/blog/post-2"]).toBe("page");
+    const boundary = kept[metadataId];
+    if (!isValidElement(boundary)) throw new Error("expected a Suspense element");
+    expect(boundary.type).toBe(Suspense);
+    expect(boundary.key).toBe("7");
+    expect(boundary.props).toEqual({ fallback: shellMetadata, children: payloadMetadata });
+  });
+
+  it("pairs a shell learned for other params with the payload's metadata", () => {
+    // A template learned on /blog/post-1 keeps that route's concrete ids when
+    // it is reused for /blog/post-2.
+    const shellMetadata = createElement("title", null, "post-1");
+    const kept = keepOptimisticStreamingMetadata(
+      { [metadataId]: createElement("title", null, "post-2") },
+      { [`${APP_STREAMING_METADATA_BODY_ID_PREFIX}route:/blog/post-1`]: shellMetadata },
+      "8",
+    );
+
+    const boundary = kept[metadataId];
+    if (!isValidElement<{ fallback: unknown }>(boundary)) {
+      throw new Error("expected a Suspense element");
+    }
+    expect(boundary.props.fallback).toBe(shellMetadata);
+  });
+
+  it("remounts the boundary for each navigation", () => {
+    const payload: AppElements = { [metadataId]: createElement("title", null, "Streamed") };
+    const shell: AppElements = { [metadataId]: createElement("title", null, "Prefetched") };
+
+    const first = keepOptimisticStreamingMetadata(payload, shell, "1")[metadataId];
+    const second = keepOptimisticStreamingMetadata(payload, shell, "2")[metadataId];
+
+    if (!isValidElement(first) || !isValidElement(second)) {
+      throw new Error("expected Suspense elements");
+    }
+    expect(first.key).not.toBe(second.key);
+  });
+
+  it("keeps the payload when the shell streamed no metadata", () => {
+    const payload: AppElements = { [metadataId]: createElement("title", null, "Streamed") };
+
+    expect(keepOptimisticStreamingMetadata(payload, {}, "1")).toBe(payload);
+    expect(keepOptimisticStreamingMetadata(payload, { [metadataId]: null }, "1")).toBe(payload);
   });
 });

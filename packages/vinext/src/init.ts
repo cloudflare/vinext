@@ -20,6 +20,7 @@
 import fs from "node:fs";
 import path, { toSlash } from "pathslash";
 import { spawn, spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
 import {
   detectProject,
   ensureESModule,
@@ -40,7 +41,8 @@ import {
 } from "./init-cloudflare.js";
 import type { CloudflareInitOptions, InitPlatform } from "./init-platform.js";
 import { getPluginReactUpgradeDeps } from "./utils/plugin-react-version.js";
-import { getReactUpgradeDeps } from "./utils/react-version.js";
+import { findPackageVersion, getReactUpgradeDeps } from "./utils/react-version.js";
+import { isUnknownRecord } from "./utils/record.js";
 
 export { getReactUpgradeDeps } from "./utils/react-version.js";
 
@@ -79,6 +81,17 @@ function hasAutomaticallyIgnoredBuilds(output: string): boolean {
     .some(
       (line) => line.length > 0 && !/^none\.?$/i.test(line) && !/^cannot identify\b/i.test(line),
     );
+}
+
+// The install's output goes through a pipe, so the package manager can't see
+// that it ends up in a terminal and would print no colors. When vinext's own
+// stdout is a color terminal, pass its color depth on as FORCE_COLOR, which
+// pnpm (through supports-color) honors. Node's getColorDepth() accounts for
+// NO_COLOR and TERM=dumb, and a FORCE_COLOR the user set is left alone.
+function packageManagerEnv(): NodeJS.ProcessEnv {
+  if (!process.stdout.isTTY || process.env.FORCE_COLOR !== undefined) return process.env;
+  const level = { 4: "1", 8: "2", 24: "3" }[process.stdout.getColorDepth()];
+  return level ? { ...process.env, FORCE_COLOR: level } : process.env;
 }
 
 function inspectPnpmIgnoredBuilds(root: string): string {
@@ -417,7 +430,7 @@ export function getInitDependencyGroups(
   tailwindPostcss = false,
 ): InitDependencyGroups {
   const dependencies = ["vinext"];
-  const devDependencies = ["vite", "@vitejs/plugin-react"];
+  const devDependencies = ["vite@^8", "@vitejs/plugin-react"];
   if (isAppRouter) {
     dependencies.push("react-server-dom-webpack");
     devDependencies.push("@vitejs/plugin-rsc");
@@ -431,9 +444,7 @@ export function getInitDependencyGroups(
       dependencies.push("@cloudflare/workers-response-store");
     }
     if (!cloudflare?.legacyWrangler) {
-      devDependencies[0] = "vite@8.3.0";
-      // V2 SHA prereleases are not chronological semver versions; follow the beta tag.
-      devDependencies.push("@cloudflare/vite-plugin@beta", "cf@latest");
+      devDependencies.push("@cloudflare/vite-plugin@^2", "cf@latest");
     } else {
       devDependencies.push("@cloudflare/vite-plugin@1", "wrangler");
     }
@@ -464,10 +475,36 @@ export function isDepInstalled(root: string, dep: string): boolean {
       ...pkg.peerDependencies,
     };
     const { name, version, hasExplicitVersion } = parseDependencySpecifier(dep);
-    return name in allDeps && (!hasExplicitVersion || allDeps[name] === version);
+    if (!(name in allDeps)) return false;
+    if (!hasExplicitVersion || allDeps[name] === version) return true;
+    return satisfiesCaretMajor(allDeps[name], version);
   } catch {
     return false;
   }
+}
+
+const CARET_MAJOR_RE = /^\^(\d+)$/;
+// `catalog:`, `workspace:`, `npm:` aliases, `file:`, `git+https:` and so on.
+const PROTOCOL_SPEC_RE = /^[a-z][a-z0-9+.-]*:/i;
+// One stable version or range that stays within a single major: `^8.4.0`,
+// `~8.3.2`, `8.3.0`, `8.x`. No `>=`, prereleases or comparator sets.
+const STABLE_MAJOR_RANGE_RE = /^(?:\^|~|=)?v?(\d+)(?:\.(?:\d+|x|\*)){0,2}$/;
+
+/**
+ * Whether a declared spec meets a caret-major request like `vite@^8`, so a
+ * project on `^8.4.0` keeps its spec while one on `^7.0.0` is upgraded.
+ * Protocol and alias specs are the project's own choice and count as met.
+ * Any other spec this can't confirm stays within the major (`>=8.1`, `<8`,
+ * `>=7 <8`, `||` ranges, prereleases such as `2.0.0-rc.9`, dist-tags) is
+ * upgraded.
+ */
+function satisfiesCaretMajor(declared: unknown, requested: string): boolean {
+  const required = CARET_MAJOR_RE.exec(requested);
+  if (!required || typeof declared !== "string") return false;
+  const spec = declared.trim();
+  if (PROTOCOL_SPEC_RE.test(spec)) return true;
+  const match = STABLE_MAJOR_RANGE_RE.exec(spec);
+  return match !== null && Number(match[1]) === Number(required[1]);
 }
 
 function parseDependencySpecifier(specifier: string): {
@@ -498,27 +535,42 @@ function parseDependencySpecifier(specifier: string): {
   return { name: specifier, version: "latest", hasExplicitVersion: false };
 }
 
+function dependencyMap(
+  pkg: Record<string, unknown>,
+  key: string,
+): Record<string, unknown> | undefined {
+  const dependencies = pkg[key];
+  return isUnknownRecord(dependencies) ? dependencies : undefined;
+}
+
 function addDependencyEntries(root: string, deps: string[], { dev }: { dev: boolean }): string[] {
   if (deps.length === 0) return [];
 
   const pkgPath = path.join(root, "package.json");
   if (!fs.existsSync(pkgPath)) return [];
 
-  const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf-8")) as {
-    dependencies?: Record<string, string>;
-    devDependencies?: Record<string, string>;
-  };
+  const pkg: unknown = JSON.parse(fs.readFileSync(pkgPath, "utf-8"));
+  if (!isUnknownRecord(pkg)) {
+    throw new Error("Cannot add dependencies: package.json must contain a JSON object.");
+  }
   const targetKey = dev ? "devDependencies" : "dependencies";
-  const target = (pkg[targetKey] ??= {});
+  // Fail visibly rather than overwrite a malformed field or skip required entries.
+  if (pkg[targetKey] != null && !isUnknownRecord(pkg[targetKey])) {
+    throw new Error(`Cannot add dependencies: "${targetKey}" in package.json must be an object.`);
+  }
+  const target = dependencyMap(pkg, targetKey) ?? {};
+  pkg[targetKey] = target;
+  const dependencies = dependencyMap(pkg, "dependencies");
+  const devDependencies = dependencyMap(pkg, "devDependencies");
   const added: string[] = [];
 
   for (const dep of deps) {
     const { name, version, hasExplicitVersion } = parseDependencySpecifier(dep);
     const existingTarget =
-      pkg.dependencies?.[name] !== undefined
-        ? pkg.dependencies
-        : pkg.devDependencies?.[name] !== undefined
-          ? pkg.devDependencies
+      dependencies?.[name] !== undefined
+        ? dependencies
+        : devDependencies?.[name] !== undefined
+          ? devDependencies
           : undefined;
 
     if (existingTarget) {
@@ -537,6 +589,33 @@ function addDependencyEntries(root: string, deps: string[], { dev }: { dev: bool
   }
 
   return added;
+}
+
+/** The spec in the manifest sections `isDepInstalled` reads. */
+function readDeclaredDependency(root: string, name: string): string | undefined {
+  try {
+    const pkg: unknown = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf-8"));
+    if (!isUnknownRecord(pkg)) return undefined;
+    const declared =
+      dependencyMap(pkg, "dependencies")?.[name] ??
+      dependencyMap(pkg, "devDependencies")?.[name] ??
+      dependencyMap(pkg, "peerDependencies")?.[name];
+    return typeof declared === "string" ? declared : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The declared spec, or the installed version of a package hoisted from elsewhere. */
+function readCurrentDependencyVersion(root: string, name: string): string | undefined {
+  const declared = readDeclaredDependency(root, name);
+  if (declared !== undefined) return declared;
+  try {
+    const resolved = createRequire(path.join(root, "package.json")).resolve(name);
+    return findPackageVersion(resolved, name) ?? undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -713,7 +792,7 @@ async function resolvesToStaticExport(
     Reflect.set(process.env, "NODE_ENV", "production");
     const nextConfig = inline
       ? await resolveNextConfigInput(inline, PHASE_PRODUCTION_BUILD)
-      : await loadNextConfig(configRoot, PHASE_PRODUCTION_BUILD);
+      : await loadNextConfig(configRoot, PHASE_PRODUCTION_BUILD, { silent: true });
     return nextConfig?.output === "export";
   } catch {
     return false;
@@ -804,8 +883,16 @@ export async function init(options: InitOptions): Promise<InitResult> {
       new Promise<string>((resolve, reject) => {
         const child = spawn(cmd, {
           cwd: opts.cwd,
+          // `exec` takes the install command as one string (the detected
+          // package manager plus JSON-quoted dependency specs), and on Windows
+          // package managers are `.cmd` shims, which Node only spawns through
+          // a shell.
+          // oxlint-disable-next-line vinext/no-shell-true
           shell: true,
+          // Output is piped so a pnpm build-approval failure can be read from
+          // it, and forwarded to the terminal as it arrives.
           stdio: ["inherit", "pipe", "pipe"],
+          env: packageManagerEnv(),
         });
         let output = "";
         child.stdout.on("data", (chunk: Buffer) => {
@@ -977,6 +1064,14 @@ export async function init(options: InitOptions): Promise<InitResult> {
   let dependencyInstallNeedsApproval = false;
   const dependencyEntriesAdded: string[] = [];
   const devDependencyEntriesAdded: string[] = [];
+  // Versions before the upgrades below, so the summary can show what changed.
+  const upgradedFrom = new Map<string, string | undefined>();
+  const recordUpgrades = (deps: string[]) => {
+    for (const dep of deps) {
+      const { name } = parseDependencySpecifier(dep);
+      upgradedFrom.set(name, readCurrentDependencyVersion(root, name));
+    }
+  };
 
   // For App Router: react-server-dom-webpack requires react/react-dom versions
   // to match exactly (e.g. rsdw@19.3.1 needs react@^19.3.1). If the installed
@@ -994,6 +1089,7 @@ export async function init(options: InitOptions): Promise<InitResult> {
         ]
       : getReactUpgradeDeps(root, { fromManifest: true });
     if (reactUpgrade.length > 0) {
+      recordUpgrades(reactUpgrade);
       console.log(`  ${terminalStyle.cyan(terminalStyle.bold("Upgrading dependencies:"))}`);
       console.log(
         formatList(
@@ -1020,6 +1116,7 @@ export async function init(options: InitOptions): Promise<InitResult> {
   // vinext installs, or npm stops with ERESOLVE.
   const pluginReactUpgrade = getPluginReactUpgradeDeps(root);
   if (pluginReactUpgrade.length > 0) {
+    recordUpgrades(pluginReactUpgrade);
     console.log(`  ${terminalStyle.cyan(terminalStyle.bold("Upgrading devDependencies:"))}`);
     console.log(
       formatList(
@@ -1101,13 +1198,23 @@ export async function init(options: InitOptions): Promise<InitResult> {
 
   console.log(`  ${terminalStyle.green(terminalStyle.bold("vinext init complete!"))}\n`);
 
-  if (dependencyEntriesAdded.length > 0) {
+  // Upgrades are listed with their versions below rather than as added entries.
+  const addedDependencies = dependencyEntriesAdded.filter((name) => !upgradedFrom.has(name));
+  const addedDevDependencies = devDependencyEntriesAdded.filter((name) => !upgradedFrom.has(name));
+  if (addedDependencies.length > 0) {
     console.log(`    ${terminalStyle.green("\u2713")} Added dependencies to dependencies:`);
-    console.log(formatList(dependencyEntriesAdded, "      "));
+    console.log(formatList(addedDependencies, "      "));
   }
-  if (devDependencyEntriesAdded.length > 0) {
+  if (addedDevDependencies.length > 0) {
     console.log(`    ${terminalStyle.green("\u2713")} Added dependencies to devDependencies:`);
-    console.log(formatList(devDependencyEntriesAdded, "      "));
+    console.log(formatList(addedDevDependencies, "      "));
+  }
+  for (const [name, from] of upgradedFrom) {
+    const to = readDeclaredDependency(root, name);
+    if (to === undefined || to === from) continue;
+    console.log(
+      `    ${terminalStyle.green("\u2713")} Upgraded ${name} ${from ?? "(not installed)"} \u2192 ${to}`,
+    );
   }
   if (dependencyInstallNeedsApproval) {
     console.log(

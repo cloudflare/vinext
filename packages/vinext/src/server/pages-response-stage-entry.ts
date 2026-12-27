@@ -5,6 +5,7 @@ import { createWorkerRevalidationContext } from "./worker-revalidation-context.j
 import {
   isPagesResponseStageProps,
   PAGES_RESPONSE_STAGE_POLICY_OWNER_HEADER,
+  PAGES_RESPONSE_STAGE_PROTOCOL_VERSION,
   type WorkerResponseStageProps,
 } from "./worker-stages.js";
 import type {
@@ -12,13 +13,18 @@ import type {
   VinextResponseStageDispatchOptions,
 } from "./multi-stage.js";
 import { withResponseStageCacheability } from "./response-stage-cacheability.js";
+import { VINEXT_PAGES_NO_FALLBACK_HEADER } from "./headers.js";
 import {
   applyResponseStagePolicyHeaders,
   stripInheritedResponseStageCookies,
 } from "./response-stage-policy.js";
-import { beginRouteCacheability } from "vinext/shims/cacheability-classification";
+import {
+  beginRouteCacheability,
+  markRouteCacheabilityDynamic,
+} from "vinext/shims/cacheability-classification";
 import { preserveFullyBufferedBodyMetadata } from "vinext/shims/unified-request-context";
 import { validateCdnRequest } from "./cache-control.js";
+import type { RuntimePagesDataKind } from "./pages-route-data-kind.js";
 import { createWorkerPrerenderReadinessResponse } from "./worker-prerender-discovery.js";
 
 // @ts-expect-error -- virtual module resolved by vinext at build time
@@ -78,11 +84,21 @@ export async function renderPagesResponse(
   dispatchRequestStage?: VinextRequestStageTransport,
   dispatchOptions: VinextResponseStageDispatchOptions = { cache: "bypass" },
 ): Promise<Response> {
+  // Props from another build or protocol, such as a stored replay that
+  // outlived its deploy, are incompatible rather than invalid: check them
+  // before this protocol's shape.
+  const stage: unknown = props;
+  if (
+    stage &&
+    typeof stage === "object" &&
+    typeof Reflect.get(stage, "protocolVersion") === "number" &&
+    (Reflect.get(stage, "protocolVersion") !== PAGES_RESPONSE_STAGE_PROTOCOL_VERSION ||
+      Reflect.get(stage, "buildId") !== pagesEntry.buildId)
+  ) {
+    return new Response("Vinext Pages response stage deployment mismatch", { status: 409 });
+  }
   if (!isPagesResponseStageProps(props)) {
     return new Response("Invalid vinext Pages response stage", { status: 400 });
-  }
-  if (props.buildId !== pagesEntry.buildId) {
-    return new Response("Vinext Pages response stage deployment mismatch", { status: 409 });
   }
   if (props.requestHost !== new URL(request.url).host) {
     return new Response("Invalid vinext Pages response stage", { status: 400 });
@@ -117,6 +133,18 @@ export async function renderPagesResponse(
   } else if (props.kind === "pages-page" && dispatchOptions.regeneratesStoredEntry === true) {
     ctx = { ...ctx, isStoredEntryRegeneration: true };
   }
+  let runtimeDataKind: RuntimePagesDataKind | undefined;
+  const runtimeDataKindIsRequestTime = (): boolean => {
+    if (props.kind !== "pages-page") return false;
+    // A render past a rejecting `fallback: false` page owns its policy.
+    const excluded = props.renderOptions?.noFallbackRoutes;
+    runtimeDataKind ??= pagesEntry.getRuntimePageDataKind(
+      props.resolvedUrl,
+      request,
+      excluded?.length ? new Set(excluded) : undefined,
+    );
+    return runtimeDataKind === "server" || runtimeDataKind === "initial";
+  };
   const render = async (cacheabilityContext: ExecutionContextLike): Promise<Response> => {
     if (props.kind === "pages-prerender-discovery") {
       const readinessResponse = createWorkerPrerenderReadinessResponse(
@@ -131,6 +159,8 @@ export async function renderPagesResponse(
         handleAppPrerenderEndpoint(request, {
           isPrerenderEnabled: () => true,
           loadPagesRoutes: async () => pagesEntry.pageRoutes,
+          loadPagesAppComponent: async () => pagesEntry.getPagesAppComponent?.() ?? null,
+          loadPagesErrorPageRoute: async () => pagesEntry.getPagesErrorPageRoute?.() ?? null,
           pathname: new URL(request.url).pathname,
           staticParamsMap: {},
         }),
@@ -156,6 +186,17 @@ export async function renderPagesResponse(
     if (typeof pagesEntry.renderPage !== "function") {
       return new Response("This page could not be found", { status: 404 });
     }
+    if (props.sharedAcrossHosts && runtimeDataKindIsRequestTime()) {
+      // The build keeps the host in the key of a page that names getInitialProps,
+      // or under a custom _app that does. One an imported wrapper attaches is only
+      // seen here, after the key was chosen, and it can read the host this entry
+      // is shared across, so the render isn't stored. It counts as dynamic, as
+      // Next.js counts a getInitialProps page, so a Workers Cache probe of
+      // the shared dispatch classifies it as one too.
+      void runWithExecutionContext(cacheabilityContext, () =>
+        markRouteCacheabilityDynamic("getInitialProps render shares a cache entry across hosts"),
+      );
+    }
     return stripStreamedHtmlContentLength(
       await pagesEntry.renderPage(
         request,
@@ -177,6 +218,14 @@ export async function renderPagesResponse(
       context: ctx,
       policyHeaders: props.cacheability.policyHeaders,
       policyHeadersAppliedBeforeRender: true,
+      // The page handler's `fallback: false` rejection goes back to the
+      // request stage, which resumes routing; only the route that answers is
+      // admitted or probed.
+      isInternalTransport:
+        props.kind === "pages-page" && props.renderOptions?.reportNoFallback
+          ? (rendered) =>
+              rendered.status === 404 && rendered.headers.has(VINEXT_PAGES_NO_FALLBACK_HEADER)
+          : undefined,
       probeMode: props.cacheability.probeMode,
       rawManifest: __cacheabilityManifest,
       registerCacheAdapters: () => registerConfiguredCacheAdapters(env),
@@ -188,11 +237,10 @@ export async function renderPagesResponse(
   );
   if (props.kind !== "pages-page") return response;
 
-  const runtimeDataKind = pagesEntry.getRuntimePageDataKind(props.resolvedUrl, request);
   const headers = new Headers(response.headers);
   headers.set(
     PAGES_RESPONSE_STAGE_POLICY_OWNER_HEADER,
-    runtimeDataKind === "server" || runtimeDataKind === "initial" ? "request-time" : "static",
+    runtimeDataKindIsRequestTime() ? "request-time" : "static",
   );
   return preserveFullyBufferedBodyMetadata(
     response,

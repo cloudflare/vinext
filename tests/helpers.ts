@@ -8,16 +8,29 @@
  */
 
 import http, { type IncomingHttpHeaders } from "node:http";
+import zlib from "node:zlib";
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import { pathToFileURL } from "node:url";
-import { createServer, build, type PluginOption, type ViteDevServer } from "vite";
+import {
+  createServer,
+  build,
+  type AliasOptions,
+  type Plugin,
+  type PluginOption,
+  type ViteDevServer,
+} from "vite";
 import vinext from "../packages/vinext/src/index.js";
+import {
+  createRscRequestHeaders,
+  createRscRequestUrl,
+} from "../packages/vinext/src/server/app-rsc-cache-busting.js";
 import path from "node:path";
 import type { NextConfigInput } from "../packages/vinext/src/config/next-config.js";
 import type { VinextCacheConfig } from "../packages/vinext/src/cache/cache-adapters-virtual.js";
 import { afterAll, expect } from "vite-plus/test";
+import { symlinkDir } from "./symlink-dir.js";
 
 // ── Fixture paths ─────────────────────────────────────────────
 export const PAGES_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/pages-basic");
@@ -38,6 +51,61 @@ export const RSC_ENTRIES = {
   client: "virtual:vinext-app-browser-entry",
 } as const;
 
+type DefineResult = { define?: Record<string, string> } | null | void;
+type ServerDefinePlugin = {
+  name: string;
+  configEnvironment?: (name: string, config: unknown, env: { command: string }) => DefineResult;
+};
+
+/**
+ * vinext's server-define plugin, with each define that a build points at the
+ * per-build values module (`__vinext_build_values.js`) resolved to the literal
+ * that module holds, the way dev inlines it.
+ */
+export function serverDefinesWithBuildValues(plugins: readonly unknown[]): ServerDefinePlugin {
+  const byName = (name: string) =>
+    plugins.find((plugin) => (plugin as { name?: string } | null)?.name === name) as
+      | Record<string, unknown>
+      | undefined;
+  const definePlugin = byName("vinext:compiler-define-server") as ServerDefinePlugin;
+  const valuesPlugin = byName("vinext:build-values-module") as {
+    renderChunk: (this: unknown, code: string, chunk: { fileName: string }) => unknown;
+    generateBundle: (this: unknown) => void;
+  };
+  const readValues = (): Record<string, string> => {
+    let source = "";
+    // The leaf module is emitted for an environment whose chunks read it.
+    const context = {
+      environment: { name: "rsc", config: { consumer: "server" } },
+      emitFile: (file: { source: string }) => {
+        source = file.source;
+      },
+    };
+    valuesPlugin.renderChunk.call(
+      context,
+      "export const id = import.meta.__vinextBuildValues.__VINEXT_BUILD_ID;",
+      { fileName: "index.js" },
+    );
+    valuesPlugin.generateBundle.call(context);
+    return JSON.parse(source.slice(source.indexOf("{"), source.lastIndexOf("}") + 1));
+  };
+  return {
+    name: definePlugin.name,
+    configEnvironment(name, config, env) {
+      const result = definePlugin.configEnvironment!(name, config, env);
+      if (!result?.define) return result;
+      const values = readValues();
+      const define = Object.fromEntries(
+        Object.entries(result.define).map(([key, value]) => {
+          const name = /^import\.meta\.__vinextBuildValues\.(\w+)$/.exec(value)?.[1];
+          return [key, name === undefined ? value : JSON.stringify(values[name])];
+        }),
+      );
+      return { ...result, define };
+    },
+  };
+}
+
 const testCacheDirs = new Map<string, string>();
 let testCacheRoot: string | undefined;
 
@@ -49,10 +117,15 @@ if (process.env.VINEXT_PARALLEL_INTEGRATION === "true") {
   });
 }
 
-export function testCacheDir(fixtureDir: string): string | undefined {
+/**
+ * A Vite cacheDir of this worker's own for a fixture root. Pass a `name` for a
+ * server that runs while another server on the same root is live, so their
+ * optimizers don't share one cache.
+ */
+export function testCacheDir(fixtureDir: string, name?: string): string | undefined {
   if (process.env.VINEXT_PARALLEL_INTEGRATION !== "true") return undefined;
 
-  const fixture = path.resolve(fixtureDir);
+  const fixture = name ? `${path.resolve(fixtureDir)}\0${name}` : path.resolve(fixtureDir);
   let cacheDir = testCacheDirs.get(fixture);
   if (!cacheDir) {
     if (!testCacheRoot) {
@@ -93,10 +166,14 @@ export async function startFixtureServer(
     /** The vinext() `cache` option (declarative cache adapters). */
     cache?: VinextCacheConfig;
     listen?: boolean;
+    /** The vinext() `nextConfig` option. */
+    nextConfig?: NextConfigInput;
     /** Plugins listed ahead of vinext() in the plugins array. */
     prependPlugins?: PluginOption[];
+    /** Plugins listed after vinext() in the plugins array. */
+    appendPlugins?: PluginOption[];
     publicDir?: string | false;
-    resolve?: { preserveSymlinks?: boolean };
+    resolve?: { alias?: AliasOptions; preserveSymlinks?: boolean };
     server?: {
       host?: string;
       allowedHosts?: true | string[];
@@ -114,14 +191,18 @@ export async function startFixtureServer(
     const previousCwd = process.cwd();
     try {
       process.chdir(fixtureDir);
-      plugin = vinext({ cache: opts?.cache });
+      plugin = vinext({ cache: opts?.cache, nextConfig: opts?.nextConfig });
     } finally {
       process.chdir(previousCwd);
     }
   } else {
-    plugin = vinext({ appDir: opts?.appDir ?? fixtureDir, cache: opts?.cache });
+    plugin = vinext({
+      appDir: opts?.appDir ?? fixtureDir,
+      cache: opts?.cache,
+      nextConfig: opts?.nextConfig,
+    });
   }
-  const plugins = [...(opts?.prependPlugins ?? []), plugin];
+  const plugins = [...(opts?.prependPlugins ?? []), plugin, ...(opts?.appendPlugins ?? [])];
 
   const server = await createServer({
     root: fixtureDir,
@@ -195,6 +276,34 @@ export async function fetchHtml(
 }
 
 /**
+ * The path and query the client fetches for an App Router RSC payload: the
+ * `_rsc` cache-busting param matching `headers` (`RSC: 1` alone by default).
+ */
+export function rscRequestPath(
+  urlPath: string,
+  headers: Headers = createRscRequestHeaders(),
+): Promise<string> {
+  return createRscRequestUrl(urlPath, headers);
+}
+
+/**
+ * Fetch an App Router RSC payload the way the client does: `RSC: 1` plus the
+ * matching `_rsc` cache-busting param. Extra headers join the hash input.
+ * Server Action POSTs go to the plain path, as the client sends them.
+ */
+export async function fetchRsc(
+  baseUrl: string,
+  urlPath: string,
+  init: RequestInit = {},
+): Promise<Response> {
+  const headers = createRscRequestHeaders();
+  new Headers(init.headers).forEach((value, key) => headers.set(key, value));
+  const requestPath =
+    init.method?.toUpperCase() === "POST" ? urlPath : await rscRequestPath(urlPath, headers);
+  return fetch(`${baseUrl}${requestPath}`, { ...init, headers });
+}
+
+/**
  * Fetch a JSON endpoint and return both the Response and parsed data.
  */
 export async function fetchJson(
@@ -231,23 +340,177 @@ export async function createIsolatedFixture(
 
   const resolvedNodeModules =
     nodeModulesDir ?? path.resolve(import.meta.dirname, "../node_modules");
-  const nodeModulesLink = path.join(tmpDir, "node_modules");
-  // Prefer a directory symlink over a junction. When the source node_modules
-  // contains pnpm's relative symlinks that climb out of it (e.g. a nested
-  // package's `react` → `../../../../node_modules/.pnpm/...`), Windows resolves
-  // those escaping `..` segments against a junction's mount path — landing
-  // outside the real tree so resolution fails — but against a dir symlink's real
-  // target, which resolves correctly. Fall back to a junction where creating a
-  // symlink isn't permitted (Windows without the privilege); there the escaping
-  // case is unsupported, but the common non-escaping node_modules still works.
-  // On POSIX the type argument is ignored, so this is always a plain symlink.
-  try {
-    await fs.symlink(resolvedNodeModules, nodeModulesLink, "dir");
-  } catch {
-    await fs.symlink(resolvedNodeModules, nodeModulesLink, "junction");
-  }
+  symlinkDir(resolvedNodeModules, path.join(tmpDir, "node_modules"));
 
   return tmpDir;
+}
+
+/**
+ * Removal options for an isolated fixture's temp directory. `force` ignores a
+ * directory that is already gone; `maxRetries` retries a removal that fails
+ * with ENOTEMPTY, EBUSY or EPERM, as when a file lands in the directory while
+ * it is being removed.
+ */
+const ISOLATED_FIXTURE_RM_OPTIONS = {
+  recursive: true,
+  force: true,
+  maxRetries: 3,
+  retryDelay: 100,
+} as const;
+
+/**
+ * Remove a temp directory made by {@link createIsolatedFixture}, retrying a
+ * removal that races a late write, so cleanup can't fail a test whose
+ * assertions passed.
+ *
+ * A server's `close()` is expected to wait for its own writers (as dev route
+ * type generation does), so cleanup isn't the place to catch one that
+ * doesn't: give that writer a targeted test with a strict `rm`, like the
+ * route type generation test in tests/typegen.test.ts.
+ */
+export async function removeIsolatedFixture(dir: string): Promise<void> {
+  await fs.rm(dir, ISOLATED_FIXTURE_RM_OPTIONS);
+}
+
+/** Synchronous {@link removeIsolatedFixture}, for cleanups that run synchronously. */
+export function removeIsolatedFixtureSync(dir: string): void {
+  fsSync.rmSync(dir, ISOLATED_FIXTURE_RM_OPTIONS);
+}
+
+/**
+ * The bare imports of vinext's Worker runtime that only exist when vinext runs
+ * from source, as every test here does. The published `dist` inlines these
+ * packages (`bundledDependencies` in packages/vinext/vite.config.ts), so an
+ * installed vinext never imports them.
+ */
+export const SOURCE_VINEXT_WORKER_OPTIMIZE_DEPS_INCLUDE = Object.freeze([
+  "vinext > pathslash",
+  "vinext > ua-parser-js",
+  "vinext > iconv-lite",
+]);
+
+/**
+ * Pre-bundle {@link SOURCE_VINEXT_WORKER_OPTIMIZE_DEPS_INCLUDE} in every
+ * server environment of a Cloudflare dev server. The Worker's dependency scan
+ * never crawls vinext's own modules, so without this the optimizer discovers
+ * them while the Worker loads its entry and re-optimizes once per package.
+ * Each run swaps the deps directory under module loads already in flight,
+ * which then fail with "The file does not exist at .../deps_ssr/...".
+ */
+export function sourceVinextWorkerDeps(): Plugin {
+  return {
+    name: "test:source-vinext-worker-deps",
+    config() {
+      // These temporary apps link to vinext outside their root. Vite 8.4 checks
+      // file access separately when SSR loads client references from source.
+      return {
+        server: {
+          fs: { allow: [".", path.resolve(import.meta.dirname, "../packages/vinext/src")] },
+        },
+      };
+    },
+    configEnvironment(name, config) {
+      if ((config.consumer ?? name) === "client") return;
+      return { optimizeDeps: { include: [...SOURCE_VINEXT_WORKER_OPTIMIZE_DEPS_INCLUDE] } };
+    },
+  };
+}
+
+export type WorkerdWorker = {
+  baseUrl: string;
+  /** The worker's inspector, when started with `{ inspector: true }`. */
+  inspectorUrl?: URL;
+  teardown(): Promise<void>;
+};
+
+type WorkerdStartupError = Error | { source: string; reason: string; cause?: unknown };
+
+/**
+ * Runs a built Worker in workerd through the wrangler copy under `root`'s
+ * node_modules (wrangler's `unstable_DevEnv`, which `unstable_startWorker`
+ * wraps), and resolves once workerd serves the Worker.
+ */
+export async function startWorkerdWorker(
+  root: string,
+  config: string,
+  options: { inspector?: boolean } = {},
+): Promise<WorkerdWorker> {
+  const wranglerPath = path.join(root, "node_modules/wrangler/wrangler-dist/cli.js");
+  const wrangler = (await import(pathToFileURL(wranglerPath).href)) as {
+    unstable_DevEnv: new () => {
+      once(event: "error" | "buildFailed", listener: (error: WorkerdStartupError) => void): void;
+      once(event: "reloadComplete", listener: () => void): void;
+      teardown(): Promise<void>;
+      startWorker(options: {
+        config: string;
+        dev: {
+          remote: false;
+          persist: false;
+          logLevel: "none";
+          watch: false;
+          server: { hostname: string; port: 0 };
+          inspector: false | { port: 0 };
+        };
+      }): Promise<{ url: Promise<URL>; inspectorUrl: Promise<URL | undefined> }>;
+    };
+  };
+  const devEnv = new wrangler.unstable_DevEnv();
+  // wrangler reports startup failures as `error` events, and config parse and
+  // bundling failures as `buildFailed` (like its own `waitForReloadComplete`
+  // rejects on), and leaves `url`, `inspectorUrl` and `reloadComplete` pending.
+  // Fail with the cause instead of waiting out the hook timeout.
+  const startupError = new Promise<never>((_, reject) => {
+    const fail = (error: WorkerdStartupError) => {
+      reject(
+        error instanceof Error
+          ? error
+          : new Error(`${error.source}: ${error.reason}`, { cause: error.cause }),
+      );
+    };
+    devEnv.once("error", fail);
+    devEnv.once("buildFailed", fail);
+  });
+  // `url` resolves once wrangler's proxy listens, before workerd has started
+  // the Worker; the proxy holds requests until then. `reloadComplete` fires
+  // when workerd serves the Worker, so wait for it here: otherwise a test's
+  // first request pays for workerd's startup, which can outlast the default
+  // 5s test timeout on a busy runner. Listen before starting so the event
+  // can't be missed.
+  const runtimeReady = new Promise<void>((resolve) => {
+    devEnv.once("reloadComplete", () => resolve());
+  });
+  // `dispose()` waits for a startup that may never finish; tear down directly.
+  const teardown = () => devEnv.teardown();
+  try {
+    const started = await Promise.race([
+      devEnv.startWorker({
+        config,
+        dev: {
+          remote: false,
+          persist: false,
+          logLevel: "none",
+          watch: false,
+          server: { hostname: "127.0.0.1", port: 0 },
+          // Most tests never use the inspector. Without an explicit port, wrangler
+          // probes for a free one near 9229, which parallel test processes can race
+          // for, so an opted-in inspector takes an OS-assigned port instead.
+          inspector: options.inspector ? { port: 0 } : false,
+        },
+      }),
+      startupError,
+    ]);
+    const url = await Promise.race([started.url, startupError]);
+    await Promise.race([runtimeReady, startupError]);
+    if (options.inspector) {
+      const inspectorUrl = await Promise.race([started.inspectorUrl, startupError]);
+      if (!inspectorUrl) throw new Error("The worker started without an inspector");
+      return { baseUrl: url.origin, inspectorUrl, teardown };
+    }
+    return { baseUrl: url.origin, teardown };
+  } catch (error) {
+    await teardown().catch(() => {});
+    throw error;
+  }
 }
 
 export async function requestNodeServerWithHost(
@@ -458,9 +721,15 @@ export async function buildAppFixture(
  * for both routers goes through a locally-spawned prod server over HTTP, the
  * same path used for plain Node builds.
  *
+ * Pass `cache` to build with an adapter config, such as the Workers Cache CDN
+ * adapter's staged gateway.
+ *
  * Returns `{ root, rscBundlePath }`.
  */
-export async function buildCloudflareAppFixture(fixtureDir: string): Promise<{
+export async function buildCloudflareAppFixture(
+  fixtureDir: string,
+  { cache }: { cache?: VinextCacheConfig } = {},
+): Promise<{
   root: string;
   rscBundlePath: string;
 }> {
@@ -470,25 +739,32 @@ export async function buildCloudflareAppFixture(fixtureDir: string): Promise<{
     undefined,
     path.join(fixtureDir, "node_modules"),
   );
-  const cfPluginPath = path.join(tmpDir, "node_modules/@cloudflare/vite-plugin/dist/index.mjs");
-  const { cloudflare } = (await import(pathToFileURL(cfPluginPath).href)) as unknown as {
-    cloudflare: (opts?: {
-      viteEnvironment?: { name: string; childEnvironments?: string[] };
-    }) => import("vite").Plugin;
-  };
+  // The caller owns `tmpDir` only once it is returned, so remove it here when
+  // the build fails.
+  try {
+    const cfPluginPath = path.join(tmpDir, "node_modules/@cloudflare/vite-plugin/dist/index.mjs");
+    const { cloudflare } = (await import(pathToFileURL(cfPluginPath).href)) as unknown as {
+      cloudflare: (opts?: {
+        viteEnvironment?: { name: string; childEnvironments?: string[] };
+      }) => import("vite").Plugin;
+    };
 
-  const { createBuilder } = await import("vite");
-  const builder = await createBuilder({
-    root: tmpDir,
-    cacheDir: testCacheDir(tmpDir),
-    configFile: false,
-    plugins: [
-      vinext({ appDir: tmpDir }),
-      cloudflare({ viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] } }),
-    ],
-    logLevel: "silent",
-  });
-  await builder.buildApp();
+    const { createBuilder } = await import("vite");
+    const builder = await createBuilder({
+      root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
+      configFile: false,
+      plugins: [
+        vinext({ appDir: tmpDir, ...(cache ? { cache } : {}) }),
+        cloudflare({ viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] } }),
+      ],
+      logLevel: "silent",
+    });
+    await builder.buildApp();
+  } catch (error) {
+    await removeIsolatedFixture(tmpDir);
+    throw error;
+  }
 
   return {
     root: tmpDir,
@@ -597,6 +873,131 @@ export async function requestExternalRewriteHeaders(
       middlewareHeader: response.headers.get("x-mw-response-header"),
       cacheControl: response.headers.get("cache-control"),
       upstreamHeader: response.headers.get("x-upstream"),
+    };
+  } finally {
+    upstream.closeAllConnections();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+  }
+}
+
+/**
+ * Start an upstream that answers every request with a gzip-encoded text body,
+ * framed by its compressed Content-Length.
+ */
+export async function startGzipUpstream(): Promise<{
+  port: number;
+  body: string;
+  hits: (pathAndQuery: string) => number;
+  close: () => Promise<void>;
+}> {
+  const body = "gzip upstream body ".repeat(64);
+  const compressed = zlib.gzipSync(body);
+  const hits = new Map<string, number>();
+  const upstream = http.createServer((req, res) => {
+    hits.set(req.url ?? "", (hits.get(req.url ?? "") ?? 0) + 1);
+    res.writeHead(200, {
+      "Content-Type": "text/plain",
+      "Content-Encoding": "gzip",
+      "Content-Length": compressed.length,
+    });
+    res.end(compressed);
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  return {
+    port: (upstream.address() as { port: number }).port,
+    body,
+    hits: (pathAndQuery) => hits.get(pathAndQuery) ?? 0,
+    close: async () => {
+      upstream.closeAllConnections();
+      await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    },
+  };
+}
+
+// next.config's three rewrite phases and a middleware rewrite.
+export const EXTERNAL_REWRITE_PATHS = ["before-files", "after-files", "fallback", "middleware"].map(
+  (phase) => `/external-headers/${phase}/a`,
+);
+
+/**
+ * Send an /external-headers/* request with a raw method (fetch() refuses
+ * TRACE) and return its status and the methods the upstream received.
+ */
+export async function requestExternalRewriteWithMethod(
+  baseUrl: string,
+  requestPath: string,
+  method: string,
+): Promise<{ status: number; upstreamMethods: string[] }> {
+  const upstreamMethods: string[] = [];
+  const upstream = http.createServer((req, res) => {
+    upstreamMethods.push(req.method ?? "");
+    res.end("upstream");
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  try {
+    const { port } = upstream.address() as { port: number };
+    const status = await new Promise<number>((resolve, reject) => {
+      const req = http.request(new URL(requestPath, baseUrl), {
+        agent: false,
+        method,
+        headers: { "x-test-upstream-port": String(port) },
+      });
+      req.on("response", (res) => {
+        res.resume();
+        res.on("end", () => resolve(res.statusCode ?? 0));
+      });
+      req.on("error", reject);
+      req.end();
+    });
+    return { status, upstreamMethods };
+  } finally {
+    upstream.closeAllConnections();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+  }
+}
+
+/**
+ * Request an /external-headers/* path with middleware's `x-mw-request-header`
+ * override and a client `Connection` header naming it, a client header and an
+ * invalid token. Uses node:http because fetch() rejects such a header.
+ */
+export async function requestExternalRewriteWithConnectionTokens(
+  baseUrl: string,
+  requestPath: string,
+): Promise<{
+  status: number;
+  middlewareRequestHeader: string | string[] | undefined;
+  clientNominatedHeader: string | string[] | undefined;
+}> {
+  let upstreamHeaders: IncomingHttpHeaders = {};
+  const upstream = http.createServer((req, res) => {
+    upstreamHeaders = req.headers;
+    res.end("upstream");
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  try {
+    const { port } = upstream.address() as { port: number };
+    const url = new URL(`${requestPath}?middleware-request-header`, baseUrl);
+    const status = await new Promise<number>((resolve, reject) => {
+      const req = http.request(url, {
+        agent: false,
+        headers: {
+          connection: "keep-alive, X-Mw-Request-Header, x-client-nominated, not a header",
+          "x-client-nominated": "1",
+          "x-test-upstream-port": String(port),
+        },
+      });
+      req.on("response", (res) => {
+        res.resume();
+        res.on("end", () => resolve(res.statusCode ?? 0));
+      });
+      req.on("error", reject);
+      req.end();
+    });
+    return {
+      status,
+      middlewareRequestHeader: upstreamHeaders["x-mw-request-header"],
+      clientNominatedHeader: upstreamHeaders["x-client-nominated"],
     };
   } finally {
     upstream.closeAllConnections();

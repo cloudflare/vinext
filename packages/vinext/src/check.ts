@@ -53,6 +53,16 @@ function compareByStatus(a: { status: Status }, b: { status: Status }): number {
 
 type AppRouterFileType = "page" | "layout" | "route" | "loading" | "error" | "not-found";
 
+/** `skipsDeclarationFiles` for check's dotted extension list. */
+function isSkippedDeclarationFile(file: string, dottedExts: string[]): boolean {
+  return file.endsWith(".d.ts") && dottedExts.includes(".ts");
+}
+
+// The conventions whose declaration files the route scanners skip
+// (`scanWithExtensions`). Layouts and boundary files (loading, error,
+// not-found) resolve through `findFileWithExts`, which keeps them.
+const SCANNED_APP_ROUTER_FILE_TYPES: ReadonlySet<AppRouterFileType> = new Set(["page", "route"]);
+
 /**
  * True if `relFile` (relative to the app directory) is an App Router file of
  * the given convention. Files inside private `_folder` segments are not routes.
@@ -62,6 +72,9 @@ function isAppRouterFile(relFile: string, type: AppRouterFileType, exts: string[
   const segments = relFile.split("/");
   const basename = segments.pop() ?? "";
   if (segments.some((segment) => segment.startsWith("_"))) return false;
+  if (SCANNED_APP_ROUTER_FILE_TYPES.has(type) && isSkippedDeclarationFile(basename, exts)) {
+    return false;
+  }
   return exts.some((ext) => basename === `${type}${ext}`);
 }
 
@@ -206,6 +219,9 @@ const IMPORT_SUPPORT: Record<string, { status: Status; detail?: string }> = {
 
 // ── Config support map ─────────────────────────────────────────────────────
 
+const ADAPTER_PATH_DETAIL =
+  "ignored; Next.js Deployment Adapters don't run under vinext (modifyConfig and onBuildComplete are never called). Deploy with vinext's Cloudflare Workers, standalone output or Nitro targets";
+
 const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
   basePath: { status: "supported" },
   trailingSlash: { status: "supported" },
@@ -217,7 +233,7 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
   images: {
     status: "partial",
     detail:
-      "remotePatterns, deviceSizes/imageSizes, qualities and SVG/CSP options honoured; resizing needs an optimizer via vinext({ images: { optimizer } }), images are served as-is otherwise; loader/loaderFile are ignored",
+      "remotePatterns, deviceSizes/imageSizes, qualities, localPatterns (production only) and SVG/CSP options honoured; resizing needs an optimizer via vinext({ images: { optimizer } }), images are served as-is otherwise; loader/loaderFile are ignored",
   },
   allowedDevOrigins: { status: "supported", detail: "dev server cross-origin allowlist" },
   output: {
@@ -263,13 +279,15 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
     status: "unsupported",
     detail: "ignored; configure cache adapters with vinext({ cache }) in vite.config",
   },
-  cacheLife: {
+  adapterPath: { status: "unsupported", detail: ADAPTER_PATH_DETAIL },
+  "experimental.adapterPath": {
     status: "unsupported",
-    detail: "custom cacheLife profiles are ignored; only the built-in profiles are available",
+    detail: `legacy alias of adapterPath; ${ADAPTER_PATH_DETAIL}`,
   },
+  cacheLife: { status: "supported" },
   "experimental.cacheLife": {
-    status: "unsupported",
-    detail: "custom cacheLife profiles are ignored; only the built-in profiles are available",
+    status: "supported",
+    detail: "legacy alias of cacheLife",
   },
   skipTrailingSlashRedirect: { status: "supported" },
   "experimental.skipTrailingSlashRedirect": {
@@ -290,8 +308,8 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
       "ignored, so imports resolve unoptimized; experimental.optimizePackageImports is supported",
   },
   typedRoutes: {
-    status: "partial",
-    detail: "typed Link hrefs are not generated; vinext typegen provides PageProps/LayoutProps",
+    status: "supported",
+    detail: "vinext dev, build and typegen write .next/types/link.d.ts",
   },
   "compiler.define": { status: "supported" },
   "compiler.defineServer": { status: "supported" },
@@ -332,8 +350,8 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
       "SWC transform not applied; @emotion/react still works at runtime, but component selectors need the transform",
   },
   "compiler.relay": {
-    status: "unsupported",
-    detail: "Relay graphql tag transform is not applied",
+    status: "supported",
+    detail: "graphql tagged templates are replaced with their generated artifacts",
   },
   "experimental.optimizePackageImports": {
     status: "supported",
@@ -347,6 +365,10 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
     status: "partial",
     detail: "experimental support; behavior is incomplete",
   },
+  "experimental.cacheComponents": {
+    status: "partial",
+    detail: "legacy alias of cacheComponents; experimental support, behavior is incomplete",
+  },
   "experimental.ppr": {
     status: "unsupported",
     detail: "removed in Next.js 16 and ignored; use cacheComponents",
@@ -356,8 +378,8 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
     detail: "renamed to cacheComponents in Next.js 16 and ignored; use cacheComponents",
   },
   "experimental.typedRoutes": {
-    status: "partial",
-    detail: "typed Link hrefs are not generated; vinext typegen provides PageProps/LayoutProps",
+    status: "supported",
+    detail: "legacy alias of typedRoutes",
   },
   "experimental.serverActions": {
     status: "supported",
@@ -390,6 +412,11 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
     status: "supported",
     detail:
       "App Router production HTML inlines stylesheet links as <style> in <head>; next/font CSS is merged into the first inline style",
+  },
+  "experimental.sri": {
+    status: "supported",
+    detail:
+      "App Router production builds add integrity to the framework scripts the HTML names; as in Next.js, the Pages Router and chunks the client runtime loads later get none",
   },
   "experimental.varyParams": {
     status: "partial",
@@ -467,7 +494,7 @@ const LIBRARY_SUPPORT: Record<string, { status: Status; detail?: string }> = {
   "next-intl": {
     status: "supported",
     detail:
-      "createNextIntlPlugin is only optional with the request config at (src/)i18n/request.*; its experimental messages, precompile and extract options don't work (they need webpack/Turbopack loaders)",
+      "createNextIntlPlugin is only optional with the request config at (src/)i18n/request.*; its experimental extract option doesn't work (it needs a webpack/Turbopack loader)",
   },
   "@clerk/nextjs": {
     status: "supported",
@@ -523,6 +550,7 @@ function readGitignoreRule(dir: string): GitignoreRule | undefined {
   try {
     stat = fs.lstatSync(gitignore);
   } catch {
+    // No .gitignore in this directory.
     return;
   }
   if (!stat.isFile()) return;
@@ -1278,9 +1306,22 @@ function readPageExtensions(root: string): { exts: string[]; unresolved: boolean
  * Analyze next.config.js/mjs/ts for supported and unsupported options.
  */
 export function analyzeConfig(root: string): CheckItem[] {
+  // Next.js reads NEXT_ADAPTER_PATH as the default for `adapterPath`, with or
+  // without a config file (config-shared.ts defaultConfig).
+  const envItems: CheckItem[] = process.env.NEXT_ADAPTER_PATH
+    ? [
+        {
+          name: "NEXT_ADAPTER_PATH",
+          status: "unsupported",
+          detail: `environment variable is set (the default for adapterPath); ${ADAPTER_PATH_DETAIL}`,
+        },
+      ]
+    : [];
+
   const configPath = findNextConfigPath(root);
   if (!configPath) {
     return [
+      ...envItems,
       {
         name: "next.config",
         status: "supported",
@@ -1293,7 +1334,7 @@ export function analyzeConfig(root: string): CheckItem[] {
   // object. This is exact: a mention of an option name in a comment or string
   // value is not a property key, so it is never reported.
   const present = collectConfigKeys(fs.readFileSync(configPath, "utf-8"));
-  const items: CheckItem[] = [];
+  const items: CheckItem[] = [...envItems];
 
   // Top-level options: any CONFIG_SUPPORT key without a dot that is present
   // on the config object.
@@ -1376,7 +1417,10 @@ export function checkConventions(root: string): CheckItem[] {
     if (isGitignored(dir, true, rules)) return [];
     return findSourceFiles(dir, scanExts, rules);
   };
-  const isPageFile = (file: string) => pageExts.some((ext) => file.endsWith(ext));
+  // Like the route scanners (`skipsDeclarationFiles`), TypeScript declaration
+  // files are not pages when `ts` is a page extension.
+  const isPageFile = (file: string) =>
+    !isSkippedDeclarationFile(file, pageExts) && pageExts.some((ext) => file.endsWith(ext));
 
   // Like the plugin's auto-detection, look for app/ and pages/ in a single base
   // directory: the root when either is there, else src/. proxy/middleware live

@@ -1,4 +1,4 @@
-import { createElement, isValidElement, Suspense } from "react";
+import { createElement, isValidElement, lazy, Suspense, type ReactNode } from "react";
 import { isUnknownRecord } from "../utils/record.js";
 import { stripBasePath } from "../utils/base-path.js";
 import { decodeMatchedParams, splitPathnameForRouteMatch } from "../routing/utils.js";
@@ -18,15 +18,22 @@ import {
   deriveBfcacheSegmentIdentity,
   isNestedBfcacheSlotSegmentId,
 } from "./bfcache-identity.js";
-import { stripRscCacheBustingSearchParam, stripRscSuffix } from "./app-rsc-cache-busting.js";
+import { stripRscCacheBustingSearchParam } from "./app-rsc-cache-busting.js";
 import {
   AppElementsWire,
+  APP_BFCACHE_SEGMENT_IDENTITIES_KEY,
   APP_PREFETCH_LOADING_SHELL_MARKER_KEY,
+  APP_STREAMING_METADATA_BODY_ID_PREFIX,
+  APP_STREAMING_METADATA_OUTLET_ID_PREFIX,
+  setOptimisticStateKeyRebinder,
   type AppElementValue,
   type AppElements,
 } from "./app-elements.js";
 import {
+  APP_PAGE_DEFAULT_SEGMENT_KEY,
+  APP_PAGE_SEGMENT_KEY,
   canonicalizeAppPageParams,
+  createAppPageSegmentStateKeyRebinder,
   resolveAppPagePatternStateKey,
   resolveAppPageSemanticSegmentStateKey,
 } from "./app-page-segment-state.js";
@@ -40,12 +47,16 @@ export type OptimisticRouteTemplate = {
   omittedBfcacheSegmentIds: readonly string[];
   omittedLayoutIds: readonly string[];
   pageElementIds: readonly string[];
+  /** The navigation params of the URL the template was learned from. */
+  params: Readonly<Record<string, string | string[]>>;
   routeId: string;
 };
 
 type OptimisticNavigationPayload = {
   elements: AppElements;
   params: Record<string, string | string[]>;
+  /** The params the matched route declares, set in `routeParams` or not. */
+  routeParamNames: readonly string[];
   routeParams: Record<string, string | string[]>;
   template: OptimisticRouteTemplate;
   urlParts: readonly string[];
@@ -105,8 +116,7 @@ function hrefToRouteParts(
   }
 
   stripRscCacheBustingSearchParam(url);
-  const withoutRscSuffix = stripRscSuffix(url.pathname);
-  const appPathname = stripBasePath(withoutRscSuffix, basePath);
+  const appPathname = stripBasePath(url.pathname, basePath);
   const pathname = appPathname === "" ? "/" : appPathname;
   return {
     normalized: splitPathnameForRouteMatch(pathname),
@@ -127,6 +137,61 @@ export function matchOptimisticRouteManifestRoute(options: {
 
   decodeMatchedParams(match.params);
   return match;
+}
+
+function isSameParamValue(
+  a: string | string[] | undefined,
+  b: string | string[] | undefined,
+): boolean {
+  // An optional catch-all with no value is left out on both sides.
+  const left = Array.isArray(a) && a.length === 0 ? undefined : a;
+  const right = Array.isArray(b) && b.length === 0 ? undefined : b;
+  if (left === undefined || right === undefined) return left === right;
+  if (typeof left === "string" || typeof right === "string") return left === right;
+  return left.length === right.length && left.every((part, index) => part === right[index]);
+}
+
+/**
+ * Whether a navigation's payload proves the template it predicted from wrong:
+ * the server rendered another route for the URL, or the predicted route with
+ * other params, as when middleware rewrites it. Like Next.js, which marks the
+ * predicted pattern with hasDynamicRewrite when the server's tree differs from
+ * the prediction in a segment or a param value (doSegmentsMatch in
+ * segment-cache/decode-server-response.ts). Every param the predicted route
+ * declares is compared, an optional catch-all with no value included, as
+ * Next.js keeps its empty segment. Both sides are navigation params, so an
+ * active parallel slot that overrides a param of the route with its own value
+ * overrides it on both. A payload that doesn't name the route the server
+ * matched, or params the caller can't read, say nothing about that part.
+ */
+export function isOptimisticRoutePredictionMismatch(options: {
+  elements: AppElements;
+  predictedRouteId: string;
+  /** The params the predicted route declares. */
+  predictedRouteParamNames: readonly string[];
+  /**
+   * The navigation params the template predicted from the URL: the route's,
+   * merged with its active slots' as the server merges them for
+   * `X-Vinext-Params`.
+   */
+  predictedParams: Readonly<Record<string, string | string[]>>;
+  /** The params the server rendered with (`X-Vinext-Params`), or null if unknown. */
+  renderedParams: Readonly<Record<string, string | string[]>> | null;
+}): boolean {
+  const renderedRouteId = AppElementsWire.readMetadata(options.elements).routeGraphId;
+  if (renderedRouteId !== null && renderedRouteId !== options.predictedRouteId) return true;
+  const renderedParams = options.renderedParams;
+  if (renderedParams === null) return false;
+  // The server's params can hold more than the route's own (a parallel
+  // slot's), so only the predicted route's params are compared.
+  const predictedParams = options.predictedParams;
+  return options.predictedRouteParamNames.some(
+    (name) =>
+      !isSameParamValue(
+        Object.hasOwn(predictedParams, name) ? predictedParams[name] : undefined,
+        Object.hasOwn(renderedParams, name) ? renderedParams[name] : undefined,
+      ),
+  );
 }
 
 function mergeParams(
@@ -268,6 +333,18 @@ function resolveTargetBfcacheSegmentIdentity(options: {
     const ownerStateKey = ownerLayout
       ? resolveAppPagePatternStateKey(ownerLayout.patternParts, options.targetRouteParams)
       : "";
+    const deriveLevelIdentity = (segmentKeys: readonly string[]) => {
+      const identityKey = JSON.stringify(segmentKeys);
+      return deriveBfcacheSegmentIdentity({
+        activeRouteGraphId: null,
+        boundSegmentKey: ownerStateKey ? JSON.stringify([ownerStateKey, identityKey]) : identityKey,
+        interceptionTargetRouteGraphId: null,
+        kind: "slot",
+        ownerLayoutGraphId: binding.ownerLayoutId,
+        slotGraphId: binding.slotId,
+        state: binding.state,
+      });
+    };
     const boundSegmentKeys: string[] = [];
     let level = 0;
     for (const segment of binding.routeSegments ?? []) {
@@ -281,16 +358,18 @@ function resolveTargetBfcacheSegmentIdentity(options: {
       );
       if (createNestedBfcacheSlotSegmentId(binding.slotId, level) !== options.segmentId) continue;
 
-      const identityKey = JSON.stringify(boundSegmentKeys);
-      return deriveBfcacheSegmentIdentity({
-        activeRouteGraphId: null,
-        boundSegmentKey: ownerStateKey ? JSON.stringify([ownerStateKey, identityKey]) : identityKey,
-        interceptionTargetRouteGraphId: null,
-        kind: "slot",
-        ownerLayoutGraphId: binding.ownerLayoutId,
-        slotGraphId: binding.slotId,
-        state: binding.state,
-      });
+      return deriveLevelIdentity(boundSegmentKeys);
+    }
+    // The level below the last segment is keyed by the page or default it
+    // renders, as the segment plan keys it.
+    if (
+      level > 0 &&
+      createNestedBfcacheSlotSegmentId(binding.slotId, level + 1) === options.segmentId
+    ) {
+      return deriveLevelIdentity([
+        ...boundSegmentKeys,
+        binding.state === "default" ? APP_PAGE_DEFAULT_SEGMENT_KEY : APP_PAGE_SEGMENT_KEY,
+      ]);
     }
 
     if (level === 0 && createNestedBfcacheSlotSegmentId(binding.slotId, 1) === options.segmentId) {
@@ -370,6 +449,17 @@ export function createOptimisticRouteTemplate(options: {
 
   const metadata = AppElementsWire.readMetadata(options.elements);
   if (metadata.interception !== null || metadata.interceptionContext !== null) return null;
+  // A payload rendered by another route than the one the URL matches came
+  // through a rewrite (middleware, or a config rewrite), so it says nothing
+  // about the URL's route. Like Next.js's discoverKnownRoutePart, learn
+  // nothing from it. The rendered route is the one the server names, as its
+  // match depends on the raw spelling of static segments and on recorded
+  // prerenders. The URL's match here reads an encoded static segment as the
+  // literal one, so a dynamic sibling's payload for another spelling of a
+  // static page (`/%61dmin` beside `/admin`) is learned for neither route.
+  if (metadata.routeGraphId !== match.route.id) {
+    return null;
+  }
 
   const routeElement = options.elements[metadata.routeId];
   // Full-prefetch learning is intentionally heuristic: legacy full prefetches
@@ -390,6 +480,8 @@ export function createOptimisticRouteTemplate(options: {
 
   const pageElementIds = getPageElementIds(options.elements, match.route);
   if (pageElementIds.length === 0) return null;
+  const urlParts = hrefToRouteParts(options.href, options.basePath);
+  if (urlParts === null) return null;
 
   return {
     elements: options.elements,
@@ -403,16 +495,156 @@ export function createOptimisticRouteTemplate(options: {
         ? metadata.layoutIds.filter((layoutId) => !Object.hasOwn(options.elements, layoutId))
         : [],
     pageElementIds,
+    params: resolveOptimisticNavigationParams({
+      match,
+      rawUrlParts: urlParts.raw,
+      routeManifest: options.routeManifest,
+      urlParts: urlParts.normalized,
+    }).navigationParams,
     routeId: match.route.id,
   };
 }
 
-export function createOptimisticRouteElements(template: OptimisticRouteTemplate): AppElements {
+export function createOptimisticRouteElements(
+  template: OptimisticRouteTemplate,
+  params: Readonly<Record<string, string | string[]>> = template.params,
+): AppElements {
   const elements: Record<string, AppElementValue> = { ...template.elements };
   for (const pageElementId of template.pageElementIds) {
     elements[pageElementId] = createElement(OptimisticRouteSegment);
   }
+  // Like Next.js's reifyRouteTree for the route tree it learned: segments keyed
+  // by a param the two URLs bind differently key by the target's value, so the
+  // optimistic segments don't replace the learned URL's retained entry. A
+  // level without a layout keeps its key on a retention boundary inside the
+  // learned tree, which rebinds it with the same function.
+  const reify = createAppPageSegmentStateKeyRebinder(template.params, params);
+  if (reify === null) return elements;
+  setOptimisticStateKeyRebinder(elements, reify);
+
+  const metadata = AppElementsWire.readMetadata(template.elements);
+  const identities = metadata.bfcacheSegmentIdentities;
+  if (Object.keys(identities).length > 0) {
+    elements[APP_BFCACHE_SEGMENT_IDENTITIES_KEY] = Object.fromEntries(
+      Object.entries(identities).map(([id, identity]) => [id, reify(identity)]),
+    );
+  }
   return elements;
+}
+
+function findStreamingMetadataOutlet(elements: AppElements): string | null {
+  for (const id of Object.keys(elements)) {
+    if (id.startsWith(APP_STREAMING_METADATA_OUTLET_ID_PREFIX)) return id;
+  }
+  return null;
+}
+
+function findStreamingMetadataBody(elements: AppElements): string | null {
+  for (const id of Object.keys(elements)) {
+    if (id.startsWith(APP_STREAMING_METADATA_BODY_ID_PREFIX)) return id;
+  }
+  return null;
+}
+
+/**
+ * The optimistic shell reveals the prefetch's streamed metadata, such as its
+ * title. React won't hide revealed content again in a transition, so while the
+ * authoritative payload's own metadata streams, its whole commit, page
+ * included, would wait for it. Render that metadata in a new boundary whose
+ * fallback is the shell's instead, so the page commits as it streams and the
+ * prefetched title stays until the payload's arrives. Next.js likewise renders
+ * the prefetched head until the dynamic one resolves (`Head` in app-router.tsx).
+ *
+ * A payload streams at most one route's metadata. The shell's may carry
+ * another concrete route id, since a template learned for one set of params
+ * is reused for others. `navigationKey` remounts the boundary on every
+ * navigation, so one that already revealed an earlier navigation's metadata
+ * can't hold back the next, as Next.js keys `Head` by its vary path.
+ */
+export function keepOptimisticStreamingMetadata(
+  elements: AppElements,
+  optimisticElements: AppElements,
+  navigationKey: string,
+): AppElements {
+  const id = findStreamingMetadataBody(elements);
+  const optimisticId = findStreamingMetadataBody(optimisticElements);
+  if (id === null || optimisticId === null) return elements;
+  const optimisticMetadata = optimisticElements[optimisticId];
+  if (optimisticMetadata == null) return elements;
+  return {
+    ...elements,
+    [id]: createElement(
+      Suspense,
+      { fallback: optimisticMetadata as ReactNode, key: navigationKey },
+      elements[id] as ReactNode,
+    ),
+  };
+}
+
+/**
+ * Like `keepOptimisticStreamingMetadata`, for the head a prefetched loading
+ * shell carries without a loading boundary to render optimistically
+ * (`findPrefetchedHead`): the payload's streamed metadata renders in a new
+ * boundary whose fallback is the prefetched head's, once that arrives, so the
+ * page commits as it streams and the prefetched title shows until the
+ * payload's own arrives. A prefetch still in flight is shown when it lands,
+ * as Next.js's navigation waits on a pending prefetched head rather than
+ * starting over. `prefetchedHead` resolves to null when the prefetch failed.
+ *
+ * The route's metadata outlet, which rethrows a generateMetadata() error
+ * inside the route's boundaries, sits where the current route's revealed one
+ * does, so it would hold the commit back too. Next.js renders it in the page
+ * segment, which mounts afresh for another page, so on a navigation to
+ * another route it gets a new boundary as well. Within the route, as on a
+ * search change, Next.js keys the page segment without its search params and
+ * reconciles the outlet in place, so the navigation still waits for it.
+ */
+export function keepPrefetchedHeadMetadata(
+  elements: AppElements,
+  prefetchedHead: Promise<AppElements | null>,
+  navigationKey: string,
+  currentRouteId: string,
+): AppElements {
+  const id = findStreamingMetadataBody(elements);
+  if (id === null) return elements;
+  const PrefetchedMetadata = lazy(() =>
+    prefetchedHead.then(
+      (headElements) => {
+        // The head of another route, as after a rewrite the prefetch didn't
+        // see, isn't this payload's.
+        const metadata =
+          headElements !== null && Object.hasOwn(headElements, id)
+            ? (headElements[id] as ReactNode)
+            : null;
+        return { default: () => metadata };
+      },
+      () => ({ default: () => null }),
+    ),
+  );
+  const outletId =
+    AppElementsWire.readMetadata(elements).routeId === currentRouteId
+      ? null
+      : findStreamingMetadataOutlet(elements);
+  return {
+    ...elements,
+    [id]: createElement(
+      Suspense,
+      {
+        fallback: createElement(Suspense, { fallback: null }, createElement(PrefetchedMetadata)),
+        key: navigationKey,
+      },
+      elements[id] as ReactNode,
+    ),
+    ...(outletId !== null && elements[outletId] != null
+      ? {
+          [outletId]: createElement(
+            Suspense,
+            { fallback: null, key: navigationKey },
+            elements[outletId] as ReactNode,
+          ),
+        }
+      : {}),
+  };
 }
 
 /**
@@ -427,11 +659,46 @@ export function canCommitOptimisticRouteTemplate(options: {
   currentElements: AppElements;
   currentLayoutIds: readonly string[];
   currentParams: Readonly<Record<string, string | string[]>>;
+  /** Whether a hidden BFCache entry retains a segment identity. */
+  isBfcacheIdentityRetained?: (identity: string) => boolean;
   routeManifest: BrowserRouteManifest;
+  /**
+   * The elements on screen, when a shell earlier in this navigation replaced
+   * the current ones. Defaults to `currentElements`.
+   */
+  shownElements?: AppElements;
+  /** The shell's elements for the target. */
+  targetElements?: AppElements;
   targetRouteParams: Readonly<Record<string, string | string[]>>;
   targetUrlParts: readonly string[];
   template: OptimisticRouteTemplate;
 }): boolean {
+  const currentIdentities = AppElementsWire.readMetadata(
+    options.currentElements,
+  ).bfcacheSegmentIdentities;
+
+  // A target segment retained in a hidden BFCache entry is shown again with
+  // its state. The shell replaces its page with a placeholder, under
+  // boundaries keyed for the URL it was learned from, so committing it would
+  // remount the entry. Next.js shows the entry's loading state while keeping
+  // it mounted; without the shell, the current page stays until the payload
+  // reveals the entry.
+  const { isBfcacheIdentityRetained, targetElements } = options;
+  if (isBfcacheIdentityRetained && targetElements) {
+    const shownIdentities = new Set(
+      Object.values(
+        options.shownElements
+          ? AppElementsWire.readMetadata(options.shownElements).bfcacheSegmentIdentities
+          : currentIdentities,
+      ),
+    );
+    for (const identity of Object.values(
+      AppElementsWire.readMetadata(targetElements).bfcacheSegmentIdentities,
+    )) {
+      if (!shownIdentities.has(identity) && isBfcacheIdentityRetained(identity)) return false;
+    }
+  }
+
   if (
     options.template.omittedLayoutIds.length === 0 &&
     options.template.omittedBfcacheSegmentIds.length === 0
@@ -440,9 +707,6 @@ export function canCommitOptimisticRouteTemplate(options: {
   }
 
   const currentLayoutIds = new Set(options.currentLayoutIds);
-  const currentIdentities = AppElementsWire.readMetadata(
-    options.currentElements,
-  ).bfcacheSegmentIdentities;
 
   for (const layoutId of options.template.omittedLayoutIds) {
     if (!currentLayoutIds.has(layoutId)) continue;
@@ -531,10 +795,91 @@ export function resolveOptimisticNavigationPayload(options: {
     urlParts: urlParts.normalized,
   });
   return {
-    elements: createOptimisticRouteElements(template),
+    elements: createOptimisticRouteElements(template, navigationParams),
     params: navigationParams,
+    routeParamNames: match.route.paramNames,
     routeParams,
     template,
     urlParts: urlParts.normalized,
+  };
+}
+
+export type LearnedOptimisticRouteTemplate = {
+  key: string;
+  template: OptimisticRouteTemplate;
+};
+
+/**
+ * Optimistic route templates and the prefetch sources they were learned from.
+ * `clear()` retires every template, so none can outlive the prefetch payload
+ * it was derived from, and drops any result a learning started before the
+ * clear resolves to. Sources that are still cached are learned again on the
+ * next optimistic navigation.
+ *
+ * `retire()` stops predicting a route a navigation proved wrong, as when
+ * middleware rewrites URLs of its shape to another route. Like a Next.js
+ * pattern marked with hasDynamicRewrite, the route stays retired through
+ * `clear()` (refreshes, server actions) and is never learned again, until
+ * `forgetRetiredRoutes()`, which Next.js's resetKnownRoutes does on an HMR
+ * refresh. A retirement carries the epoch read with `getRetirementEpoch()`
+ * when the prediction was made, so a navigation that started before an HMR
+ * refresh can't retire a route of the new route graph.
+ */
+export function createOptimisticRouteTemplateStore() {
+  const templates = new Map<string, OptimisticRouteTemplate>();
+  const learnedSources = new Set<string>();
+  const learning = new Map<string, Promise<void>>();
+  const retiredRouteIds = new Set<string>();
+  let generation = 0;
+  let retirementEpoch = 0;
+
+  return {
+    templates: templates as ReadonlyMap<string, OptimisticRouteTemplate>,
+    clear(): void {
+      generation += 1;
+      templates.clear();
+      learnedSources.clear();
+      learning.clear();
+    },
+    forgetRetiredRoutes(): void {
+      retiredRouteIds.clear();
+      retirementEpoch++;
+    },
+    getRetirementEpoch(): number {
+      return retirementEpoch;
+    },
+    retire(routeId: string, epoch: number): void {
+      if (epoch !== retirementEpoch) return;
+      retiredRouteIds.add(routeId);
+      for (const [key, template] of templates) {
+        if (template.routeId === routeId) templates.delete(key);
+      }
+    },
+    hasSource(sourceKey: string): boolean {
+      return learnedSources.has(sourceKey) || learning.has(sourceKey);
+    },
+    learn(
+      sourceKey: string,
+      learnTemplate: () => Promise<LearnedOptimisticRouteTemplate | null>,
+    ): Promise<void> {
+      const learnedGeneration = generation;
+      const promise: Promise<void> = learnTemplate()
+        .then((learned) => {
+          if (learned === null || learnedGeneration !== generation) return;
+          // A source of a retired route stays learned, so it isn't read again.
+          if (!retiredRouteIds.has(learned.template.routeId)) {
+            templates.set(learned.key, learned.template);
+          }
+          learnedSources.add(sourceKey);
+        })
+        .finally(() => {
+          if (learning.get(sourceKey) === promise) learning.delete(sourceKey);
+        });
+      learning.set(sourceKey, promise);
+      return promise;
+    },
+    pendingLearning(): Promise<void>[] {
+      return [...learning.values()];
+    },
   };
 }

@@ -9,9 +9,25 @@ tests/e2e/cloudflare-workers/fixtures/client-module-with-package-type/node_modul
 tests/fixtures/cf-app-basic/node_modules/*
 !tests/fixtures/cf-app-basic/node_modules/module-identity-dependency/
 !tests/fixtures/cf-app-basic/node_modules/module-identity-dependency/**
+!tests/fixtures/cf-app-basic/node_modules/pages-only-dependency/
+!tests/fixtures/cf-app-basic/node_modules/pages-only-dependency/**
+!tests/fixtures/optimize-imports-node-cjs/node_modules/
+!tests/fixtures/app-route-react-dom-server/deps/node_modules/
+!tests/fixtures/pages-cjs-dependency/node_modules/
+!tests/fixtures/pages-cjs-dependency-linked/node_modules/
+!tests/fixtures/pages-typescript-version-warning/node_modules/
+!tests/fixtures/pages-valid-global-css/node_modules/
+tests/fixtures/pages-valid-global-css/node_modules/*
+!tests/fixtures/pages-valid-global-css/node_modules/fake-global-css/
+!tests/fixtures/pages-typescript-version-dev-transition/node_modules/
+!tests/fixtures/pages-relay-compiler/node_modules/
+tests/fixtures/pages-relay-compiler/node_modules/*
+!tests/fixtures/pages-relay-compiler/node_modules/relay-transpiled-lib/
+!tests/fixtures/prod-server-rebuild/commonjs/*/node_modules/
 dist/
 !packages/types/next/upstream/dist/
 !packages/types/next/upstream/dist/**
+!tests/fixtures/optimize-imports-node-cjs/node_modules/*/dist/
 out/
 *.tsbuildinfo
 .vite/
@@ -44,7 +60,6 @@ reports/
 
 # Worktrees
 .worktrees/
-.claude
 
 # Next.js reference clone (for searching source/tests)
 .nextjs-ref/
@@ -54,16 +69,10 @@ reports/
 .DS_Store
 .idea/
 .vscode/
-.claude/
+**/.claude/*
+!/.claude/skills/
 .codex/
 
-# Nix
-result
-result-*
-# The Nix `result` pattern above also matches Next.js compat fixture routes
-# named `result`; re-include them so they don't silently fall out of tracking.
-!tests/fixtures/root-layout-redirect/app/result/
-.direnv/
 .corepack/
 
 .vinext
@@ -73,3 +82,7 @@ next-env.d.ts
 # (normally cleaned up in afterEach; ignore so a crashed run can't commit them).
 __lint_rule_fixtures__-*
 .vitest/
+!tests/fixtures/client-reference-dedup-internals/node_modules/
+tests/fixtures/client-reference-dedup-internals/node_modules/*
+!tests/fixtures/client-reference-dedup-internals/node_modules/fake-widget-lib/
+!tests/fixtures/client-reference-dedup-internals/node_modules/fake-widget-lib/**

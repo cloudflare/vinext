@@ -1,6 +1,10 @@
 import { createElement } from "react";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
-import { MemoryCacheHandler, setCacheHandler } from "../packages/vinext/src/shims/cache.js";
+import {
+  MemoryCacheHandler,
+  setCacheHandler as setDataCacheHandler,
+} from "../packages/vinext/src/shims/cache.js";
+
 import {
   registerCachedFunction,
   replayCachedFunction,
@@ -18,11 +22,20 @@ import {
   restoreFlightReply,
   type CacheFlightArguments,
 } from "../packages/vinext/src/shims/cache-flight-arguments.js";
-import { probeAppPageLayoutWithTracking } from "../packages/vinext/src/server/app-page-route-wiring.js";
+import { probeAppPageLayout } from "../packages/vinext/src/server/app-page-route-wiring.js";
 import {
   createPprFallbackShellState,
   runWithPprFallbackShellState,
 } from "../packages/vinext/src/shims/ppr-fallback-shell.js";
+
+// These tests read plain "use cache" entries from the handler they set, so it
+// is plain "use cache"'s store too: a handler set from outside vinext is
+// otherwise a data cache adapter, which plain "use cache" doesn't use.
+function setCacheHandler(handler: Parameters<typeof setDataCacheHandler>[0]): void {
+  setDataCacheHandler(handler);
+  (globalThis as Record<PropertyKey, unknown>)[Symbol.for("vinext.useCacheDefaultHandler")] =
+    handler;
+}
 
 beforeEach(() => setCacheHandler(new MemoryCacheHandler()));
 
@@ -393,9 +406,8 @@ describe("use cache framework props", () => {
       { argumentCount: 1 },
     );
     const probe = (slug: string) =>
-      probeAppPageLayoutWithTracking({
+      probeAppPageLayout({
         layoutIndex: 0,
-        layoutParamAccess: undefined,
         makeThenableParams,
         matchedParams: { slug },
         route: {

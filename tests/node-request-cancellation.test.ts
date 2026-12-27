@@ -1,6 +1,7 @@
 import http from "node:http";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { queryObjects } from "node:v8";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import type { Logger, ViteDevServer } from "vite";
 import {
@@ -13,6 +14,7 @@ import {
   buildAppFixture,
   buildPagesFixture,
   createIsolatedFixture,
+  removeIsolatedFixture,
   startFixtureServer,
 } from "./helpers.js";
 
@@ -139,6 +141,8 @@ type ProbeTarget = {
   override: boolean;
   /** Whether the handler receives the request body. */
   upload: boolean;
+  /** Whether a HEAD request runs the handler's GET export (no HEAD export). */
+  autoHead?: boolean;
 };
 
 type ExternalRewrite = {
@@ -197,7 +201,7 @@ type ServerTarget = {
  * which app-router-production-server.test.ts builds and serves from when the
  * two files share a CI shard.
  */
-async function buildIsolatedAppFixture(): Promise<string> {
+async function buildIsolatedAppFixture(): Promise<{ root: string; entryPath: string }> {
   const distDir = path.join(APP_FIXTURE_DIR, "dist");
   const root = await createIsolatedFixture(
     APP_FIXTURE_DIR,
@@ -205,7 +209,31 @@ async function buildIsolatedAppFixture(): Promise<string> {
     (src) => src !== distDir && !src.startsWith(distDir + path.sep),
     path.join(APP_FIXTURE_DIR, "node_modules"),
   );
-  return buildAppFixture(root);
+  try {
+    return { root, entryPath: await buildAppFixture(root) };
+  } catch (error) {
+    await removeIsolatedFixture(root);
+    throw error;
+  }
+}
+
+/** Serve the isolated app-basic build, removing its copy once the server has closed. */
+async function startIsolatedAppProdServer() {
+  const { root, entryPath } = await buildIsolatedAppFixture();
+  let target: Awaited<ReturnType<typeof startBuiltProdServer>>;
+  try {
+    target = await startBuiltProdServer(entryPath);
+  } catch (error) {
+    await removeIsolatedFixture(root);
+    throw error;
+  }
+  return {
+    ...target,
+    close: async () => {
+      await target.close();
+      await removeIsolatedFixture(root);
+    },
+  };
 }
 
 async function startBuiltProdServer(entryPath: string) {
@@ -242,6 +270,7 @@ const APP_ROUTE_PROBE: ProbeTarget = {
   body: "streamed",
   override: true,
   upload: true,
+  autoHead: true,
 };
 const PAGES_EDGE_API_PROBE: ProbeTarget = {
   name: "edge API route",
@@ -265,7 +294,7 @@ const targets: ServerTarget[] = [
     probes: [APP_ROUTE_PROBE],
     externalRewrites: APP_EXTERNAL_REWRITES,
     renderAbort: { page: "/render-abort", probe: "/api/render-abort-probe" },
-    start: async () => startBuiltProdServer(await buildIsolatedAppFixture()),
+    start: startIsolatedAppProdServer,
   },
   {
     // Served by @vitejs/plugin-rsc through srvx, which owns this signal.
@@ -469,7 +498,7 @@ describe.each(targets)(
       );
     });
 
-    describe.each(probes)("$name", ({ path: probePath, body, override, upload }) => {
+    describe.each(probes)("$name", ({ path: probePath, body, override, upload, autoHead }) => {
       it("aborts when the client disconnects before the response is sent", async () => {
         const id = randomUUID();
         await disconnectMidRequest(baseUrl, probePath, id, {
@@ -536,6 +565,24 @@ describe.each(targets)(
         30_000,
       );
 
+      it.runIf(autoHead)(
+        "cancels the GET body it does not send for a HEAD request",
+        async () => {
+          const id = randomUUID();
+          const response = await fetch(`${baseUrl}${probePath}?mode=stream&id=${id}`, {
+            method: "HEAD",
+          });
+          expect(response.status).toBe(200);
+          expect(response.headers.get("content-type")).toBe("text/event-stream");
+          // The HEAD response completed normally, so only the unsent body is
+          // cancelled; the request signal stays unaborted.
+          await expect
+            .poll(() => readProbe(baseUrl, probePath, id), { timeout: 3_000 })
+            .toMatchObject({ aborted: false, cancelled: true });
+        },
+        30_000,
+      );
+
       it("does not abort after a request body is read and the response completes", async () => {
         const id = randomUUID();
         expect(await completeRequest(baseUrl, probePath, id)).toBe("ok");
@@ -545,6 +592,20 @@ describe.each(targets)(
           aborted: false,
           reason: null,
         });
+      }, 30_000);
+
+      // Undici's FinalizationRegistry strongly holds the signal each Request
+      // follows until that request is collected, so nothing the host signal
+      // retains may follow it.
+      it("frees each request once its response is done", async () => {
+        // Each count runs a full GC. A FinalizationRegistry only releases what
+        // it held for collected targets in a task between two of them.
+        const liveRequests = () => queryObjects(Request, { format: "count" });
+        const before = liveRequests();
+        for (let i = 0; i < 200; i++) {
+          expect(await readProbe(baseUrl, probePath, "gc")).toBeNull();
+        }
+        await expect.poll(liveRequests, { timeout: 10_000 }).toBeLessThan(before + 50);
       }, 30_000);
     });
   },

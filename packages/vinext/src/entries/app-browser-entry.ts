@@ -1,5 +1,6 @@
 import { resolveClientRuntimeModule, resolveRuntimeEntryModule } from "./runtime-entry-module.js";
 import type {
+  VinextLinkPrefetchIntercept,
   VinextLinkPrefetchRoute,
   VinextPagesLinkPrefetchRoute,
 } from "../client/vinext-next-data.js";
@@ -26,11 +27,12 @@ export function generateBrowserEntry(
     fallback: [],
   },
   locales: readonly string[] = [],
-  isRenderedDynamically?: (route: AppRoute) => boolean,
+  classifier?: AppRouteDynamicRenderClassifier,
 ): string {
   const entryPath = resolveRuntimeEntryModule("app-browser-entry");
   const reactInstanceBootstrapPath = resolveClientRuntimeModule("react-instance-bootstrap");
-  const prefetchRoutes = toLinkPrefetchRoutes(routes, isRenderedDynamically);
+  const canonicalLocationPath = resolveClientRuntimeModule("canonical-location");
+  const prefetchRoutes = toLinkPrefetchRoutes(routes, classifier);
   // Route handlers only feed hybrid App/Pages ownership. An App-only client
   // learns a handler URL from its non-Flight response (a prefetch miss, then a
   // document navigation), like Next.js, so it gets none (issue #3624).
@@ -38,6 +40,7 @@ export function generateBrowserEntry(
   const clientRewrites = toClientRewrites(rewrites);
 
   return `import ${JSON.stringify(reactInstanceBootstrapPath)};
+import ${JSON.stringify(canonicalLocationPath)};
 
 window.__VINEXT_LINK_PREFETCH_ROUTES__ = ${JSON.stringify(prefetchRoutes)};
 window.__VINEXT_APP_ROUTE_HANDLERS__ = ${JSON.stringify(routeHandlers)};
@@ -88,6 +91,24 @@ function requiresDynamicNavigationRequest(route: AppRoute): boolean {
 function splitPatternParts(pattern: string): string[] {
   return pattern.split("/").filter(Boolean);
 }
+
+type AppRouteIntercept = AppRoute["siblingIntercepts"][number];
+
+/** Reads, at build time, which App pages Next.js renders on every request. */
+export type AppRouteDynamicRenderClassifier = {
+  route(route: AppRoute): boolean;
+  /**
+   * `layoutPaths` holds the layouts above the intercepting page outside its
+   * own branch: the source route's, and the slot's. `slotDefaultPaths` holds
+   * the defaults of the other slots of those layouts down to a slot
+   * intercept's owner.
+   */
+  intercept(
+    intercept: AppRouteIntercept,
+    layoutPaths: readonly string[],
+    slotDefaultPaths: readonly (string | null)[],
+  ): boolean;
+};
 
 function interceptTargetsRoute(interceptTargetPattern: string, route: AppRoute): boolean {
   return patternsStructurallyEquivalent(
@@ -140,11 +161,12 @@ export function toLinkPrefetchRoute(
 
 /**
  * Project App routes together so sibling-intercept loading is applied to its
- * target route. `isRenderedDynamically` reads each route's segment config.
+ * target route. `classifier` reads each route's segment config, and each
+ * intercepting page's, which applies to its target route.
  */
 export function toLinkPrefetchRoutes(
   routes: readonly AppRoute[],
-  isRenderedDynamically?: (route: AppRoute) => boolean,
+  classifier?: AppRouteDynamicRenderClassifier,
 ): VinextLinkPrefetchRoute[] {
   const siblingInterceptLoadingTargets: string[][] = [];
   for (const route of routes) {
@@ -154,16 +176,124 @@ export function toLinkPrefetchRoutes(
       }
     }
   }
+  const intercepts = classifier ? collectClassifiedIntercepts(routes, classifier) : [];
 
-  return routes.filter(isLinkPrefetchRoute).map((route) =>
-    toLinkPrefetchRoute(
+  return routes.filter(isLinkPrefetchRoute).map((route) => {
+    const prefetchRoute = toLinkPrefetchRoute(
       route,
       siblingInterceptLoadingTargets.some((targetParts) =>
         patternsStructurallyEquivalent(targetParts, route.patternParts),
       ),
-      isRenderedDynamically?.(route) ?? false,
-    ),
-  );
+      classifier?.route(route) ?? false,
+    );
+    const routeIntercepts = intercepts
+      .filter(({ targetPatternParts }) =>
+        interceptTargetMayMatchRoute(targetPatternParts, route.patternParts),
+      )
+      .map(({ intercept }) => intercept);
+    return routeIntercepts.length > 0
+      ? { ...prefetchRoute, intercepts: routeIntercepts }
+      : prefetchRoute;
+  });
+}
+
+/**
+ * Whether some URL matches both the intercept's target and the route:
+ * `/foo/:id` also intercepts a static `/foo/static` route, and `/:name/static`
+ * crosses `/foo/:id` at `/foo/static`. A catch-all counts as overlapping; the
+ * client checks the URL against the intercept's own target pattern anyway.
+ */
+function interceptTargetMayMatchRoute(
+  targetPatternParts: readonly string[],
+  routePatternParts: readonly string[],
+): boolean {
+  const isParam = (part: string) => part.startsWith(":");
+  const isCatchAll = (part: string) => isParam(part) && (part.endsWith("+") || part.endsWith("*"));
+  for (let index = 0; ; index++) {
+    const target = targetPatternParts[index];
+    const route = routePatternParts[index];
+    if (target === undefined || route === undefined) {
+      const rest = target ?? route;
+      return rest === undefined || (isCatchAll(rest) && rest.endsWith("*"));
+    }
+    if (isCatchAll(target) || isCatchAll(route)) return true;
+    if (!isParam(target) && !isParam(route) && target !== route) return false;
+  }
+}
+
+/**
+ * Every intercepting page once, with its classification. A slot's intercepts
+ * are listed on each route that shares the slot. The intercepted response also
+ * renders branches of its source route that the intercepting page's tree
+ * doesn't cover, such as other slots, so a source route that renders
+ * dynamically makes the intercept dynamic too. The client also counts the
+ * descendant route an interception context resolves to.
+ */
+function collectClassifiedIntercepts(
+  routes: readonly AppRoute[],
+  classifier: AppRouteDynamicRenderClassifier,
+): { intercept: VinextLinkPrefetchIntercept; targetPatternParts: string[] }[] {
+  const sources = new Map<
+    string,
+    {
+      intercept: AppRouteIntercept;
+      layoutPaths: readonly string[];
+      route: AppRoute;
+      slotDefaultPaths: readonly (string | null)[];
+    }
+  >();
+  const add = (
+    intercept: AppRouteIntercept,
+    layoutPaths: readonly string[],
+    route: AppRoute,
+    slotDefaultPaths: readonly (string | null)[] = [],
+  ) => {
+    const key = `${intercept.sourceMatchPattern}\0${intercept.pagePath}`;
+    const seen = sources.get(key);
+    // Prefer the route that owns the intercept over one that shares its slot.
+    if (
+      seen &&
+      (seen.route.pattern === intercept.sourceMatchPattern ||
+        route.pattern !== intercept.sourceMatchPattern)
+    ) {
+      return;
+    }
+    sources.set(key, { intercept, layoutPaths, route, slotDefaultPaths });
+  };
+  for (const route of routes) {
+    for (const slot of route.parallelSlots) {
+      const slotLayoutPaths = slot.layoutPath ? [...route.layouts, slot.layoutPath] : route.layouts;
+      // The intercepting route's tree shows every other slot of the layouts
+      // down to the slot's owner in its default.
+      const slotDefaultPaths = route.parallelSlots
+        .filter(
+          (other) =>
+            other !== slot && (other.ownerTreePosition ?? 0) <= (slot.ownerTreePosition ?? 0),
+        )
+        .map((other) => other.defaultPath);
+      for (const intercept of slot.interceptingRoutes) {
+        add(intercept, slotLayoutPaths, route, slotDefaultPaths);
+      }
+    }
+    for (const intercept of route.siblingIntercepts) add(intercept, route.layouts, route);
+  }
+  return [...sources.values()].map(({ intercept, layoutPaths, route, slotDefaultPaths }) => {
+    const rendersDynamically =
+      classifier.intercept(
+        intercept,
+        [...layoutPaths, ...intercept.layoutPaths],
+        slotDefaultPaths,
+      ) || classifier.route(route);
+    const targetPatternParts = splitPatternParts(intercept.targetPattern);
+    return {
+      intercept: {
+        sourcePatternParts: splitPatternParts(intercept.sourceMatchPattern),
+        targetPatternParts,
+        ...(rendersDynamically ? { rendersDynamically: true } : {}),
+      },
+      targetPatternParts,
+    };
+  });
 }
 
 /**

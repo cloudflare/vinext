@@ -25,7 +25,11 @@
  * pre-split implementation.
  */
 
-import type { CacheHandlerValue, IncrementalCacheValue } from "./cache-handler.js";
+import {
+  hasPrerenderedPagesReader,
+  type CacheHandlerValue,
+  type IncrementalCacheValue,
+} from "./cache-handler.js";
 import type { VinextAssetFetcher } from "../server/multi-stage.js";
 import { getExplicitCdnCacheAdapter } from "./cdn-cache-state.js";
 export { setCdnCacheAdapter } from "./cdn-cache-state.js";
@@ -60,6 +64,13 @@ export type CdnCacheableHeaderInput = {
    * The default adapter ignores them.
    */
   tags?: readonly string[];
+};
+
+/** A page's document, rendered from an RSC request's payload. */
+export type CdnAppPageDocument = {
+  html: string;
+  /** The renderer's own `Link` header. */
+  linkHeader?: string;
 };
 
 export type CdnResponsePolicy = {
@@ -168,12 +179,15 @@ export type CdnCacheAdapter = {
   readonly requiresCompletedResponseAdmission?: boolean;
 
   /**
-   * This adapter's response-stage transport keys shared App page dispatches by
-   * `VinextResponseStageDispatchOptions.cacheIdentity` when core supplies one.
-   * Core supplies it only when completed-response admission is also required,
-   * because that admission is what makes a query-free identity safe.
+   * This adapter's response-stage transport keys shared dispatches by
+   * `VinextResponseStageDispatchOptions.cacheIdentity` when core supplies
+   * one. Core supplies it only when completed-response admission is also
+   * required, because that admission is what makes a host-free identity, and
+   * a page's query-free one, safe. `"query-free"` also drops the user query
+   * from App page identities; `"host-free"` keeps every dispatch's query, for
+   * a transport whose cache keys the dispatched query itself.
    */
-  readonly responseStageCacheIdentity?: "query-free";
+  readonly responseStageCacheIdentity?: "host-free" | "query-free";
 
   /**
    * Optionally return a foreground page response while completed-response
@@ -187,6 +201,15 @@ export type CdnCacheAdapter = {
 
   /** Capture the full-route RSC side stream while admitting a completed HTML response. */
   captureAppPageRscData?(rscData: Promise<ArrayBuffer>): void;
+
+  /**
+   * Store the page's document beside an RSC request's completed response, as
+   * Next.js keeps a page's document and RSC payload in one entry. Returns the
+   * callback admission calls with the document the render rendered from its
+   * payload, or with `null` when the page has no document to store, or
+   * `undefined` when this render's response stores no document.
+   */
+  captureAppPageDocument?(): ((document: CdnAppPageDocument | null) => void) | undefined;
 
   /**
    * Whether this adapter sends the 304 for a Pages render whose If-None-Match
@@ -282,9 +305,23 @@ export class DefaultCdnCacheAdapter implements CdnCacheAdapter {
 
   constructor(private readonly buildIdentity?: string) {}
 
+  /** The Node production server serves prerendered Pages output. */
+  get hasPrerenderedPages(): boolean {
+    return hasPrerenderedPagesReader();
+  }
+
   async get(key: string, ctx?: Record<string, unknown>): Promise<CacheHandlerValue | null> {
-    const { getDataCacheHandler } = await import("./cache-handler.js");
-    return getDataCacheHandler().get(key, ctx);
+    const { getDataCacheHandler, isBuiltInMemoryCacheHandler, readPrerenderedStaticPage } =
+      await import("./cache-handler.js");
+    const handler = getDataCacheHandler();
+    // `next start` serves an automatically static page's build HTML whatever
+    // the cache handler, without asking it. A custom handler never stores these
+    // pages, so whatever it holds under the key isn't this build's page. The
+    // built-in memory handler reads the build HTML on a miss itself.
+    if (ctx?.autoExport === true && !isBuiltInMemoryCacheHandler(handler)) {
+      return readPrerenderedStaticPage(key);
+    }
+    return handler.get(key, ctx);
   }
 
   async set(

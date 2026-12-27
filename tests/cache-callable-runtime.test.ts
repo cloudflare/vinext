@@ -1,6 +1,10 @@
 import type { VinextCacheFunctionInvocation } from "../packages/vinext/src/server/multi-stage.js";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
-import { MemoryCacheHandler, setCacheHandler } from "../packages/vinext/src/shims/cache.js";
+import {
+  MemoryCacheHandler,
+  setCacheHandler as setDataCacheHandler,
+} from "../packages/vinext/src/shims/cache.js";
+
 import { makeThenableParams } from "../packages/vinext/src/shims/thenable-params.js";
 import { APP_PAGE_USE_CACHE_MARKER } from "../packages/vinext/src/shims/internal/app-page-props-cache-key.js";
 import {
@@ -13,6 +17,15 @@ import {
   snapshotFlightReply,
 } from "../packages/vinext/src/shims/cache-flight-arguments.js";
 import { decodeReply, encodeReply } from "@vitejs/plugin-rsc/react/rsc";
+
+// These tests read plain "use cache" entries from the handler they set, so it
+// is plain "use cache"'s store too: a handler set from outside vinext is
+// otherwise a data cache adapter, which plain "use cache" doesn't use.
+function setCacheHandler(handler: Parameters<typeof setDataCacheHandler>[0]): void {
+  setDataCacheHandler(handler);
+  (globalThis as Record<PropertyKey, unknown>)[Symbol.for("vinext.useCacheDefaultHandler")] =
+    handler;
+}
 
 const encryption = vi.hoisted(() => ({ values: new Map<string, unknown>() }));
 vi.mock("@vitejs/plugin-rsc/utils/encryption-runtime", () => ({

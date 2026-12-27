@@ -8,6 +8,11 @@ import {
 export function middleware(request: NextRequest) {
   const url = new URL(request.url);
 
+  // Coverage: tests/pages-router.test.ts ("drops a request-line fragment")
+  if (url.pathname === "/mw-request-url") {
+    return Response.json({ url: request.url, hash: request.nextUrl.hash });
+  }
+
   // Client-disconnect coverage: tests/node-request-cancellation.test.ts
   if (url.pathname === "/middleware-request-signal") {
     return handleRequestSignalProbe(request);
@@ -31,6 +36,21 @@ export function middleware(request: NextRequest) {
     res.cookies.set("mw", "1");
     return res;
   }
+  // Matched only with ?mw. Middleware cookies precede the edge API route's own
+  // NextResponse cookies, with no internal x-middleware-set-cookie copy.
+  // Coverage: tests/pages-router.test.ts
+  if (url.pathname === "/api/edge-next-response-cookie") {
+    const res = NextResponse.next();
+    res.cookies.set("mw-edge", "1", { httpOnly: true, path: "/" });
+    return res;
+  }
+  // Matched only with this header. The image handler reads the request
+  // headers after middleware's overrides. Coverage: tests/pages-router.test.ts
+  if (url.pathname === "/_next/image" && request.headers.has("x-mw-drop-if-none-match")) {
+    const headers = new Headers(request.headers);
+    headers.delete("if-none-match");
+    return NextResponse.next({ request: { headers } });
+  }
   if (url.pathname === "/api/edge-request-signal") {
     if (!url.searchParams.has("override")) return NextResponse.next();
     const headers = new Headers(request.headers);
@@ -50,8 +70,25 @@ export function middleware(request: NextRequest) {
       headers: { "content-type": "text/plain" },
     });
   }
-  if (url.pathname === "/image-source-redirect.png") {
+  // A middleware Cache-Control replaces an admitted public file's default, as
+  // in Next.js. Coverage: tests/e2e/pages-router-prod/public-file-cache-control.spec.ts
+  if (
+    url.pathname.startsWith("/members%20only/") &&
+    url.searchParams.has("middleware-cache-control")
+  ) {
+    return NextResponse.next({ headers: { "cache-control": "private, no-store" } });
+  }
+  // `/image-source-redirect` is route-shaped, with no image extension, as in
+  // Next.js' test/e2e/image-optimizer-internal-redirect ("/redirect-relative").
+  if (url.pathname === "/image-source-redirect.png" || url.pathname === "/image-source-redirect") {
     return NextResponse.redirect(new URL("/heart.png", request.url));
+  }
+  // Redirects to the build asset named by the rest of the path, which keeps
+  // the policy of the URL requested rather than the asset's immutable one.
+  if (url.pathname.startsWith("/image-source-redirect-to/")) {
+    return NextResponse.redirect(
+      new URL(url.pathname.slice("/image-source-redirect-to".length), request.url),
+    );
   }
   if (url.pathname === "/image-source-rewrite.png") {
     return NextResponse.rewrite(new URL("/heart.png", request.url));
@@ -62,6 +99,20 @@ export function middleware(request: NextRequest) {
     request.headers.has("x-prerender-revalidate")
   ) {
     return new Response("middleware must not observe on-demand revalidation", { status: 418 });
+  }
+
+  // A middleware Cache-Control replaces the getServerSideProps default on
+  // redirect and notFound exits, and the getInitialProps default, as in
+  // Next.js.
+  // Coverage: tests/pages-router.test.ts,
+  // tests/e2e/pages-router-prod/initial-props-cache-control.spec.ts
+  if (
+    (url.pathname === "/gssp-redirect" ||
+      url.pathname === "/gssp-not-found" ||
+      url.pathname === "/nav-compat-gip/cache-policy") &&
+    url.searchParams.has("mw-cache-control")
+  ) {
+    return NextResponse.next({ headers: { "cache-control": "public, max-age=60" } });
   }
 
   // Add a custom header to all matched requests
@@ -89,11 +140,17 @@ export function middleware(request: NextRequest) {
   if (url.pathname.startsWith("/external-headers/")) {
     const upstreamPort = request.headers.get("x-test-upstream-port");
     const middlewarePath = url.pathname.slice("/external-headers/middleware".length);
+    const search = url.searchParams;
+    // Middleware's request header override for the upstream.
+    const requestHeaders = new Headers(request.headers);
+    requestHeaders.set("x-mw-request-header", "1");
+    const init = search.has("middleware-request-header")
+      ? { request: { headers: requestHeaders } }
+      : undefined;
     const response =
       url.pathname.startsWith("/external-headers/middleware/") && /^\d+$/.test(upstreamPort ?? "")
-        ? NextResponse.rewrite(`http://127.0.0.1:${upstreamPort}${middlewarePath}`)
-        : NextResponse.next();
-    const search = url.searchParams;
+        ? NextResponse.rewrite(`http://127.0.0.1:${upstreamPort}${middlewarePath}`, init)
+        : NextResponse.next(init);
     if (search.has("middleware-cookie")) {
       response.cookies.set("middleware-cookie", "1", { path: "/" });
     }
@@ -236,6 +293,18 @@ export function middleware(request: NextRequest) {
     return NextResponse.rewrite("https://api.example.com/from-middleware?ok=1");
   }
 
+  // Middleware sets a status, then getServerSideProps returns a redirect.
+  // The redirect's own 307 wins, as in Next.js.
+  if (url.pathname === "/middleware-status-gssp-redirect") {
+    return NextResponse.rewrite(new URL("/gssp-redirect", request.url), { status: 404 });
+  }
+
+  // The same rewrite for an image source: the matched page overrides
+  // middleware's status, so the image handler must not send that 404.
+  if (url.pathname === "/middleware-status-gssp-redirect.png") {
+    return NextResponse.rewrite(new URL("/gssp-redirect", request.url), { status: 404 });
+  }
+
   if (url.pathname === "/external-middleware-rewrite-status") {
     const target =
       request.headers.get("x-middleware-test-rewrite-target") ??
@@ -351,6 +420,73 @@ export function middleware(request: NextRequest) {
     return NextResponse.next({ request: { headers } });
   }
 
+  // Used by Vitest: a 404's subresource check reads the request headers as
+  // middleware left them.
+  if (url.pathname === "/subresource-404/mw-add-dest.png") {
+    const headers = new Headers(request.headers);
+    headers.set("sec-fetch-dest", "image");
+    return NextResponse.next({ request: { headers } });
+  }
+  if (url.pathname === "/subresource-404/mw-delete-dest.png") {
+    const headers = new Headers(request.headers);
+    headers.delete("sec-fetch-dest");
+    return NextResponse.next({ request: { headers } });
+  }
+  // The plain-text 404 keeps its status and content type over these.
+  if (
+    url.pathname === "/subresource-404/mw-status.png" ||
+    url.pathname === "/blog/mw-status-rejected"
+  ) {
+    return NextResponse.next({
+      status: 201,
+      headers: { "content-type": "image/png", "x-subresource-mw": "1" },
+    });
+  }
+  // A rewrite to /404 renders the 404 page, as a direct /404 request does.
+  if (url.pathname === "/subresource-404/mw-rewrite-404.png") {
+    return NextResponse.rewrite(new URL("/404", request.url), {
+      status: 201,
+      headers: { "content-type": "image/png", "x-subresource-mw": "1" },
+    });
+  }
+  // Rewrites to a getStaticProps and a getServerSideProps `notFound` page,
+  // which render the 404 page.
+  if (url.pathname === "/subresource-404/mw-rewrite-gsp-not-found.png") {
+    return NextResponse.rewrite(new URL("/subresource-404/gsp-not-found", request.url), {
+      status: 201,
+      headers: { "content-type": "image/png", "x-subresource-mw": "1" },
+    });
+  }
+  if (url.pathname === "/subresource-404/mw-rewrite-gssp-not-found.png") {
+    return NextResponse.rewrite(new URL("/posts/missing", request.url), {
+      status: 201,
+      headers: { "content-type": "image/png", "x-subresource-mw": "1" },
+    });
+  }
+
+  // A rewrite to /404 whose request-header override deletes `RSC`: Next.js
+  // classified the request as RSC before middleware.
+  if (url.pathname === "/subresource-404/mw-override-404") {
+    const headers = new Headers(request.headers);
+    headers.delete("rsc");
+    return NextResponse.rewrite(new URL("/404", request.url), { request: { headers } });
+  }
+  // A rewrite to /404 whose request-header override adds `RSC: 1`: Next.js
+  // classifies the request again after middleware.
+  if (url.pathname === "/subresource-404/mw-add-rsc-404") {
+    const headers = new Headers(request.headers);
+    headers.set("rsc", "1");
+    return NextResponse.rewrite(new URL("/404", request.url), { request: { headers } });
+  }
+
+  // Rebuilds the request headers without the flight headers. Next.js keeps
+  // them anyway (server/web/adapter.ts: "Flight headers are not overridable /
+  // removable").
+  if (url.pathname === "/flight-header-override") {
+    const headers = new Headers({ "x-from-middleware": "rebuilt" });
+    return NextResponse.next({ request: { headers } });
+  }
+
   if (url.pathname === "/header-override-delete") {
     const headers = new Headers(request.headers);
     headers.delete("authorization");
@@ -405,11 +541,20 @@ export function middleware(request: NextRequest) {
 
 export const config = {
   matcher: [
+    "/middleware-status-gssp-redirect",
     "/api/edge-search-params",
     "/api/edge-request-signal",
     "/api/append-header",
     "/edge-api-rewrite/:path*",
     "/((?!api|_next|favicon\\.ico|mw-object-gated).*)",
+    {
+      source: "/_next/image",
+      has: [{ type: "header", key: "x-mw-drop-if-none-match" }],
+    },
+    {
+      source: "/api/edge-next-response-cookie",
+      has: [{ type: "query", key: "mw" }],
+    },
     {
       source: "/mw-object-gated",
       has: [{ type: "header", key: "x-mw-allow", value: "1" }],

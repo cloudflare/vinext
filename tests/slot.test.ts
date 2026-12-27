@@ -57,6 +57,37 @@ describe("slot primitives", () => {
     expect(mod.UNMATCHED_SLOT).toBe(Symbol.for("vinext.unmatchedSlot"));
   });
 
+  it("reports each element it renders for its stylesheets, a null one included", async () => {
+    const { ElementStylesheetsContext, ElementsContext, Slot } =
+      await import("../packages/vinext/src/shims/slot.js");
+    const reached: string[] = [];
+    const html = await renderHtml(
+      createContextProvider(
+        ElementStylesheetsContext,
+        (id: string) => {
+          reached.push(id);
+          return React.createElement("i", { key: id }, `css:${id}`);
+        },
+        createContextProvider(
+          ElementsContext,
+          { "layout:/": React.createElement("b", null, "layout"), "page:/": null },
+          React.createElement(
+            React.Fragment,
+            null,
+            React.createElement(Slot, { id: "layout:/" }),
+            React.createElement(Slot, { id: "page:/" }),
+            React.createElement(Slot, { id: "slot:missing:/" }),
+          ),
+        ),
+      ),
+    );
+
+    // Not one the payload lacks, which renders nothing.
+    expect(reached).toEqual(["layout:/", "page:/"]);
+    expect(html).toContain("<i>css:layout:/</i><b>layout</b>");
+    expect(html).toContain("<i>css:page:/</i>");
+  });
+
   it("keys active segment carriers without remounting named-slot owner shells", async () => {
     const { getNonCacheComponentsSegmentKey } =
       await import("../packages/vinext/src/shims/slot.js");
@@ -95,6 +126,37 @@ describe("slot primitives", () => {
     expect(isNestedBfcacheSlotSegmentIdFor(nestedId, shortParent)).toBe(false);
     expect(nestedId).not.toBe(collidingUserSlotId);
   });
+
+  it.each([false, true])(
+    "BfcacheChildrenBoundary renders its children directly without a retaining segment (cacheComponents=%s)",
+    async (cacheComponents) => {
+      const { BfcacheChildrenBoundary } = await import("../packages/vinext/src/shims/slot.js");
+      const previousCacheComponents = process.env.__NEXT_CACHE_COMPONENTS;
+      if (cacheComponents) {
+        process.env.__NEXT_CACHE_COMPONENTS = "true";
+      } else {
+        delete process.env.__NEXT_CACHE_COMPONENTS;
+      }
+      try {
+        // Without Cache Components there's no Activity retention, and with it
+        // a boundary outside a layout's segment has no list to join.
+        const html = await renderHtml(
+          React.createElement(BfcacheChildrenBoundary, {
+            // oxlint-disable-next-line react/no-children-prop
+            children: React.createElement("p", null, "child"),
+            id: "page:/",
+          }),
+        );
+        expect(html).toBe("<p>child</p>");
+      } finally {
+        if (previousCacheComponents === undefined) {
+          delete process.env.__NEXT_CACHE_COMPONENTS;
+        } else {
+          process.env.__NEXT_CACHE_COMPONENTS = previousCacheComponents;
+        }
+      }
+    },
+  );
 
   it("Children renders null outside a Slot provider", async () => {
     const { Children } = await import("../packages/vinext/src/shims/slot.js");
@@ -187,7 +249,15 @@ describe("slot primitives", () => {
       const html = await renderHtml(
         createContextProvider(
           mod.ElementsContext,
-          { "slot:metadata-warning:/": { "layout:/": "s" } },
+          {
+            "slot:metadata-warning:/": {
+              slotId: "slot:modal:/",
+              sourceMatchedUrl: "/feed",
+              sourceRouteId: "route:/feed",
+              targetMatchedUrl: "/photos/1",
+              targetRouteId: "route:/photos/[id]",
+            },
+          },
           React.createElement(mod.Slot, { id: "slot:metadata-warning:/" }),
         ),
       );

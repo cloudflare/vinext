@@ -9,6 +9,7 @@ import {
 } from "../packages/vinext/src/server/cacheability-request.js";
 import {
   CACHEABILITY_REQUEST_STATE,
+  markRouteCacheabilityFinalResponseUncacheable,
   type RouteCacheabilityState,
 } from "../packages/vinext/src/shims/cacheability-classification.js";
 import {
@@ -20,7 +21,11 @@ import {
   setCdnCacheAdapter,
   type CdnCacheAdapter,
 } from "../packages/vinext/src/shims/cdn-cache.js";
-import { VINEXT_SPECIAL_ERROR_STATUS_HEADER } from "../packages/vinext/src/server/headers.js";
+import {
+  NEXT_ROUTER_STALE_TIME_HEADER,
+  VINEXT_SPECIAL_ERROR_STATUS_HEADER,
+  VINEXT_STALE_TIME_PENDING_HEADER,
+} from "../packages/vinext/src/server/headers.js";
 import { runWithExecutionContext } from "../packages/vinext/src/shims/request-context.js";
 import { finalizeAppPageCacheabilityEvaluationResponse } from "../packages/vinext/src/server/app-page-cache-finalizer.js";
 import type { AppPageRenderObservationState } from "../packages/vinext/src/server/app-page-render-observation.js";
@@ -674,6 +679,32 @@ describe("single-request cacheability admission", () => {
       pattern: "/page",
       state: "dynamic",
       status: 200,
+    });
+  });
+
+  it("answers a probe of a Route Handler that returns a WebSocket upgrade with its envelope", async () => {
+    const context = createWorkerCacheabilityContext(
+      { waitUntil() {} },
+      new Request("https://example.com/api/socket", {
+        headers: {
+          "X-Vinext-Cacheability-Probe": "1",
+          "X-Vinext-Prerender-Secret": "probe-secret",
+        },
+      }),
+      "probe-secret",
+    );
+    const state = cacheabilityState(context);
+    state.route = { kind: "app-route", pattern: "/api/socket" };
+    // Node cannot construct a status 101 Response; workerd can.
+    const upgrade = new Response(null);
+    Object.defineProperty(upgrade, "status", { value: 101 });
+
+    const response = await finalizeWorkerCacheabilityResponse(upgrade, context);
+    expect(response).not.toBe(upgrade);
+    await expect(response.json()).resolves.toMatchObject({
+      kind: "app-route",
+      pattern: "/api/socket",
+      status: 101,
     });
   });
 
@@ -1389,6 +1420,149 @@ describe("single-request cacheability admission", () => {
     await expect(response.text()).resolves.toBe("static");
   });
 
+  // Next.js's static generation answers a render that reported an error with a
+  // 500 it never stores (app-render.tsx, prerenderToStream's digestErrorsMap).
+  // A streamed render only knows once its body is complete.
+  it.each([
+    { name: "reported no error", hasCapturedRenderError: false, admitted: true },
+    { name: "reported an error", hasCapturedRenderError: true, admitted: false },
+  ])(
+    "admits a rendered App page only when its render $name",
+    async ({ hasCapturedRenderError, admitted }) => {
+      const { raw } = staticManifestRoute();
+      const context = createWorkerCacheabilityAdmissionContext(
+        { waitUntil() {} },
+        request,
+        raw,
+        "build-a",
+      );
+      cacheabilityState(context).route = { kind: "app-page", pattern: "/page" };
+      let renderErrorReported = false;
+      const rendered = runWithExecutionContext(context, () =>
+        finalizeAppPageCacheabilityEvaluationResponse(new Response("shell"), {
+          consumeDynamicUsage: () => false,
+          consumeRenderObservationState: () => ({ dynamicFetches: [], requestApis: [] }),
+          getPageTags: () => ["/page"],
+          hasCapturedRenderError: () => renderErrorReported,
+          isStaticEligible: true,
+          revalidateSeconds: 60,
+        }),
+      );
+      // The error is reported while the body streams, after the shell.
+      renderErrorReported = hasCapturedRenderError;
+
+      const response = await finalizeWorkerCacheabilityResponse(await rendered, context);
+
+      expect(response.headers.get("Cache-Control")).toContain(
+        admitted ? "s-maxage=60" : "no-store",
+      );
+      await expect(response.text()).resolves.toBe("shell");
+    },
+  );
+
+  // An ISR replay carries the stored render's stale time, never the pending
+  // marker its live stream committed before cacheLife settled.
+  it.each([
+    { name: "with a cacheLife stale time", cacheLife: { stale: 120 }, staleTime: "120" },
+    { name: "without a cacheLife stale time", cacheLife: undefined, staleTime: null },
+  ])("admits a rendered App page $name", async ({ cacheLife, staleTime }) => {
+    const { raw } = staticManifestRoute();
+    const context = createWorkerCacheabilityAdmissionContext(
+      { waitUntil() {} },
+      request,
+      raw,
+      "build-a",
+    );
+    cacheabilityState(context).route = { kind: "app-page", pattern: "/page" };
+    const rendered = runWithExecutionContext(context, () =>
+      finalizeAppPageCacheabilityEvaluationResponse(
+        new Response("flight", { headers: { [VINEXT_STALE_TIME_PENDING_HEADER]: "1" } }),
+        {
+          consumeDynamicUsage: () => false,
+          consumeRenderObservationState: () => ({ dynamicFetches: [], requestApis: [] }),
+          getPageTags: () => ["/page"],
+          getRequestCacheLife: () => cacheLife ?? null,
+          isStaticEligible: true,
+          revalidateSeconds: 60,
+        },
+      ),
+    );
+
+    const response = await finalizeWorkerCacheabilityResponse(await rendered, context);
+
+    expect(response.headers.get("Cache-Control")).toContain("s-maxage=60");
+    expect(response.headers.has(VINEXT_STALE_TIME_PENDING_HEADER)).toBe(false);
+    expect(response.headers.get(NEXT_ROUTER_STALE_TIME_HEADER)).toBe(staleTime);
+  });
+
+  it("keeps middleware's stale time on an admitted App page, as an ISR replay does", async () => {
+    const { raw } = staticManifestRoute();
+    const context = createWorkerCacheabilityAdmissionContext(
+      { waitUntil() {} },
+      request,
+      raw,
+      "build-a",
+    );
+    cacheabilityState(context).route = { kind: "app-page", pattern: "/page" };
+    const rendered = runWithExecutionContext(context, () =>
+      finalizeAppPageCacheabilityEvaluationResponse(
+        new Response("flight", {
+          headers: {
+            [NEXT_ROUTER_STALE_TIME_HEADER]: "45",
+            [VINEXT_STALE_TIME_PENDING_HEADER]: "1",
+          },
+        }),
+        {
+          consumeDynamicUsage: () => false,
+          consumeRenderObservationState: () => ({ dynamicFetches: [], requestApis: [] }),
+          getPageTags: () => ["/page"],
+          getRequestCacheLife: () => ({ stale: 120 }),
+          isStaticEligible: true,
+          revalidateSeconds: 60,
+        },
+      ),
+    );
+
+    const response = await finalizeWorkerCacheabilityResponse(await rendered, context);
+
+    expect(response.headers.get("Cache-Control")).toContain("s-maxage=60");
+    expect(response.headers.has(VINEXT_STALE_TIME_PENDING_HEADER)).toBe(false);
+    expect(response.headers.get(NEXT_ROUTER_STALE_TIME_HEADER)).toBe("45");
+  });
+
+  it("keeps the pending stale time on a rendered App page it doesn't admit", async () => {
+    const { raw } = staticManifestRoute();
+    const context = createWorkerCacheabilityAdmissionContext(
+      { waitUntil() {} },
+      request,
+      raw,
+      "build-a",
+    );
+    cacheabilityState(context).route = { kind: "app-page", pattern: "/page" };
+    const rendered = runWithExecutionContext(context, () =>
+      finalizeAppPageCacheabilityEvaluationResponse(
+        new Response("flight", { headers: { [VINEXT_STALE_TIME_PENDING_HEADER]: "1" } }),
+        {
+          consumeDynamicUsage: () => false,
+          consumeRenderObservationState: () => ({
+            dynamicFetches: [],
+            requestApis: ["searchParams"],
+          }),
+          getPageTags: () => ["/page"],
+          getRequestCacheLife: () => ({ stale: 120 }),
+          isStaticEligible: true,
+          revalidateSeconds: 60,
+        },
+      ),
+    );
+
+    const response = await finalizeWorkerCacheabilityResponse(await rendered, context);
+
+    expect(response.headers.get("Cache-Control")).toContain("no-store");
+    expect(response.headers.get(VINEXT_STALE_TIME_PENDING_HEADER)).toBe("1");
+    expect(response.headers.has(NEXT_ROUTER_STALE_TIME_HEADER)).toBe(false);
+  });
+
   it.each([true, false])(
     "requires a searchParams proof when config adds only Vary (proof: %s)",
     async (searchParamsUnread) => {
@@ -1767,7 +1941,7 @@ describe("single-request cacheability admission", () => {
 
     const rscContext = createWorkerCacheabilityAdmissionContext(
       { waitUntil() {} },
-      new Request("https://example.com/posts/static.rsc", {
+      new Request("https://example.com/posts/static?_rsc", {
         headers: { Accept: "text/x-component", RSC: "1" },
       }),
       raw,
@@ -2155,6 +2329,113 @@ describe("single-request cacheability admission", () => {
   });
 });
 
+describe("final-response veto recorded while the body streams", () => {
+  /** A body whose second chunk records a final-response veto, as a late Suspense boundary would. */
+  function streamingBodyWithLateVeto(context: object): ReadableStream<Uint8Array> {
+    let step = 0;
+    return new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        await new Promise((resolve) => setTimeout(resolve, 1));
+        if (step === 0) {
+          controller.enqueue(encoder.encode("<html>shell"));
+        } else if (step === 1) {
+          void runWithExecutionContext(context as never, () =>
+            markRouteCacheabilityFinalResponseUncacheable("late Suspense boundary is private"),
+          );
+          controller.enqueue(encoder.encode("private content</html>"));
+        } else {
+          controller.close();
+        }
+        step++;
+      },
+    });
+  }
+
+  it("keeps an App page private", async () => {
+    const context = createWorkerCacheabilityAdmissionContext(
+      { waitUntil() {} },
+      new Request("https://example.com/page", { headers: { Accept: "text/html" } }),
+      null,
+      "build-a",
+      true,
+    );
+    const state = cacheabilityState(context);
+    state.route = { kind: "app-page", pattern: "/page" };
+    state.outcome = {
+      cacheable: true,
+      searchParamsUnread: true,
+      cacheControl: "s-maxage=60, stale-while-revalidate=540",
+    };
+
+    const response = await finalizeWorkerCacheabilityResponse(
+      new Response(streamingBodyWithLateVeto(context), {
+        headers: { "Content-Type": "text/html" },
+      }),
+      context,
+    );
+
+    expect(state.finalResponseVetoReason).toBe("late Suspense boundary is private");
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Cache-Control")).toContain("no-store");
+    expect(response.headers.get("Cache-Control")).not.toContain("s-maxage");
+    await expect(response.text()).resolves.toBe("<html>shellprivate content</html>");
+  });
+
+  it("keeps a certified static App page private instead of reporting static-to-dynamic", async () => {
+    const { raw } = staticManifestRoute();
+    const context = createWorkerCacheabilityAdmissionContext(
+      { waitUntil() {} },
+      new Request("https://example.com/page", { headers: { Accept: "text/html" } }),
+      raw,
+      "build-a",
+    );
+    const state = cacheabilityState(context);
+    state.route = { kind: "app-page", pattern: "/page" };
+    state.outcome = { cacheable: false, dynamicUsage: true };
+
+    const response = await finalizeWorkerCacheabilityResponse(
+      new Response(streamingBodyWithLateVeto(context), {
+        headers: { "Content-Type": "text/html" },
+      }),
+      context,
+    );
+
+    expect(state.finalResponseVetoReason).toBe("late Suspense boundary is private");
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Cache-Control")).toContain("no-store");
+    await expect(response.text()).resolves.toBe("<html>shellprivate content</html>");
+  });
+
+  it.each(["pages-api", "app-route"] as const)("keeps a %s response private", async (kind) => {
+    const adapter = new CloudflareCdnCacheAdapter();
+    setCdnCacheAdapter(adapter);
+    const context = createWorkerCacheabilityAdmissionContext(
+      { waitUntil() {} },
+      new Request("https://example.com/api/data", { headers: { Accept: "*/*" } }),
+      null,
+      "build-a",
+      true,
+    );
+    const state = cacheabilityState(context);
+    state.route = { kind, pattern: "/api/data" };
+    state.explicitResponseCachePolicy = true;
+
+    const response = await finalizeWorkerCacheabilityResponse(
+      new Response(streamingBodyWithLateVeto(context), {
+        headers: {
+          "Cache-Control": "public, max-age=10",
+          "Cloudflare-CDN-Cache-Control": "max-age=3600",
+        },
+      }),
+      context,
+    );
+
+    expect(state.finalResponseVetoReason).toBe("late Suspense boundary is private");
+    expect(adapter.responsePolicy.readCacheControl(response.headers)).toContain("no-store");
+    await expect(response.text()).resolves.toBe("<html>shellprivate content</html>");
+  });
+});
+
 describe("cacheability probe finalization", () => {
   function contextWith(state: RouteCacheabilityState) {
     return {
@@ -2301,6 +2582,43 @@ describe("cacheability probe finalization", () => {
       state: "probe-failed",
       status: 500,
     });
+  });
+
+  // A render that reported an error after its shell fails the probe as its 500
+  // would, so a transient failure never records the route as dynamic. Next.js
+  // fails the build there: app-render.tsx rethrows a build-time renderError.
+  it.each([
+    { name: "a static render", usedDynamicApi: false },
+    { name: "a render that also used a dynamic API", usedDynamicApi: true },
+  ])("fails the probe of $name that reported an error after the shell", async (testCase) => {
+    const state: RouteCacheabilityState = {
+      captureDeadlineAt: Date.now() + 1_000,
+      mode: "probe",
+      route: { kind: "app-page", pattern: "/page" },
+    };
+    const context = contextWith(state);
+    let renderErrorReported = false;
+    const rendered = runWithExecutionContext(context, () =>
+      finalizeAppPageCacheabilityEvaluationResponse(new Response("shell"), {
+        consumeDynamicUsage: () => testCase.usedDynamicApi,
+        consumeRenderObservationState: () => ({ dynamicFetches: [], requestApis: [] }),
+        getPageTags: () => ["/page"],
+        hasCapturedRenderError: () => renderErrorReported,
+        isStaticEligible: true,
+        revalidateSeconds: 60,
+      }),
+    );
+    // The error is reported while the body streams, after the shell.
+    renderErrorReported = true;
+
+    const response = await finalizeWorkerCacheabilityResponse(await rendered, context);
+
+    const envelope = (await response.json()) as Record<string, unknown>;
+    expect(envelope).toMatchObject({
+      reason: "render reported an error",
+      state: "probe-failed",
+    });
+    expect(envelope).not.toHaveProperty("retryable");
   });
 
   it("recognizes only the dedicated private-cache suspension bailout", async () => {

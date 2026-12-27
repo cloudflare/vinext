@@ -9,6 +9,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { generateRscEntry } from "../packages/vinext/src/entries/app-rsc-entry.js";
 import { generateSsrEntry } from "../packages/vinext/src/entries/app-ssr-entry.js";
 import vinext from "../packages/vinext/src/index.js";
+import { testCacheDir } from "./helpers.js";
 
 describe("App Router next.config.js features (generateRscEntry)", () => {
   // Use a minimal route list for testing — we only care about the generated config handling code
@@ -188,11 +189,16 @@ describe("App Router next.config.js features (generateRscEntry)", () => {
     //
     // The production App Router entry loads the SSR environment's "index"
     // module for Pages fallbacks. That bridge must expose the Pages API
-    // dispatcher as well as page rendering.
+    // dispatcher as well as page rendering, and the loaded page's data kind
+    // for a render whose cache entry every host shares, and the custom `_app`
+    // and `_error` for the prerender's static-paths endpoint.
     const code = generateSsrEntry(true);
 
     expect(code).toContain(`export {
   __ensureInstrumentation,
+  getPagesAppComponent,
+  getPagesErrorPageRoute,
+  getRuntimePageDataKind,
   handleApiRoute,
   matchApiRoute,
   matchPageRoute,
@@ -219,6 +225,10 @@ describe("App Router next.config.js features (generateRscEntry)", () => {
     });
 
     expect(code).toContain('export const __crossOrigin = "use-credentials";');
+    // The server font stylesheets link with it too, in route and boundary renders.
+    expect(code).toContain('const __fontCrossOrigin = {"crossOrigin":"use-credentials"};');
+    expect(code).toContain("{ styles, preloads, links, stylesheets, ...__fontCrossOrigin }");
+    expect(code).toContain("fontCrossOrigin: __fontCrossOrigin.crossOrigin,");
   });
 
   it("includes config pattern matching function for regex patterns", () => {
@@ -237,9 +247,7 @@ describe("App Router next.config.js features (generateRscEntry)", () => {
     expect(code).toContain("export default __appRscHandler;");
     expect(code).toContain("configRedirects: __configRedirects");
     expect(code).toContain("dispatchMatchedPage({");
-    expect(code).toContain("    clientReuseManifest,");
     expect(code).toContain("    rootParams,\n    request,");
-    expect(code).toContain("      clientReuseManifest,");
     expect(code).toContain("      rootParams,\n      probeLayoutAt");
     expect(code).toContain("dispatchMatchedRouteHandler({");
     expect(code).toContain("matchRoute,");
@@ -437,6 +445,7 @@ describe("App Router next.config.js features (generateRscEntry)", () => {
 
       const testServer = await createServer({
         root: tmpDir,
+        cacheDir: testCacheDir(tmpDir),
         configFile: false,
         plugins: [vinext({ appDir: tmpDir })],
         server: { port: 0 },

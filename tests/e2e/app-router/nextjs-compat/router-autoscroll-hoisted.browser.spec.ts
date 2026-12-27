@@ -3,28 +3,12 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { expect, test } from "@playwright/test";
-import { waitForAppRouterHydration } from "../../helpers";
+import { linkFixtureNodeModules, waitForAppRouterHydration } from "../../helpers";
 import {
   startChildViteDevServer,
   stopChildProductionServer,
   type ChildProductionServer,
 } from "../../production-server";
-
-async function linkFixtureNodeModules(fixtureRoot: string): Promise<void> {
-  const sourceNodeModules = path.resolve(process.cwd(), "tests/fixtures/app-basic/node_modules");
-  const targetNodeModules = path.join(fixtureRoot, "node_modules");
-
-  await fs.mkdir(targetNodeModules, { recursive: true });
-  for (const entry of await fs.readdir(sourceNodeModules, { withFileTypes: true })) {
-    if (entry.name === ".vite" || entry.name === ".vite-temp") continue;
-
-    await fs.symlink(
-      path.join(sourceNodeModules, entry.name),
-      path.join(targetNodeModules, entry.name),
-      entry.isDirectory() ? "junction" : "file",
-    );
-  }
-}
 
 async function writeHoistedScrollFixture(fixtureRoot: string): Promise<void> {
   const appDir = path.join(fixtureRoot, "app");
@@ -119,6 +103,7 @@ import vinext from ${JSON.stringify(pathToFileURL(vinextSource).href)};
 
 export default defineConfig({
   plugins: [vinext({ appDir: import.meta.dirname })],
+  server: { fs: { allow: [".", ${JSON.stringify(path.dirname(vinextSource))}] } },
 });
 `,
   );
@@ -138,7 +123,10 @@ async function startHoistedScrollFixture(): Promise<{
 
 test.setTimeout(60_000);
 
-test("does not scroll to top when React hoists the route's first DOM node", async ({ page }) => {
+// Ported from Next.js:
+// test/e2e/app-dir/router-autoscroll/router-autoscroll.test.ts
+// ("should scroll to top even if React hoists children")
+test("scrolls to top even if React hoists the route's first child", async ({ page }) => {
   const app = await startHoistedScrollFixture();
 
   try {
@@ -150,7 +138,7 @@ test("does not scroll to top when React hoists the route's first DOM node", asyn
 
     await page.locator("#to-hoisted").evaluate((element: HTMLElement) => element.click());
     await expect(page.locator("#hoisted-page")).toBeVisible();
-    await expect.poll(() => page.evaluate(() => window.scrollY)).not.toBe(0);
+    await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(0);
   } finally {
     try {
       await stopChildProductionServer(app.server);

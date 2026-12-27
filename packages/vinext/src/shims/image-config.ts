@@ -1,4 +1,5 @@
 import ipaddr from "ipaddr.js";
+import { pathnameGlobToRegex } from "../server/image-local-patterns.js";
 
 /**
  * Image remote pattern validation.
@@ -8,10 +9,9 @@ import ipaddr from "ipaddr.js";
  * open-redirect attacks by blocking URLs that don't match any configured
  * pattern.
  *
- * Pattern matching follows Next.js semantics:
- * - `*` matches a single segment (subdomain in hostname, path segment in pathname)
- * - `**` matches any number of segments
- * - protocol, port, and search are matched exactly when specified
+ * Globs are read like Next.js's picomatch calls, `makeRe(hostname)` and
+ * `makeRe(pathname ?? "**", { dot: true })`; protocol, port, and search are
+ * matched exactly when specified.
  */
 
 export type RemotePattern = {
@@ -22,53 +22,42 @@ export type RemotePattern = {
   search?: string;
 };
 
-// Cache compiled glob regexes — bounded by the number of distinct configured
-// remotePatterns. Key uses \0 as a separator; \0 cannot appear in a valid glob
-// or separator character, so there are no collisions. Compiled regexes are
-// flagless, so sharing via .test() is safe.
-const globRegexCache = new Map<string, RegExp>();
-
 /**
- * Convert a glob pattern (with `*` and `**`) to a RegExp.
+ * Match a hostname against a hostname glob, reading `*` and `**` like Next.js's
+ * picomatch with its default options (`makeRe(hostname)`). Only `/` separates
+ * segments there, and a hostname has none, so:
+ *   - any `*` run, `**` included, matches zero or more characters, dots
+ *     included (`*.example.com` matches `a.b.example.com`);
+ *   - a pattern starting with `*` doesn't match a hostname starting with `.`.
+ * Other picomatch syntax (braces, `?`, classes) is matched literally.
  *
- * For hostnames, segments are separated by `.`:
- *   - `*` matches a single segment (no dots): [^.]+
- *   - `**` matches any number of segments: .+
+ * picomatch compiles `.*` and `*.*` through its fast paths
+ * (`parse.fastpaths`), where the final `*` must match at least one character:
+ * `*.*` doesn't match `example.` and `.*` doesn't match `.`.
  *
- * For pathnames, segments are separated by `/`:
- *   - `*` matches a single segment (no slashes): [^/]+
- *   - `**` matches any number of segments (including empty): .*
- *
- * Literal characters are escaped for regex safety.
+ * With `*` as the only wildcard, no regex is needed: the literals between the
+ * runs must appear in order, the first at the start and the last at the end,
+ * and taking each middle one at its leftmost position is enough.
  */
-function globToRegex(pattern: string, separator: "." | "/"): RegExp {
-  const key = `${separator}\0${pattern}`;
-  const cached = globRegexCache.get(key);
-  if (cached !== undefined) return cached;
-  // Split by ** first, then handle * within each part
-  let regexStr = "^";
-  const doubleStar = separator === "." ? ".+" : ".*";
-  const singleStar = separator === "." ? "[^.]+" : "[^/]+";
-
-  const parts = pattern.split("**");
-  for (let i = 0; i < parts.length; i++) {
-    if (i > 0) {
-      regexStr += doubleStar;
-    }
-    // Within each part, split by * and escape the literals
-    const subParts = parts[i].split("*");
-    for (let j = 0; j < subParts.length; j++) {
-      if (j > 0) {
-        regexStr += singleStar;
-      }
-      // Escape regex special chars in the literal portion
-      regexStr += subParts[j].replace(/[.+?^${}()|[\]\\]/g, "\\$&");
-    }
+function matchHostnameGlob(pattern: string, hostname: string): boolean {
+  const literals = pattern.split(/\*+/);
+  if (literals.length === 1) return hostname === pattern;
+  const first = literals[0];
+  const last = literals[literals.length - 1];
+  if (first === "" && hostname.startsWith(".")) return false;
+  if (hostname.length < first.length + last.length) return false;
+  if (!hostname.startsWith(first) || !hostname.endsWith(last)) return false;
+  let position = first.length;
+  const end = hostname.length - last.length;
+  for (let i = 1; i < literals.length - 1; i++) {
+    const found = hostname.indexOf(literals[i], position);
+    if (found === -1 || found + literals[i].length > end) return false;
+    position = found + literals[i].length;
   }
-  regexStr += "$";
-  const re = new RegExp(regexStr);
-  globRegexCache.set(key, re);
-  return re;
+  // The fast paths' final `*` needs a character between the last middle
+  // literal (taken leftmost) and the end.
+  if ((pattern === ".*" || pattern === "*.*") && position >= end) return false;
+  return true;
 }
 
 /**
@@ -91,7 +80,10 @@ export function matchRemotePattern(pattern: RemotePattern, url: URL): boolean {
   }
 
   // Hostname check (required field)
-  if (!globToRegex(pattern.hostname, ".").test(url.hostname)) {
+  if (pattern.hostname === undefined) {
+    throw new Error(`Pattern should define hostname but found\n${JSON.stringify(pattern)}`);
+  }
+  if (!matchHostnameGlob(pattern.hostname, url.hostname)) {
     return false;
   }
 
@@ -103,8 +95,7 @@ export function matchRemotePattern(pattern: RemotePattern, url: URL): boolean {
   }
 
   // Pathname check — defaults to ** (match everything) if not specified
-  const pathnamePattern = pattern.pathname ?? "**";
-  if (!globToRegex(pathnamePattern, "/").test(url.pathname)) {
+  if (!pathnameGlobToRegex(pattern.pathname ?? "**").test(url.pathname)) {
     return false;
   }
 

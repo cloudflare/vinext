@@ -4,8 +4,11 @@
  * Used by hand-written example worker entries and by the generated Pages
  * Router worker entry through "vinext/server/worker-utils".
  */
+import { preserveFullyBufferedBodyMetadata } from "./fully-buffered-response.js";
 import { notFoundStaticAssetResponse } from "./http-error-responses.js";
+import { resolveMiddlewareResponseStatus } from "./middleware-response-headers.js";
 import { readStaticFileSignal, readStaticFileSignalRequestHeaders } from "./static-file-signal.js";
+import { isWebSocketUpgradeResponse } from "./websocket-upgrade-response.js";
 
 /**
  * Merge middleware/config headers into a response.
@@ -66,10 +69,23 @@ export function mergeHeaders(
   response: Response,
   extraHeaders: Record<string, string | string[]>,
   statusOverride?: number,
+  options?: {
+    /**
+     * Keep the Content-Type of a response that already has no body. Next.js
+     * keeps the one it set on a 204 or 304 Pages data response, while its
+     * HTML ETag 304 and bodyless API responses carry none.
+     */
+    keepOwnBodylessContentType?: boolean;
+  },
 ): Response {
+  // A Workers WebSocket upgrade cannot be rebuilt with merged headers.
+  if (isWebSocketUpgradeResponse(response)) return response;
   // As in Next.js, which sets a 304 after middleware's status, a 304 answers
-  // the request's own validator.
-  const status = response.status === 304 ? 304 : (statusOverride ?? response.status);
+  // the request's own validator, and a redirect keeps its own status.
+  const status =
+    response.status === 304
+      ? 304
+      : resolveMiddlewareResponseStatus(response, statusOverride ?? null);
   const merged = new Headers();
   for (const [k, v] of Object.entries(extraHeaders)) {
     if (isContentLengthHeader(k)) continue;
@@ -100,10 +116,17 @@ export function mergeHeaders(
   }
 
   if (shouldDropBody) {
+    // A staged Content-Type the response doesn't carry is always removed.
+    if (
+      !options?.keepOwnBodylessContentType ||
+      response.body !== null ||
+      !response.headers.has("content-type")
+    ) {
+      merged.delete("content-type");
+    }
     cancelResponseBody(response);
     merged.delete("content-encoding");
     merged.delete("content-length");
-    merged.delete("content-type");
     merged.delete("transfer-encoding");
     return new Response(null, {
       status,
@@ -116,11 +139,39 @@ export function mergeHeaders(
     merged.delete("content-length");
   }
 
-  return new Response(response.body, {
-    status,
-    statusText: status === response.status ? response.statusText : undefined,
-    headers: merged,
-  });
+  // The body is the same, so it keeps its fully buffered marker.
+  return preserveFullyBufferedBodyMetadata(
+    response,
+    new Response(response.body, {
+      status,
+      statusText: status === response.status ? response.statusText : undefined,
+      headers: merged,
+    }),
+  );
+}
+
+/**
+ * Merge middleware/config headers into a file served from the asset layer.
+ * Its Cache-Control is only the layer's default (Workers Static Assets sends
+ * `public, max-age=0, must-revalidate` with every file), so one set by
+ * middleware or `headers()` wins, as Next.js's static file server sets its
+ * own only when the response has none.
+ */
+export function mergeStaticFileHeaders(
+  response: Response,
+  extraHeaders: Record<string, string | string[]>,
+  statusOverride?: number,
+): Response {
+  const merged = mergeHeaders(response, extraHeaders, statusOverride);
+  for (const [name, value] of Object.entries(extraHeaders)) {
+    if (name.toLowerCase() !== "cache-control") continue;
+    const cacheControl = (Array.isArray(value) ? value.join(", ") : value).trim();
+    // Like Next.js, an empty value leaves the default in place.
+    if (!cacheControl) continue;
+    // mergeHeaders built a new, mutable Response, since extraHeaders is non-empty.
+    merged.headers.set(name, cacheControl);
+  }
+  return merged;
 }
 
 export async function resolveStaticAssetSignal(
@@ -130,15 +181,9 @@ export async function resolveStaticAssetSignal(
     fetchAsset(path: string, requestHeaders: Headers | null): Promise<Response>;
   },
 ): Promise<Response | null> {
-  const signal = readStaticFileSignal(signalResponse);
-  if (!signal) return null;
-
-  let assetPath = "/";
-  try {
-    assetPath = decodeURIComponent(signal);
-  } catch {
-    assetPath = signal;
-  }
+  // The signal is the file's URL pathname, which the asset fetch sends as is.
+  const assetPath = readStaticFileSignal(signalResponse);
+  if (!assetPath) return null;
 
   const extraHeaders = buildHeaderRecord(signalResponse, [
     "content-encoding",
@@ -158,25 +203,22 @@ export async function resolveStaticAssetSignal(
     assetResponse.ok && assetResponse.status !== 206 && signalResponse.status !== 200
       ? signalResponse.status
       : undefined;
-  return mergeHeaders(assetResponse, extraHeaders, statusOverride);
+  return mergeStaticFileHeaders(assetResponse, extraHeaders, statusOverride);
 }
 
 /**
  * Retarget a Worker asset request without dropping its conditional/range
- * fields. `headers` replaces the source request's headers with middleware's
- * overrides, so a removed `Range` or replaced validator reaches the asset fetch.
+ * fields. `assetPath` is a URL pathname, which the asset server decodes once
+ * to the file's name. `headers` replaces the source request's headers with
+ * middleware's overrides, so a removed `Range` or replaced validator reaches
+ * the asset fetch.
  */
 export function createStaticAssetRequest(
   assetPath: string,
   sourceRequest: Request,
   headers: Headers | null = null,
 ): Request {
-  // A `?` or `#` in a public file's name would otherwise start the query or
-  // fragment.
-  const assetUrl = new URL(
-    assetPath.replace(/[?#]/g, (character) => encodeURIComponent(character)),
-    sourceRequest.url,
-  );
+  const assetUrl = new URL(assetPath, sourceRequest.url);
   if (sourceRequest.method === "GET" || sourceRequest.method === "HEAD") {
     return headers
       ? new Request(new Request(assetUrl, sourceRequest), { headers })

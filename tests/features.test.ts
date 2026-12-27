@@ -20,12 +20,16 @@ import {
   PAGES_I18N_DOMAINS_BASEPATH_FIXTURE_DIR,
   PAGES_I18N_DOMAINS_FIXTURE_DIR,
   createIsolatedFixture,
+  fetchRsc,
   requestNodeServerWithHost,
   startFixtureServer,
+  testCacheDir,
+  removeIsolatedFixture,
 } from "./helpers.js";
 import { withEnvVar } from "./env-test-helpers.js";
 import { createValidFileMatcher } from "../packages/vinext/src/routing/file-matcher.js";
 import { toSlash } from "pathslash";
+import type { Metadata } from "../packages/vinext/src/shims/metadata.js";
 
 const FIXTURE_DIR = PAGES_FIXTURE_DIR;
 
@@ -246,6 +250,7 @@ export default function Help({ path }) {
     const plugins: any[] = [vinext()];
     prServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins,
       server: { port: 0 },
@@ -369,6 +374,7 @@ describe("external URL rewrites", () => {
     const plugins: any[] = [vinext()];
     extServer = await createServer({
       root: extTmpDir,
+      cacheDir: testCacheDir(extTmpDir),
       configFile: false,
       plugins,
       server: { port: 0 },
@@ -484,6 +490,7 @@ export default function CSSModulesTest() {
     const plugins: any[] = [vinext()];
     cssServer = await createServer({
       root: cssTmpDir,
+      cacheDir: testCacheDir(cssTmpDir),
       configFile: false,
       plugins,
       server: { port: 0 },
@@ -713,10 +720,8 @@ describe("ISR (App Router)", () => {
     expect(res2.headers.get("x-vinext-cache")).toBeNull();
   });
 
-  it("dev: RSC requests (.rsc suffix) return RSC stream with Cache-Control but no X-Vinext-Cache", async () => {
-    const res = await fetch(`${baseUrl}/isr-test.rsc`, {
-      headers: { Accept: "text/x-component" },
-    });
+  it("dev: RSC requests return RSC stream with Cache-Control but no X-Vinext-Cache", async () => {
+    const res = await fetchRsc(baseUrl, "/isr-test");
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toContain("text/x-component");
     // ISR cache reads/writes are prod-only, so no X-Vinext-Cache in dev
@@ -727,8 +732,8 @@ describe("ISR (App Router)", () => {
   });
 
   it("dev: RSC prefetch requests (Next-Router-Prefetch header) return RSC stream with Cache-Control", async () => {
-    const res = await fetch(`${baseUrl}/isr-test.rsc`, {
-      headers: { Accept: "text/x-component", "Next-Router-Prefetch": "1" },
+    const res = await fetchRsc(baseUrl, "/isr-test", {
+      headers: { "Next-Router-Prefetch": "1" },
     });
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toContain("text/x-component");
@@ -809,6 +814,92 @@ describe("ISR cache internals", () => {
     // Should return null (hard invalidation, not stale)
     const result = await handler.get("test-tag");
     expect(result).toBeNull();
+  });
+
+  it("MemoryCacheHandler serves entries of a tag revalidated with a profile stale until it expires, like Next.js", async () => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    try {
+      const { MemoryCacheHandler } = await import("../packages/vinext/src/shims/cache.js");
+      const handler = new MemoryCacheHandler();
+      const value = {
+        kind: "FETCH" as const,
+        data: { headers: {}, body: "test", url: "" },
+        tags: ["mytag"],
+        revalidate: 3600,
+      };
+      await handler.set("tagged", value, { revalidate: 3600, tags: ["mytag"] });
+      await handler.set("soft-tagged", { ...value, tags: [] }, { revalidate: 3600 });
+
+      vi.advanceTimersByTime(1000);
+      await handler.revalidateTag("mytag", { expire: 60 });
+
+      await expect(handler.get("tagged")).resolves.toMatchObject({ cacheState: "stale" });
+      await expect(handler.get("soft-tagged", { softTags: ["mytag"] })).resolves.toMatchObject({
+        cacheState: "stale",
+      });
+
+      // An entry written after the revalidation is fresh.
+      vi.advanceTimersByTime(1000);
+      await handler.set("fresh", value, { revalidate: 3600, tags: ["mytag"] });
+      const fresh = await handler.get("fresh");
+      expect(fresh?.cacheState).toBeUndefined();
+
+      // Once the profile's expire time passes, every entry written before it
+      // is gone, as in Next.js's areTagsExpired. One written later is kept.
+      vi.advanceTimersByTime(60_000);
+      await handler.set("after-expiry", value, { revalidate: 3600, tags: ["mytag"] });
+      vi.advanceTimersByTime(1);
+      await expect(handler.get("tagged")).resolves.toBeNull();
+      await expect(handler.get("soft-tagged", { softTags: ["mytag"] })).resolves.toBeNull();
+      await expect(handler.get("fresh")).resolves.toBeNull();
+      await expect(handler.get("after-expiry")).resolves.not.toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // Next.js dates a "use cache" entry from when its generation started:
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/use-cache/use-cache-wrapper.ts
+  it("MemoryCacheHandler dates an entry from the generation start it is given, like Next.js", async () => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    try {
+      const { MemoryCacheHandler } = await import("../packages/vinext/src/shims/cache.js");
+      const handler = new MemoryCacheHandler();
+      const set = (key: string, tags: string[], timestamp?: unknown, revalidate = 3600) =>
+        handler.set(
+          key,
+          { kind: "FETCH", data: { headers: {}, body: "test", url: "" }, tags, revalidate },
+          { revalidate, tags, timestamp },
+        );
+
+      // Each generation starts before the revalidation and is stored after it.
+      vi.advanceTimersByTime(1000);
+      await handler.revalidateTag("stale-tag", { expire: 60 });
+      await handler.revalidateTag("expired-tag");
+      vi.advanceTimersByTime(1000);
+      await set("stale", ["stale-tag"], 1_000_000);
+      await set("expired", ["expired-tag"], 1_000_000);
+      await set("aged", [], 1_000_000, 1);
+      // One that started after the revalidation, and writes without a valid start.
+      await set("fresh", ["stale-tag"], 1_001_500);
+      await set("unset", ["stale-tag"]);
+      await set("future", ["stale-tag"], 1_003_000);
+      await set("malformed", ["stale-tag"], Number.NaN);
+
+      await expect(handler.get("stale")).resolves.toMatchObject({
+        cacheState: "stale",
+        lastModified: 1_000_000,
+      });
+      await expect(handler.get("expired")).resolves.toBeNull();
+      // Its revalidate period counts from the generation start too.
+      await expect(handler.get("aged")).resolves.toMatchObject({ cacheState: "stale" });
+      for (const key of ["fresh", "unset", "future", "malformed"]) {
+        const entry = await handler.get(key);
+        expect(entry?.cacheState, key).toBeUndefined();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("MemoryCacheHandler skips storage when data.revalidate is 0", async () => {
@@ -1136,6 +1227,7 @@ export default function About({ locale, locales, defaultLocale }) {
     const plugins: any[] = [vinext()];
     i18nServer = await createServer({
       root: i18nTmpDir,
+      cacheDir: testCacheDir(i18nTmpDir),
       configFile: false,
       plugins,
       server: { port: 0 },
@@ -1373,8 +1465,7 @@ describe("i18n domain routing (Pages Router)", () => {
     } catch {
       /* ignore */
     }
-    const fsp = await import("node:fs/promises");
-    await fsp.rm(domainTmpDir, { recursive: true, force: true }).catch(() => {});
+    await removeIsolatedFixture(domainTmpDir);
   }, 15000);
 
   it("redirects the root path to the preferred locale domain", async () => {
@@ -1498,6 +1589,18 @@ describe("i18n domain routing (Pages Router)", () => {
     expect(JSON.parse(res.body)).toEqual({ pageProps: { id: "first" }, __N_SSP: true });
   });
 
+  it("drops the trailing slash from a locale root's matched path in dev", async () => {
+    // Next.js's RouteModule.prepare() applies removeTrailingSlash, so the
+    // locale root matches `/fr`, as in the production pipeline.
+    const res = await requestNodeServerWithHost(
+      domainPort,
+      "/_next/data/test-build-id/fr.json",
+      "example.com",
+    );
+
+    expect(res.headers["x-nextjs-matched-path"]).toBe("/fr");
+  });
+
   it("preserves the locale-prefixed matched path for data misses in dev", async () => {
     // Ported from Next.js: test/e2e/middleware-general/test/index.test.ts
     // https://github.com/vercel/next.js/blob/v16.2.6/test/e2e/middleware-general/test/index.test.ts
@@ -1584,8 +1687,7 @@ describe("i18n domain routing with basePath (Pages Router)", () => {
     } catch {
       /* ignore */
     }
-    const fsp = await import("node:fs/promises");
-    await fsp.rm(domainTmpDir, { recursive: true, force: true }).catch(() => {});
+    await removeIsolatedFixture(domainTmpDir);
   }, 15000);
 
   it("preserves basePath and trailingSlash in root locale redirects", async () => {
@@ -1684,6 +1786,7 @@ export default function Home() {
     const plugins: any[] = [vinext()];
     linkLocaleServer = await createServer({
       root: linkLocaleTmpDir,
+      cacheDir: testCacheDir(linkLocaleTmpDir),
       configFile: false,
       plugins,
       server: { port: 0 },
@@ -1797,6 +1900,7 @@ describe("i18n localeDetection: false", () => {
     const plugins: any[] = [vinext()];
     noDetectServer = await createServer({
       root: noDetectTmpDir,
+      cacheDir: testCacheDir(noDetectTmpDir),
       configFile: false,
       plugins,
       server: { port: 0 },
@@ -1881,6 +1985,7 @@ describe("build-time defines (Pages Router)", () => {
     const plugins: any[] = [vinext()];
     server = await createServer({
       root: PAGES_FIXTURE_DIR,
+      cacheDir: testCacheDir(PAGES_FIXTURE_DIR),
       configFile: false,
       plugins,
       server: { port: 0 },
@@ -2014,6 +2119,7 @@ export default function Home() {
     const plugins: any[] = [vinext()];
     bpServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins,
       server: { port: 0 },
@@ -2163,6 +2269,7 @@ describe("basePath with nested path (/docs/v2)", () => {
     const plugins: any[] = [vinext()];
     nestedServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins,
       server: { port: 0 },
@@ -2270,6 +2377,7 @@ describe("basePath + trailingSlash interaction", () => {
     const plugins: any[] = [vinext()];
     tsServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins,
       server: { port: 0 },
@@ -2409,7 +2517,7 @@ describe("metadata title templates", () => {
     // openGraph from layout should be inherited if page doesn't override it.
     // Next.js postProcessMetadata also fills openGraph.description from
     // metadata.description when absent.
-    expect(result.openGraph).toEqual({ title: "OG Layout", description: "From page" });
+    expect(result.openGraph).toEqual({ title: "OG Layout", description: "From page", url: null });
   });
 
   it("simple string title without template passes through", () => {
@@ -2422,6 +2530,81 @@ describe("metadata title templates", () => {
     expect(result).toEqual({});
   });
 
+  it("clears the template after a title without one, as Next.js's resolved title does", async () => {
+    // Next.js stashes the resolved title's own template, which a plain string,
+    // or a title object without a template, resets to null.
+    // https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolvers/resolve-title.ts
+    const { mergeParentMetadataEntries } = await import("../packages/vinext/src/shims/metadata.js");
+    const site = { title: { template: "%s | Site", default: "Site" } };
+    expect(mergeMetadata([site, { title: "Mid" }, { title: "Leaf" }]).title).toBe("Leaf");
+    expect(mergeMetadata([site, { title: { default: "Blog" } }, { title: "Post" }]).title).toBe(
+      "Post",
+    );
+    expect(
+      mergeParentMetadataEntries([{ metadata: site }, { metadata: { title: "Mid" } }]).title,
+    ).toEqual({ absolute: "Mid | Site", template: null });
+  });
+
+  it("gives openGraph and twitter titles their own templates, as Next.js does", async () => {
+    // Next.js keeps a template per title (`titleTemplates.openGraph` and
+    // `.twitter`), each from the last resolved value's own title. Those values
+    // replace the whole object, so one without a title clears its template.
+    // https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata.ts (accumulateMetadata)
+    // https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolvers/resolve-opengraph.ts
+    const { mergeParentMetadataEntries } = await import("../packages/vinext/src/shims/metadata.js");
+    const social = {
+      openGraph: { title: { template: "%s | OG", default: "OG" } },
+      twitter: { title: { template: "%s | TW", default: "TW" } },
+    };
+    const page = { openGraph: { title: "Page" }, twitter: { title: "Page" } };
+
+    let result = mergeMetadata([social, page]);
+    expect(result.openGraph?.title).toBe("Page | OG");
+    expect(result.twitter?.title).toBe("Page | TW");
+    // A layout's own default isn't wrapped, and a page without them inherits it.
+    result = mergeMetadata([social, {}]);
+    expect(result.openGraph?.title).toBe("OG");
+    expect(result.twitter?.title).toBe("TW");
+    // A plain-string title, or a value without a title, clears the template.
+    result = mergeMetadata([
+      social,
+      { openGraph: { title: "Mid" }, twitter: { description: "Mid" } },
+      page,
+    ]);
+    expect(result.openGraph?.title).toBe("Page");
+    expect(result.twitter?.title).toBe("Page");
+    // A missing twitter title comes from the resolved openGraph title, not
+    // twitter's template.
+    result = mergeMetadata([
+      social,
+      { openGraph: { title: "Page" }, twitter: { card: "summary" } },
+    ]);
+    expect(result.twitter?.title).toBe("Page | OG");
+    // `parent` sees each resolved title as `{ absolute, template }`.
+    const parent = mergeParentMetadataEntries([{ metadata: social }]);
+    expect(parent.openGraph?.title).toEqual({ absolute: "OG", template: "%s | OG" });
+    expect(parent.twitter?.title).toEqual({ absolute: "TW", template: "%s | TW" });
+    expect(
+      mergeParentMetadataEntries([{ metadata: parent }, { metadata: page }]).openGraph?.title,
+    ).toEqual({ absolute: "Page | OG", template: null });
+    // `parent` keeps an empty template as `""`, which wraps nothing.
+    const empty = {
+      title: { template: "", default: "E" },
+      openGraph: { title: { template: "", default: "E OG" } },
+      twitter: { title: { template: "", default: "E TW" } },
+    };
+    const emptyParent = mergeParentMetadataEntries([{ metadata: empty }]);
+    expect(emptyParent.title).toEqual({ absolute: "E", template: "" });
+    expect(emptyParent.openGraph?.title).toEqual({ absolute: "E OG", template: "" });
+    expect(emptyParent.twitter?.title).toEqual({ absolute: "E TW", template: "" });
+    result = mergeMetadata([empty, { title: "C", ...page }]);
+    expect([result.title, result.openGraph?.title, result.twitter?.title]).toEqual([
+      "C",
+      "Page",
+      "Page",
+    ]);
+  });
+
   it("uses explicit page markers instead of assuming the last entry is the page", () => {
     const result = mergeMetadataEntries([
       {
@@ -2432,7 +2615,6 @@ describe("metadata title templates", () => {
         metadata: { description: "Page", title: { default: "Page", template: "%s | Page" } },
       },
       {
-        contributesTitle: false,
         metadata: {
           openGraph: { title: "Slot OG title" },
           title: { default: "Slot", template: "%s | Slot" },
@@ -2442,11 +2624,12 @@ describe("metadata title templates", () => {
 
     // mergeMetadataEntries does raw segment merging only; post-processing is
     // applied separately by postProcessMetadata (called by mergeMetadata and by
-    // resolveAppPageHead after file-based metadata is applied).
+    // resolveAppPageHead after file-based metadata is applied). The page's
+    // template does not wrap the later slot title.
     expect(result).toEqual({
       description: "Page",
-      openGraph: { title: "Slot OG title" },
-      title: "Page | Root",
+      openGraph: { title: "Slot OG title", url: null },
+      title: "Slot | Root",
     });
   });
 });
@@ -2473,6 +2656,7 @@ describe("metadata segment merge", () => {
     ]);
     expect(result.openGraph).toEqual({
       title: "Child Page",
+      url: null,
     });
     expect(result.twitter?.images).toBeUndefined();
   });
@@ -2494,8 +2678,28 @@ describe("metadata segment merge", () => {
       { alternates: { media: { print: "/print" } } },
     ]);
     expect(result.alternates).toEqual({
-      media: { print: "/print" },
+      canonical: null,
+      languages: null,
+      media: { print: [{ url: "/print" }] },
+      types: null,
     });
+  });
+
+  it("resolves archives, assets, bookmarks and facebook admins to arrays", () => {
+    // Ported from Next.js: accumulateMetadata in packages/next/src/lib/metadata/resolve-metadata.ts
+    // (resolveAsArrayOrUndefined, resolveFacebook).
+    const result = mergeMetadata([
+      { archives: "/archives", assets: ["/a", "/b"], facebook: { admins: "120" } },
+      { bookmarks: "", facebook: { appId: "1" } },
+      { archives: null, pinterest: { richPin: true } },
+    ]);
+    expect(result.archives).toBeUndefined();
+    expect(result.assets).toEqual(["/a", "/b"]);
+    expect(result.bookmarks).toEqual([""]);
+    expect(result.facebook).toEqual({ appId: "1", admins: undefined });
+    expect(
+      mergeMetadata([{ facebook: { admins: "120" } }, { facebook: null }]).facebook,
+    ).toBeNull();
   });
 
   it("replaces robots instead of deep-merging subkeys", () => {
@@ -2545,7 +2749,7 @@ describe("metadata segment merge", () => {
       { openGraph: { title: "OG Layout", siteName: "Site" } },
       { keywords: ["page"] },
     ]);
-    expect(result.openGraph).toEqual({ title: "OG Layout", siteName: "Site" });
+    expect(result.openGraph).toEqual({ title: "OG Layout", siteName: "Site", url: null });
   });
 
   it("inherits openGraph.description from metadata.description when missing", () => {
@@ -2556,6 +2760,7 @@ describe("metadata segment merge", () => {
     expect(result.openGraph).toEqual({
       title: "OG Layout",
       description: "Page desc",
+      url: null,
     });
   });
 
@@ -2600,8 +2805,10 @@ describe("metadata OG/Twitter inheritance", () => {
   });
 
   it("auto-fills twitter:images from openGraph:images", () => {
-    const result = mergeMetadata([{ openGraph: { images: ["/og.png"] } }]);
-    expect(result.twitter?.images).toEqual(["/og.png"]);
+    const result = mergeMetadata([
+      { metadataBase: new URL("https://acme.com"), openGraph: { images: ["/og.png"] } },
+    ]);
+    expect(result.twitter?.images).toEqual([{ url: "https://acme.com/og.png" }]);
   });
 
   it("auto-fills twitter:title from metadata.title when openGraph.title is absent", () => {
@@ -2684,6 +2891,46 @@ describe("metadata OG/Twitter inheritance", () => {
     expect(html).toContain('name="twitter:card"');
     expect(html).toContain('content="summary"');
   });
+
+  // Next.js 16.2.7 picks twitter.card in resolveTwitter as each segment
+  // resolves (lib/metadata/resolvers/resolve-opengraph.ts):
+  //   card = card || (resolved.images?.length ? "summary_large_image" : "summary")
+  // postProcessMetadata's openGraph auto-fill then only assigns title,
+  // description and images to an existing twitter object, so its card stays.
+  it("keeps twitter:card summary when openGraph images fill an existing twitter object", () => {
+    const metadata = mergeMetadata([
+      {
+        metadataBase: new URL("https://acme.com"),
+        openGraph: { images: "/og.png" },
+        twitter: { site: "@x" },
+      },
+    ]);
+    expect(metadata.twitter?.images).toEqual([{ url: "https://acme.com/og.png" }]);
+    expect(metadata.twitter?.card).toBe("summary");
+    const html = renderToStaticMarkup(React.createElement(MetadataHead, { metadata }));
+    expect(html).toContain('<meta name="twitter:card" content="summary"/>');
+  });
+
+  it("picks twitter:card from the segment that sets twitter", () => {
+    // The layout's twitter has no images, so it keeps summary under a page
+    // that only sets openGraph images.
+    expect(
+      mergeMetadata([{ twitter: { site: "@x" } }, { openGraph: { images: "/og.png" } }]).twitter
+        ?.card,
+    ).toBe("summary");
+    // A page twitter with images replaces the layout's and picks its own card.
+    expect(
+      mergeMetadata([{ twitter: { site: "@x" } }, { twitter: { images: "/tw.png" } }]).twitter
+        ?.card,
+    ).toBe("summary_large_image");
+  });
+
+  it("picks twitter:card summary_large_image when the auto-fill creates twitter", () => {
+    const metadata = mergeMetadata([
+      { metadataBase: new URL("https://acme.com"), openGraph: { images: "/og.png" } },
+    ]);
+    expect(metadata.twitter?.card).toBe("summary_large_image");
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -2692,6 +2939,8 @@ describe("metadata OG/Twitter inheritance", () => {
 describe("MetadataHead rendering", () => {
   let MetadataHead: typeof import("../packages/vinext/src/shims/metadata.js").MetadataHead;
   let renderMetadataToHtml: typeof import("../packages/vinext/src/shims/metadata.js").renderMetadataToHtml;
+  let mergeMetadataEntries: typeof import("../packages/vinext/src/shims/metadata.js").mergeMetadataEntries;
+  let resolveSocialImages: typeof import("../packages/vinext/src/shims/metadata.js").resolveSocialImages;
   let React: typeof import("react");
   let renderToStaticMarkup: typeof import("react-dom/server").renderToStaticMarkup;
 
@@ -2699,26 +2948,46 @@ describe("MetadataHead rendering", () => {
     const mod = await import("../packages/vinext/src/shims/metadata.js");
     MetadataHead = mod.MetadataHead;
     renderMetadataToHtml = mod.renderMetadataToHtml;
+    mergeMetadataEntries = mod.mergeMetadataEntries;
+    resolveSocialImages = mod.resolveSocialImages;
     React = await import("react");
     renderToStaticMarkup = (await import("react-dom/server")).renderToStaticMarkup;
   });
 
-  function metadataRouteImage(url: string): { url: string } {
-    const image = { url };
-    Object.defineProperty(image, "metadataRoute", { value: true });
-    return image;
+  // Like Next.js, metadata URLs resolve as segments merge, and MetadataHead
+  // renders the merged values as they are.
+  function resolveMetadata(metadata: Metadata, pathname = "/", trailingSlash?: boolean): Metadata {
+    return mergeMetadataEntries([{ metadata }], { pathname, trailingSlash });
   }
 
+  function renderResolvedMetadata(
+    metadata: Metadata,
+    pathname?: string,
+    options?: { trailingSlash?: boolean },
+  ): string {
+    return renderMetadataToHtml(resolveMetadata(metadata, pathname, options?.trailingSlash));
+  }
+
+  // File-based opengraph-image and twitter-image entries, resolved as
+  // applyFileBasedMetadata resolves them (Next.js's isStaticMetadataRouteFile).
   function renderStaticSocialImagesMetadata(metadataBase: URL | null): string {
     return renderToStaticMarkup(
       React.createElement(MetadataHead, {
         metadata: {
           metadataBase,
           openGraph: {
-            images: [metadataRouteImage("/metadata-base/unset/opengraph-image2/100")],
+            images: resolveSocialImages(
+              [{ url: "/metadata-base/unset/opengraph-image2/100" }],
+              metadataBase,
+              true,
+            ),
           },
           twitter: {
-            images: metadataRouteImage("/metadata-base/unset/twitter-image.png"),
+            images: resolveSocialImages(
+              { url: "/metadata-base/unset/twitter-image.png" },
+              metadataBase,
+              true,
+            ),
           },
         },
       }),
@@ -2764,6 +3033,22 @@ describe("MetadataHead rendering", () => {
     expect(html).toContain('name="format-detection"');
     expect(html).toContain("telephone=no");
     expect(html).toContain("email=no");
+  });
+
+  it("renders format-detection date and url keys in Next.js order", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(MetadataHead, {
+        metadata: { formatDetection: { url: false, email: false, date: false } },
+      }),
+    );
+    expect(html).toContain('<meta name="format-detection" content="date=no, email=no, url=no"/>');
+  });
+
+  it("renders format-detection when only date is false", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(MetadataHead, { metadata: { formatDetection: { date: false } } }),
+    );
+    expect(html).toContain('<meta name="format-detection" content="date=no"/>');
   });
 
   it("renders googlebot meta tag separately from robots", () => {
@@ -2858,7 +3143,7 @@ describe("MetadataHead rendering", () => {
   });
 
   it("serializes rich metadata for the streaming body outlet", () => {
-    const html = renderMetadataToHtml(
+    const html = renderResolvedMetadata(
       {
         metadataBase: new URL("https://example.com"),
         title: "Generated <Title>",
@@ -2917,7 +3202,6 @@ describe("MetadataHead rendering", () => {
           } as never,
         },
       },
-      "/products",
       { streamedIconKey: "metadata-icons" },
     );
 
@@ -3034,11 +3318,11 @@ describe("MetadataHead rendering", () => {
   it("resolves relative URLs with metadataBase", () => {
     const html = renderToStaticMarkup(
       React.createElement(MetadataHead, {
-        metadata: {
+        metadata: resolveMetadata({
           metadataBase: new URL("https://acme.com"),
           alternates: { canonical: "/about" },
           openGraph: { images: "/og.png" },
-        },
+        }),
       }),
     );
     expect(html).toContain('href="https://acme.com/about"');
@@ -3050,11 +3334,13 @@ describe("MetadataHead rendering", () => {
     // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/metadata-dynamic-routes/index.test.ts
     const html = renderToStaticMarkup(
       React.createElement(MetadataHead, {
-        metadata: {
-          metadataBase: new URL("https://mydomain.com"),
-          alternates: { canonical: "./" },
-        },
-        pathname: "/",
+        metadata: resolveMetadata(
+          {
+            metadataBase: new URL("https://mydomain.com"),
+            alternates: { canonical: "./" },
+          },
+          "/",
+        ),
       }),
     );
 
@@ -3213,7 +3499,7 @@ describe("MetadataHead rendering", () => {
   it("trailingSlash:true appends slash to root canonical '/'", () => {
     // metadataBase='http://trailingslash.com', canonical='/', pathname='/'
     // → href='http://trailingslash.com/'
-    const html = renderMetadataToHtml(
+    const html = renderResolvedMetadata(
       {
         metadataBase: new URL("http://trailingslash.com"),
         alternates: { canonical: "/" },
@@ -3227,7 +3513,7 @@ describe("MetadataHead rendering", () => {
   it("trailingSlash:true appends slash to relative canonical './' at pathname '/a'", () => {
     // metadataBase='http://trailingslash.com', canonical='./', pathname='/a'
     // → href='http://trailingslash.com/a/'
-    const html = renderMetadataToHtml(
+    const html = renderResolvedMetadata(
       {
         metadataBase: new URL("http://trailingslash.com"),
         alternates: { canonical: "./" },
@@ -3240,7 +3526,7 @@ describe("MetadataHead rendering", () => {
 
   it("trailingSlash:true does not append slash before query string", () => {
     // canonical='/q?x=1' → href='http://trailingslash.com/q?x=1' (no slash before '?')
-    const html = renderMetadataToHtml(
+    const html = renderResolvedMetadata(
       {
         metadataBase: new URL("http://trailingslash.com"),
         alternates: { canonical: "/q?x=1" },
@@ -3254,7 +3540,7 @@ describe("MetadataHead rendering", () => {
 
   it("trailingSlash:true leaves external canonical unchanged", () => {
     // canonical='http://other.com/a' → href='http://other.com/a' (external host)
-    const html = renderMetadataToHtml(
+    const html = renderResolvedMetadata(
       {
         metadataBase: new URL("http://trailingslash.com"),
         alternates: { canonical: "http://other.com/a" },
@@ -3269,7 +3555,7 @@ describe("MetadataHead rendering", () => {
   it("trailingSlash:false preserves a user-provided trailing slash on canonical", () => {
     // Match Next.js: trailingSlash:false (the default) does NOT strip a
     // user-provided slash; canonical='/a/' renders verbatim.
-    const html = renderMetadataToHtml(
+    const html = renderResolvedMetadata(
       {
         metadataBase: new URL("http://trailingslash.com"),
         alternates: { canonical: "/a/" },
@@ -3282,7 +3568,7 @@ describe("MetadataHead rendering", () => {
 
   it("trailingSlash:true is idempotent when canonical already ends with slash", () => {
     // canonical='http://trailingslash.com/a/' → href='http://trailingslash.com/a/' (unchanged)
-    const html = renderMetadataToHtml(
+    const html = renderResolvedMetadata(
       {
         metadataBase: new URL("http://trailingslash.com"),
         alternates: { canonical: "http://trailingslash.com/a/" },
@@ -3294,7 +3580,7 @@ describe("MetadataHead rendering", () => {
   });
 
   it("trailingSlash:true appends slash to same-origin absolute canonical urls", () => {
-    const html = renderMetadataToHtml(
+    const html = renderResolvedMetadata(
       {
         metadataBase: new URL("http://trailingslash.com"),
         alternates: { canonical: "http://trailingslash.com/a" },
@@ -3307,7 +3593,7 @@ describe("MetadataHead rendering", () => {
 
   it("trailingSlash:true does not append slash to file-like canonical urls", () => {
     // canonical='/sitemap.xml' → href='http://trailingslash.com/sitemap.xml'
-    const html = renderMetadataToHtml(
+    const html = renderResolvedMetadata(
       {
         metadataBase: new URL("http://trailingslash.com"),
         alternates: { canonical: "/sitemap.xml" },
@@ -3323,7 +3609,7 @@ describe("MetadataHead rendering", () => {
     // Ported from Next.js: packages/next/src/lib/metadata/resolvers/resolve-url.test.ts
     // https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolvers/resolve-url.test.ts
     // .well-known is excluded from the file regex, so it is treated as a normal path.
-    const html = renderMetadataToHtml(
+    const html = renderResolvedMetadata(
       {
         metadataBase: new URL("http://trailingslash.com"),
         alternates: { canonical: "/.well-known/apple-app-site-association" },
@@ -3340,7 +3626,7 @@ describe("MetadataHead rendering", () => {
   it("trailingSlash:true appends slash to openGraph.url and alternate urls", () => {
     // Ported from the resolver call sites in Next.js:
     // packages/next/src/lib/metadata/resolvers/resolve-opengraph.ts and resolve-basics.ts
-    const html = renderMetadataToHtml(
+    const html = renderResolvedMetadata(
       {
         metadataBase: new URL("http://trailingslash.com"),
         openGraph: { url: "/og" },
@@ -3359,10 +3645,35 @@ describe("MetadataHead rendering", () => {
     expect(html).toContain('href="http://trailingslash.com/feed/" type="application/rss+xml"');
   });
 
+  it("renders the title of alternate link descriptors", () => {
+    // Ported from Next.js 16.2.7: createMetadataElements in packages/next/src/lib/metadata/metadata.tsx
+    // renders `title` on each languages, media and types link whose descriptor has one.
+    const html = renderResolvedMetadata({
+      metadataBase: new URL("https://example.com"),
+      alternates: {
+        languages: { "en-US": [{ url: "/en", title: "English" }, { url: "/en-plain" }] },
+        media: { "only screen and (max-width: 600px)": [{ url: "/mobile", title: "Mobile" }] },
+        types: { "application/rss+xml": [{ url: "/blog.rss", title: "rss & more" }] },
+      },
+    });
+    expect(html).toContain(
+      '<link rel="alternate" href="https://example.com/en" hreflang="en-US" title="English">',
+    );
+    expect(html).toContain(
+      '<link rel="alternate" href="https://example.com/en-plain" hreflang="en-US">',
+    );
+    expect(html).toContain(
+      '<link rel="alternate" href="https://example.com/mobile" media="only screen and (max-width: 600px)" title="Mobile">',
+    );
+    expect(html).toContain(
+      '<link rel="alternate" href="https://example.com/blog.rss" type="application/rss+xml" title="rss &amp; more">',
+    );
+  });
+
   it("resolves URL-object alternates as bases for the current pathname", () => {
     // Ported from Next.js: packages/next/src/lib/metadata/resolvers/resolve-basics.ts
     // URL-object alternates are bases for pathname resolution and retain their query params.
-    const html = renderMetadataToHtml(
+    const html = renderResolvedMetadata(
       {
         metadataBase: new URL("http://trailingslash.com"),
         alternates: {
@@ -3376,6 +3687,53 @@ describe("MetadataHead rendering", () => {
     expect(html).toContain('href="http://trailingslash.com/docs/" hreflang="en"');
     expect(html).toContain('href="http://trailingslash.com/docs?source=print" media="print"');
   });
+
+  it("resolves a URL-object canonical as a base for the current pathname", () => {
+    // Ported from Next.js: resolveCanonicalUrl in packages/next/src/lib/metadata/resolvers/resolve-basics.ts
+    // resolves the canonical with resolveAlternateUrl, like the other alternates.
+    expect(
+      renderResolvedMetadata(
+        { alternates: { canonical: new URL("https://example.com/page") } },
+        "/docs",
+      ),
+    ).toContain('<link rel="canonical" href="https://example.com/docs">');
+    expect(
+      renderResolvedMetadata(
+        { alternates: { canonical: new URL("https://example.com/page?ref=x") } },
+        "/docs",
+      ),
+    ).toContain('<link rel="canonical" href="https://example.com/docs?ref=x">');
+    expect(
+      renderResolvedMetadata(
+        { alternates: { canonical: { url: new URL("https://example.com/page") } } },
+        "/docs",
+      ),
+    ).toContain('<link rel="canonical" href="https://example.com/docs">');
+    expect(
+      renderResolvedMetadata({ alternates: { canonical: "https://example.com/page" } }, "/docs"),
+    ).toContain('<link rel="canonical" href="https://example.com/page">');
+  });
+
+  it("resolves pagination like alternates and renders facebook and pinterest", () => {
+    // Ported from Next.js: resolvePagination in packages/next/src/lib/metadata/resolvers/resolve-basics.ts
+    const html = renderResolvedMetadata(
+      {
+        metadataBase: new URL("http://trailingslash.com"),
+        pagination: {
+          previous: new URL("http://trailingslash.com/base?page=1"),
+          next: "./page/3",
+        },
+        facebook: { admins: "120" },
+        pinterest: { richPin: false },
+      },
+      "/docs",
+      { trailingSlash: true },
+    );
+    expect(html).toContain('<link rel="prev" href="http://trailingslash.com/docs?page=1">');
+    expect(html).toContain('<link rel="next" href="http://trailingslash.com/docs/page/3/">');
+    expect(html).toContain('<meta property="fb:admins" content="120">');
+    expect(html).toContain('<meta property="pinterest-rich-pin" content="false">');
+  });
 });
 
 describe("createAppPageRouteBodyMetadata (body-placement canonical)", () => {
@@ -3383,22 +3741,31 @@ describe("createAppPageRouteBodyMetadata (body-placement canonical)", () => {
   let _React: typeof import("react");
   let renderToStaticMarkup: typeof import("react-dom/server").renderToStaticMarkup;
 
+  let mergeMetadataEntries: typeof import("../packages/vinext/src/shims/metadata.js").mergeMetadataEntries;
+
   beforeAll(async () => {
     ({ createAppPageRouteBodyMetadata } =
       await import("../packages/vinext/src/server/app-page-route-wiring.js"));
+    ({ mergeMetadataEntries } = await import("../packages/vinext/src/shims/metadata.js"));
     _React = await import("react");
     ({ renderToStaticMarkup } = await import("react-dom/server"));
   });
 
-  it("body placement: applies trailingSlash to canonical href in the streamed body branch", () => {
+  it("body placement: renders the merged canonical href, trailing slash included", () => {
     const node = createAppPageRouteBodyMetadata(
-      {
-        metadataBase: new URL("http://trailingslash.com"),
-        alternates: { canonical: "/a" },
-      },
+      mergeMetadataEntries(
+        [
+          {
+            metadata: {
+              metadataBase: new URL("http://trailingslash.com"),
+              alternates: { canonical: "/a" },
+            },
+          },
+        ],
+        { pathname: "/a", trailingSlash: true },
+      ),
       "/a",
       "body",
-      true, // trailingSlash
     );
     const html = renderToStaticMarkup(node as React.ReactElement);
     // Body branch wraps the metadata HTML in a hidden div (htmlLimitedBots
@@ -3410,13 +3777,19 @@ describe("createAppPageRouteBodyMetadata (body-placement canonical)", () => {
 
   it("body placement: no slash inserted before query string", () => {
     const node = createAppPageRouteBodyMetadata(
-      {
-        metadataBase: new URL("http://trailingslash.com"),
-        alternates: { canonical: "/q?x=1" },
-      },
+      mergeMetadataEntries(
+        [
+          {
+            metadata: {
+              metadataBase: new URL("http://trailingslash.com"),
+              alternates: { canonical: "/q?x=1" },
+            },
+          },
+        ],
+        { pathname: "/q", trailingSlash: true },
+      ),
       "/q",
       "body",
-      true,
     );
     const html = renderToStaticMarkup(node as React.ReactElement);
     expect(html).toContain('href="http://trailingslash.com/q?x=1"');
@@ -3428,13 +3801,12 @@ describe("createAppPageRouteBodyMetadata (body-placement canonical)", () => {
       { metadataBase: new URL("http://trailingslash.com"), alternates: { canonical: "/a" } },
       "/a",
       "head",
-      true,
     );
     expect(node).toBeNull();
   });
 
   it("body placement: returns null when metadata is null", () => {
-    expect(createAppPageRouteBodyMetadata(null, "/a", "body", true)).toBeNull();
+    expect(createAppPageRouteBodyMetadata(null, "/a", "body")).toBeNull();
   });
 
   it("body placement: re-inserts streamed icons into the document head", () => {
@@ -3558,7 +3930,6 @@ describe("createAppPageRouteBodyMetadata (body-placement canonical)", () => {
       { icons: { icon: "/favicon.ico" } },
       "/icons",
       "body",
-      false,
       "test-nonce",
     );
     const html = renderToStaticMarkup(node as React.ReactElement);
@@ -4340,14 +4711,13 @@ describe("instrumentation.ts support", () => {
       }
     } finally {
       await server?.close();
-      await fs.rm(tmpDir, { recursive: true });
+      await removeIsolatedFixture(tmpDir);
     }
   }, 30_000);
 
   // Ported from Next.js: packages/next/src/server/route-modules/pages/pages-handler.ts
   // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/route-modules/pages/pages-handler.ts
   it("awaits Pages dev render error reporting before completing the response", async () => {
-    const fs = await import("node:fs/promises");
     const tmpDir = await createIsolatedFixture(PAGES_FIXTURE_DIR, "vinext-pages-error-report-");
     let server: ViteDevServer | undefined;
     let baseUrl: string | undefined;
@@ -4384,7 +4754,7 @@ describe("instrumentation.ts support", () => {
         await fetch(`${baseUrl}/api/instrumentation-test`, { method: "PATCH" }).catch(() => {});
       }
       await server?.close();
-      await fs.rm(tmpDir, { recursive: true });
+      await removeIsolatedFixture(tmpDir);
     }
   }, 30_000);
 });
@@ -5604,6 +5974,7 @@ describe("multi-byte character SSR", () => {
     const plugins: any[] = [vinext()];
     mbServer = await createServer({
       root: mbTmpDir,
+      cacheDir: testCacheDir(mbTmpDir),
       configFile: false,
       plugins,
       server: { port: 0 },
@@ -5729,6 +6100,7 @@ export default function Page({ locale }) {
     const plugins: any[] = [vinext()];
     localeRedirectServer = await createServer({
       root: localeRedirectTmpDir,
+      cacheDir: testCacheDir(localeRedirectTmpDir),
       configFile: false,
       plugins,
       server: { port: 0 },
@@ -5949,6 +6321,7 @@ describe("NEXT_LOCALE cookie redirect behavior", () => {
     const plugins: any[] = [vinext()];
     cookieServer = await createServer({
       root: cookieTmpDir,
+      cacheDir: testCacheDir(cookieTmpDir),
       configFile: false,
       plugins,
       server: { port: 0 },
@@ -6137,6 +6510,7 @@ export function middleware(request) {
     const plugins: any[] = [vinext()];
     chainServer = await createServer({
       root: chainTmpDir,
+      cacheDir: testCacheDir(chainTmpDir),
       configFile: false,
       plugins,
       server: { port: 0 },
@@ -6257,6 +6631,7 @@ export function middleware(request) {
     const vinext = (await import("../packages/vinext/src/index.js")).default;
     statusServer = await createServer({
       root: statusTmpDir,
+      cacheDir: testCacheDir(statusTmpDir),
       configFile: false,
       plugins: [vinext()],
       server: { port: 0 },
@@ -6432,6 +6807,7 @@ export default function NestedProps({ user }) {
     const plugins: any[] = [vinext()];
     edgeServer = await createServer({
       root: edgeTmpDir,
+      cacheDir: testCacheDir(edgeTmpDir),
       configFile: false,
       plugins,
       server: { port: 0 },
@@ -6621,6 +6997,7 @@ export default function Home({ publicVar, serverVar, authUrl }) {
     const plugins: any[] = [vinext()];
     envServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins,
       server: { port: 0 },

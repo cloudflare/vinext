@@ -14,6 +14,7 @@ import os from "node:os";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { runWithPreviewBuildCredentials } from "../packages/vinext/src/build/preview-credentials.js";
+import { serverDefinesWithBuildValues } from "./helpers.js";
 
 // Standard `@types/...` for these Node built-ins live in the workspace, so
 // the imports above are fully typed without explicit casts.
@@ -133,7 +134,7 @@ describe("compiler.define forwarding to Vite", () => {
     const mainPlugin = plugins.find(
       (p) => p.name === "vinext:config" && typeof p.config === "function",
     );
-    const serverDefinePlugin = plugins.find((p) => p.name === "vinext:compiler-define-server");
+    const serverDefinePlugin = serverDefinesWithBuildValues(plugins);
     expect(mainPlugin).toBeDefined();
     expect(serverDefinePlugin).toBeDefined();
 
@@ -172,9 +173,14 @@ describe("compiler.define forwarding to Vite", () => {
         "process.env.MY_MAGIC_SERVER_EXPR": '"serverbarbaz"',
         "process.env.NEXT_PHASE": "globalThis.__VINEXT_NEXT_PHASE",
         "process.env.NEXT_RUNTIME": '"nodejs"',
+        "process.env.__VINEXT_USE_CACHE_TIMEOUT": '"54"',
+        "process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT": '"60"',
         "process.env.__VINEXT_BUILD_ID": expect.stringMatching(/^"[0-9a-f-]{36}"$/),
         "process.env.__VINEXT_RSC_BUILD_IDENTITY": expect.stringMatching(/^"[0-9a-f]{32}"$/),
         "process.env.__VINEXT_RSC_COMPATIBILITY_ID": expect.stringMatching(/^"[0-9a-f-]{36}"$/),
+        "process.env.__VINEXT_DRAFT_MODE_SECRET":
+          previewDefines["process.env.__VINEXT_PREVIEW_MODE_ID"],
+        "process.env.__VINEXT_PRERENDER_SECRET": expect.stringMatching(/^".+"$/),
         ...previewDefines,
       });
       expect(ssrResult?.define).toEqual({
@@ -182,9 +188,14 @@ describe("compiler.define forwarding to Vite", () => {
         "process.env.MY_MAGIC_SERVER_EXPR": '"serverbarbaz"',
         "process.env.NEXT_PHASE": "globalThis.__VINEXT_NEXT_PHASE",
         "process.env.NEXT_RUNTIME": '"nodejs"',
+        "process.env.__VINEXT_USE_CACHE_TIMEOUT": '"54"',
+        "process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT": '"60"',
         "process.env.__VINEXT_BUILD_ID": expect.stringMatching(/^"[0-9a-f-]{36}"$/),
         "process.env.__VINEXT_RSC_BUILD_IDENTITY": expect.stringMatching(/^"[0-9a-f]{32}"$/),
         "process.env.__VINEXT_RSC_COMPATIBILITY_ID": expect.stringMatching(/^"[0-9a-f-]{36}"$/),
+        "process.env.__VINEXT_DRAFT_MODE_SECRET":
+          previewDefines["process.env.__VINEXT_PREVIEW_MODE_ID"],
+        "process.env.__VINEXT_PRERENDER_SECRET": expect.stringMatching(/^".+"$/),
         ...previewDefines,
       });
       // Client environment must never receive server-only defines.
@@ -209,7 +220,7 @@ describe("compiler.define forwarding to Vite", () => {
     const mainPlugin = plugins.find(
       (p) => p.name === "vinext:config" && typeof p.config === "function",
     );
-    const serverDefinePlugin = plugins.find((p) => p.name === "vinext:compiler-define-server");
+    const serverDefinePlugin = serverDefinesWithBuildValues(plugins);
     expect(mainPlugin).toBeDefined();
     expect(serverDefinePlugin).toBeDefined();
 
@@ -303,6 +314,42 @@ describe("compiler.define forwarding to Vite", () => {
     }
   }, 15000);
 
+  it("throws when a compiler define collides with a server-only per-build value", async () => {
+    const vinext = (await import("../packages/vinext/src/index.js")).default;
+    const fixtureDir = path.resolve(
+      import.meta.dirname,
+      "fixtures/compiler-define-build-value-collisions",
+    );
+    for (const [fixture, option, key] of [
+      ["define", "define", "process.env.__VINEXT_DRAFT_MODE_SECRET"],
+      ["define-server", "defineServer", "process.env.__VINEXT_PRERENDER_SECRET"],
+      [
+        "define-static-page-generation-timeout",
+        "define",
+        "process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT",
+      ],
+      ["define-server-use-cache-timeout", "defineServer", "process.env.__VINEXT_USE_CACHE_TIMEOUT"],
+    ] as const) {
+      const plugins = vinext() as VinextPlugin[];
+      const mainPlugin = plugins.find(
+        (p) => p.name === "vinext:config" && typeof p.config === "function",
+      );
+      await expect(
+        mainPlugin!.config!(
+          {
+            root: path.join(fixtureDir, fixture),
+            build: {},
+            plugins: [],
+            optimizeDeps: {},
+          },
+          { command: "build" },
+        ),
+      ).rejects.toThrow(
+        `The \`compiler.${option}\` option is configured to replace the \`${key}\``,
+      );
+    }
+  }, 15000);
+
   it("throws when `compiler.defineServer` collides with `compiler.define` or a built-in", async () => {
     const vinext = (await import("../packages/vinext/src/index.js")).default;
     const plugins = vinext() as VinextPlugin[];
@@ -338,7 +385,7 @@ describe("compiler.define forwarding to Vite", () => {
     const mainPlugin = plugins.find(
       (p) => p.name === "vinext:config" && typeof p.config === "function",
     );
-    const serverDefinePlugin = plugins.find((p) => p.name === "vinext:compiler-define-server");
+    const serverDefinePlugin = serverDefinesWithBuildValues(plugins);
     expect(mainPlugin).toBeDefined();
     expect(serverDefinePlugin).toBeDefined();
 
@@ -362,9 +409,13 @@ describe("compiler.define forwarding to Vite", () => {
       expect(Object.keys(rscResult!.define!)).toEqual([
         "process.env.NEXT_RUNTIME",
         "process.env.NEXT_PHASE",
+        "process.env.__VINEXT_USE_CACHE_TIMEOUT",
+        "process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT",
         "process.env.__VINEXT_BUILD_ID",
         "process.env.__VINEXT_RSC_COMPATIBILITY_ID",
         "process.env.__VINEXT_RSC_BUILD_IDENTITY",
+        "process.env.__VINEXT_DRAFT_MODE_SECRET",
+        "process.env.__VINEXT_PRERENDER_SECRET",
         ...PREVIEW_DEFINE_NAMES,
       ]);
       getPreviewDefines(rscResult?.define);
@@ -401,7 +452,7 @@ describe("build-time revalidate secret define (security: server-only)", () => {
     const mainPlugin = plugins.find(
       (p) => p.name === "vinext:config" && typeof p.config === "function",
     );
-    const serverDefinePlugin = plugins.find((p) => p.name === "vinext:compiler-define-server");
+    const serverDefinePlugin = serverDefinesWithBuildValues(plugins);
     expect(mainPlugin).toBeDefined();
     expect(serverDefinePlugin).toBeDefined();
     const tmpDir = await setupTmpProject(`export default {};`);
@@ -445,9 +496,7 @@ describe("build-time preview credentials (security: separated and server-only)",
     const mainPlugin = plugins.find(
       (plugin) => plugin.name === "vinext:config" && typeof plugin.config === "function",
     );
-    const serverDefinePlugin = plugins.find(
-      (plugin) => plugin.name === "vinext:compiler-define-server",
-    );
+    const serverDefinePlugin = serverDefinesWithBuildValues(plugins);
     const tmpDir = await setupTmpProject(`export default {};`);
     try {
       await mainPlugin!.config!(
@@ -484,7 +533,7 @@ describe("build-time preview credentials (security: separated and server-only)",
       const config = plugins.find(
         (plugin) => plugin.name === "vinext:config" && typeof plugin.config === "function",
       );
-      const define = plugins.find((plugin) => plugin.name === "vinext:compiler-define-server");
+      const define = serverDefinesWithBuildValues(plugins);
       return async () => {
         await config!.config!(
           { root: tmpDir, build: {}, plugins: [], optimizeDeps: {} },

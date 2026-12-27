@@ -2,6 +2,10 @@ import { resolveAppPageSpecialError } from "./app-page-execution.js";
 import { isNavigationSignalError } from "../utils/navigation-signal.js";
 import { isAppRenderAbortError } from "./app-render-abort-error.js";
 import { getProperError } from "./proper-error.js";
+import { logPrerenderPageError } from "./prerender-error-log.js";
+import { logRequestError } from "./request-error-log.js";
+import { rewriteClientHookError } from "vinext/shims/client-hook-error";
+import { isStaticGenerationAccessError } from "vinext/shims/internal/headers-state";
 
 type DigestError = Error & { digest?: string };
 const ORIGINAL_SERVER_ERROR = Symbol.for("vinext.originalServerError");
@@ -29,6 +33,14 @@ type RscErrorReporter = (
 type CreateRscOnErrorHandlerOptions = {
   attachDigest?: boolean;
   errorContext: RscErrorContext | null;
+  /**
+   * The errors this request already logged, shared by its handlers so an error
+   * reaching more than one, such as in the RSC and then the SSR pass, is logged
+   * once. Like Next.js, a digest alone does not mean an error was logged: user
+   * code can set its own. Request-scoped, as a failed module evaluation throws
+   * the same error on every request. Defaults to this handler's own.
+   */
+  loggedErrors?: WeakSet<object>;
   nodeEnv?: string;
   reportRequestError: RscErrorReporter;
   requestInfo: RscRequestInfo | null;
@@ -116,20 +128,89 @@ export function sanitizeErrorForClient(error: unknown, nodeEnv = process.env.NOD
   return sanitized;
 }
 
+/** The error a handler reports: the original behind a sanitized one. */
+function getReportableRscError(error: unknown): unknown {
+  return error && typeof error === "object" && ORIGINAL_SERVER_ERROR in error
+    ? Reflect.get(error, ORIGINAL_SERVER_ERROR)
+    : error;
+}
+
+function isClientSerializationError(error: unknown, nodeEnv: string | undefined): boolean {
+  return (
+    nodeEnv !== "production" &&
+    error instanceof Error &&
+    error.message.includes(
+      "Only plain objects, and a few built-ins, can be passed to Client Components",
+    )
+  );
+}
+
+/**
+ * Whether `createRscOnErrorHandler` passes `error` to `onRequestError`, given
+ * a request to report it on. A thrown string, a cancellation, a well-known
+ * control-flow digest (by prefix) and dev's serialization hint are not.
+ */
+export function isRscErrorReported(
+  error: unknown,
+  nodeEnv: string | undefined = process.env.NODE_ENV,
+): boolean {
+  const reportableError = getReportableRscError(error);
+  if (typeof reportableError === "string") return false;
+  if (isAppRenderAbortError(error) || isAppRenderAbortError(reportableError)) return false;
+  if (
+    (getDigestForWellKnownError(error) ?? getDigestForWellKnownError(reportableError)) !== undefined
+  ) {
+    return false;
+  }
+  return !isClientSerializationError(error, nodeEnv);
+}
+
 export function createRscOnErrorHandler(
   options: CreateRscOnErrorHandlerOptions,
 ): (error: unknown) => string | undefined {
   let loggedPrerenderErrors: Set<unknown> | undefined;
+  const loggedErrors = options.loggedErrors ?? new WeakSet<object>();
+  const wasLogged = (error: unknown): boolean => {
+    if ((typeof error !== "object" && typeof error !== "function") || error === null) return false;
+    if (loggedErrors.has(error)) return true;
+    loggedErrors.add(error);
+    return false;
+  };
+  // Prerender uses production bundles, but failures must reach the build
+  // terminal even when speculative rendering skips the route. Instrumentation
+  // alone is a no-op without a user hook. A digest may come from sanitization
+  // or user code, so deduplicate by the original error, not digest presence.
+  // Worded as `next build` reports a failed page (export/worker.ts), which
+  // logs any thrown value, a string or `null` too, as an Error, once per page:
+  // an object goes in the request's shared set, so the RSC and SSR passes'
+  // handlers log it once; a primitive, which a WeakSet can't hold, in this
+  // handler's own set.
+  const logPrerenderError = (reportableError: unknown, properError: Error): void => {
+    if (
+      (typeof reportableError === "object" && reportableError !== null) ||
+      typeof reportableError === "function"
+    ) {
+      if (wasLogged(reportableError)) return;
+    } else {
+      if (loggedPrerenderErrors?.has(reportableError)) return;
+      (loggedPrerenderErrors ??= new Set()).add(reportableError);
+    }
+    const route = options.requestInfo?.path ?? options.errorContext?.routePath ?? "<unknown>";
+    logPrerenderPageError(route, properError, {
+      // A `dynamic = "error"` page's request API read: Next.js's
+      // StaticGenBailoutError, a framework signal printed without its stack.
+      staticGenBailout: isStaticGenerationAccessError(reportableError),
+    });
+  };
   return (error) => {
     const nodeEnv = options.nodeEnv ?? process.env.NODE_ENV;
-    const reportableError =
-      error && typeof error === "object" && ORIGINAL_SERVER_ERROR in error
-        ? Reflect.get(error, ORIGINAL_SERVER_ERROR)
-        : error;
+    const isPrerender = process.env.VINEXT_PRERENDER === "1";
+    const reportableError = getReportableRscError(error);
 
     // Ported from Next.js: packages/next/src/server/app-render/create-error-handler.tsx
     // A thrown string is only hashed: not reported and not logged.
     if (typeof reportableError === "string") {
+      if (isPrerender) logPrerenderError(reportableError, getProperError(reportableError));
       return hasDigest(error) ? String(error.digest) : errorDigest(reportableError);
     }
 
@@ -149,13 +230,7 @@ export function createRscOnErrorHandler(
       return wellKnownDigest;
     }
 
-    if (
-      nodeEnv !== "production" &&
-      error instanceof Error &&
-      error.message.includes(
-        "Only plain objects, and a few built-ins, can be passed to Client Components",
-      )
-    ) {
+    if (error instanceof Error && isClientSerializationError(error, nodeEnv)) {
       console.error(
         "[vinext] RSC serialization error: a non-plain object was passed from a Server Component to a Client Component.\n" +
           "\n" +
@@ -195,26 +270,24 @@ export function createRscOnErrorHandler(
         // must not replace the original failure with a mutation TypeError.
       }
     }
+    // Like Next.js's formatServerError, before Flight serializes the error, so
+    // the browser's error boundary and dev overlay get the actionable message.
+    // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/create-error-handler.tsx
+    if (nodeEnv !== "production") rewriteClientHookError(properError);
     if (options.requestInfo && options.errorContext) {
       options.reportRequestError(properError, options.requestInfo, options.errorContext);
     }
 
-    // Prerender uses production bundles, but failures must reach the build
-    // terminal even when speculative rendering skips the route. Instrumentation
-    // alone is a no-op without a user hook. A digest may come from sanitization
-    // or user code, so deduplicate by the original error, not digest presence.
-    if (process.env.VINEXT_PRERENDER === "1" && error) {
-      if (!loggedPrerenderErrors?.has(reportableError)) {
-        (loggedPrerenderErrors ??= new Set()).add(reportableError);
-        const route = options.requestInfo?.path ?? options.errorContext?.routePath ?? "<unknown>";
-        console.error(
-          `[vinext] Error prerendering route ${JSON.stringify(route)}:`,
-          reportableError,
-        );
-      }
-    } else if (nodeEnv !== "production" && !thrownHasDigest) {
-      // Preserve dev logging, where a digest suppresses repeat RSC/SSR callbacks.
-      console.error("[vinext] Server render error:", properError);
+    if (isPrerender) {
+      logPrerenderError(reportableError, properError);
+    } else if (
+      // A sanitized error was reported where it was sanitized.
+      !(reportableError !== error && thrownHasDigest) &&
+      !wasLogged(reportableError)
+    ) {
+      // Like Next.js, log in production too: without an onRequestError hook,
+      // reportRequestError is a no-op and the failure would leave no trace.
+      logRequestError("[vinext] Server render error:", properError);
     }
 
     return digest;

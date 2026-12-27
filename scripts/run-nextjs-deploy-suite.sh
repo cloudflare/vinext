@@ -9,7 +9,12 @@
 # Environment variables:
 #   VINEXT_BUILD=0     Skip building vinext (if already built)
 #   NEXTJS_PREPARE=1   Install + build Next.js and Playwright
-#   NEXTJS_PREPARE_ONLY=1  Prepare Next.js and exit (don't run tests)
+#   NEXTJS_PREPARE_ONLY=1  Prepare Next.js and exit (don't run tests). The
+#                      checkout's tests are left as upstream wrote them, so a
+#                      prepared clone stays a pristine reference.
+#   NEXTJS_PREPARE_PATCH=1  With NEXTJS_PREPARE_ONLY=1, also apply vinext's
+#                      test patches (CI prepares once, then runs the shards
+#                      from the prepared checkout)
 #   NEXT_TEST_GROUP    Shard group (e.g. "1/16")
 #   NEXT_TEST_CONCURRENCY  Parallel test count (default 2)
 set -euo pipefail
@@ -75,8 +80,16 @@ if [ "${NEXTJS_PREPARE:-0}" = "1" ]; then
     echo ">>> $(date -Iseconds) pnpm install"
     detach_symlinked_node_modules
     run_pnpm install
-    echo ">>> $(date -Iseconds) bump playwright to 1.60.0"
-    run_pnpm add -w playwright@1.60.0 playwright-chromium@1.60.0
+    # Raise older Next.js checkouts to Playwright 1.60.0; newer ones (v16.4
+    # pins 1.61.0) keep their own version rather than being downgraded.
+    playwright_version="$(node -p 'require("playwright/package.json").version')"
+    if node -e '
+      const [major, minor] = process.argv[1].split(".").map(Number)
+      process.exit(major > 1 || (major === 1 && minor >= 60) ? 1 : 0)
+    ' "${playwright_version}"; then
+      echo ">>> $(date -Iseconds) bump playwright ${playwright_version} to 1.60.0"
+      run_pnpm add -w playwright@1.60.0 playwright-chromium@1.60.0
+    fi
     echo ">>> $(date -Iseconds) pnpm build"
     run_pnpm build
     echo ">>> $(date -Iseconds) pnpm playwright install"
@@ -85,7 +98,11 @@ if [ "${NEXTJS_PREPARE:-0}" = "1" ]; then
   )
 fi
 
-node "${SCRIPT_DIR}/patch-nextjs-react-errors.mjs" "${NEXTJS_DIR}" "${VINEXT_DIR:-${REPO_DIR}}"
+if [ "${NEXTJS_PREPARE_ONLY:-0}" != "1" ] || [ "${NEXTJS_PREPARE_PATCH:-0}" = "1" ]; then
+  node "${SCRIPT_DIR}/patch-nextjs-react-errors.mjs" "${NEXTJS_DIR}" "${VINEXT_DIR:-${REPO_DIR}}"
+  node "${SCRIPT_DIR}/patch-nextjs-skip-deployment.mjs" "${NEXTJS_DIR}"
+  node "${SCRIPT_DIR}/patch-nextjs-vercel-cdn-expectations.mjs" "${NEXTJS_DIR}"
+fi
 
 if [ "${NEXTJS_PREPARE_ONLY:-0}" = "1" ]; then
   exit 0

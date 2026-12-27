@@ -28,6 +28,7 @@ export function scanPublicFiles(
     try {
       realDir = fs.realpathSync(dir);
     } catch {
+      // A broken link or unreadable directory serves no files.
       return;
     }
     if (ancestorDirs.has(realDir)) return;

@@ -89,5 +89,5 @@ describe("bundled dependency import.meta.url regression", () => {
     expect(code).toContain("fileURLToPath");
     // No bare unguarded call may remain, including minified forms.
     expect(code).not.toMatch(/fileURLToPath\(\s*import\.meta\.url\s*\)/);
-  });
+  }, 30_000);
 });

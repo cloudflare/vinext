@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { expect, it } from "vite-plus/test";
+import { symlinkDir } from "./symlink-dir.js";
 
 const execFileAsync = promisify(execFile);
 const vinextCli = path.resolve(import.meta.dirname, "../packages/vinext/dist/cli.js");
@@ -55,7 +56,7 @@ it.each([vinextCli, viteCli])(
       `,
     };
     try {
-      await fs.symlink(cloudflareNodeModules, path.join(root, "node_modules"), "junction");
+      symlinkDir(cloudflareNodeModules, path.join(root, "node_modules"));
       for (const [name, content] of Object.entries(files)) {
         await fs.mkdir(path.dirname(path.join(root, name)), { recursive: true });
         await fs.writeFile(path.join(root, name), content);
@@ -67,12 +68,14 @@ it.each([vinextCli, viteCli])(
         maxBuffer: 4 * 1024 * 1024,
       });
       expect(stdout).toContain("Build complete.");
-      expect(stderr).toContain('Error prerendering route "/binding"');
+      expect(stderr).toContain(
+        'Error occurred prerendering page "/binding". Read more: https://nextjs.org/docs/messages/prerender-error',
+      );
       expect(stderr).toContain(
         "Cloudflare bindings are unavailable during build-time prerendering",
       );
       expect(stderr).toContain("Use cache warming for binding-dependent routes.");
-      expect(stderr).not.toContain('Error prerendering route "/dynamic"');
+      expect(stderr).not.toContain('Error occurred prerendering page "/dynamic"');
       expect(stderr).not.toContain("prerender render pool failed to start");
 
       const manifest = JSON.parse(

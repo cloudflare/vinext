@@ -35,7 +35,9 @@ export function createRscScanGlobImportsPlugin(options: {
             skipSelf: true,
           });
           if (resolved) return resolved;
-        } catch {}
+        } catch {
+          // Unresolvable during the scan build; externalize it below.
+        }
         return { id: source, external: true };
       },
     },

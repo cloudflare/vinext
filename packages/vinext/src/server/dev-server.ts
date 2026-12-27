@@ -1,8 +1,10 @@
 import type { ViteDevServer } from "vite";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
+import { stripVTControlCharacters } from "node:util";
 import type { Route } from "../routing/pages-router.js";
 import { matchRoute, patternToNextFormat } from "../routing/pages-router.js";
+import { matchRouteWithTrieRawPathnameExcluding } from "../routing/route-matching.js";
 import type { ModuleImporter } from "./instrumentation.js";
 import { importModule, reportRequestError } from "./instrumentation.js";
 import type { NextI18nConfig } from "../config/next-config.js";
@@ -13,7 +15,7 @@ import {
   PRERENDER_REVALIDATE_ONLY_GENERATED_HEADER,
   isOnDemandRevalidateRequest,
 } from "./isr-cache.js";
-import { ensureFetchPatch } from "vinext/shims/fetch-cache";
+import { ensureFetchPatch, setCurrentFetchDraftMode } from "vinext/shims/fetch-cache";
 import {
   closeAfterResponse,
   createRequestContext,
@@ -32,9 +34,11 @@ import {
   type DocumentAssetProps,
 } from "./pages-document-asset-props.js";
 import {
+  insertBeforeRootContainer,
   spliceDocumentHeadClose,
   spliceDocumentHeadOpen,
   spliceDocumentScripts,
+  spliceRootContainerMarker,
   splitDocumentAtMain,
 } from "./pages-document-splice.js";
 import {
@@ -45,12 +49,20 @@ import { getClientTraceMetadataHTML } from "./client-trace-metadata.js";
 import { getScriptNonceFromNodeHeaderSources } from "./csp.js";
 import { mergeRouteParamsIntoQuery, parseQueryString as parseQuery } from "../utils/query.js";
 import { stripViteModuleQuery } from "../utils/path.js";
-import React from "react";
-import { renderToReadableStream } from "react-dom/server";
+import type React from "react";
+// Rendering uses the app's React from `loadPagesDevReact()`. This import only
+// keeps loading `react-dom/server` natively when the plugin loads, as `react`
+// is by the modules imported here. Node picks both packages' CommonJS builds
+// from NODE_ENV at that moment. `vite build` sets NODE_ENV=production after
+// the plugin has loaded, so a renderer first loaded later (by a prerender or
+// the production server in the same process) would be the production build
+// next to a development `react`, and React fails ("dispatcher.getOwner is
+// not a function").
+import "react-dom/server";
 import { logRequest, now } from "./request-log.js";
 import {
   createValidFileMatcher,
-  findFileWithExts,
+  findRouteFileWithExts,
   type ValidFileMatcher,
 } from "../routing/file-matcher.js";
 import {
@@ -58,6 +70,10 @@ import {
   resolvePagesI18nRequest,
 } from "./pages-i18n.js";
 import { buildDefaultPagesNotFoundResponse } from "./pages-default-404.js";
+import {
+  isNonHtmlSubresourceRequest,
+  isPages404SubresourceRequest,
+} from "./http-error-responses.js";
 import { buildPagesReadinessNextData } from "./pages-readiness.js";
 import { resolvePagesPageMethodResponse } from "./pages-page-method.js";
 import {
@@ -75,6 +91,11 @@ import {
 } from "./pages-page-data.js";
 import { sanitizeDestination } from "../config/config-matchers.js";
 import { collectPagesDevInitialStylesheetHeadHTML } from "./pages-dev-stylesheets.js";
+import {
+  assertPagesStaticPathsUsage,
+  callPagesStaticPaths,
+  rendersPagesStaticPathsUsageCheck,
+} from "./pages-static-paths-usage.js";
 import { createPagesDevModuleUrl } from "./pages-dev-module-url.js";
 import {
   createPagesDevHydrationScript,
@@ -82,6 +103,7 @@ import {
 } from "./pages-dev-hydration.js";
 import { isSerializableProps } from "./pages-serializable-props.js";
 import { isDangerousScheme } from "vinext/shims/url-safety";
+import DefaultPagesApp from "vinext/shims/app";
 import {
   loadUserDocumentInitialProps,
   type RenderPageEnhancers,
@@ -107,6 +129,40 @@ import {
   tracePagesDocumentStream,
   traceFindPageComponents,
 } from "./pages-execution-tracing.js";
+import { logRequestError } from "./request-error-log.js";
+import type { FontOwners } from "vinext/shims/font-utils";
+import {
+  createPagesStyleRegistry,
+  isEdgeRuntimePage,
+  readPagesDocumentStylesHTML,
+  type PagesStyleRegistry,
+  type StyledJsxCollectorContext,
+} from "./pages-styled-jsx.js";
+
+type PagesDevReact = typeof import("./pages-dev-react.js");
+type RenderToReadableStream = PagesDevReact["renderToReadableStream"];
+
+/**
+ * Load React and `react-dom/server` through the dev module runner, the way
+ * pages, `_app`, `_document` and the shims get them. A native import here
+ * would resolve vinext's own copy, which differs from the app's when the
+ * install holds several, and leave the app's hooks without a dispatcher.
+ * `runner.import()` caches the module, so later calls are a lookup.
+ */
+function loadPagesDevReact(runner: ModuleImporter): Promise<PagesDevReact> {
+  return runner.import("vinext/pages-dev-react") as Promise<PagesDevReact>;
+}
+
+/**
+ * The styled-jsx collector context, from the module runner: the instance the
+ * compiled `<style jsx>` modules it loads read.
+ */
+async function loadPagesDevStyledJsx(runner: ModuleImporter): Promise<StyledJsxCollectorContext> {
+  const registry = (await runner.import(
+    "vinext/shims/styled-jsx-registry",
+  )) as typeof import("vinext/shims/styled-jsx-registry");
+  return registry.StyledJsxCollectorContext;
+}
 
 /**
  * Render a React element to a string using renderToReadableStream.
@@ -115,7 +171,10 @@ import {
  * boundaries to resolve via stream.allReady before collecting output.
  * Used for _document rendering and error pages (small, non-streaming).
  */
-async function renderToStringAsync(element: React.ReactElement): Promise<string> {
+async function renderToStringAsync(
+  renderToReadableStream: RenderToReadableStream,
+  element: React.ReactElement,
+): Promise<string> {
   const stream = await renderToReadableStream(element);
   await stream.allReady;
   return new Response(stream).text();
@@ -200,6 +259,8 @@ function writeGsspRedirect(
     basePath: string;
     method: "getStaticProps" | "getServerSideProps";
     routeUrl: string;
+    /** Status of a `_next/data` redirect response; defaults to 200. */
+    dataStatus?: number;
   },
 ): void {
   const resolved = resolvePagesRedirect(redirect, {
@@ -251,12 +312,9 @@ function writeGsspRedirect(
     if (deploymentId) {
       dataHeaders[NEXTJS_DEPLOYMENT_ID_HEADER] = deploymentId;
     }
-    res.writeHead(200, dataHeaders);
-    res.end(
-      JSON.stringify({
-        ...redirectProps,
-      }),
-    );
+    // Serialize first, as for a data response.
+    const dataJson = JSON.stringify({ ...redirectProps });
+    endDevPagesDataResponse(res, options.dataStatus ?? 200, dataHeaders, dataJson);
     return;
   }
 
@@ -267,6 +325,31 @@ function writeGsspRedirect(
     ...(resolved.statusCode === 308 ? { Refresh: `0;url=${location}` } : {}),
   });
   res.end(location);
+}
+
+/**
+ * End a `_next/data` JSON response. Node drops the body for 204 and 304 but
+ * not for 205, which production sends with no body; there, framing headers
+ * getServerSideProps set would describe bytes that never arrive.
+ */
+function endDevPagesDataResponse(
+  res: ServerResponse,
+  status: number,
+  headers: Record<string, string | string[] | number>,
+  json: string,
+): void {
+  if (status !== 205) {
+    res.writeHead(status, headers);
+    res.end(json);
+    return;
+  }
+  const framing = new Set(["content-encoding", "content-length", "transfer-encoding"]);
+  const bodylessHeaders = Object.fromEntries(
+    Object.entries(headers).filter(([name]) => !framing.has(name.toLowerCase())),
+  );
+  for (const name of framing) res.removeHeader(name);
+  res.writeHead(status, bodylessHeaders);
+  res.end();
 }
 
 function stripDevPagesNotFoundFramingHeaders(res: ServerResponse): void {
@@ -346,6 +429,13 @@ async function streamPageToResponseImpl(
     /** Keep a response Content-Type set before rendering a notFound page. */
     preserveExistingContentType?: boolean;
     onDocumentBody?: (stream: ReadableStream<Uint8Array>) => void;
+    /**
+     * The render's styled-jsx registry (`createPagesStyleRegistry`), which the
+     * `AppTree` of `_app.getInitialProps` registered in too.
+     */
+    styleRegistry?: PagesStyleRegistry | null;
+    /** Whether the page renders on the edge runtime (`isEdgeRuntimePage`). */
+    isEdgeRuntime?: boolean;
   },
 ): Promise<void> {
   const {
@@ -368,7 +458,10 @@ async function streamPageToResponseImpl(
     bufferBodyBeforeHeaders = false,
     preserveExistingContentType = false,
     onDocumentBody,
+    styleRegistry = null,
+    isEdgeRuntime = false,
   } = options;
+  const { React, renderToReadableStream } = await loadPagesDevReact(runner);
 
   // Custom `_document.getInitialProps()` may opt in to wrapping the page tree
   // via `ctx.renderPage({ enhanceApp, enhanceComponent })` (e.g. styled-
@@ -381,8 +474,9 @@ async function streamPageToResponseImpl(
     const documentRenderPage = await runDocumentRenderPage({
       DocumentComponent,
       enhancePageElement,
+      styleRegistry,
       renderToReadableStream,
-      renderStylesToString: renderToStringAsync,
+      renderStylesToString: (styles) => renderToStringAsync(renderToReadableStream, styles),
       scriptNonce,
       context: documentContext,
     });
@@ -400,8 +494,21 @@ async function streamPageToResponseImpl(
     } else {
       // Start the body render before collecting its head state, then let the
       // tracing adapter keep the span alive without delaying the response.
-      bodyStream = await renderToReadableStream(element);
+      bodyStream = await renderToReadableStream(styleRegistry?.wrap(element) ?? element);
     }
+
+    // Without a `getInitialProps` of its own, the document's `styles` are the
+    // styled-jsx rules the whole body registered, as in production.
+    const bodyStylesHTML =
+      documentRenderPage.status === "skipped" && styleRegistry
+        ? await readPagesDocumentStylesHTML(
+            styleRegistry,
+            bodyStream,
+            DocumentComponent,
+            scriptNonce,
+            isEdgeRuntime,
+          )
+        : "";
 
     if (documentRenderPage.status === "skipped") {
       await callDocumentGetInitialProps(DocumentComponent, setDocumentInitialHead);
@@ -413,6 +520,7 @@ async function streamPageToResponseImpl(
       bodyStream,
       documentRenderPage,
       responseSent: false,
+      bodyStylesHTML,
       waitForBody: documentRenderPage.status === "skipped",
     };
   };
@@ -433,11 +541,23 @@ async function streamPageToResponseImpl(
   const ssrHeadEndMarker = `<!--VINEXT_SSR_HEAD_END:${ssrHeadMarkerId}-->`;
   // Body placeholder used to split the transformed shell for streaming.
   const streamBodyMarker = `<!--VINEXT_STREAM_BODY:${ssrHeadMarkerId}-->`;
+  // styled-jsx rules a `_document` render left unreturned go ahead of the
+  // root container, as in Next.js. The marker keeps that place while Vite's
+  // HTML transforms run, since they may rewrite the container's tag.
+  const styledJsxInsertedHTML =
+    documentRenderPage.status === "rendered" ? documentRenderPage.styledJsxInsertedHTML : "";
+  const rootContainerMarker = styledJsxInsertedHTML
+    ? `<!--VINEXT_ROOT_CONTAINER:${ssrHeadMarkerId}-->`
+    : "";
   const documentToken = createDocumentPlaceholderToken();
   let tailHeadHTML = getTailHeadHTML?.() ?? "";
-  if (documentRenderPage.status === "rendered" && documentRenderPage.stylesHTML) {
+  const stylesHTML =
+    documentRenderPage.status === "rendered"
+      ? documentRenderPage.stylesHTML
+      : documentResult.bodyStylesHTML;
+  if (stylesHTML) {
     if (tailHeadHTML) tailHeadHTML += "\n  ";
-    tailHeadHTML += documentRenderPage.stylesHTML;
+    tailHeadHTML += stylesHTML;
   }
 
   // Build the document shell with a placeholder for the body
@@ -474,7 +594,10 @@ async function streamPageToResponseImpl(
       "vinext/document-placeholders",
     )) as typeof import("vinext/shims/document-placeholders");
     const renderedDocument = extractDocumentAssetProps(
-      await renderToStringAsync(withDocumentPlaceholders(docElement, documentToken)),
+      await renderToStringAsync(
+        renderToReadableStream,
+        withDocumentPlaceholders(docElement, documentToken),
+      ),
       documentToken,
     );
     documentAssetProps = renderedDocument.props;
@@ -500,7 +623,8 @@ async function streamPageToResponseImpl(
     );
     docHtml = spliceDocumentScripts(docHtml, documentToken, generatedScripts);
     const main = splitDocumentAtMain(docHtml, documentToken);
-    shellTemplate = main.prefix + streamBodyMarker + main.suffix;
+    shellTemplate =
+      insertBeforeRootContainer(main.prefix, rootContainerMarker) + streamBodyMarker + main.suffix;
   } else {
     // charset + viewport are emitted via getSSRHeadHTML() (next/head's
     // defaultHead seeds them with data-next-head=""), matching Next.js's
@@ -516,7 +640,7 @@ async function streamPageToResponseImpl(
   ${protectAssetTags(tailHeadHTML)}
 </head>
 <body>
-  <div id="__next">${streamBodyMarker}</div>
+  ${rootContainerMarker}<div id="__next">${streamBodyMarker}</div>
   ${generatedScripts}
 </body>
 </html>`;
@@ -557,7 +681,11 @@ async function streamPageToResponseImpl(
   }
   transformedShell = spliceDocumentHeadOpen(transformedShell, documentToken, transformedHeadHTML);
   const markerIdx = transformedShell.indexOf(streamBodyMarker);
-  const prefix = transformedShell.slice(0, markerIdx);
+  const prefix = spliceRootContainerMarker(
+    transformedShell.slice(0, markerIdx),
+    rootContainerMarker,
+    styledJsxInsertedHTML,
+  );
   const suffix = transformedShell.slice(markerIdx + streamBodyMarker.length);
   const bufferedBody = bufferBodyBeforeHeaders ? await new Response(bodyStream).text() : null;
 
@@ -634,6 +762,22 @@ export function extractLocaleFromUrl(
 }
 
 /**
+ * Send Next.js's plain-text 404 for a subresource request (an image, a
+ * font...) that reaches router-server.ts's 404 case, instead of rendering the
+ * 404 page (`isNonHtmlSecFetchDest()`).
+ */
+function sendSubresourceNotFound(res: ServerResponse): void {
+  res.removeHeader("content-encoding");
+  res.removeHeader("content-length");
+  res.removeHeader("transfer-encoding");
+  res.writeHead(404, {
+    "Content-Type": "text/plain; charset=utf-8",
+    "Cache-Control": ISR_NEVER_CACHE_CONTROL,
+  });
+  res.end("Not Found");
+}
+
+/**
  * Create an SSR request handler for the Pages Router.
  *
  * For each request:
@@ -677,6 +821,11 @@ export function createSSRHandler(
   buildId = process.env.__VINEXT_BUILD_ID ?? "development",
   clientMiddlewareMatcher?: unknown,
   classifyPageRoute?: (route: Route) => "static" | "server" | "none",
+  /**
+   * The owner keys of the fonts a page's document carries, from the modules
+   * `_app` and the page reach. null carries every font.
+   */
+  getFontOwners?: (files: readonly (string | null)[]) => Promise<FontOwners>,
 ) {
   const matcher = fileMatcher ?? createValidFileMatcher();
 
@@ -693,7 +842,7 @@ export function createSSRHandler(
     moduleSource: createPagesDevModuleUrl(server.config.root, route.filePath, "/"),
     dataKind: classifyPageRoute?.(route) ?? "none",
   }));
-  const errorFile = findFileWithExts(pagesDir, "_error", matcher);
+  const errorFile = findRouteFileWithExts(pagesDir, "_error", matcher);
   pageLoaders.push({
     pattern: "/_error",
     moduleSource: errorFile
@@ -728,30 +877,50 @@ export function createSSRHandler(
      */
     isDataReq: boolean = false,
     originalUrl: string = url,
+    renderOptions?: {
+      /** Patterns of `fallback: false` routes that rejected this path; matching skips them. */
+      excludedPatterns?: readonly string[];
+      /**
+       * Called when a `fallback: false` page rejects the path, before anything
+       * is written. Resolves true once routing went on to answer the request.
+       */
+      resume?: (pattern: string) => Promise<boolean>;
+      /**
+       * Whether the request had `RSC: 1` before middleware, when
+       * middleware's request-header override removed it.
+       */
+      isRscRequest?: boolean;
+    },
   ): Promise<void> => {
+    const noFallbackRoutes = renderOptions?.excludedPatterns?.length
+      ? new Set(renderOptions.excludedPatterns)
+      : null;
     const _reqStart = now();
     let _compileEnd: number | undefined;
     let _renderEnd: number | undefined;
-    attachPagesRequestCookies(req);
-
-    res.on("finish", () => {
-      const totalMs = now() - _reqStart;
-      const compileMs = _compileEnd !== undefined ? Math.round(_compileEnd - _reqStart) : undefined;
-      // renderMs = time from end of compile to end of stream.
-      // _renderEnd is set just after streamPageToResponse resolves.
-      const renderMs =
-        _renderEnd !== undefined && _compileEnd !== undefined
-          ? Math.round(_renderEnd - _compileEnd)
-          : undefined;
-      logRequest({
-        method: req.method ?? "GET",
-        url,
-        status: res.statusCode,
-        totalMs,
-        compileMs,
-        renderMs,
+    // A `fallback: false` retry continues the request its first pass set up.
+    if (!noFallbackRoutes) {
+      attachPagesRequestCookies(req);
+      res.on("finish", () => {
+        const totalMs = now() - _reqStart;
+        const compileMs =
+          _compileEnd !== undefined ? Math.round(_compileEnd - _reqStart) : undefined;
+        // renderMs = time from end of compile to end of stream.
+        // _renderEnd is set just after streamPageToResponse resolves.
+        const renderMs =
+          _renderEnd !== undefined && _compileEnd !== undefined
+            ? Math.round(_renderEnd - _compileEnd)
+            : undefined;
+        logRequest({
+          method: req.method ?? "GET",
+          url,
+          status: res.statusCode,
+          totalMs,
+          compileMs,
+          renderMs,
+        });
       });
-    });
+    }
 
     // --- i18n: extract locale from URL prefix ---
     let locale: string | undefined;
@@ -794,9 +963,19 @@ export function createSSRHandler(
       requestPathname: new URL(originalUrl, "http://vinext.local").pathname,
     };
 
-    const match = matchRoute(localeStrippedUrl, routes);
+    const match = noFallbackRoutes
+      ? matchRouteWithTrieRawPathnameExcluding(localeStrippedUrl, routes, noFallbackRoutes)
+      : matchRoute(localeStrippedUrl, routes);
 
     if (!match) {
+      // A subresource (an image, a font...) can't display the 404 page, so it
+      // gets the plain-text 404 without rendering it, as in Next.js's
+      // router-server.ts `isNonHtmlSecFetchDest()` check, which runs before
+      // its `_next/data` miss response too.
+      if (isNonHtmlSubresourceRequest(req.method, req.headers["sec-fetch-dest"])) {
+        sendSubresourceNotFound(res);
+        return;
+      }
       if (isDataReq) {
         // Middleware data misses use Next.js's soft-miss protocol so the
         // client router can distinguish them from stale-build deployment skew.
@@ -815,7 +994,9 @@ export function createSSRHandler(
         return;
       }
       // No route matched — try to render custom 404 page
-      const requestContext = createRequestContext();
+      const requestContext = createRequestContext({
+        isOnDemandRevalidate: isOnDemandRevalidateRequest(req.headers[PRERENDER_REVALIDATE_HEADER]),
+      });
       const closeRequest = () => void closeAfterResponse(requestContext);
       res.on("finish", closeRequest);
       res.on("close", closeRequest);
@@ -840,6 +1021,30 @@ export function createSSRHandler(
     }
 
     const { route, params } = match;
+    // Like Next.js (base-server.ts, then the route module's `prepare`), decide
+    // the data request's matched path before the page renders, and before a
+    // direct /404 or /500 request gets its status: a status getServerSideProps
+    // sets, a notFound or a failed render keeps it.
+    if (isDataReq && (statusCode ?? res.statusCode) === 200) {
+      // Like Next.js's removeTrailingSlash, a locale root is `/fr`, not `/fr/`.
+      const routePathname = patternToNextFormat(route.pattern);
+      res.setHeader(
+        "x-nextjs-matched-path",
+        locale
+          ? routePathname === "/"
+            ? `/${locale}`
+            : `/${locale}${routePathname}`
+          : routePathname,
+      );
+    }
+    // Like Next.js base-server.ts, a direct /404 or /500 page request answers
+    // with that status. Next exempts only /404 data requests, and only for a
+    // page with data methods (decided once the page module loads, below). As
+    // in the prod handler, a middleware rewrite status wins.
+    if (statusCode === undefined) {
+      if (route.pattern === "/404" && !isDataReq) res.statusCode = 404;
+      else if (route.pattern === "/500") res.statusCode = 500;
+    }
     // Implements the Next.js `req.url` contract: data-fetching methods observe
     // the original request URL. For ordinary page requests this defaults to
     // `url`, so the assignment is a no-op.
@@ -861,8 +1066,15 @@ export function createSSRHandler(
       : null;
     let query = mergeRouteParamsIntoQuery(parseQuery(url), params);
     // Wrap the entire request in a single unified AsyncLocalStorage scope.
-    const requestContext = createRequestContext();
+    // An authorized res.revalidate() request skips data cache reads, as in
+    // Next.js.
+    const requestContext = createRequestContext({
+      isOnDemandRevalidate: isOnDemandRevalidateRequest(req.headers[PRERENDER_REVALIDATE_HEADER]),
+    });
     let isStaticPropsRender = false;
+    // The page's runtime, which an error page rendered for it keeps, as in
+    // Next.js's edge entry (`build/templates/edge-ssr.ts`).
+    let isEdgeRuntimeRender = false;
     const closeRequest = () => void closeAfterResponse(requestContext);
     res.on("finish", closeRequest);
     res.on("close", closeRequest);
@@ -905,9 +1117,9 @@ export function createSSRHandler(
         const { pageModule, AppComponent, appFilePath, DocumentComponent } =
           await traceFindPageComponents(route.pattern, async () => {
             const pageModule = await importModule(runner, route.filePath);
-            const appFilePath = findFileWithExts(pagesDir, "_app", matcher);
+            const appFilePath = findRouteFileWithExts(pagesDir, "_app", matcher);
             const appModule = appFilePath ? await importModule(runner, appFilePath) : null;
-            const docFilePath = findFileWithExts(pagesDir, "_document", matcher);
+            const docFilePath = findRouteFileWithExts(pagesDir, "_document", matcher);
             const docModule = docFilePath
               ? ((await runner.import(docFilePath)) as Record<string, unknown>)
               : null;
@@ -920,6 +1132,35 @@ export function createSSRHandler(
               DocumentComponent: (docModule?.default ?? null) as any,
             };
           });
+        // As in the prod handler and Next.js base-server.ts, a /404 render for
+        // a subresource (an image, a font...) gets the plain-text 404. Next.js
+        // loads the page first (findPageComponents) and skips only its render.
+        if (
+          route.pattern === "/404" &&
+          isPages404SubresourceRequest(
+            req.method,
+            req.headers["sec-fetch-dest"],
+            renderOptions?.isRscRequest ?? req.headers.rsc === "1",
+            isDataReq &&
+              (typeof pageModule.getStaticProps === "function" ||
+                typeof pageModule.getServerSideProps === "function"),
+          )
+        ) {
+          sendSubresourceNotFound(res);
+          return;
+        }
+        isEdgeRuntimeRender = isEdgeRuntimePage(pageModule);
+        // Next.js's `isNextDataRequest` needs getStaticProps or
+        // getServerSideProps (base-server.ts), so a data request for a /404
+        // page without them still gets the direct /404 render's status.
+        // The status is chosen when the data response is written, after
+        // getServerSideProps may have set one. An RSC request is exempt
+        // (base-server.ts `!isRSCRequest`).
+        const isPages404DataRender =
+          route.pattern === "/404" &&
+          typeof pageModule.getStaticProps !== "function" &&
+          typeof pageModule.getServerSideProps !== "function" &&
+          !(renderOptions?.isRscRequest ?? req.headers.rsc === "1");
         isStaticPropsRender =
           typeof pageModule.getStaticProps === "function" &&
           typeof pageModule.getServerSideProps !== "function";
@@ -948,6 +1189,24 @@ export function createSSRHandler(
             })
           : ({ data: false, shouldClear: false } satisfies PagesPreviewState);
         const requestPreviewData = requestPreview.data;
+        // Next.js derives draft mode from the request alone (route-module.ts
+        // `isDraftMode`), whatever data methods the page has, and skips the
+        // getStaticPaths admission gate below for it (pages-handler.ts
+        // `hasStaticPaths && !isDraftMode`). A page without either props
+        // method (getStaticPaths alone) then reaches the render's usage error.
+        // An edge page keeps its previous behaviour here (no draft mode).
+        // Next.js never runs this gate for one: next-server.ts
+        // `renderPageComponent` runs edge pages before base-server.ts's dev
+        // getStaticPaths block.
+        const isDraftModeRequest = supportsPreview
+          ? requestPreviewData !== false
+          : !isEdgeRuntimeRender &&
+            getPagesPreviewState(req.headers.cookie, {
+              isOnDemandRevalidate: isOnDemandRevalidateRequest(
+                req.headers[PRERENDER_REVALIDATE_HEADER],
+              ),
+            }).data !== false;
+        setCurrentFetchDraftMode(requestPreviewData !== false);
         const pagesNextData = {
           ...buildPagesReadinessNextData({
             pageModule,
@@ -1001,9 +1260,15 @@ export function createSSRHandler(
         // (those go through the JSON envelope path), and renders that are
         // already a status-override (e.g. middleware-set 404). Mirrors
         // Next.js's base-server.ts L2277 carve-outs.
+        //
+        // A page with getStaticPaths but no getStaticProps never gets that
+        // 405: Next.js answers it only for a getStaticProps page (base-server.ts
+        // `isSSG`), so the request reaches getStaticPaths below and then the
+        // render's usage error (render.tsx), for any method.
         {
           const routePattern = patternToNextFormat(route.pattern);
           if (
+            !(pageModule.getStaticPaths && !pageModule.getStaticProps) &&
             !isDataReq &&
             routePattern !== "/_error" &&
             routePattern !== "/404" &&
@@ -1040,8 +1305,19 @@ export function createSSRHandler(
         // Handle getStaticPaths for dynamic routes: validate the path,
         // respect `fallback: false` (return 404 for unlisted paths), and
         // render the loading shell for unlisted paths under `fallback: true`.
-        if (typeof pageModule.getStaticPaths === "function" && route.isDynamic) {
-          const pathsResult = await pageModule.getStaticPaths({
+        // Next.js dev calls any truthy export (base-server.ts), so one that
+        // isn't a function fails the request. An edge page never reaches that
+        // call (next-server.ts `renderPageComponent` runs it as an edge
+        // function first), so it keeps its previous behaviour: only a function
+        // is called.
+        if (
+          pageModule.getStaticPaths &&
+          route.isDynamic &&
+          (!isEdgeRuntimeRender || typeof pageModule.getStaticPaths === "function")
+        ) {
+          const pathsResult = await callPagesStaticPaths<
+            { fallback?: boolean | "blocking"; paths?: PagesStaticPathsEntry[] } | undefined
+          >(pageModule.getStaticPaths, {
             locales: i18nConfig?.locales ?? [],
             defaultLocale: i18nConfig?.defaultLocale ?? "",
           });
@@ -1058,7 +1334,17 @@ export function createSSRHandler(
             }),
           );
 
-          if (fallback === false && !isValidPath && requestPreviewData === false) {
+          if (fallback === false && !isValidPath && !isDraftModeRequest) {
+            // Next.js throws `NoFallbackError` here and routes the request on
+            // to the next matching route (router-server.ts). This page's 404
+            // answers only when the request pipeline finds none.
+            if (await renderOptions?.resume?.(route.pattern)) return;
+            // Nothing else answers, so Next.js reaches router-server.ts's 404
+            // case, where a subresource gets the plain-text 404.
+            if (isNonHtmlSubresourceRequest(req.method, req.headers["sec-fetch-dest"])) {
+              sendSubresourceNotFound(res);
+              return;
+            }
             if (isDataReq) {
               // Data requests get Next.js's canonical notFound JSON so the
               // client router can render the 404 route without parsing HTML.
@@ -1102,7 +1388,7 @@ export function createSSRHandler(
             !isValidPath &&
             !isDataReq &&
             !isBotRequest &&
-            requestPreviewData === false
+            !isDraftModeRequest
           ) {
             // Next.js never reads the Pages response cache in development, so
             // an unlisted fallback:true HTML request always renders the
@@ -1125,6 +1411,20 @@ export function createSSRHandler(
           }
         }
 
+        // The render's data-method checks (render.tsx). Next.js dev calls a
+        // dynamic page's getStaticPaths before rendering, even without
+        // getStaticProps, so an unlisted `fallback: false` path 404s above
+        // first (base-server.ts, pages-handler.ts `NoFallbackError`), unless
+        // the request is in draft mode. An edge page never throws them on
+        // request (`rendersPagesStaticPathsUsageCheck`).
+        if (rendersPagesStaticPathsUsageCheck(pageModule, isEdgeRuntimeRender, false)) {
+          assertPagesStaticPathsUsage(
+            pageModule,
+            patternToNextFormat(route.pattern),
+            route.isDynamic,
+          );
+        }
+
         // Headers set by getServerSideProps for explicit forwarding to
         // streamPageToResponse. Without this, they survive only through
         // Node.js writeHead() implicitly merging setHeader() calls, which
@@ -1132,6 +1432,11 @@ export function createSSRHandler(
         const gsspExtraHeaders: Record<string, string | string[]> = {};
 
         const hasAppGetInitialProps = hasPagesGetInitialProps(AppComponent);
+        // The render's styled-jsx registry, as Next.js's `jsxStyleRegistry`:
+        // the `AppTree` that `_app.getInitialProps` renders registers in it too.
+        let styleRegistry: PagesStyleRegistry | null | undefined;
+        const getStyleRegistry = async () =>
+          (styleRegistry ??= createPagesStyleRegistry(await loadPagesDevStyledJsx(runner)));
 
         // Thin glue over loadDevAppInitialProps: build the React AppTree closure,
         // delegate the decision to the tested helper, and apply the result.
@@ -1140,6 +1445,8 @@ export function createSSRHandler(
           if (!hasAppGetInitialProps) {
             return false;
           }
+          const { React } = await loadPagesDevReact(runner);
+          const appStyleRegistry = await getStyleRegistry();
           const appResult = await loadDevAppInitialProps({
             appComponent: AppComponent,
             appTree: (appTreeProps: Record<string, unknown>) => {
@@ -1148,9 +1455,11 @@ export function createSSRHandler(
                 Component: PageComponent,
                 router: routerShim.default,
               });
-              return typeof routerShim.wrapWithRouterContext === "function"
-                ? routerShim.wrapWithRouterContext(appTree)
-                : appTree;
+              const tree =
+                typeof routerShim.wrapWithRouterContext === "function"
+                  ? routerShim.wrapWithRouterContext(appTree)
+                  : appTree;
+              return appStyleRegistry?.wrap(tree) ?? tree;
             },
             component: PageComponent,
             req,
@@ -1232,6 +1541,10 @@ export function createSSRHandler(
               basePath,
               method: "getServerSideProps",
               routeUrl: url,
+              // Next.js ends a data redirect on the same res getServerSideProps
+              // wrote, so a status it set there is kept. A middleware rewrite
+              // status wins, as in production.
+              dataStatus: statusCode ?? res.statusCode,
             });
             return;
           }
@@ -1277,6 +1590,16 @@ export function createSSRHandler(
               {
                 ...errorPageContext,
                 notFoundSrcPage: patternToNextFormat(route.pattern),
+                // Next.js answers notFound with render404(), which loads the
+                // 404 page and then reaches the base-server.ts `is404Page`
+                // check a direct /404 request does, so a subresource gets the
+                // plain-text 404 over the headers already set.
+                subresourceNotFound: isPages404SubresourceRequest(
+                  req.method,
+                  req.headers["sec-fetch-dest"],
+                  renderOptions?.isRscRequest ?? req.headers.rsc === "1",
+                  false,
+                ),
                 // Next.js dev answers the rendered 404 with its development
                 // page Cache-Control, over any value user code set. Preview
                 // and preview-cookie cleanup responses stay private, as in
@@ -1455,6 +1778,16 @@ export function createSSRHandler(
               {
                 ...errorPageContext,
                 notFoundSrcPage: patternToNextFormat(route.pattern),
+                // Next.js answers notFound with render404(), which loads the
+                // 404 page and then reaches the base-server.ts `is404Page`
+                // check a direct /404 request does, so a subresource gets the
+                // plain-text 404 over the headers already set.
+                subresourceNotFound: isPages404SubresourceRequest(
+                  req.method,
+                  req.headers["sec-fetch-dest"],
+                  renderOptions?.isRscRequest ?? req.headers.rsc === "1",
+                  false,
+                ),
               },
             );
             return;
@@ -1506,18 +1839,15 @@ export function createSSRHandler(
         // expect the full Pages props object as JSON. We have renderProps; skip the React
         // tree render and the _document shell entirely. Headers set on `res`
         // by getServerSideProps (cookies, status codes, etc.) are preserved
-        // because we already let gSSP mutate `res` above.
-        if (isDataReq) {
+        // because we already let gSSP mutate `res` above. `/500` answers its
+        // HTML document instead, as in Next.js.
+        if (isDataReq && route.pattern !== "/500") {
           const dataHeaders: Record<string, string | string[] | number> = {
             "Content-Type": "application/json",
           };
           if (typeof pageModule.getStaticProps === "function") {
             dataHeaders["Cache-Control"] = DEV_PAGES_CACHE_CONTROL;
             dataHeaders[NEXTJS_CACHE_HEADER] = isOnDemandRevalidate ? "REVALIDATED" : "HIT";
-          }
-          if ((statusCode ?? 200) === 200) {
-            const matchedPathname = `${locale ? `/${locale}` : ""}${patternToNextFormat(route.pattern)}`;
-            dataHeaders["x-nextjs-matched-path"] = matchedPathname;
           }
           if (gsspExtraHeaders) {
             for (const [k, v] of Object.entries(gsspExtraHeaders)) {
@@ -1529,25 +1859,29 @@ export function createSSRHandler(
           // Mirror Next.js pages-handler.ts: set x-nextjs-deployment-id on
           // every _next/data response so the client router can detect a new
           // deployment and trigger a hard navigation (deployment-skew
-          // protection). Next.js skips the success path for /_error and /500
-          // (`!isErrorPage && !is500Page`). Fixes #1829.
-          const dataRoutePattern = patternToNextFormat(route.pattern);
-          if (dataRoutePattern !== "/_error" && dataRoutePattern !== "/500") {
+          // protection). Next.js skips the success path for /_error, and
+          // renders /500 as HTML (`!isErrorPage && !is500Page`). Fixes #1829.
+          if (patternToNextFormat(route.pattern) !== "/_error") {
             const deploymentId =
               process.env.__VINEXT_DEPLOYMENT_ID || process.env.NEXT_DEPLOYMENT_ID;
             if (deploymentId) {
               dataHeaders[NEXTJS_DEPLOYMENT_ID_HEADER] = deploymentId;
             }
           }
-          res.writeHead(statusCode ?? 200, dataHeaders);
-          res.end(JSON.stringify(renderProps));
+          // Serialize first, so props JSON can't serialize still fail the
+          // request.
+          const dataJson = JSON.stringify(renderProps);
+          endDevPagesDataResponse(
+            res,
+            statusCode ?? (isPages404DataRender ? 404 : 200),
+            dataHeaders,
+            dataJson,
+          );
           _renderEnd = now();
           return;
         }
 
-        // React and ReactDOMServer are imported at the top level as native Node
-        // modules. They must NOT go through Vite's SSR module runner because
-        // React is CJS and the ESModulesEvaluator doesn't define `module`.
+        const { React } = await loadPagesDevReact(runner);
         const createElement = React.createElement;
         let element: React.ReactElement;
 
@@ -1597,21 +1931,25 @@ export function createSSRHandler(
         );
         const allFontStyles: string[] = [];
         const allFontPreloads: Array<{ href: string; type: string }> = [];
+        // The page's own and _app's fonts, whatever the server served before.
+        const fontOwners = getFontOwners
+          ? await getFontOwners([appFilePath, route.filePath])
+          : null;
         try {
           const fontGoogle = await importModule(runner, "next/font/google");
           if (typeof fontGoogle.getSSRFontLinks === "function") {
-            const fontUrls = fontGoogle.getSSRFontLinks();
+            const fontUrls = fontGoogle.getSSRFontLinks(fontOwners);
             for (const fontUrl of fontUrls) {
               const safeFontUrl = fontUrl.replace(/&/g, "&amp;").replace(/"/g, "&quot;");
               fontHeadHTML += `<link rel="stylesheet"${nonceAttr} href="${safeFontUrl}" />\n  `;
             }
           }
           if (typeof fontGoogle.getSSRFontStyles === "function") {
-            allFontStyles.push(...fontGoogle.getSSRFontStyles());
+            allFontStyles.push(...fontGoogle.getSSRFontStyles(fontOwners));
           }
           // Collect preloads from self-hosted Google fonts
           if (typeof fontGoogle.getSSRFontPreloads === "function") {
-            allFontPreloads.push(...fontGoogle.getSSRFontPreloads());
+            allFontPreloads.push(...fontGoogle.getSSRFontPreloads(fontOwners));
           }
         } catch {
           // next/font/google not used — skip
@@ -1619,11 +1957,11 @@ export function createSSRHandler(
         try {
           const fontLocal = await importModule(runner, "next/font/local");
           if (typeof fontLocal.getSSRFontStyles === "function") {
-            allFontStyles.push(...fontLocal.getSSRFontStyles());
+            allFontStyles.push(...fontLocal.getSSRFontStyles(fontOwners));
           }
           // Collect preloads from local font files
           if (typeof fontLocal.getSSRFontPreloads === "function") {
-            allFontPreloads.push(...fontLocal.getSSRFontPreloads());
+            allFontPreloads.push(...fontLocal.getSSRFontPreloads(fontOwners));
           }
         } catch {
           // next/font/local not used — skip
@@ -1660,7 +1998,8 @@ export function createSSRHandler(
             pageModuleUrl,
             appModuleUrl,
             hasMiddleware,
-            routeUrl: requestAsPath,
+            // Render path only; see the matching note in pages-page-handler.
+            routeUrl: requestAsPath.split("?")[0],
             clientMiddlewareMatcher,
           },
         };
@@ -1735,6 +2074,8 @@ export function createSSRHandler(
           url,
           server,
           runner,
+          styleRegistry: await getStyleRegistry(),
+          isEdgeRuntime: isEdgeRuntimeRender,
           fontHeadHTML,
           assetHeadHTML,
           scripts: allScripts,
@@ -1764,8 +2105,10 @@ export function createSSRHandler(
             let FinalApp: any = AppComponent;
             // oxlint-disable-next-line @typescript-eslint/no-explicit-any
             let FinalComp: any = PageComponent;
-            if (renderPageOpts && typeof renderPageOpts.enhanceApp === "function" && FinalApp) {
-              FinalApp = renderPageOpts.enhanceApp(FinalApp);
+            if (renderPageOpts && typeof renderPageOpts.enhanceApp === "function") {
+              // Next.js always hands enhanceApp an App: the built-in
+              // `next/app` default when the app has no custom `pages/_app`.
+              FinalApp = renderPageOpts.enhanceApp(FinalApp ?? DefaultPagesApp);
             }
             if (renderPageOpts && typeof renderPageOpts.enhanceComponent === "function") {
               FinalComp = renderPageOpts.enhanceComponent(FinalComp);
@@ -1810,7 +2153,7 @@ export function createSSRHandler(
       } catch (e) {
         // ssrFixStacktrace() is specific to ssrLoadModule and is not applicable
         // when using ModuleRunner — no stack trace fixup is needed here.
-        console.error(e);
+        logRequestError(e);
         // Report error via instrumentation hook if registered
         await reportRequestError(
           e,
@@ -1853,7 +2196,7 @@ export function createSSRHandler(
             matcher,
             e instanceof Error ? e : new Error(String(e)),
             reactStrictMode,
-            errorPageContext,
+            { ...errorPageContext, isEdgeRuntime: isEdgeRuntimeRender },
           );
         } catch (fallbackErr) {
           // If error page itself fails, fall back to plain text.
@@ -1866,6 +2209,21 @@ export function createSSRHandler(
         // Cleanup is handled by unified ALS scope unwinding.
       }
     });
+  };
+}
+
+/**
+ * The development shape of a render error in `__NEXT_DATA__.err`.
+ *
+ * Ported from Next.js: `errorToJSON` in `packages/next/src/server/render.tsx`.
+ */
+function serializeDevPagesError(err: Error): Record<string, unknown> {
+  return {
+    name: err.name,
+    source: "server",
+    message: stripVTControlCharacters(err.message),
+    stack: err.stack,
+    digest: (err as Error & { digest?: unknown }).digest,
   };
 }
 
@@ -1907,6 +2265,18 @@ async function renderErrorPage(
     notFoundSrcPage?: string;
     /** Cache-Control written after error-page and custom App initial props run. */
     cacheControl?: string;
+    /**
+     * Answer with the plain-text 404 once the 404 page's modules load, as
+     * Next.js's `is404Page` check does after `findPageComponents()`, for a
+     * subresource request that reached a getStaticProps or
+     * getServerSideProps `notFound`.
+     */
+    subresourceNotFound?: boolean;
+    /**
+     * Whether the page that threw runs on the edge runtime. Next.js renders
+     * its error page from the page's edge entry, so it keeps that runtime.
+     */
+    isEdgeRuntime?: boolean;
   } = { basePath: "" },
 ): Promise<void> {
   attachPagesRequestCookies(req);
@@ -1920,16 +2290,16 @@ async function renderErrorPage(
     let candidateLoaded = false;
     let errorAssetPath: string | null = null;
     try {
-      errorAssetPath = findFileWithExts(pagesDir, candidate, matcher);
+      errorAssetPath = findRouteFileWithExts(pagesDir, candidate, matcher);
       if (!errorAssetPath && candidate !== "_error") continue;
 
       const errorPage = candidate === "_error" ? "/_error" : `/${candidate}`;
       const { errorModule, AppComponent, appAssetPath, DocumentComponent } =
         await traceFindPageComponents(errorPage, async () => {
           const errorModule = await importModule(runner, errorAssetPath ?? "next/error");
-          const appAssetPath = findFileWithExts(pagesDir, "_app", matcher);
+          const appAssetPath = findRouteFileWithExts(pagesDir, "_app", matcher);
           const appModule = appAssetPath ? await importModule(runner, appAssetPath) : null;
-          const docFilePath = findFileWithExts(pagesDir, "_document", matcher);
+          const docFilePath = findRouteFileWithExts(pagesDir, "_document", matcher);
           const docModule = docFilePath ? await importModule(runner, docFilePath) : null;
           return {
             errorModule,
@@ -1940,10 +2310,17 @@ async function renderErrorPage(
             DocumentComponent: (docModule?.default ?? null) as any,
           };
         });
+      const errorIsEdgeRuntime = context.isEdgeRuntime ?? isEdgeRuntimePage(errorModule);
       candidateLoaded = true;
+      // Next.js counts /_error rendered with a 404 as the 404 page too.
+      if (context.subresourceNotFound && statusCode === 404) {
+        sendSubresourceNotFound(res);
+        return;
+      }
       const ErrorComponent = errorModule.default;
       if (!ErrorComponent) continue;
 
+      const { React, renderToReadableStream } = await loadPagesDevReact(runner);
       const createElement = React.createElement;
       res.statusCode = statusCode;
       const renderUrl =
@@ -2023,6 +2400,8 @@ async function renderErrorPage(
         applyDevPagesCacheHeaders(res, isOnDemandRevalidate ? "REVALIDATED" : "HIT");
       }
       let renderProps: Record<string, unknown>;
+      // The render's styled-jsx registry; the `AppTree` registers in it too.
+      const styleRegistry = createPagesStyleRegistry(await loadPagesDevStyledJsx(runner));
       if (AppComponent && hasPagesGetInitialProps(AppComponent)) {
         const appInitialProps = await loadPagesGetInitialProps(AppComponent, {
           AppTree: (appTreeProps: Record<string, unknown>) => {
@@ -2031,7 +2410,8 @@ async function renderErrorPage(
               Component: ErrorComponent,
               router: serverRouter,
             });
-            return wrapFn ? wrapFn(appTree) : appTree;
+            const tree = wrapFn ? wrapFn(appTree) : appTree;
+            return styleRegistry?.wrap(tree) ?? tree;
           },
           Component: ErrorComponent,
           router: serverRouter,
@@ -2111,6 +2491,9 @@ async function renderErrorPage(
           locales: context.locales,
           defaultLocale: context.defaultLocale,
           notFoundSrcPage: context.notFoundSrcPage,
+          // Next.js serializes the render error into the development error
+          // page's data (render.tsx `serializeError` / `errorToJSON`).
+          err: err ? serializeDevPagesError(err) : undefined,
           __vinext: {
             pageModuleUrl: errorModuleUrl ?? undefined,
             appModuleUrl: appModuleUrl ?? undefined,
@@ -2136,6 +2519,9 @@ async function renderErrorPage(
           url,
           server,
           runner,
+          styleRegistry,
+          isEdgeRuntime: errorIsEdgeRuntime,
+          scriptNonce,
           fontHeadHTML: "",
           assetHeadHTML,
           scripts: errorScripts,
@@ -2152,8 +2538,8 @@ async function renderErrorPage(
           enhancePageElement: (renderPageOpts) => {
             let FinalApp = AppComponent;
             let FinalComponent = ErrorComponent;
-            if (renderPageOpts.enhanceApp && FinalApp) {
-              FinalApp = renderPageOpts.enhanceApp(FinalApp);
+            if (renderPageOpts.enhanceApp) {
+              FinalApp = renderPageOpts.enhanceApp(FinalApp ?? DefaultPagesApp);
             }
             if (renderPageOpts.enhanceComponent) {
               FinalComponent = renderPageOpts.enhanceComponent(FinalComponent);
@@ -2174,8 +2560,15 @@ async function renderErrorPage(
             : undefined,
         });
       } else {
-        const bodyHtml = await tracePagesDocument(errorPage, () => renderToStringAsync(element));
+        const bodyHtml = await tracePagesDocument(errorPage, () =>
+          renderToStringAsync(renderToReadableStream, styleRegistry?.wrap(element) ?? element),
+        );
         const traceMetaHTML = getClientTraceMetadataHTML(context.clientTraceMetadata);
+        // The page was rendered whole (`allReady`), so every rule is in. The
+        // default document returns them with the nonce, except on the edge
+        // runtime, where Next.js doesn't call its `getInitialProps`.
+        const stylesHTML =
+          styleRegistry?.flushStylesHTML(errorIsEdgeRuntime ? undefined : scriptNonce) ?? "";
         const protectedAssetMarker = `data-vinext-document-asset-props-protected-${randomUUID()}`;
         const protectAssetTags = (assetHtml: string): string =>
           markDocumentAssetPropsProtectedTags(assetHtml, protectedAssetMarker);
@@ -2195,6 +2588,7 @@ async function renderErrorPage(
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   ${assetHeadHTML}
   ${traceMetaHTML}
+  ${stylesHTML}
 </head>
 <body>
   <div id="__next">${protectAssetTags(bodyHtml)}</div>

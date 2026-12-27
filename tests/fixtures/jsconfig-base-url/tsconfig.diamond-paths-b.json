@@ -1,0 +1,6 @@
+{
+  "extends": "./tsconfig.diamond-paths-d.json",
+  "compilerOptions": {
+    "paths": { "components/*": ["custom-base/components/*"] }
+  }
+}

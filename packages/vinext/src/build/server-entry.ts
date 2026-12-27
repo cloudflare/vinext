@@ -1,21 +1,54 @@
 import fs from "node:fs";
 import path from "pathslash";
+import { resolveBuiltViteManifestPath } from "./server-manifest.js";
 
-const RSC_ENTRY_MANIFEST_KEY = "virtual:vinext-rsc-entry";
+const RSC_ENTRY_ID = "virtual:vinext-rsc-entry";
 
-/** Pages builds emit entry.js in Node or index.js when the host owns the Worker entry. */
-export function resolveBuiltPagesEntryPath(serverDir: string): string {
-  const nodeEntryPath = path.join(serverDir, "entry.js");
-  const workerEntryPath = path.join(serverDir, "index.js");
-  return fs.existsSync(nodeEntryPath) || !fs.existsSync(workerEntryPath)
-    ? nodeEntryPath
-    : workerEntryPath;
+/**
+ * Vite keys a virtual entry by its id relative to the process's working
+ * directory, so a build whose root isn't the cwd (`vite build --root <dir>`,
+ * `createBuilder({ root })`) writes `../<dir>/virtual:vinext-rsc-entry`.
+ */
+function isRscEntryId(id: unknown): boolean {
+  return typeof id === "string" && (id === RSC_ENTRY_ID || id.endsWith(`/${RSC_ENTRY_ID}`));
 }
 
-/** Resolve the built App handler even when a deployment host owns index.js. */
+function findRscEntryManifestChunk(manifest: object): unknown {
+  const exact = Reflect.get(manifest, RSC_ENTRY_ID);
+  if (exact) return exact;
+  for (const [key, chunk] of Object.entries(manifest)) {
+    if (!chunk || typeof chunk !== "object") continue;
+    if (isRscEntryId(key) || isRscEntryId(Reflect.get(chunk, "src"))) return chunk;
+  }
+  return undefined;
+}
+
+/**
+ * Pages builds emit entry.js in Node, or index.js when the host owns the
+ * Worker entry. Vite names a host-owned entry index.mjs when the project's
+ * package.json isn't `"type": "module"`.
+ */
+export function resolveBuiltPagesEntryPath(serverDir: string): string {
+  const nodeEntryPath = path.join(serverDir, "entry.js");
+  if (fs.existsSync(nodeEntryPath)) return nodeEntryPath;
+  for (const workerEntry of ["index.js", "index.mjs"]) {
+    const workerEntryPath = path.join(serverDir, workerEntry);
+    if (fs.existsSync(workerEntryPath)) return workerEntryPath;
+  }
+  return nodeEntryPath;
+}
+
+/**
+ * Resolve the built App handler even when a deployment host owns index.js.
+ * A host-owned entry is index.mjs when the project's package.json isn't
+ * `"type": "module"`.
+ */
 export function resolveBuiltRscEntryPath(serverDir: string): string {
-  const fallbackPath = path.join(serverDir, "index.js");
-  const manifestPath = path.join(serverDir, ".vite", "manifest.json");
+  const indexPath = path.join(serverDir, "index.js");
+  const moduleIndexPath = path.join(serverDir, "index.mjs");
+  const fallbackPath =
+    !fs.existsSync(indexPath) && fs.existsSync(moduleIndexPath) ? moduleIndexPath : indexPath;
+  const manifestPath = resolveBuiltViteManifestPath(serverDir);
   let manifest: unknown;
   try {
     manifest = JSON.parse(fs.readFileSync(manifestPath, "utf-8"));
@@ -28,7 +61,7 @@ export function resolveBuiltRscEntryPath(serverDir: string): string {
   }
 
   if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) return fallbackPath;
-  const entry = Reflect.get(manifest, RSC_ENTRY_MANIFEST_KEY);
+  const entry = findRscEntryManifestChunk(manifest);
   if (!entry || typeof entry !== "object") return fallbackPath;
   const file = Reflect.get(entry, "file");
   if (typeof file !== "string") return fallbackPath;

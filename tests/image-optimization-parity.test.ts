@@ -230,6 +230,64 @@ describe("dot-segment image source parity", () => {
   });
 });
 
+// Verified against Next.js 16.2.7 `next start`: validateParams answers 400
+// (`"url" parameter is not allowed`) for a local source outside
+// `images.localPatterns`, matching the resolved URL, and an unset list allows
+// any local path without a query string.
+describe("images.localPatterns parity", () => {
+  const parse = async (source: string, options?: Record<string, unknown>) => {
+    const { parseImageParams } =
+      await import("../packages/vinext/src/server/image-optimization.js");
+    const requestUrl = new URL("http://vinext.test/_next/image");
+    requestUrl.searchParams.set("url", source);
+    requestUrl.searchParams.set("w", "64");
+    requestUrl.searchParams.set("q", "75");
+    return parseImageParams(requestUrl, undefined, undefined, options);
+  };
+
+  it("serves only local sources a configured pattern matches", async () => {
+    const options = {
+      localPatterns: [
+        { pathname: "/photos/**", search: "" },
+        { pathname: "/_next/static/media/**", search: "" },
+      ],
+    };
+    expect(await parse("/photos/team.png", options)).not.toBeNull();
+    expect(await parse("/photos/team.png?", options)).not.toBeNull();
+    expect(await parse("/_next/static/media/hero.0a1b2c3d.png", options)).not.toBeNull();
+    for (const source of [
+      "/downloads/poster.png",
+      "/photos/team.png?v=2",
+      "/photos/../downloads/poster.png",
+    ]) {
+      expect(await parse(source, options), source).toBeNull();
+    }
+  });
+
+  it("matches patterns against the canonical pathname of an unreserved escape", async () => {
+    // vinext routes `/%70hotos/team.png` as `/photos/team.png`, so its pattern
+    // check sees that same pathname.
+    const options = { localPatterns: [{ pathname: "/photos/**", search: "" }] };
+    expect(await parse("/%70hotos/team.png", options)).not.toBeNull();
+    expect(await parse("/photos/te%61m.png", options)).not.toBeNull();
+    for (const source of ["/%64ownloads/poster.png", "/photos/%2E%2E/downloads/poster.png"]) {
+      expect(await parse(source, options), source).toBeNull();
+    }
+  });
+
+  it("rejects a query string on any local source when unset", async () => {
+    expect(await parse("/downloads/poster.png")).not.toBeNull();
+    expect(await parse("/photos/../downloads/poster.png")).not.toBeNull();
+    expect(await parse("/downloads/poster.png?v=2")).toBeNull();
+  });
+
+  it("is not enforced by the dev server", async () => {
+    const localPatterns = [{ pathname: "/photos/**", search: "" }];
+    expect(await parse("/app/hero.png", { isDev: true, localPatterns })).not.toBeNull();
+    expect(await parse("/app/hero.png?v=2", { isDev: true })).not.toBeNull();
+  });
+});
+
 runLocalImageUrlParitySuite("app");
 runLocalImageUrlParitySuite("pages");
 
@@ -337,7 +395,8 @@ describe("Pages Router production /_next/image cache-state headers", () => {
     for (const [query, status] of [
       ["url=%2Fhello%20world.png&w=65&q=75", 400],
       ["url=%2Ficon.svg&w=64&q=75", 400],
-      ["url=%2Fmissing.png&w=64&q=75", 400],
+      // Next.js keeps a missing source's 404.
+      ["url=%2Fmissing.png&w=64&q=75", 404],
     ] as const) {
       const res = await fetch(`${baseUrl}/_next/image?${query}`);
       expect(res.status, query).toBe(status);

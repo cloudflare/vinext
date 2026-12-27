@@ -1,4 +1,8 @@
 import fs from "node:fs";
+import {
+  normalizePregeneratedPathname,
+  resumedRouteCachePathname,
+} from "./pregenerated-concrete-paths.js";
 
 export type PrerenderManifestRoute = {
   route: string;
@@ -25,11 +29,18 @@ export type PrerenderManifestRoute = {
   locale?: string;
   routeSegments?: string[];
   tags?: string[];
+  /**
+   * An App page `route` rendered past a `dynamicParams = false` route that
+   * rejected `path`, stored under `route`'s own cache entry for the path.
+   */
+  resumed?: true;
 };
 
 export type PrerenderManifest = {
   buildId?: string;
   trailingSlash?: boolean;
+  /** The build config's `i18n.domains` hosts. */
+  i18nDomains?: string[];
   routes?: PrerenderManifestRoute[];
   pregeneratedConcretePaths?: Array<[string, string[]]>;
 };
@@ -50,6 +61,17 @@ export function readPrerenderManifest(manifestPath: string): PrerenderManifest |
 
 export function getRenderedAppRoutes(routes: PrerenderManifestRoute[]): PrerenderManifestRoute[] {
   return routes.filter((r) => r.status === "rendered" && r.router === "app");
+}
+
+/**
+ * The pathname a rendered App page's cache keys are built from, as the request
+ * handler builds them: the normalized path, or for a page rendered past a
+ * `dynamicParams = false` route that rejected the path, its own entry for it.
+ * Tags still come from the normalized path.
+ */
+export function getRenderedAppPageCachePathname(route: PrerenderManifestRoute): string {
+  const pathname = normalizePregeneratedPathname(route.path ?? route.route);
+  return route.resumed ? resumedRouteCachePathname(pathname, route.route) : pathname;
 }
 
 export function getRenderedMetadataRoutes(

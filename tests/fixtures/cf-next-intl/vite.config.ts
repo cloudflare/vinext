@@ -3,12 +3,12 @@ import vinext from "vinext";
 import { cloudflare } from "@cloudflare/vite-plugin";
 
 // next-intl's playground switches routing and next.config options on
-// NEXT_PUBLIC_USE_CASE. Each use case builds into its own directory so the
-// e2e projects can build and preview them side by side.
-const useCase = process.env.NEXT_PUBLIC_USE_CASE;
-const outputRoot = useCase && useCase !== "main" ? `.vinext/${useCase}` : "dist";
+// NEXT_PUBLIC_USE_CASE. Parallel builds need separate outputs and Vite locks.
+const useCase = process.env.NEXT_PUBLIC_USE_CASE || "main";
+const outputRoot = useCase === "main" ? "dist" : `.vinext/${useCase}`;
 
 export default defineConfig({
+  cacheDir: `node_modules/.vite/${useCase}`,
   plugins: [
     vinext({
       clientOutDir: `${outputRoot}/client`,

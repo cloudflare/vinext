@@ -89,19 +89,89 @@ export function notFoundResponse(init?: ErrorResponseInit): Response {
  *   res.setHeader('Content-Type', 'text/plain; charset=utf-8')
  *   res.end('Not Found')
  *
+ * Pass the request `method` to answer a HEAD request without a body: a
+ * Worker returns the Response as built, and its split stages drop HEAD bodies.
+ *
  * @see packages/next/src/server/lib/router-server.ts in `.nextjs-ref`
  */
-export function notFoundStaticAssetResponse(headers?: HeadersInit): Response {
+export function notFoundStaticAssetResponse(headers?: HeadersInit, method?: string): Response {
   const responseHeaders = new Headers(headers);
   responseHeaders.delete("content-encoding");
   responseHeaders.delete("content-length");
   responseHeaders.delete("transfer-encoding");
   responseHeaders.set("Content-Type", "text/plain; charset=utf-8");
   responseHeaders.set("Cache-Control", "private, no-cache, no-store, max-age=0, must-revalidate");
-  return new Response("Not Found", {
+  return new Response(method?.toUpperCase() === "HEAD" ? null : "Not Found", {
     status: 404,
     headers: responseHeaders,
   });
+}
+
+/**
+ * `Sec-Fetch-Dest` values for subresource requests that can never render an
+ * HTML response. Excludes destinations that can display HTML (`document`,
+ * `iframe`, etc.) and `empty` (`fetch()`/XHR, including RSC requests).
+ *
+ * @see packages/next/src/server/lib/is-non-html-sec-fetch-dest.ts in `.nextjs-ref`
+ */
+const NON_HTML_SEC_FETCH_DESTS: ReadonlySet<string> = new Set([
+  "audio",
+  "audioworklet",
+  "font",
+  "image",
+  "json",
+  "manifest",
+  "paintworklet",
+  "report",
+  "script",
+  "serviceworker",
+  "sharedworker",
+  "style",
+  "track",
+  "video",
+  "webidentity",
+  "worker",
+  "xslt",
+]);
+
+/**
+ * Whether a route miss should get the plain-text `"Not Found"` 404 instead of
+ * the rendered not-found page: a GET or HEAD whose `Sec-Fetch-Dest` names a
+ * subresource that can't display HTML (an image, a font, a manifest...).
+ * Next.js checks this in router-server.ts before rendering the 404 route,
+ * and answers with the same response as an invalid `_next/static/*` path.
+ *
+ * @see packages/next/src/server/lib/router-server.ts in `.nextjs-ref`
+ */
+export function isNonHtmlSubresourceRequest(
+  method: string | undefined,
+  secFetchDest: string | string[] | null | undefined,
+): boolean {
+  return (
+    (method === "GET" || method === "HEAD") &&
+    typeof secFetchDest === "string" &&
+    NON_HTML_SEC_FETCH_DESTS.has(secFetchDest)
+  );
+}
+
+/**
+ * Whether a render of the Pages `/404` page should get the plain-text 404
+ * instead, as in Next.js base-server.ts: `is404Page && !isNextDataRequest &&
+ * !isRSCRequest`, then `isNonHtmlSecFetchDest()`. A `_next/data` request is a
+ * data request there only for a page with getStaticProps or
+ * getServerSideProps (`isSSG || hasServerProps`), so `isPageDataRequest` is
+ * that. `isRscRequest` is whether the request had `RSC: 1` before or after
+ * middleware.
+ *
+ * @see packages/next/src/server/base-server.ts in `.nextjs-ref`
+ */
+export function isPages404SubresourceRequest(
+  method: string | undefined,
+  secFetchDest: string | string[] | null | undefined,
+  isRscRequest: boolean,
+  isPageDataRequest: boolean,
+): boolean {
+  return !isPageDataRequest && !isRscRequest && isNonHtmlSubresourceRequest(method, secFetchDest);
 }
 
 /**

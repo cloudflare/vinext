@@ -3,8 +3,10 @@ import { expect, test, type APIRequestContext } from "@playwright/test";
 const imagePath = (endpoint: string, source: string) =>
   `${endpoint}?url=${encodeURIComponent(source)}&w=640&q=75`;
 
-// Next.js answers a local source that yields no image with this 400.
-const INVALID_IMAGE = "The requested resource isn't a valid image.";
+// Next.js answers a local source whose internal response is outside 200-299
+// with this body and that status, 500 below 400 (fetchInternalImage in
+// packages/next/src/server/image-optimizer.ts).
+const INTERNAL_RESPONSE_INVALID = '"url" parameter is valid but internal response is invalid';
 
 // The protected image's bytes, read through the cookie middleware admits.
 async function readPrivatePng(request: APIRequestContext): Promise<Buffer> {
@@ -41,20 +43,48 @@ test.describe("image optimization endpoint behind middleware", () => {
       expect(direct.status()).toBe(403);
 
       const image = await request.get(imagePath(endpoint, "/members only/private.png"));
-      expect(image.status()).toBe(400);
-      expect(await image.text()).toBe(INVALID_IMAGE);
+      expect(image.status()).toBe(403);
+      expect(await image.text()).toBe(INTERNAL_RESPONSE_INVALID);
       expect(image.headers()["content-type"] ?? "").not.toContain("image/");
       expect(Buffer.from(await image.body()).includes(privatePng)).toBe(false);
     });
   }
+
+  // The unreserved `%69` is canonicalized at the request boundary, so an
+  // encoded spelling is the endpoint, and middleware's denial of it applies.
+  test("returns middleware's denial of the endpoint through an encoded pathname", async ({
+    request,
+  }) => {
+    for (const endpoint of ["/_next/%69mage", "/_vinext/%69mage"]) {
+      const image = await request.get(imagePath(endpoint, "/image-endpoint-guarded.png"));
+      expect(image.status(), endpoint).toBe(403);
+      expect(await image.text(), endpoint).toBe("image endpoint blocked by middleware");
+      expect(image.headers()["content-type"] ?? "", endpoint).not.toContain("image/");
+    }
+  });
+
+  // The source pathname decoded once names the file, as for a direct request,
+  // so this source is public/members%20only/private.png, which middleware
+  // doesn't protect, and never public/members only/private.png.
+  test("serves a source whose name holds a literal percent escape", async ({ request }) => {
+    const privatePng = await readPrivatePng(request);
+    const direct = await request.get("/members%2520only/private.png");
+    expect(direct.status()).toBe(200);
+    const literalPng = Buffer.from(await direct.body());
+    expect(literalPng.equals(privatePng)).toBe(false);
+
+    const image = await request.get(imagePath("/_next/image", "/members%2520only/private.png"));
+    expect(image.status()).toBe(200);
+    expect(Buffer.from(await image.body()).equals(literalPng)).toBe(true);
+  });
 
   test("fetches the source without the caller's cookies", async ({ request }) => {
     const privatePng = await readPrivatePng(request);
     const image = await request.get(imagePath("/_next/image", "/members only/private.png"), {
       headers: { cookie: "members=1" },
     });
-    expect(image.status()).toBe(400);
-    expect(await image.text()).toBe(INVALID_IMAGE);
+    expect(image.status()).toBe(403);
+    expect(await image.text()).toBe(INTERNAL_RESPONSE_INVALID);
     expect(Buffer.from(await image.body()).includes(privatePng)).toBe(false);
   });
 
@@ -70,7 +100,27 @@ test.describe("image optimization endpoint behind middleware", () => {
       "script-src 'none'; frame-src 'none'; sandbox;",
     );
     expect(image.headers()["x-mw-image-endpoint"]).toBe("true");
+    // Next.js's image policy at the default `images.minimumCacheTTL`.
+    expect(image.headers()["cache-control"]).toBe("public, max-age=14400, must-revalidate");
     expect(Buffer.from(await image.body()).equals(heartPng)).toBe(true);
+  });
+
+  // Verified against Next.js 16.2.7 `next start`: next.config headers() go on
+  // the image and on the error for a source it cannot serve, below middleware's
+  // headers and, on the image, below its own Content-Security-Policy and
+  // Content-Type.
+  test("sends next.config headers with the image", async ({ request }) => {
+    for (const [source, status, csp, contentType] of [
+      ["/heart.png", 200, "script-src 'none'; frame-src 'none'; sandbox;", "image/png"],
+      ["/missing.png", 404, "config-csp", "text/x-config-image"],
+    ] as const) {
+      const image = await request.get(imagePath("/_next/image", source));
+      expect(image.status(), source).toBe(status);
+      expect(image.headers()["x-e2e-header"], source).toBe("vinext-e2e");
+      expect(image.headers()["x-mw-image-endpoint"], source).toBe("true");
+      expect(image.headers()["content-security-policy"], source).toBe(csp);
+      expect(image.headers()["content-type"], source).toBe(contentType);
+    }
   });
 
   test("serves the image query middleware or config rewrites to", async ({ request }) => {
@@ -90,18 +140,21 @@ test.describe("image optimization endpoint behind middleware", () => {
   });
 
   test("keeps rejecting missing and SVG sources", async ({ request }) => {
-    // Ported from Next.js: test/integration/image-optimizer/test/util.ts
-    // https://github.com/vercel/next.js/blob/canary/test/integration/image-optimizer/test/util.ts
+    // Ported from Next.js: test/e2e/image-optimizer/util.ts
+    // ("should error if the image file does not exist")
+    // https://github.com/vercel/next.js/blob/canary/test/e2e/image-optimizer/util.ts
     const missing = await request.get(imagePath("/_next/image", "/missing.png"));
-    expect(missing.status()).toBe(400);
-    expect(await missing.text()).toBe(INVALID_IMAGE);
+    expect(missing.status()).toBe(404);
+    expect(await missing.text()).toBe(INTERNAL_RESPONSE_INVALID);
 
     // The type comes from the file served, so an image extension in the
     // source's query or hash does not admit an SVG.
     for (const source of ["/logo/logo.svg", "/logo/logo.svg?.png", "/logo/logo.svg#.png"]) {
       const svg = await request.get(imagePath("/_next/image", source));
       expect(svg.status(), source).toBe(400);
-      expect(await svg.text(), source).toBe("The requested resource is not an allowed image type");
+      expect(await svg.text(), source).toBe(
+        '"url" parameter is valid but image type is not allowed',
+      );
     }
   });
 });

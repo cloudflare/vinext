@@ -1,0 +1,5 @@
+{
+  "name": "pages-cjs-dependency-fixture",
+  "private": true,
+  "type": "module"
+}

@@ -103,6 +103,7 @@ describe("SCSS preprocessing (Pages Router)", () => {
 
     server = await createServer({
       root: tmpDir,
+      cacheDir: path.join(tmpDir, ".vite-cache"),
       configFile: false,
       plugins: [vinext({ appDir: tmpDir })],
       optimizeDeps: { holdUntilCrawlEnd: true },

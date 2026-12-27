@@ -1,8 +1,9 @@
-import { describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   createRscOnErrorHandler,
   errorDigest,
   getDigestForWellKnownError,
+  isRscErrorReported,
   PRODUCTION_SERVER_COMPONENTS_ERROR_MESSAGE,
   sanitizeErrorForClient,
 } from "../packages/vinext/src/server/app-rsc-errors.js";
@@ -26,6 +27,14 @@ function renderErrorContext(routePath: string) {
 }
 
 describe("app RSC error primitives", () => {
+  // Generic render errors are logged in every environment; keep test output quiet.
+  beforeEach(() => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it("uses the same stable digest hash shape as Next.js stringHash", () => {
     expect(errorDigest("message-stack")).toBe("701844781");
   });
@@ -92,6 +101,71 @@ describe("app RSC error primitives", () => {
     expect(sanitized).toBeInstanceOf(Error);
     expect(expectDigestError(sanitized).digest).toMatch(/^\d+$/);
     expect(expectDigestError(sanitized).digest).not.toBe(errorDigest("[object Object]"));
+  });
+
+  // Background regeneration skips reporting a fallback's failure again only
+  // when the fallback's handler reported it, so the two must agree.
+  it.each([
+    { name: "an Error", nodeEnv: "production", error: new Error("boom"), reported: true },
+    {
+      name: "a non-signal digest",
+      nodeEnv: "production",
+      error: Object.assign(new Error("boom"), { digest: "custom" }),
+      reported: true,
+    },
+    {
+      name: "a sanitized error",
+      nodeEnv: "production",
+      error: sanitizeErrorForClient(new Error("secret"), "production"),
+      reported: true,
+    },
+    { name: "a thrown string", nodeEnv: "production", error: "boom", reported: false },
+    {
+      name: "a sanitized thrown string",
+      nodeEnv: "production",
+      error: sanitizeErrorForClient("boom", "production"),
+      reported: false,
+    },
+    {
+      name: "a malformed navigation digest",
+      nodeEnv: "production",
+      error: Object.assign(new Error("broken"), { digest: "NEXT_REDIRECT;broken" }),
+      reported: false,
+    },
+    {
+      name: "a cancellation",
+      nodeEnv: "production",
+      error: Object.assign(new Error("aborted"), { name: "AbortError" }),
+      reported: false,
+    },
+    {
+      name: "a serialization error in development",
+      nodeEnv: "development",
+      error: new Error(
+        "Only plain objects, and a few built-ins, can be passed to Client Components",
+      ),
+      reported: false,
+    },
+    {
+      name: "a serialization error in production",
+      nodeEnv: "production",
+      error: new Error(
+        "Only plain objects, and a few built-ins, can be passed to Client Components",
+      ),
+      reported: true,
+    },
+  ])("isRscErrorReported matches the handler for $name", ({ error, nodeEnv, reported }) => {
+    const reportRequestError = vi.fn();
+    const onError = createRscOnErrorHandler({
+      errorContext: renderErrorContext("/page"),
+      nodeEnv,
+      reportRequestError,
+      requestInfo: { path: "/page", method: "GET", headers: {} },
+    });
+
+    onError(error);
+    expect(reportRequestError.mock.calls.length > 0).toBe(reported);
+    expect(isRscErrorReported(error, nodeEnv)).toBe(reported);
   });
 
   it("returns existing digest strings from the RSC onError path", () => {
@@ -222,6 +296,23 @@ describe("app RSC error primitives", () => {
     expect(error).not.toHaveProperty("digest");
   });
 
+  it("rewrites a client hook error in development, and leaves a frozen one as it is", () => {
+    const onError = createRscOnErrorHandler({
+      errorContext: null,
+      nodeEnv: "development",
+      reportRequestError() {},
+      requestInfo: null,
+    });
+    const error = new TypeError("useState is not a function or its return value is not iterable");
+    onError(error);
+    expect(error.message).toMatch(/^useState only works in Client Components/);
+    expect(error.stack?.split("\n")[0]).toBe(error.message);
+
+    const frozen = Object.freeze(new TypeError("useState is not a function"));
+    expect(() => onError(frozen)).not.toThrow();
+    expect(frozen.message).toBe("useState is not a function");
+  });
+
   // Ported from Next.js: packages/next/src/server/app-render/create-error-handler.tsx
   // It reports getProperError(thrownValue) and only hashes a thrown string.
   it.each([
@@ -314,9 +405,10 @@ describe("app RSC error primitives", () => {
     }
   });
 
-  it("does not log generic render errors to the terminal in production", () => {
-    // Production reports through `reportRequestError`; the transport error is
-    // returned to the client and must not be double-surfaced on the terminal.
+  it("logs generic render errors once in production", () => {
+    // Regression for #4305: without an onRequestError hook, a production render
+    // failure (such as a client module failing to evaluate on Workers) left no
+    // trace. Next.js logs render errors in production too.
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       const onError = createRscOnErrorHandler({
@@ -329,8 +421,9 @@ describe("app RSC error primitives", () => {
       error.stack = "stack";
 
       onError(error);
+      onError(error);
 
-      expect(consoleError).not.toHaveBeenCalled();
+      expect(consoleError).toHaveBeenCalledExactlyOnceWith("[vinext] Server render error:", error);
     } finally {
       consoleError.mockRestore();
     }
@@ -357,10 +450,14 @@ describe("app RSC error primitives", () => {
         onError(error);
         onError(error);
 
-        expect(consoleError).toHaveBeenCalledExactlyOnceWith(
-          '[vinext] Error prerendering route "/posts/intro":',
-          original,
-        );
+        // Worded as `next build` reports a failed page.
+        // https://github.com/vercel/next.js/blob/canary/packages/next/src/export/worker.ts
+        expect(consoleError.mock.calls).toEqual([
+          [
+            'Error occurred prerendering page "/posts/intro". Read more: https://nextjs.org/docs/messages/prerender-error',
+          ],
+          [original],
+        ]);
         // Terminal diagnostics must not alter production error sanitization.
         expect(expectDigestError(sanitizeErrorForClient(original, "production")).message).toBe(
           PRODUCTION_SERVER_COMPONENTS_ERROR_MESSAGE,
@@ -371,6 +468,76 @@ describe("app RSC error primitives", () => {
       }
     },
   );
+
+  it("logs a failed page once when the RSC and SSR passes both see its error during prerender", () => {
+    // Next.js's export worker logs a failed page once, from its outer catch.
+    // https://github.com/vercel/next.js/blob/canary/packages/next/src/export/worker.ts
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const loggedErrors = new WeakSet<object>();
+      const handler = () =>
+        createRscOnErrorHandler({
+          errorContext: renderErrorContext("/posts/[slug]"),
+          loggedErrors,
+          nodeEnv: "production",
+          reportRequestError() {},
+          requestInfo: { path: "/posts/intro", method: "GET", headers: {} },
+        });
+      const onRscError = handler();
+      const onSsrError = handler();
+      const error = new Error("boom");
+
+      onRscError(error);
+      onSsrError(error);
+
+      expect(consoleError.mock.calls).toEqual([
+        [
+          'Error occurred prerendering page "/posts/intro". Read more: https://nextjs.org/docs/messages/prerender-error',
+        ],
+        [error],
+      ]);
+    } finally {
+      consoleError.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  // Next.js's export worker logs any thrown value, which its RSC error handler
+  // turned into an Error (getProperError), and the export path without the
+  // slash `trailingSlash` adds to the request URL.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/export/worker.ts
+  it.each([
+    ["a string", "boom", "boom"],
+    ["null", null, "null"],
+    ["undefined", undefined, "undefined"],
+    ["zero", 0, "0"],
+  ])("logs a thrown %s as an Error during production prerender", (_kind, thrown, message) => {
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const onError = createRscOnErrorHandler({
+        errorContext: renderErrorContext("/posts/[slug]"),
+        nodeEnv: "production",
+        reportRequestError() {},
+        requestInfo: { path: "/posts/intro/", method: "GET", headers: {} },
+      });
+
+      onError(thrown);
+      onError(thrown);
+
+      expect(consoleError).toHaveBeenCalledTimes(2);
+      expect(consoleError.mock.calls[0]).toEqual([
+        'Error occurred prerendering page "/posts/intro". Read more: https://nextjs.org/docs/messages/prerender-error',
+      ]);
+      const logged = consoleError.mock.calls[1]?.[0];
+      expect(logged).toBeInstanceOf(Error);
+      expect((logged as Error).message).toBe(message);
+    } finally {
+      consoleError.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
 
   it("keeps navigation, dynamic bailouts and aborts quiet during prerender", () => {
     vi.stubEnv("VINEXT_PRERENDER", "1");
@@ -406,27 +573,37 @@ describe("app RSC error primitives", () => {
     }
   });
 
-  it("does not re-log a digest-bearing error as it bubbles through nested onError passes", () => {
-    // The same error object reaches this handler on both the RSC and SSR/HTML
-    // render passes; the first pass stamps a digest, so a digest-bearing error
-    // must not be logged again (matching Next.js's silenceLog dedup).
-    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
-    try {
-      const onError = createRscOnErrorHandler({
-        errorContext: null,
-        nodeEnv: "development",
-        reportRequestError() {},
-        requestInfo: null,
-      });
-      const error = Object.assign(new Error("boom"), { digest: "customdigest123" });
+  it.each(["development", "production"])(
+    "logs a %s error with its own digest once as it passes through nested onError passes",
+    (nodeEnv) => {
+      // The same error object can reach separate handlers for the RSC and
+      // SSR/HTML passes. A digest user code set is not a sign the error was
+      // logged (Next.js only silences errors it already logged).
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const options = {
+          errorContext: null,
+          loggedErrors: new WeakSet<object>(),
+          nodeEnv,
+          reportRequestError() {},
+          requestInfo: null,
+        };
+        const rscOnError = createRscOnErrorHandler(options);
+        const ssrOnError = createRscOnErrorHandler({ ...options, attachDigest: false });
+        const error = Object.assign(new Error("boom"), { digest: "customdigest123" });
 
-      onError(error);
+        expect(rscOnError(error)).toBe("customdigest123");
+        expect(ssrOnError(error)).toBe("customdigest123");
 
-      expect(consoleError).not.toHaveBeenCalled();
-    } finally {
-      consoleError.mockRestore();
-    }
-  });
+        expect(consoleError).toHaveBeenCalledExactlyOnceWith(
+          "[vinext] Server render error:",
+          error,
+        );
+      } finally {
+        consoleError.mockRestore();
+      }
+    },
+  );
 
   it("does not double-log well-known navigation signals in development", () => {
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});

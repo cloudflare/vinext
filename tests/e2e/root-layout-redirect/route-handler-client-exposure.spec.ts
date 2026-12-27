@@ -9,7 +9,11 @@
  */
 
 import { expect, test, type Page } from "@playwright/test";
-import { isAppRouterRscRequestForPath, waitForAppRouterHydration } from "../helpers";
+import {
+  isAppRouterRscRequestForPath,
+  waitForAppRouterHydration,
+  waitForResponseEnd,
+} from "../helpers";
 
 const ROOT = "/route-handler-links";
 // Client chunk names are hash-only, so find the route manifest chunk by its
@@ -76,7 +80,7 @@ test("a Link to a route handler under a catch-all page never renders the page's 
   );
   await page.goto(ROOT);
   await waitForAppRouterHydration(page);
-  await (await docsPrefetch).finished();
+  await waitForResponseEnd(page, await docsPrefetch);
   await page.waitForLoadState("networkidle");
   await markDocument(page);
   // The document navigation below discards window state, so record any

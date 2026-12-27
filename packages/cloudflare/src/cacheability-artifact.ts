@@ -7,6 +7,8 @@ import {
   projectCacheabilityManifestForRequestStage,
   type CacheabilityManifest,
 } from "vinext/internal/server/cacheability-manifest";
+import { resolveBuiltViteManifestPath } from "vinext/internal/build/server-manifest";
+import { resolveBuildOutputDefaultWorkerConfigPath } from "./build-output.js";
 import {
   cacheabilityManifestByteLimitError,
   MAX_CACHEABILITY_MANIFEST_BYTES,
@@ -154,13 +156,16 @@ function hasStaticModuleSpecifier(source: string, expected: string): boolean {
 function resolveGeneratedWranglerArtifact(
   root: string,
   configuredPath: string | undefined,
+  outDir = "dist",
 ): GeneratedWorkerArtifact {
-  const distDirectory = path.join(root, "dist");
-  const configPath = path.resolve(root, configuredPath ?? "dist/server/wrangler.json");
+  const distDirectory = path.resolve(root, outDir);
+  const defaultConfigPath = path.join(distDirectory, "server", "wrangler.json");
+  const configPath = configuredPath ? path.resolve(root, configuredPath) : defaultConfigPath;
   const relativeConfigPath = path.relative(distDirectory, configPath);
   if (relativeConfigPath.startsWith("..") || path.isAbsolute(relativeConfigPath)) {
+    const shownDistDirectory = path.relative(root, distDirectory) || ".";
     throw new Error(
-      "Two-stage CDN warming requires a generated Wrangler config under dist/. Pass --config dist/server/wrangler.json (or another generated dist config).",
+      `Two-stage CDN warming requires a generated Wrangler config under ${shownDistDirectory}/. Pass --config ${path.relative(root, defaultConfigPath)} (or another generated config there).`,
     );
   }
   if (!fs.existsSync(configPath) || !fs.lstatSync(configPath).isFile()) {
@@ -187,22 +192,12 @@ function resolveGeneratedWranglerArtifact(
 }
 
 function resolveBuildOutputArtifact(root: string): GeneratedWorkerArtifact {
-  const outputDirectory = path.join(root, ".cloudflare", "output");
-  const configPaths = fs.existsSync(outputDirectory)
-    ? fs
-        .readdirSync(outputDirectory, { withFileTypes: true })
-        .filter((entry) => entry.isDirectory())
-        .map((entry) =>
-          path.join(outputDirectory, entry.name, "workers", "default", "worker.config.json"),
-        )
-        .filter((candidate) => fs.existsSync(candidate) && fs.lstatSync(candidate).isFile())
-    : [];
-  if (configPaths.length !== 1) {
+  const configPath = resolveBuildOutputDefaultWorkerConfigPath(root);
+  if (!fs.existsSync(configPath) || !fs.lstatSync(configPath).isFile()) {
     throw new Error(
-      "Two-stage CDN warming requires one default Worker Build Output config under .cloudflare/output/. Rebuild the app before deploying.",
+      "Two-stage CDN warming requires a default Worker Build Output config under .cloudflare/output/. Rebuild the app before deploying.",
     );
   }
-  const configPath = configPaths[0]!;
   let config: unknown;
   try {
     config = JSON.parse(fs.readFileSync(configPath, "utf8"));
@@ -225,20 +220,49 @@ function resolveBuildOutputArtifact(root: string): GeneratedWorkerArtifact {
   return { configPath, main, serverDirectory: path.join(path.dirname(configPath), "bundle") };
 }
 
-function assertModuleReachable(artifact: GeneratedWorkerArtifact, moduleName: string): void {
+/**
+ * Where to look when the Worker's Vite manifest is missing. vinext enables
+ * `build.manifest` on the Worker environment unless the user or a plugin set
+ * it, and records a custom path in vinext-server.json, so a missing file means
+ * it was turned off or removed.
+ */
+const WORKER_VITE_MANIFEST_HINT =
+  "It is emitted by `build.manifest` on the Worker environment (`environments.rsc.build.manifest` for the App Router, `environments.<worker>.build.manifest` for the Worker environment the Cloudflare plugin names for the Pages Router). Leave that setting unset, or set it to `true` or a path, make sure no plugin removes the file, and rebuild the app before deploying.";
+
+function assertModuleReachable(
+  root: string,
+  artifact: GeneratedWorkerArtifact,
+  moduleName: string,
+): void {
   const { main, serverDirectory } = artifact;
   const mainPath = path.resolve(serverDirectory, main);
   if (!fs.existsSync(mainPath) || !fs.lstatSync(mainPath).isFile()) {
     throw new Error("Two-stage CDN warming could not find the generated Worker main module.");
   }
-  const viteManifestPath = path.join(serverDirectory, ".vite", "manifest.json");
+  // The build records a custom `build.manifest` path next to the Worker.
+  const viteManifestPath = resolveBuiltViteManifestPath(serverDirectory);
+  const shownViteManifestPath = path.relative(root, viteManifestPath);
+  let viteManifestSource: string;
+  try {
+    viteManifestSource = fs.readFileSync(viteManifestPath, "utf8");
+  } catch (cause) {
+    const missing =
+      cause !== null && typeof cause === "object" && "code" in cause && cause.code === "ENOENT";
+    throw new Error(
+      missing
+        ? `Two-stage CDN warming requires the Worker's Vite manifest at ${shownViteManifestPath}, which the build did not emit. ${WORKER_VITE_MANIFEST_HINT}`
+        : `Two-stage CDN warming could not read the Worker's Vite manifest at ${shownViteManifestPath}.`,
+      { cause },
+    );
+  }
   let viteManifest: Record<string, { dynamicImports?: unknown; file?: unknown; imports?: unknown }>;
   try {
-    viteManifest = JSON.parse(fs.readFileSync(viteManifestPath, "utf8"));
+    viteManifest = JSON.parse(viteManifestSource);
   } catch (cause) {
-    throw new Error("Two-stage CDN warming could not read the generated Vite manifest.", {
-      cause,
-    });
+    throw new Error(
+      `Two-stage CDN warming could not parse the Worker's Vite manifest at ${shownViteManifestPath}. Rebuild the app before deploying.`,
+      { cause },
+    );
   }
   const normalizedMain = main.replace(/^\.\//, "");
   const entryKey = Object.entries(viteManifest).find(
@@ -296,24 +320,57 @@ function writeStringModule(modulePath: string, value: string): void {
  * request stage can strip the query from those dispatches without loading the
  * full manifest.
  */
-export function writeCacheabilityManifestArtifact(
+function resolveCacheabilityManifestArtifact(
   root: string,
   configuredPath: string | undefined,
-  manifest: CacheabilityManifest,
-  deploymentTool: CloudflareDeploymentTool = "wrangler",
-): string {
+  deploymentTool: CloudflareDeploymentTool,
+  outDir: string | undefined,
+): GeneratedWorkerArtifact {
   const artifact =
     deploymentTool === "cf"
       ? resolveBuildOutputArtifact(root)
-      : resolveGeneratedWranglerArtifact(root, configuredPath);
-  assertModuleReachable(artifact, CACHEABILITY_MANIFEST_MODULE);
-  const { configPath, serverDirectory } = artifact;
-  const manifestPath = path.join(serverDirectory, CACHEABILITY_MANIFEST_MODULE);
+      : resolveGeneratedWranglerArtifact(root, configuredPath, outDir);
+  assertModuleReachable(root, artifact, CACHEABILITY_MANIFEST_MODULE);
+  const manifestPath = path.join(artifact.serverDirectory, CACHEABILITY_MANIFEST_MODULE);
   if (!fs.existsSync(manifestPath) || !fs.lstatSync(manifestPath).isFile()) {
     throw new Error(
       `Two-stage CDN warming requires ${CACHEABILITY_MANIFEST_MODULE} in the generated Worker artifact. Rebuild the app before deploying.`,
     );
   }
+  return artifact;
+}
+
+/**
+ * Check, before anything is uploaded, that the built Worker artifact can take
+ * the cacheability manifest: the checks `writeCacheabilityManifestArtifact`
+ * runs first, so a missing Worker Vite manifest fails before the probe upload.
+ */
+export function assertCacheabilityManifestArtifact(
+  root: string,
+  configuredPath: string | undefined,
+  deploymentTool: CloudflareDeploymentTool = "wrangler",
+  /** Vite's `build.outDir`, "dist" by default. */
+  outDir?: string,
+): void {
+  resolveCacheabilityManifestArtifact(root, configuredPath, deploymentTool, outDir);
+}
+
+export function writeCacheabilityManifestArtifact(
+  root: string,
+  configuredPath: string | undefined,
+  manifest: CacheabilityManifest,
+  deploymentTool: CloudflareDeploymentTool = "wrangler",
+  /** Vite's `build.outDir`, "dist" by default. */
+  outDir?: string,
+): string {
+  const artifact = resolveCacheabilityManifestArtifact(
+    root,
+    configuredPath,
+    deploymentTool,
+    outDir,
+  );
+  const { configPath, serverDirectory } = artifact;
+  const manifestPath = path.join(serverDirectory, CACHEABILITY_MANIFEST_MODULE);
   const serializedManifest = JSON.stringify(manifest);
   const manifestBytes = Buffer.byteLength(serializedManifest);
   if (manifestBytes > MAX_CACHEABILITY_MANIFEST_BYTES) {
@@ -331,7 +388,7 @@ export function writeCacheabilityManifestArtifact(
         `Two-stage CDN warming requires ${CACHEABILITY_REQUEST_PROJECTION_MODULE} in the generated Worker artifact. Rebuild the app before deploying.`,
       );
     }
-    assertModuleReachable(artifact, CACHEABILITY_REQUEST_PROJECTION_MODULE);
+    assertModuleReachable(root, artifact, CACHEABILITY_REQUEST_PROJECTION_MODULE);
   }
 
   writeStringModule(manifestPath, serializedManifest);

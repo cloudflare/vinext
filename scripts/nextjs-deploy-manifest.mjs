@@ -72,6 +72,93 @@ const CUSTOM_DEPLOY_ADAPTER_SUITE_OVERRIDES = {
   },
 };
 
+/**
+ * Tests a Next.js release asserts differently from canary, vinext's parity
+ * target, keyed by the checkout's `next` version. vinext follows canary, so on
+ * that version these fail for as long as it is tested. Each test is named
+ * exactly (Jest's describe and test names joined by spaces), so the rest of
+ * its file still runs. Remove a version's entry when its leg is retired.
+ */
+const NEXT_VERSION_SUITE_OVERRIDES = {
+  "16.2.6": {
+    // A fetch action's redirect() answers 200 with x-action-redirect, not 303
+    // (action-handler.ts). v16.4.6 and canary assert 200 (vinext #5136).
+    "test/e2e/app-dir/actions/app-action.test.ts": {
+      failed: [
+        "app-dir action handling Edge SSR should handle calls to redirect() with a relative URL in a single pass",
+        "app-dir action handling Edge SSR should handle calls to redirect() with a absolute URL in a single pass",
+        "app-dir action handling fetch actions should handle calls to redirect() with a relative URL in a single pass",
+        "app-dir action handling fetch actions should handle calls to redirect() with a absolute URL in a single pass",
+      ],
+    },
+    "test/e2e/app-dir/app-basepath/index.test.ts": {
+      failed: [
+        "app dir - basepath should properly stream an internal server action redirect() with a relative URL",
+        "app dir - basepath should properly stream an internal server action redirect() with a absolute URL",
+        "app dir - basepath should redirect externally when encountering absolute URLs on the same host outside the basePath",
+      ],
+    },
+    // An unrecognized Server Action ID answers 400 (malformed) or 409
+    // (well-formed), not 404 (getUnrecognizedActionStatusCode in
+    // action-handler.ts). v16.4.6 and canary assert 400/409 (vinext #5368, #5449).
+    "test/e2e/app-dir/actions-unrecognized/actions-unrecognized.test.ts": {
+      failed: ["nodejs", "edge"].flatMap((runtime) =>
+        [
+          "server action invoked via form - js enabled",
+          "server action invoked from JS - with simple argument",
+          "server action invoked from JS - with complex argument",
+        ].map(
+          (variant) =>
+            `unrecognized server actions should error and log a warning when submitting a server action with an unrecognized ID - ${runtime} ${variant}`,
+        ),
+      ),
+    },
+    "test/e2e/app-dir/no-server-actions/no-server-actions.test.ts": {
+      failed: [
+        "app-dir - no server actions should error when triggering a fetch action on an app with no server actions",
+        "app-dir - no server actions should error when triggering an MPA action on an app with no server actions",
+      ],
+    },
+    // v16.2.6 asserts the old scroll handler unless
+    // __NEXT_EXPERIMENTAL_APP_NEW_SCROLL_HANDLER is set; v16.4.6 and canary
+    // assert the Fragment-ref handler, the default since (vinext #5358).
+    "test/e2e/app-dir/navigation-focus/navigation-focus.test.ts": {
+      failed: [
+        "navigation-focus navigation to an interactive segment",
+        "navigation-focus navigation to a scrollable segment",
+      ],
+    },
+    "test/e2e/app-dir/router-autoscroll/router-autoscroll.test.ts": {
+      failed: [
+        "router autoscrolling on navigation should scroll to top even if React hoists children",
+      ],
+    },
+  },
+};
+
+function addFailedCases(suites, overrides) {
+  for (const [suite, override] of Object.entries(overrides)) {
+    const current = suites[suite] ?? {};
+    suites[suite] = {
+      ...current,
+      failed: Array.from(new Set([...(current.failed ?? []), ...(override.failed ?? [])])),
+    };
+  }
+}
+
+async function readNextVersion(nextjsDir) {
+  try {
+    const pkg = JSON.parse(
+      await fs.readFile(path.join(nextjsDir, "packages", "next", "package.json"), "utf8"),
+    );
+    return typeof pkg.version === "string" ? pkg.version : null;
+  } catch {
+    // A checkout without packages/next (for example a trimmed fixture) gets
+    // no version-specific overrides.
+    return null;
+  }
+}
+
 async function main() {
   const positionals = [];
   let filter = "all";
@@ -116,13 +203,9 @@ async function main() {
   }
 
   let suites = { ...source.suites };
-  for (const [suite, override] of Object.entries(CUSTOM_DEPLOY_ADAPTER_SUITE_OVERRIDES)) {
-    const current = suites[suite] ?? {};
-    suites[suite] = {
-      ...current,
-      failed: Array.from(new Set([...(current.failed ?? []), ...(override.failed ?? [])])),
-    };
-  }
+  addFailedCases(suites, CUSTOM_DEPLOY_ADAPTER_SUITE_OVERRIDES);
+  const nextVersion = await readNextVersion(nextjsDir);
+  addFailedCases(suites, NEXT_VERSION_SUITE_OVERRIDES[nextVersion] ?? {});
   let extraExcludes = [...CUSTOM_DEPLOY_ADAPTER_EXCLUDES];
 
   if (filter === "pages") {
@@ -168,6 +251,7 @@ async function main() {
     JSON.stringify(
       {
         source: sourcePath,
+        nextVersion,
         filter,
         matches,
         totalSuites,

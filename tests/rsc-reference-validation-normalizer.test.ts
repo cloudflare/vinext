@@ -28,7 +28,7 @@ async function configurePlugin(manager: unknown): Promise<Plugin> {
 async function load(plugin: Plugin, id: string): Promise<unknown> {
   const hook = typeof plugin.load === "function" ? plugin.load : plugin.load?.handler;
   if (typeof hook !== "function") throw new Error("Expected function load hook");
-  return await hook.call({} as never, id);
+  return await hook.call({} as never, id, { rawId: id, attributes: {} });
 }
 
 describe("rsc reference validation normalizer", () => {

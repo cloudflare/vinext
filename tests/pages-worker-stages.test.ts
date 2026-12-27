@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { handleResponseStage } from "../packages/vinext/src/server/pages-response-stage-entry.js";
 import {
+  isPagesResponseStageProps,
   PAGES_RESPONSE_STAGE_POLICY_OWNER_HEADER,
   PAGES_RESPONSE_STAGE_PROTOCOL_VERSION,
 } from "../packages/vinext/src/server/worker-stages.js";
@@ -22,7 +23,9 @@ import { finalizePagesPreviewResponse } from "../packages/vinext/src/server/page
 const stages = vi.hoisted(() => ({
   api: vi.fn(),
   ensureInstrumentation: vi.fn(),
-  getRuntimePageDataKind: vi.fn(() => "none"),
+  getRuntimePageDataKind: vi.fn(
+    (_url: string, _request: Request, _excluded?: ReadonlySet<string>): string => "none",
+  ),
   registerCacheAdapters: vi.fn(),
   registerImageOptimizer: vi.fn(),
   renderPage: vi.fn(),
@@ -67,6 +70,68 @@ describe("Pages Worker response stage", () => {
     stages.renderPage.mockReset();
   });
 
+  it("owns the policy of a render past a rejecting fallback: false page by that render's route", async () => {
+    stages.getRuntimePageDataKind.mockImplementation((_url, _request, excluded) =>
+      excluded?.has("/[slug]") ? "server" : "static",
+    );
+    stages.renderPage.mockResolvedValue(new Response("catch-all"));
+
+    const response = await handleResponseStage(
+      new Request("https://example.com/unlisted"),
+      undefined,
+      undefined,
+      {
+        buildId: "test-build",
+        cacheability: { policyHeaders: null, probeMode: null, resolvedRoutePathname: "/unlisted" },
+        kind: "pages-page",
+        protocolVersion: PAGES_RESPONSE_STAGE_PROTOCOL_VERSION,
+        requestHost: "example.com",
+        renderOptions: { noFallbackRoutes: ["/[slug]"], reportNoFallback: true },
+        resolvedUrl: "/unlisted",
+        sharedAcrossHosts: false,
+        stagedHeaders: null,
+      },
+      dispatchRequestStage,
+      { cache: "shared" },
+    );
+
+    expect(response.headers.get(PAGES_RESPONSE_STAGE_POLICY_OWNER_HEADER)).toBe("request-time");
+  });
+
+  it("returns a fallback: false rejection to the request stage while probing", async () => {
+    // The request stage resumes routing on the rejection, so the probe
+    // envelope belongs to the route that answers, not the rejecting page.
+    stages.renderPage.mockResolvedValue(
+      new Response(null, { status: 404, headers: { "x-vinext-pages-no-fallback": "/[slug]" } }),
+    );
+
+    const response = await handleResponseStage(
+      new Request("https://example.com/unlisted"),
+      undefined,
+      undefined,
+      {
+        buildId: "test-build",
+        cacheability: {
+          policyHeaders: null,
+          probeMode: "probe",
+          resolvedRoutePathname: "/unlisted",
+        },
+        kind: "pages-page",
+        protocolVersion: PAGES_RESPONSE_STAGE_PROTOCOL_VERSION,
+        requestHost: "example.com",
+        renderOptions: { reportNoFallback: true },
+        resolvedUrl: "/unlisted",
+        sharedAcrossHosts: false,
+        stagedHeaders: null,
+      },
+      dispatchRequestStage,
+      { cache: "bypass" },
+    );
+
+    expect(response.status).toBe(404);
+    expect(response.headers.get("x-vinext-pages-no-fallback")).toBe("/[slug]");
+  });
+
   it("stamps trusted request-time policy ownership from loaded Pages modules", async () => {
     stages.getRuntimePageDataKind.mockReturnValue("initial");
     stages.renderPage.mockResolvedValue(new Response("gip"));
@@ -87,6 +152,7 @@ describe("Pages Worker response stage", () => {
         requestHost: "example.com",
         renderOptions: null,
         resolvedUrl: "/page",
+        sharedAcrossHosts: false,
         stagedHeaders: null,
       },
       dispatchRequestStage,
@@ -184,6 +250,7 @@ describe("Pages Worker response stage", () => {
         requestHost: "example.com",
         renderOptions: { isDataReq: true },
         resolvedUrl: "/rewritten?slug=one",
+        sharedAcrossHosts: false,
         stagedHeaders: null,
       },
       dispatchRequestStage,
@@ -228,6 +295,7 @@ describe("Pages Worker response stage", () => {
           requestHost: "example.com",
           renderOptions: null,
           resolvedUrl: "/posts/one",
+          sharedAcrossHosts: false,
           stagedHeaders: null,
         },
         dispatchRequestStage,
@@ -266,6 +334,7 @@ describe("Pages Worker response stage", () => {
         requestHost: "example.com",
         renderOptions: null,
         resolvedUrl: "/page",
+        sharedAcrossHosts: false,
         stagedHeaders: null,
       },
       dispatchRequestStage,
@@ -303,6 +372,7 @@ describe("Pages Worker response stage", () => {
         requestHost: "example.com",
         renderOptions: null,
         resolvedUrl: "/page",
+        sharedAcrossHosts: false,
         stagedHeaders: [],
       },
       dispatchRequestStage,
@@ -333,6 +403,7 @@ describe("Pages Worker response stage", () => {
           requestHost: "example.com",
           renderOptions: { isDataReq: true },
           resolvedUrl: "/page",
+          sharedAcrossHosts: false,
           stagedHeaders: null,
         },
         dispatchRequestStage,
@@ -389,6 +460,7 @@ describe("Pages Worker response stage", () => {
         requestHost: "example.com",
         renderOptions: { isDataReq: true },
         resolvedUrl: "/page",
+        sharedAcrossHosts: false,
         stagedHeaders: [
           ["set-cookie", "middleware=one; Path=/"],
           ["set-cookie", "config=two; Path=/"],
@@ -402,6 +474,72 @@ describe("Pages Worker response stage", () => {
     expect(response.headers.getSetCookie()).toEqual([]);
     await expect(response.json()).resolves.toEqual({ pageProps: { cached: true } });
   });
+
+  // A page the build found static can still run a getInitialProps that reads
+  // the request, host included, so an entry every host shares cannot store it.
+  it.each([
+    [false, "public, s-maxage=60"],
+    [true, "no-store, must-revalidate"],
+  ])(
+    "admits an explicitly public getInitialProps render when shared across hosts is %s",
+    async (sharedAcrossHosts, cacheControl) => {
+      const adapter: CdnCacheAdapter = {
+        buildResponseHeaders: ({ cacheControl }) => ({ "CDN-Cache-Control": cacheControl }),
+        ownsBackgroundRevalidation: false,
+        requiresCompletedResponseAdmission: true,
+        responsePolicy: {
+          isHeader: (name) => name.toLowerCase() === "cdn-cache-control",
+          readCacheControl: (headers) => headers.get("CDN-Cache-Control"),
+          readCacheControlHeaderName: (headers) =>
+            headers.has("CDN-Cache-Control") ? "CDN-Cache-Control" : null,
+          hasExplicitNonCacheablePolicy: () => false,
+        },
+        async get() {
+          return null;
+        },
+        async revalidateTag() {},
+        async set() {},
+      };
+      stages.registerCacheAdapters.mockImplementation(() => setCdnCacheAdapter(adapter));
+      stages.getRuntimePageDataKind.mockReturnValue("initial");
+      stages.renderPage.mockImplementation(async (...args: unknown[]) => {
+        const context = args[3] as Record<PropertyKey, unknown>;
+        const state = context[CACHEABILITY_REQUEST_STATE] as RouteCacheabilityState;
+        state.route = { kind: "pages-page", pattern: "/page" };
+        state.outcome = { cacheable: false };
+        state.explicitResponseCachePolicy = true;
+        return new Response("host: tenant-a.example", {
+          headers: { "CDN-Cache-Control": "public, s-maxage=60" },
+        });
+      });
+
+      const response = await handleResponseStage(
+        new Request("https://example.com/page"),
+        undefined,
+        undefined,
+        {
+          buildId: "test-build",
+          cacheability: {
+            policyHeaders: null,
+            probeMode: null,
+            resolvedRoutePathname: "/page",
+          },
+          kind: "pages-page",
+          protocolVersion: PAGES_RESPONSE_STAGE_PROTOCOL_VERSION,
+          requestHost: "example.com",
+          renderOptions: null,
+          resolvedUrl: "/page",
+          sharedAcrossHosts,
+          stagedHeaders: null,
+        },
+        dispatchRequestStage,
+        { cache: "shared" },
+      );
+
+      expect(response.headers.get("CDN-Cache-Control")).toBe(cacheControl);
+      await expect(response.text()).resolves.toBe("host: tenant-a.example");
+    },
+  );
 
   it("dispatches a Pages API with its resolved URL and no outer composition", async () => {
     const request = new Request("https://example.com/original");
@@ -503,6 +641,7 @@ describe("Pages Worker response stage", () => {
         requestHost: "example.com",
         renderOptions: null,
         resolvedUrl: "/gssp",
+        sharedAcrossHosts: false,
         stagedHeaders: [
           ["cache-control", "public, s-maxage=60"],
           ["x-config-variant", "preview"],
@@ -544,6 +683,7 @@ describe("Pages Worker response stage", () => {
         requestHost: "example.com",
         renderOptions: null,
         resolvedUrl: "/gssp",
+        sharedAcrossHosts: false,
         stagedHeaders: [
           ["content-length", "999"],
           ["set-cookie", "middleware=one; Path=/"],
@@ -733,6 +873,7 @@ describe("Pages Worker response stage", () => {
         requestHost: "example.com",
         renderOptions: null,
         resolvedUrl: "/page",
+        sharedAcrossHosts: false,
         stagedHeaders: null,
       },
       dispatchRequestStage,
@@ -741,6 +882,28 @@ describe("Pages Worker response stage", () => {
 
     expect(response.status).toBe(409);
     expect(stages.api).not.toHaveBeenCalled();
+    expect(stages.renderPage).not.toHaveBeenCalled();
+  });
+
+  // A Response Store data entry replays the stored props of the build that
+  // wrote it; one from an older protocol is incompatible, not invalid.
+  it("rejects a previous protocol's response-stage props as incompatible", async () => {
+    const response = await handleResponseStage(
+      new Request("https://example.com/page"),
+      undefined,
+      undefined,
+      {
+        buildId: "test-build",
+        kind: "pages-page",
+        protocolVersion: PAGES_RESPONSE_STAGE_PROTOCOL_VERSION - 1,
+        requestHost: "example.com",
+        resolvedUrl: "/page",
+      } as unknown as Parameters<typeof handleResponseStage>[3],
+      dispatchRequestStage,
+      { cache: "shared" },
+    );
+
+    expect(response.status).toBe(409);
     expect(stages.renderPage).not.toHaveBeenCalled();
   });
 
@@ -757,6 +920,7 @@ describe("Pages Worker response stage", () => {
         renderOptions: null,
         requestHost: "first.example",
         resolvedUrl: "/page",
+        sharedAcrossHosts: false,
         stagedHeaders: null,
       },
       dispatchRequestStage,
@@ -787,6 +951,7 @@ describe("Pages Worker response stage", () => {
         requestHost: "example.com",
         renderOptions: null,
         resolvedUrl: "/page",
+        sharedAcrossHosts: false,
         stagedHeaders,
       },
       dispatchRequestStage,
@@ -796,5 +961,28 @@ describe("Pages Worker response stage", () => {
     const reconstructed = stages.renderPage.mock.calls[0]?.[4] as Headers;
     expect(reconstructed.get("content-security-policy")).toBe("script-src 'nonce-stage'");
     expect(reconstructed.getSetCookie()).toEqual(["first=one; Path=/", "second=two; Path=/"]);
+  });
+});
+
+describe("Pages response stage props", () => {
+  const props = (renderOptions: Record<string, unknown>) => ({
+    buildId: "test-build",
+    cacheability: { policyHeaders: null, probeMode: null, resolvedRoutePathname: "/unlisted" },
+    kind: "pages-page",
+    protocolVersion: PAGES_RESPONSE_STAGE_PROTOCOL_VERSION,
+    requestHost: "example.com",
+    renderOptions,
+    resolvedUrl: "/unlisted",
+    sharedAcrossHosts: false,
+    stagedHeaders: null,
+  });
+
+  it("carries the fallback: false routes a render resumes past", () => {
+    expect(
+      isPagesResponseStageProps(props({ noFallbackRoutes: ["/[slug]"], reportNoFallback: true })),
+    ).toBe(true);
+    expect(isPagesResponseStageProps(props({ noFallbackRoutes: [1] }))).toBe(false);
+    expect(isPagesResponseStageProps(props({ noFallbackRoutes: "/[slug]" }))).toBe(false);
+    expect(isPagesResponseStageProps(props({ reportNoFallback: "yes" }))).toBe(false);
   });
 });

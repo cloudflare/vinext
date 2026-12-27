@@ -4,24 +4,22 @@ import React from "react";
 import { renderToReadableStream } from "react-dom/server.edge";
 import {
   APP_ARTIFACT_COMPATIBILITY_KEY,
-  APP_LAYOUT_FLAGS_KEY,
   APP_ROOT_LAYOUT_KEY,
   APP_SKIPPED_LAYOUT_IDS_KEY,
-  AppElementsWire,
   isAppElementsRecord,
   type AppOutgoingElements,
 } from "../packages/vinext/src/server/app-elements.js";
 import {
   APP_ELEMENTS_SCHEMA_VERSION,
   ARTIFACT_COMPATIBILITY_SCHEMA_VERSION,
-  createArtifactCompatibilityEnvelope,
   createArtifactCompatibilityGraphVersion,
   RSC_PAYLOAD_SCHEMA_VERSION,
 } from "../packages/vinext/src/server/artifact-compatibility.js";
-import type { LayoutClassificationOptions } from "../packages/vinext/src/server/app-page-execution.js";
-import { createClientReuseManifestHeaderFromVisibleAppState } from "../packages/vinext/src/server/app-browser-client-reuse-manifest.js";
-import { createAppLayoutParamAccessTracker } from "../packages/vinext/src/server/app-layout-param-observation.js";
 import { renderAppPageLifecycle } from "../packages/vinext/src/server/app-page-render.js";
+import {
+  createAppPageLayoutGate,
+  registerAppPageLayoutGate,
+} from "../packages/vinext/src/server/app-page-layout-gate.js";
 import { consumeAppPageRenderObservationState } from "../packages/vinext/src/server/app-page-render-observation.js";
 import { createClientPageSsrSearchParamsSource } from "../packages/vinext/src/server/app-page-search-params-observation.js";
 import { ClientPageRoot } from "../packages/vinext/src/shims/client-page-root.js";
@@ -40,7 +38,7 @@ import {
   markRenderRequestApiUsage,
   peekDynamicUsage,
   runWithHeadersContext,
-  runWithIsolatedDynamicUsage,
+  runWithConnectionProbe,
 } from "../packages/vinext/src/shims/headers.js";
 import {
   CACHEABILITY_REQUEST_STATE,
@@ -52,11 +50,6 @@ import {
   type ExecutionContextLike,
   type PrerenderSpecialErrorMarker,
 } from "../packages/vinext/src/shims/request-context.js";
-import {
-  parseClientReuseManifestHeader,
-  type ClientReuseManifestParseResult,
-  type ClientReuseManifestSkipDisposition,
-} from "../packages/vinext/src/server/client-reuse-manifest.js";
 import {
   NEXT_CACHE_TAGS_HEADER,
   NEXT_ROUTER_STALE_TIME_HEADER,
@@ -125,6 +118,21 @@ function createDeferred<T = void>() {
   return { promise, reject, resolve };
 }
 
+/**
+ * An elements record whose route layouts at `layoutIds` hold an RSC response,
+ * as buildAppPageElements registers them.
+ */
+function createGatedElements(layoutIds: readonly string[]) {
+  const gate = createAppPageLayoutGate();
+  const element: Record<string, ReactNode> = { "page:/posts/post": "page" };
+  layoutIds.forEach((layoutId, layoutIndex) => {
+    element[layoutId] = "layout";
+    gate.hold(layoutId, layoutIndex);
+  });
+  registerAppPageLayoutGate(element, gate);
+  return { element, gate };
+}
+
 function createCommonOptions() {
   const waitUntilPromises: Promise<void>[] = [];
   const renderToReadableStream = vi.fn(() => createStream(["flight-data"]));
@@ -172,12 +180,6 @@ function createCommonOptions() {
     const message = error instanceof Error ? error.message : String(error);
     return new Response(`boundary:${message}`, { status: 200 });
   });
-  const renderLayoutSpecialError = vi.fn(
-    async (specialError) =>
-      new Response(`layout:${specialError.statusCode}`, {
-        status: specialError.statusCode,
-      }),
-  );
   const renderPageSpecialError = vi.fn(
     async (specialError) =>
       new Response(`page:${specialError.statusCode}`, {
@@ -193,7 +195,6 @@ function createCommonOptions() {
     createRscOnErrorHandler,
     loadSsrHandler,
     renderErrorBoundaryResponse,
-    renderLayoutSpecialError,
     renderPageSpecialError,
     renderToReadableStream,
     waitUntilPromises,
@@ -244,7 +245,6 @@ function createCommonOptions() {
         return `rsc:${pathname}`;
       },
       isrSet,
-      layoutCount: 0,
       loadSsrHandler,
       middlewareContext: {
         headers: null,
@@ -252,60 +252,16 @@ function createCommonOptions() {
       },
       navigationParams: { slug: "post" },
       params: { slug: "post" },
-      probeLayoutAt() {
-        return null;
-      },
       revalidateSeconds: null,
       renderErrorBoundaryResponse,
-      renderLayoutSpecialError,
       renderPageSpecialError,
       renderToReadableStream,
       routePattern: "/posts/[slug]",
-      runWithSuppressedHookWarning<T>(probe: () => Promise<T>) {
-        return probe();
-      },
       waitUntil(promise: Promise<void>) {
         waitUntilPromises.push(promise);
       },
     },
   };
-}
-
-function createVerifiedStaticLayoutManifest(input: {
-  deploymentVersion: string;
-  layoutId: string;
-  rootBoundaryId: string;
-  routeId: string;
-  routePattern: string;
-}): ClientReuseManifestParseResult {
-  const artifactCompatibility = createArtifactCompatibilityEnvelope({
-    deploymentVersion: input.deploymentVersion,
-    graphVersion: createArtifactCompatibilityGraphVersion({
-      routePattern: input.routePattern,
-      rootBoundaryId: input.rootBoundaryId,
-    }),
-    rootBoundaryId: input.rootBoundaryId,
-  });
-
-  const header = createClientReuseManifestHeaderFromVisibleAppState({
-    elements: {
-      ...AppElementsWire.createMetadataEntries({
-        interceptionContext: null,
-        layoutIds: [input.layoutId],
-        rootLayoutTreePath: input.rootBoundaryId,
-        routeId: input.routeId,
-      }),
-      [AppElementsWire.keys.artifactCompatibility]: artifactCompatibility,
-      [AppElementsWire.keys.layoutFlags]: { [input.layoutId]: "s" },
-      [input.layoutId]: `retained-${input.layoutId}`,
-    },
-    visibleCommitVersion: 1,
-  });
-  if (header === null) {
-    throw new Error("Expected retained static layout manifest");
-  }
-
-  return parseClientReuseManifestHeader(header);
 }
 
 describe("clearRequestContext timing — issue #660", () => {
@@ -469,22 +425,144 @@ describe("form state rendering", () => {
 });
 
 describe("app page render lifecycle", () => {
-  it("returns layout special responses before starting the render stream", async () => {
+  it("answers an RSC request with the special response of a layout that threw in the render", async () => {
     const common = createCommonOptions();
+    const { element, gate } = createGatedElements(["layout:/", "layout:/posts"]);
+    const notFoundError = { digest: "NEXT_HTTP_ERROR_FALLBACK;404" };
+    let cancelled = false;
 
     const response = await renderAppPageLifecycle({
       ...common.options,
+      element,
       isRscRequest: true,
-      layoutCount: 1,
-      probeLayoutAt() {
-        throw { digest: "NEXT_NOT_FOUND" };
+      renderToReadableStream() {
+        gate.settle("layout:/");
+        queueMicrotask(() => gate.settle("layout:/posts", { error: notFoundError }));
+        return new ReadableStream({
+          cancel() {
+            cancelled = true;
+          },
+        });
       },
     });
 
     expect(response.status).toBe(404);
-    await expect(response.text()).resolves.toBe("layout:404");
-    expect(common.renderToReadableStream).not.toHaveBeenCalled();
-    expect(common.renderLayoutSpecialError).toHaveBeenCalledTimes(1);
+    await expect(response.text()).resolves.toBe("page:404");
+    // The layout's boundary is above it, so the fallback knows which layout threw.
+    expect(common.renderPageSpecialError).toHaveBeenCalledWith({
+      kind: "http-access-fallback",
+      layoutIndex: 1,
+      statusCode: 404,
+    });
+    expect(cancelled).toBe(true);
+  });
+
+  it("streams an RSC request once its held layouts rendered", async () => {
+    const common = createCommonOptions();
+    const { element, gate } = createGatedElements(["layout:/"]);
+    let settled = false;
+
+    const response = await renderAppPageLifecycle({
+      ...common.options,
+      element,
+      isRscRequest: true,
+      renderToReadableStream() {
+        return new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode("flight-data"));
+            setTimeout(() => {
+              settled = true;
+              gate.settle("layout:/");
+              controller.close();
+            }, 10);
+          },
+        });
+      },
+    });
+
+    expect(settled).toBe(true);
+    await expect(response.text()).resolves.toBe("flight-data");
+    expect(common.renderPageSpecialError).not.toHaveBeenCalled();
+  });
+
+  it("waits for a layout's signal past the page's errors", async () => {
+    const common = createCommonOptions();
+    const { element, gate } = createGatedElements(["layout:/", "layout:/posts"]);
+
+    // The page renders, and fails, before its layouts.
+    const response = await renderAppPageLifecycle({
+      ...common.options,
+      element,
+      isRscRequest: true,
+      renderToReadableStream(_element, opts) {
+        opts.onError({ digest: "NEXT_REDIRECT;replace;/elsewhere;307;" }, null, null);
+        opts.onError(new Error("page failed"), null, null);
+        gate.settle("layout:/");
+        setTimeout(
+          () => gate.settle("layout:/posts", { error: { digest: "NEXT_HTTP_ERROR_FALLBACK;404" } }),
+          10,
+        );
+        return new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode("flight-with-digest"));
+          },
+        });
+      },
+    });
+
+    expect(response.status).toBe(404);
+    expect(common.renderPageSpecialError).toHaveBeenCalledWith({
+      kind: "http-access-fallback",
+      layoutIndex: 1,
+      statusCode: 404,
+    });
+  });
+
+  it("streams once the render ends before a held layout renders", async () => {
+    const common = createCommonOptions();
+
+    for (const end of ["close", "error"] as const) {
+      const { element } = createGatedElements(["layout:/"]);
+      const response = await renderAppPageLifecycle({
+        ...common.options,
+        element,
+        isRscRequest: true,
+        renderToReadableStream() {
+          return new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode("flight-error"));
+              setTimeout(() => {
+                if (end === "close") controller.close();
+                else controller.error(new Error("render failed"));
+              }, 10);
+            },
+          });
+        },
+      });
+
+      expect(response.status).toBe(200);
+      if (end === "close") await expect(response.text()).resolves.toBe("flight-error");
+      else await expect(response.text()).rejects.toThrow("render failed");
+    }
+    expect(common.renderPageSpecialError).not.toHaveBeenCalled();
+  });
+
+  it("doesn't wait for a held layout the payload doesn't render", async () => {
+    const common = createCommonOptions();
+    const { element, gate } = createGatedElements(["layout:/"]);
+    gate.hold("layout:/skipped", 1);
+
+    const response = await renderAppPageLifecycle({
+      ...common.options,
+      element,
+      isRscRequest: true,
+      renderToReadableStream() {
+        gate.settle("layout:/");
+        return createStream(["flight-data"]);
+      },
+    });
+
+    await expect(response.text()).resolves.toBe("flight-data");
   });
 
   it("streams an RSC page's notFound() as part of the Flight payload", async () => {
@@ -655,7 +733,39 @@ describe("app page render lifecycle", () => {
       ]),
     });
     expect(JSON.stringify(cachedValue?.renderObservation)).not.toContain("secret");
-    expect(consumeDynamicUsage).toHaveBeenCalledTimes(2);
+    expect(consumeDynamicUsage).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([
+    {
+      label: "an adapter that keeps origin page entries",
+      createAdapter: () => new DefaultCdnCacheAdapter(),
+      keys: ["rsc:/posts/post", "html:/posts/post"],
+    },
+    {
+      label: "an edge adapter",
+      createAdapter: () => new CloudflareCdnCacheAdapter(),
+      keys: ["rsc:/posts/post"],
+    },
+  ])("renders an RSC miss's document to store only for $label", async ({ createAdapter, keys }) => {
+    setCdnCacheAdapter(createAdapter());
+    const common = createCommonOptions();
+    try {
+      const response = await renderAppPageLifecycle({
+        ...common.options,
+        isCacheCandidate: true,
+        isProduction: true,
+        isRscRequest: true,
+        revalidateSeconds: 60,
+      });
+      await response.text();
+      await Promise.all(common.waitUntilPromises);
+
+      expect(common.isrSet.mock.calls.map(([key]) => key)).toEqual(keys);
+      expect(common.loadSsrHandler).toHaveBeenCalledTimes(keys.length - 1);
+    } finally {
+      setCdnCacheAdapter(new DefaultCdnCacheAdapter());
+    }
   });
 
   it("omits RSC cache state and skips cache writes when stream-time searchParams usage is dynamic", async () => {
@@ -716,52 +826,6 @@ describe("app page render lifecycle", () => {
     });
     await Promise.all(common.waitUntilPromises);
     expect(common.isrSet).not.toHaveBeenCalled();
-  });
-
-  it("does not cache RSC responses when skip transport omits layout records", async () => {
-    const common = createCommonOptions();
-    const isrDebug = vi.fn();
-    let capturedElement: Record<string, unknown> | null = null;
-
-    const response = await renderAppPageLifecycle({
-      ...common.options,
-      element: {
-        [APP_ROOT_LAYOUT_KEY]: "/",
-        "layout:/": "root-layout",
-        "page:/posts/post": "post-page",
-      },
-      isProduction: true,
-      isRscRequest: true,
-      isrDebug,
-      renderToReadableStream(element) {
-        capturedElement = captureRecord(element);
-        return createStream(["flight-data"]);
-      },
-      revalidateSeconds: 60,
-      skipDisposition: {
-        code: "SKIP_STATIC_LAYOUT_VERIFIED",
-        enabled: true,
-        mode: "skipStaticLayout",
-        skippedEntryIds: ["layout:/"],
-      },
-    });
-
-    expect(response.status).toBe(200);
-    expect(response.headers.get("cache-control")).toBe("no-store, must-revalidate");
-    expect(response.headers.get("x-vinext-cache")).toBeNull();
-    await expect(response.text()).resolves.toBe("flight-data");
-
-    if (capturedElement === null) {
-      throw new Error("Expected renderToReadableStream to receive AppElements payload");
-    }
-    expect(Object.hasOwn(capturedElement, "layout:/")).toBe(false);
-    expect(capturedElement["page:/posts/post"]).toBe("post-page");
-    expect(common.waitUntilPromises).toHaveLength(0);
-    expect(common.isrSet).not.toHaveBeenCalled();
-    expect(isrDebug).toHaveBeenCalledWith(
-      "RSC cache write skipped (skip transport payload)",
-      "/posts/post",
-    );
   });
 
   it("persists the completed render's client stale time onto the cache entry", async () => {
@@ -973,14 +1037,16 @@ describe("app page render lifecycle", () => {
     expect(recovered.headers.get("cache-control")).toBe(neverCache);
     await expect(recovered.text()).resolves.toBe("boundary:ssr-decoder");
 
+    const { element: gatedElement, gate } = createGatedElements(["layout:/"]);
     const special = await renderAppPageLifecycle({
       ...common.options,
+      element: gatedElement,
       isRscRequest: true,
       isProduction: true,
       isStaticEligible: false,
-      layoutCount: 1,
-      probeLayoutAt() {
-        throw { digest: "NEXT_NOT_FOUND" };
+      renderToReadableStream() {
+        gate.settle("layout:/", { error: { digest: "NEXT_HTTP_ERROR_FALLBACK;404" } });
+        return createStream(["flight-data"]);
       },
     });
     expect(special.status).toBe(404);
@@ -1186,41 +1252,43 @@ describe("app page render lifecycle", () => {
     const documentRedirect = await renderRedirect({ isForceDynamic: true, isRscRequest: false });
     expect(documentRedirect.headers.get(VINEXT_DYNAMIC_STALE_TIME_HEADER)).toBeNull();
 
-    // A layout that reads cookies() and then redirects: the layout probe's
-    // dynamic usage classifies the redirect, as in the real lifecycle.
+    // A layout that reads cookies() and then redirects: the render's dynamic
+    // usage classifies the redirect that replaces it.
     const common = createCommonOptions();
-    common.renderLayoutSpecialError.mockImplementation(
+    common.renderPageSpecialError.mockImplementation(
       async () =>
         new Response("flight", {
           headers: { [VINEXT_RSC_REDIRECT_HEADER]: "/login" },
         }),
     );
+    const { element, gate } = createGatedElements(["layout:/"]);
     await runWithHeadersContext(
       headersContextFromRequest(new Request("https://example.test/dashboard")),
       async () => {
         const layoutGuard = await renderAppPageLifecycle({
           ...common.options,
           consumeDynamicUsage,
+          element,
           isProduction: true,
           isRscRequest: true,
-          layoutCount: 1,
           peekDynamicUsage,
-          probeLayoutAt() {
+          renderToReadableStream() {
             markDynamicUsage();
-            throw { digest: "NEXT_REDIRECT;replace;/login;307;" };
+            gate.settle("layout:/", { error: { digest: "NEXT_REDIRECT;replace;/login;307;" } });
+            return createStream(["flight-data"]);
           },
         });
 
-        expect(common.renderLayoutSpecialError).toHaveBeenCalled();
+        expect(common.renderPageSpecialError).toHaveBeenCalled();
         expect(layoutGuard.headers.get(VINEXT_RSC_REDIRECT_HEADER)).toBe("/login");
         expect(layoutGuard.headers.get(VINEXT_DYNAMIC_STALE_TIME_HEADER)).toBe("0");
       },
     );
   });
 
-  it("bounds client reuse of a static layout redirect by the probe's cacheLife (#3745)", async () => {
+  it("bounds client reuse of a static layout redirect by the render's cacheLife (#3745)", async () => {
     // A layout reads a completed cacheLife claim and then redirects. The
-    // probe's claim must reach the redirect that replaces the render.
+    // render's claim must reach the redirect that replaces it.
     const renderLayoutRedirect = async (
       overrides: {
         isRscRequest?: boolean;
@@ -1231,33 +1299,35 @@ describe("app page render lifecycle", () => {
       const redirectHeader =
         overrides.redirectHeader === undefined ? "/login" : overrides.redirectHeader;
       const common = createCommonOptions();
-      common.renderLayoutSpecialError.mockImplementation(
+      common.renderPageSpecialError.mockImplementation(
         async () =>
           new Response("flight", {
             headers:
               redirectHeader === null ? {} : { [VINEXT_RSC_REDIRECT_HEADER]: redirectHeader },
           }),
       );
-      return runWithRequestContext(createRequestContext(), () =>
+      const { element, gate } = createGatedElements(["layout:/"]);
+      const redirectError = { digest: "NEXT_REDIRECT;replace;/login;307;" };
+      const renderLayout = () => {
+        if (overrides.readsCookies) markDynamicUsage();
+        cacheLife({ stale: 45, revalidate: 60, expire: 300 });
+        gate.settle("layout:/", { error: redirectError });
+      };
+      // dispatchAppPage activates fetch dedupe, so the render's cacheLife
+      // reaches the request's scope.
+      return runWithRequestContext(createRequestContext({ isFetchDedupeActive: true }), () =>
         renderAppPageLifecycle({
           ...common.options,
-          classification: {
-            buildTimeClassifications: null,
-            getLayoutId: () => "layout:/",
-            runWithIsolatedDynamicScope: runWithIsolatedDynamicUsage,
-          },
           consumeDynamicUsage,
+          element,
+          getRequestCacheLife: _consumeRequestScopedCacheLife,
           isProduction: true,
           isRscRequest: overrides.isRscRequest ?? true,
-          layoutCount: 1,
           peekDynamicUsage,
-          // Production layout probes run in the param tracker's isolated scope.
-          probeLayoutAt() {
-            return createAppLayoutParamAccessTracker().runLayoutProbe("layout:/", () => {
-              if (overrides.readsCookies) markDynamicUsage();
-              cacheLife({ stale: 45, revalidate: 60, expire: 300 });
-              throw { digest: "NEXT_REDIRECT;replace;/login;307;" };
-            });
+          peekRequestCacheLife: _peekRequestScopedCacheLife,
+          renderToReadableStream() {
+            renderLayout();
+            return createStream(["flight-data"]);
           },
         }),
       );
@@ -1349,14 +1419,14 @@ describe("app page render lifecycle", () => {
   });
 
   it("never stores a candidate render that latched dynamic outside its own scope", async () => {
-    // A dynamic API in an isolated scope or in SSR opens the useSearchParams()
-    // gate with the real query, but never reaches the render's own dynamic
-    // flag.
+    // A dynamic API in a connection probe or in SSR opens the
+    // useSearchParams() gate with the real query, but never reaches the
+    // render's own dynamic flag.
     const common = createCommonOptions();
     await runWithHeadersContext(
       headersContextFromRequest(new Request("https://example.test/posts/post?q=secret")),
       async () => {
-        await runWithIsolatedDynamicUsage(() => {
+        await runWithConnectionProbe(() => {
           markDynamicUsage();
         });
 
@@ -1378,53 +1448,23 @@ describe("app page render lifecycle", () => {
     );
   });
 
-  it("stores a render whose layout probe alone used a dynamic API", async () => {
-    // The probe calls layouts outside React's render, where a value a layout
-    // stores through cache() is missing, so a component can fall back to a
-    // dynamic API the render never calls (#3671). Only the render counts.
+  it("classifies a layout's special-error response by the render's dynamic usage", async () => {
     const common = createCommonOptions();
+    const { element, gate } = createGatedElements(["layout:/"]);
     await runWithHeadersContext(
       headersContextFromRequest(new Request("https://example.test/posts/post")),
       async () => {
         const response = await renderAppPageLifecycle({
           ...common.options,
           consumeDynamicUsage,
-          isCacheCandidate: true,
+          element,
           isProduction: true,
-          layoutCount: 1,
+          isRscRequest: true,
           peekDynamicUsage,
-          probeLayoutAt() {
+          renderToReadableStream() {
             markDynamicUsage();
-            markRenderRequestApiUsage("headers");
-            return null;
-          },
-          revalidateSeconds: 30,
-        });
-
-        expect(response.headers.get("x-vinext-cache")).toBe("MISS");
-        await response.text();
-        await Promise.all(common.waitUntilPromises);
-        expect(common.isrSet).toHaveBeenCalledTimes(2);
-        expect(peekDynamicUsage()).toBe(false);
-      },
-    );
-  });
-
-  it("classifies a layout probe's special-error response by the probe's dynamic usage", async () => {
-    // The render never runs, so the probe is the only evidence.
-    const common = createCommonOptions();
-    await runWithHeadersContext(
-      headersContextFromRequest(new Request("https://example.test/posts/post")),
-      async () => {
-        const response = await renderAppPageLifecycle({
-          ...common.options,
-          consumeDynamicUsage,
-          isProduction: true,
-          layoutCount: 1,
-          peekDynamicUsage,
-          probeLayoutAt() {
-            markDynamicUsage();
-            throw { digest: "NEXT_HTTP_ERROR_FALLBACK;404" };
+            gate.settle("layout:/", { error: { digest: "NEXT_HTTP_ERROR_FALLBACK;404" } });
+            return createStream(["flight-data"]);
           },
           revalidateSeconds: 30,
         });
@@ -1433,7 +1473,6 @@ describe("app page render lifecycle", () => {
         expect(response.headers.get("cache-control")).toBe(
           "private, no-cache, no-store, max-age=0, must-revalidate",
         );
-        expect(common.renderToReadableStream).not.toHaveBeenCalled();
       },
     );
   });
@@ -2019,6 +2058,75 @@ describe("app page render lifecycle", () => {
     await expect(response.text()).resolves.toBe("<html>page</html>");
     expect(common.waitUntilPromises).toHaveLength(0);
     expect(common.isrSet).not.toHaveBeenCalled();
+  });
+
+  // The prerender writes a 2xx RSC payload as the route's artifact, as when it
+  // asks for the payload of a page whose shell rejected with a special error.
+  // Next.js fails the build on a render error (app-render.tsx throws
+  // `renderError.thrownValue` when `isBuildTimePrerendering`).
+  it.each([
+    { name: "renders whole", fails: false },
+    { name: "reports an error after its first chunk", fails: true },
+  ])("answers a prerender RSC request whose Flight render $name", async ({ fails }) => {
+    const common = createCommonOptions();
+
+    const response = await renderAppPageLifecycle({
+      ...common.options,
+      isPrerender: true,
+      isProduction: true,
+      isRscRequest: true,
+      renderToReadableStream(_element, renderOptions) {
+        let sent = false;
+        return new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (sent) {
+              if (fails) renderOptions?.onError?.(new Error("upstream failed"), null, null);
+              controller.close();
+              return;
+            }
+            controller.enqueue(new TextEncoder().encode("flight-data"));
+            sent = true;
+          },
+        });
+      },
+      revalidateSeconds: 60,
+    });
+
+    if (fails) {
+      expect(response.status).toBe(500);
+      expect(response.headers.get("cache-control")).toContain("no-store");
+    } else {
+      expect(response.status).toBe(200);
+      await expect(response.text()).resolves.toBe("flight-data");
+    }
+  });
+
+  it("asks for the error document on a shell error, except in a speculative prerender", async () => {
+    for (const [prerender, expected] of [
+      [{}, true],
+      [{ isPrerender: true }, true],
+      [{ isPrerender: true, isSpeculativePrerender: true }, false],
+    ] as const) {
+      const common = createCommonOptions();
+      let fallbackToErrorDocumentOnShellError: boolean | undefined;
+      const response = await renderAppPageLifecycle({
+        ...common.options,
+        ...prerender,
+        loadSsrHandler: vi.fn(async () => ({
+          async handleSsr(
+            _rscStream: ReadableStream<Uint8Array>,
+            _navContext: unknown,
+            _fontData: unknown,
+            options?: { fallbackToErrorDocumentOnShellError?: boolean },
+          ) {
+            fallbackToErrorDocumentOnShellError = options?.fallbackToErrorDocumentOnShellError;
+            return createStream(["<html>page</html>"]);
+          },
+        })),
+      });
+      await response.text();
+      expect(fallbackToErrorDocumentOnShellError, JSON.stringify(prerender)).toBe(expected);
+    }
   });
 
   it("captures late RSC cache metadata during speculative prerender", async () => {
@@ -2755,8 +2863,11 @@ describe("app page render lifecycle", () => {
     expect(response.status).toBe(200);
   });
 
-  // As in Next.js, whose prerender writes such a page with a 200.
-  it("prerenders a special error a Suspense boundary caught as the page's 200 document", async () => {
+  // As in Next.js, whose prerender writes such a page with the error's status,
+  // beside the layout and Suspense fallback it prerendered.
+  // Ported from Next.js: test/e2e/prerendered-http-status-codes/index.test.ts
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/prerendered-http-status-codes/index.test.ts
+  it("prerenders a special error a Suspense boundary caught with its status", async () => {
     const common = createCommonOptions();
     const notFoundError = Object.assign(new Error("NEXT_NOT_FOUND"), { digest: "NEXT_NOT_FOUND" });
     let capturedOnError: ((error: unknown, ...args: unknown[]) => void) | null = null;
@@ -2765,11 +2876,11 @@ describe("app page render lifecycle", () => {
       ...common.options,
       isPrerender: true,
       loadSsrHandler: async () => ({
-        async handleSsr(_rscStream, _navContext, _fontData, _options) {
-          // Trigger the captured onError callback representing a component throw
-          if (capturedOnError) {
-            capturedOnError(notFoundError, null, null);
-          }
+        async handleSsr(_rscStream, _navContext, _fontData, options) {
+          // The page's notFound() reaches the RSC render's onError, and its
+          // Suspense boundary reaches the SSR render's.
+          capturedOnError?.(notFoundError, null, null);
+          options?.onSsrError?.(notFoundError);
           return {
             htmlStream: createStream(["<html>fallback</html>"]),
             metadataReady: Promise.resolve(),
@@ -2783,7 +2894,8 @@ describe("app page render lifecycle", () => {
       },
     });
 
-    expect(response.status).toBe(200);
+    expect(response.status).toBe(404);
+    expect(response.headers.get("location")).toBeNull();
     await expect(response.text()).resolves.toBe("<html>fallback</html>");
     expect(common.renderPageSpecialError).not.toHaveBeenCalled();
   });
@@ -2942,6 +3054,258 @@ describe("ISR storage of a page's special error", () => {
     },
   );
 
+  // As in Next.js's static generation, the shell's special error isn't the
+  // only one that decides the status: a redirect wins over an access fallback,
+  // and within each the first error the document reported wins. The response
+  // is still the shell error's own document.
+  // Ported from Next.js: test/e2e/prerendered-http-status-codes/index.test.ts
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/prerendered-http-status-codes/index.test.ts
+  const unauthorizedError = Object.assign(new Error("NEXT_HTTP_ERROR_FALLBACK;401"), {
+    digest: "NEXT_HTTP_ERROR_FALLBACK;401",
+  });
+  const secondRedirectError = Object.assign(new Error("NEXT_REDIRECT"), {
+    digest: "NEXT_REDIRECT;replace;/second;308;",
+  });
+  function shellRejectingAfterCaughtSsrHandler(caught: unknown, shellError: unknown) {
+    return async () => ({
+      async handleSsr(
+        _rscStream: ReadableStream<Uint8Array>,
+        _navContext: unknown,
+        _fontData: unknown,
+        options?: {
+          sideStream?: ReadableStream<Uint8Array>;
+          capturedRscDataRef?: { value: Promise<ArrayBuffer> | null };
+          onSsrError?: (error: unknown) => unknown;
+        },
+      ): Promise<ReadableStream<Uint8Array>> {
+        if (options?.capturedRscDataRef && options.sideStream) {
+          options.capturedRscDataRef.value = new Response(options.sideStream).arrayBuffer();
+        }
+        // A Suspense boundary caught the first error, then the second
+        // rejected the shell. React reports both.
+        options?.onSsrError?.(caught);
+        options?.onSsrError?.(shellError);
+        throw shellError;
+      },
+    });
+  }
+  const renderSpecialErrorDocument = async (specialError: {
+    kind: string;
+    statusCode: number;
+  }): Promise<Response> =>
+    specialError.kind === "redirect"
+      ? new Response(null, { headers: { Location: "/second" }, status: specialError.statusCode })
+      : new Response(`page:${specialError.statusCode}`, { status: specialError.statusCode });
+  const shellPrecedenceCases = [
+    {
+      name: "notFound() before unauthorized()",
+      caught: notFoundError,
+      shellError: unauthorizedError,
+      status: 404,
+      headers: undefined,
+      body: "page:401",
+    },
+    {
+      name: "redirect() before notFound()",
+      caught: redirectError,
+      shellError: notFoundError,
+      status: 307,
+      headers: { location: "/target" },
+      body: "page:404",
+    },
+    {
+      name: "redirect() before permanentRedirect()",
+      caught: redirectError,
+      shellError: secondRedirectError,
+      status: 307,
+      headers: { location: "/target" },
+      body: "",
+    },
+    {
+      name: "notFound() before permanentRedirect()",
+      caught: notFoundError,
+      shellError: secondRedirectError,
+      status: 308,
+      headers: { location: "/second" },
+      body: "",
+    },
+  ];
+
+  it.each(shellPrecedenceCases)(
+    "stores the winning status of a caught $name rejecting the shell",
+    async ({ caught, shellError, status, headers, body }) => {
+      const common = createCommonOptions();
+
+      const response = await renderAppPageLifecycle({
+        ...common.options,
+        isProduction: true,
+        loadSsrHandler: shellRejectingAfterCaughtSsrHandler(caught, shellError),
+        renderPageSpecialError: renderSpecialErrorDocument,
+        renderToReadableStream: () => createStream(["page-flight-with-digest"]),
+        revalidateSeconds: 60,
+      });
+
+      expect(response.status).toBe(status);
+      expect(response.headers.get("location")).toBe(headers?.location ?? null);
+      await expect(response.text()).resolves.toBe(body);
+      await Promise.all(common.waitUntilPromises);
+
+      const policy = { cacheControl: { revalidate: 60 }, tags: ["_N_T_/posts/post"] };
+      expect(readStoredEntries(common.isrSet)).toEqual({
+        "html:/posts/post": { headers, html: body, policy, status },
+        "rsc:/posts/post": { headers, html: "", policy, rsc: "page-flight-with-digest", status },
+      });
+    },
+  );
+
+  it.each(shellPrecedenceCases)(
+    "prerenders the winning status of a caught $name rejecting the shell",
+    async ({ caught, shellError, status, headers, body }) => {
+      const common = createCommonOptions();
+
+      const { markers, response } = await recordPrerenderSpecialErrors(() =>
+        renderAppPageLifecycle({
+          ...common.options,
+          isPrerender: true,
+          isProduction: true,
+          loadSsrHandler: shellRejectingAfterCaughtSsrHandler(caught, shellError),
+          renderPageSpecialError: renderSpecialErrorDocument,
+          renderToReadableStream: () => createStream(["page-flight-with-digest"]),
+          revalidateSeconds: 60,
+        }),
+      );
+
+      expect(response.status).toBe(status);
+      expect(markers).toEqual([{ headers: headers ?? {}, status }]);
+      expect(response.headers.get("location")).toBe(headers?.location ?? null);
+      await expect(response.text()).resolves.toBe(body);
+    },
+  );
+
+  // A render that isn't a static one, as in dev, sends the shell error's own
+  // status, as Next.js's request-time render does.
+  it("sends the shell's special error's status from a dev render", async () => {
+    const common = createCommonOptions();
+
+    const response = await renderAppPageLifecycle({
+      ...common.options,
+      isProduction: false,
+      loadSsrHandler: shellRejectingAfterCaughtSsrHandler(notFoundError, unauthorizedError),
+      renderPageSpecialError: renderSpecialErrorDocument,
+      renderToReadableStream: () => createStream(["page-flight-with-digest"]),
+      revalidateSeconds: 60,
+    });
+
+    expect(response.status).toBe(401);
+    await expect(response.text()).resolves.toBe("page:401");
+  });
+
+  // A static prerender renders its document whole, so a special error that
+  // a Suspense boundary caught sets its status, as in Next.js's build. A
+  // speculative prerender waits for its document too, unless it turns dynamic.
+  // Ported from Next.js: test/e2e/prerendered-http-status-codes/index.test.ts
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/prerendered-http-status-codes/index.test.ts
+  it.each([
+    { name: "notFound()", error: notFoundError, status: 404, headers: {}, speculative: false },
+    {
+      name: "redirect()",
+      error: redirectError,
+      status: 307,
+      headers: { location: "/target" },
+      speculative: false,
+    },
+    { name: "notFound()", error: notFoundError, status: 404, headers: {}, speculative: true },
+  ])(
+    "prerenders a $name a Suspense boundary caught with its status (speculative: $speculative)",
+    async ({ error, status, headers, speculative }) => {
+      const common = createCommonOptions();
+
+      const { markers, response } = await recordPrerenderSpecialErrors(() =>
+        renderAppPageLifecycle({
+          ...common.options,
+          isPrerender: true,
+          isProduction: true,
+          isSpeculativePrerender: speculative,
+          loadSsrHandler: async () => ({
+            async handleSsr(_rscStream, _navigationContext, _fontData, ssrOptions) {
+              ssrOptions?.onSsrError?.(error);
+              return createStream(["<html>layout and fallback</html>"]);
+            },
+          }),
+          renderToReadableStream: () => createStream(["page-flight-with-digest"]),
+          revalidateSeconds: 60,
+        }),
+      );
+
+      expect(response.status).toBe(status);
+      expect(response.headers.get("location")).toBe(headers.location ?? null);
+      expect(markers).toEqual([{ headers, status }]);
+      expect(response.headers.get("cache-control")).toContain("s-maxage=60");
+      await expect(response.text()).resolves.toBe("<html>layout and fallback</html>");
+      expect(common.renderPageSpecialError).not.toHaveBeenCalled();
+    },
+  );
+
+  // As on a redirect that rejects the shell, middleware's own Location stays
+  // on the response, and the prerender writes the redirect's.
+  it("keeps middleware's Location on a prerender whose Suspense boundary caught a redirect()", async () => {
+    const common = createCommonOptions();
+
+    const { markers, response } = await recordPrerenderSpecialErrors(() =>
+      renderAppPageLifecycle({
+        ...common.options,
+        isPrerender: true,
+        isProduction: true,
+        loadSsrHandler: async () => ({
+          async handleSsr(_rscStream, _navigationContext, _fontData, ssrOptions) {
+            ssrOptions?.onSsrError?.(redirectError);
+            return createStream(["<html>layout and fallback</html>"]);
+          },
+        }),
+        middlewareContext: {
+          headers: new Headers({ location: "/middleware-location" }),
+          status: null,
+        },
+        renderToReadableStream: () => createStream(["page-flight-with-digest"]),
+        revalidateSeconds: 60,
+      }),
+    );
+
+    expect(response.status).toBe(307);
+    expect(response.headers.get("location")).toBe("/middleware-location");
+    expect(markers).toEqual([{ headers: { location: "/target" }, status: 307 }]);
+    await response.text();
+  });
+
+  it("prerenders a page that turns dynamic after a Suspense boundary caught its notFound() as a 200", async () => {
+    const common = createCommonOptions();
+    let dynamicUsed = false;
+
+    const { markers, response } = await recordPrerenderSpecialErrors(() =>
+      renderAppPageLifecycle({
+        ...common.options,
+        consumeDynamicUsage: () => dynamicUsed,
+        isPrerender: true,
+        isProduction: true,
+        loadSsrHandler: async () => ({
+          async handleSsr(_rscStream, _navigationContext, _fontData, ssrOptions) {
+            ssrOptions?.onSsrError?.(notFoundError);
+            dynamicUsed = true;
+            return createStream(["<html>layout and fallback</html>"]);
+          },
+        }),
+        peekDynamicUsage: () => dynamicUsed,
+        renderToReadableStream: () => createStream(["page-flight-with-digest"]),
+        revalidateSeconds: 60,
+      }),
+    );
+
+    expect(response.status).toBe(200);
+    expect(markers).toEqual([]);
+    expect(response.headers.get("cache-control")).toContain("no-store");
+    await response.text();
+  });
+
   // The boundary renders as its document streams, so its tagged fetches and
   // cacheLife() are known only once the document has been read.
   it("prerenders a notFound() boundary's tags and cacheLife", async () => {
@@ -2982,7 +3346,12 @@ describe("ISR storage of a page's special error", () => {
     await expect(response.text()).resolves.toBe("page:404");
   });
 
-  it("doesn't mark a special error from a speculative prerender", async () => {
+  // A page without segment config is prerendered speculatively. Next.js's
+  // build prerenders every page, and writes a status above 300 into the
+  // route's metadata, so its static notFound() is stored as a 404.
+  // Ported from Next.js: test/e2e/app-dir/cache-components/cache-components.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/cache-components/cache-components.test.ts
+  it("marks a special error from a speculative prerender as the page's own", async () => {
     const common = createCommonOptions();
 
     const { markers, response } = await recordPrerenderSpecialErrors(() =>
@@ -2997,7 +3366,31 @@ describe("ISR storage of a page's special error", () => {
     );
 
     expect(response.status).toBe(404);
-    expect(markers).toEqual([]);
+    expect(markers).toEqual([{ headers: {}, status: 404 }]);
+    expect(response.headers.get("cache-control") ?? "").not.toContain("no-store");
+    await expect(response.text()).resolves.toBe("page:404");
+  });
+
+  it("prerenders a speculative special error whose page reads a dynamic API after its shell rejected as no-store", async () => {
+    const common = createCommonOptions();
+    let dynamicUsed = false;
+
+    const response = await renderAppPageLifecycle({
+      ...common.options,
+      consumeDynamicUsage: () => dynamicUsed,
+      isPrerender: true,
+      isProduction: true,
+      isSpeculativePrerender: true,
+      loadSsrHandler: shellRejectingSsrHandler(notFoundError),
+      peekDynamicUsage: () => dynamicUsed,
+      renderToReadableStream: () =>
+        lateFlightStream(() => {
+          dynamicUsed = true;
+        }),
+    });
+
+    expect(response.status).toBe(404);
+    expect(response.headers.get("cache-control")).toContain("no-store");
     await response.text();
   });
 
@@ -3024,47 +3417,61 @@ describe("ISR storage of a page's special error", () => {
     await response.text();
   });
 
-  // Below a loading boundary the shell renders, so Next.js streams and stores
-  // a 200 document with the digest, and the page's RSC payload beside it.
-  it("stores a special error a Suspense boundary caught before the shell as a 200", async () => {
-    const common = createCommonOptions();
-    let capturedOnError: ((error: unknown, ...args: unknown[]) => void) | null = null;
+  // Below a loading boundary the shell renders. Next.js renders a static page
+  // whole before it answers, and stores the document with the digest and the
+  // page's RSC payload beside it with the error's status. A streamed miss has
+  // sent its 200, but stores that status.
+  // Ported from Next.js: test/e2e/prerendered-http-status-codes/index.test.ts
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/prerendered-http-status-codes/index.test.ts
+  it.each([
+    { name: "notFound()", error: notFoundError, status: 404, headers: undefined },
+    { name: "redirect()", error: redirectError, status: 307, headers: { location: "/target" } },
+  ])(
+    "stores a $name a Suspense boundary caught with its status",
+    async ({ error, status, headers }) => {
+      const common = createCommonOptions();
+      let capturedOnError: ((error: unknown, ...args: unknown[]) => void) | null = null;
 
-    const response = await renderAppPageLifecycle({
-      ...common.options,
-      isProduction: true,
-      loadSsrHandler: async () => ({
-        // The SSR handler captures the page's Flight payload for the store.
-        async handleSsr(_rscStream, _navigationContext, _fontData, ssrOptions) {
-          capturedOnError?.(notFoundError, null, null);
-          if (ssrOptions?.capturedRscDataRef && ssrOptions.sideStream) {
-            ssrOptions.capturedRscDataRef.value = new Response(ssrOptions.sideStream).arrayBuffer();
-          }
-          return {
-            htmlStream: createStream(["<html>loading</html>"]),
-            metadataReady: Promise.resolve(),
-            capturedRscData: ssrOptions?.capturedRscDataRef?.value ?? null,
-          };
+      const response = await renderAppPageLifecycle({
+        ...common.options,
+        isProduction: true,
+        loadSsrHandler: async () => ({
+          // The SSR handler captures the page's Flight payload for the store.
+          async handleSsr(_rscStream, _navigationContext, _fontData, ssrOptions) {
+            capturedOnError?.(error, null, null);
+            ssrOptions?.onSsrError?.(error);
+            if (ssrOptions?.capturedRscDataRef && ssrOptions.sideStream) {
+              ssrOptions.capturedRscDataRef.value = new Response(
+                ssrOptions.sideStream,
+              ).arrayBuffer();
+            }
+            return {
+              htmlStream: createStream(["<html>loading</html>"]),
+              metadataReady: Promise.resolve(),
+              capturedRscData: ssrOptions?.capturedRscDataRef?.value ?? null,
+            };
+          },
+        }),
+        renderToReadableStream(_element, opts) {
+          capturedOnError = opts.onError;
+          return createStream(["page-flight-with-digest"]);
         },
-      }),
-      renderToReadableStream(_element, opts) {
-        capturedOnError = opts.onError;
-        return createStream(["page-flight-with-digest"]);
-      },
-      revalidateSeconds: 60,
-    });
+        revalidateSeconds: 60,
+      });
 
-    expect(response.status).toBe(200);
-    expect(response.headers.get("x-vinext-cache")).toBe("MISS");
-    await expect(response.text()).resolves.toBe("<html>loading</html>");
-    await Promise.all(common.waitUntilPromises);
-    expect(common.renderPageSpecialError).not.toHaveBeenCalled();
-    const policy = { cacheControl: { revalidate: 60 }, tags: ["_N_T_/posts/post"] };
-    expect(readStoredEntries(common.isrSet)).toEqual({
-      "html:/posts/post": { html: "<html>loading</html>", policy, status: 200 },
-      "rsc:/posts/post": { html: "", policy, rsc: "page-flight-with-digest", status: 200 },
-    });
-  });
+      expect(response.status).toBe(200);
+      expect(response.headers.get("location")).toBeNull();
+      expect(response.headers.get("x-vinext-cache")).toBe("MISS");
+      await expect(response.text()).resolves.toBe("<html>loading</html>");
+      await Promise.all(common.waitUntilPromises);
+      expect(common.renderPageSpecialError).not.toHaveBeenCalled();
+      const policy = { cacheControl: { revalidate: 60 }, tags: ["_N_T_/posts/post"] };
+      expect(readStoredEntries(common.isrSet)).toEqual({
+        "html:/posts/post": { headers, html: "<html>loading</html>", policy, status },
+        "rsc:/posts/post": { headers, html: "", policy, rsc: "page-flight-with-digest", status },
+      });
+    },
+  );
 
   it("streams a special error a Suspense boundary caught on a force-dynamic page as a 200", async () => {
     const common = createCommonOptions();
@@ -3075,8 +3482,9 @@ describe("ISR storage of a page's special error", () => {
       isForceDynamic: true,
       isProduction: true,
       loadSsrHandler: async () => ({
-        async handleSsr() {
+        async handleSsr(_rscStream, _navigationContext, _fontData, ssrOptions) {
           capturedOnError?.(redirectError, null, null);
+          ssrOptions?.onSsrError?.(redirectError);
           return createStream(["<html>loading</html>"]);
         },
       }),
@@ -3152,7 +3560,7 @@ describe("ISR storage of a page's special error", () => {
 
     expect(common.renderPageSpecialError).toHaveBeenCalledWith(
       expect.objectContaining({ statusCode: 404 }),
-      { isCacheCandidate: true },
+      { isCacheCandidate: true, onRenderFailure: expect.any(Function) },
     );
   });
 
@@ -3540,23 +3948,28 @@ describe("ISR storage of a page's special error", () => {
       });
     });
 
-    it("stores a special error a Suspense boundary caught as a 200", async () => {
-      let cancelled = false;
+    // Ported from Next.js: test/e2e/prerendered-http-status-codes/index.test.ts
+    // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/prerendered-http-status-codes/index.test.ts
+    it("stores a special error a Suspense boundary caught with its status", async () => {
       const { common, response } = await renderRscMiss({
         flightError: notFoundError,
-        handleSsr: async () =>
-          new ReadableStream<Uint8Array>({
-            cancel() {
-              cancelled = true;
+        handleSsr: async (...args) => {
+          const ssrOptions = args[3] as { onSsrError: (error: unknown) => unknown };
+          // The document renders whole: its Suspense boundary catches the
+          // error after the shell.
+          return new ReadableStream<Uint8Array>({
+            pull(controller) {
+              ssrOptions.onSsrError(notFoundError);
+              controller.close();
             },
-          }),
+          });
+        },
       });
 
       await response.text();
       await Promise.all(common.waitUntilPromises);
-      expect(cancelled).toBe(true);
       expect(readStoredEntries(common.isrSet)).toEqual({
-        "rsc:/posts/post": { html: "", policy, rsc: "page-flight-with-digest", status: 200 },
+        "rsc:/posts/post": { html: "", policy, rsc: "page-flight-with-digest", status: 404 },
       });
     });
 
@@ -3906,27 +4319,18 @@ describe("static routes under the default revalidate = false", () => {
   });
 });
 
-describe("layoutFlags injection into RSC payload", () => {
+describe("outgoing RSC payload metadata", () => {
   function createRscOptions(overrides: {
-    cleanPathname?: string;
-    clientReuseManifest?: ClientReuseManifestParseResult;
     element?: Record<string, ReactNode>;
-    layoutParamAccess?: ReturnType<typeof createAppLayoutParamAccessTracker>;
-    layoutCount?: number;
     pageTags?: string[];
-    probeLayoutAt?: (index: number) => unknown;
-    classification?: LayoutClassificationOptions | null;
-    routePattern?: string;
-    skipDisposition?: ClientReuseManifestSkipDisposition;
   }) {
     let capturedElement: Record<string, unknown> | null = null;
 
     const options = {
-      cleanPathname: overrides.cleanPathname ?? "/test",
+      cleanPathname: "/test",
       clearRequestContext: vi.fn(),
       consumeDynamicUsage: vi.fn(() => false),
       createRscOnErrorHandler: () => () => {},
-      clientReuseManifest: overrides.clientReuseManifest,
       getDraftModeCookieHeader: () => null,
       getFontLinks: () => [],
       getFontPreloads: () => [],
@@ -3945,26 +4349,19 @@ describe("layoutFlags injection into RSC payload", () => {
       isrHtmlKey: (p: string) => `html:${p}`,
       isrRscKey: (p: string) => `rsc:${p}`,
       isrSet: vi.fn().mockResolvedValue(undefined),
-      layoutParamAccess: overrides.layoutParamAccess,
-      layoutCount: overrides.layoutCount ?? 0,
       loadSsrHandler: vi.fn(),
       middlewareContext: { headers: null, status: null },
       navigationParams: {},
       params: {},
-      probeLayoutAt: overrides.probeLayoutAt ?? (() => null),
       revalidateSeconds: null,
       renderErrorBoundaryResponse: async () => null,
-      renderLayoutSpecialError: async () => new Response("error", { status: 500 }),
       renderPageSpecialError: async () => new Response("error", { status: 500 }),
       renderToReadableStream(el: ReactNode | AppOutgoingElements) {
         capturedElement = captureRecord(el);
         return createStream(["flight-data"]);
       },
-      routePattern: overrides.routePattern ?? "/test",
-      runWithSuppressedHookWarning: <T>(probe: () => Promise<T>) => probe(),
+      routePattern: "/test",
       element: overrides.element ?? { "page:/test": "test-page" },
-      classification: overrides.classification,
-      skipDisposition: overrides.skipDisposition,
     };
 
     return {
@@ -3978,53 +4375,54 @@ describe("layoutFlags injection into RSC payload", () => {
     };
   }
 
-  it("injects __layoutFlags with 's' when classification detects a static layout", async () => {
-    const { options, getCapturedElement } = createRscOptions({
-      element: { "layout:/": "root-layout", "page:/test": "test-page" },
-      layoutCount: 1,
-      probeLayoutAt: () => null,
-      classification: {
-        getLayoutId: () => "layout:/",
-        buildTimeClassifications: null,
-        async runWithIsolatedDynamicScope(fn) {
-          const result = await fn();
-          return { result, dynamicDetected: false };
-        },
-      },
-    });
+  // A payload that leaves out the layouts its client holds is that client's
+  // alone, whatever the route's own cache policy.
+  it("never stores or shares a payload that left out layouts", async () => {
+    const render = async (element: Record<string, ReactNode>) => {
+      const common = createCommonOptions();
+      const response = await renderAppPageLifecycle({
+        ...common.options,
+        element,
+        isCacheCandidate: true,
+        isRscRequest: true,
+        revalidateSeconds: 60,
+      });
+      await response.text();
+      return response.headers.get("cache-control");
+    };
 
-    await renderAppPageLifecycle(options);
-    expect(getCapturedElement()[APP_LAYOUT_FLAGS_KEY]).toEqual({ "layout:/": "s" });
+    expect(await render({ "page:/test": "test-page" })).toContain("s-maxage=60");
+    expect(
+      await render({
+        [APP_SKIPPED_LAYOUT_IDS_KEY]: ["layout:/"],
+        "page:/test": "test-page",
+      }),
+    ).toBe("no-store, must-revalidate");
   });
 
-  it("injects __layoutFlags with 'd' for dynamic layouts", async () => {
-    const { options, getCapturedElement } = createRscOptions({
-      element: { "layout:/": "root-layout", "page:/test": "test-page" },
-      layoutCount: 1,
-      probeLayoutAt: () => null,
-      classification: {
-        getLayoutId: () => "layout:/",
-        buildTimeClassifications: null,
-        async runWithIsolatedDynamicScope(fn) {
-          const result = await fn();
-          return { result, dynamicDetected: true };
-        },
-      },
-    });
+  it("sends a partial payload the header its whole dynamic render sends", async () => {
+    const render = async (element: Record<string, ReactNode>) => {
+      const common = createCommonOptions();
+      const response = await renderAppPageLifecycle({
+        ...common.options,
+        element,
+        isForceDynamic: true,
+        isProduction: true,
+        isRscRequest: true,
+        isStaticEligible: false,
+      });
+      await response.text();
+      return response.headers.get("cache-control");
+    };
 
-    await renderAppPageLifecycle(options);
-    expect(getCapturedElement()[APP_LAYOUT_FLAGS_KEY]).toEqual({ "layout:/": "d" });
-  });
-
-  it("injects empty __layoutFlags when classification is not provided (backward compat)", async () => {
-    const { options, getCapturedElement } = createRscOptions({
-      element: { "layout:/": "root-layout", "page:/test": "test-page" },
-      layoutCount: 1,
-      probeLayoutAt: () => null,
-    });
-
-    await renderAppPageLifecycle(options);
-    expect(getCapturedElement()[APP_LAYOUT_FLAGS_KEY]).toEqual({});
+    const whole = await render({ "page:/test": "test-page" });
+    expect(whole).toBe("private, no-cache, no-store, max-age=0, must-revalidate");
+    expect(
+      await render({
+        [APP_SKIPPED_LAYOUT_IDS_KEY]: ["layout:/"],
+        "page:/test": "test-page",
+      }),
+    ).toBe(whole);
   });
 
   it("injects concrete artifact compatibility metadata from the render boundary", async () => {
@@ -4087,227 +4485,6 @@ describe("layoutFlags injection into RSC payload", () => {
     const outgoingPayload = getCapturedElement();
     expect(outgoingPayload).not.toHaveProperty("__renderObservation");
     expect(JSON.stringify(outgoingPayload)).not.toContain("_N_T_/(marketing)/pricing/page");
-  });
-
-  it("injects __layoutFlags for multiple independently classified layouts", async () => {
-    let callCount = 0;
-    const { options, getCapturedElement } = createRscOptions({
-      element: {
-        "layout:/": "root-layout",
-        "layout:/blog": "blog-layout",
-        "page:/blog/post": "post-page",
-      },
-      layoutCount: 2,
-      probeLayoutAt: () => null,
-      classification: {
-        getLayoutId: (index: number) => (index === 0 ? "layout:/" : "layout:/blog"),
-        buildTimeClassifications: null,
-        async runWithIsolatedDynamicScope(fn) {
-          callCount++;
-          const result = await fn();
-          // probeAppPageLayouts iterates from layoutCount-1 down to 0:
-          // call 1 → layout index 1 (blog) → dynamic
-          // call 2 → layout index 0 (root) → static
-          return { result, dynamicDetected: callCount === 1 };
-        },
-      },
-    });
-
-    await renderAppPageLifecycle(options);
-    expect(getCapturedElement()[APP_LAYOUT_FLAGS_KEY]).toEqual({
-      "layout:/": "s",
-      "layout:/blog": "d",
-    });
-  });
-
-  it("__layoutFlags includes flags for ALL layouts even when some are skipped", async () => {
-    const { options, getCapturedElement } = createRscOptions({
-      element: {
-        "layout:/": "root-layout",
-        "layout:/blog": "blog-layout",
-        "page:/blog/post": "post-page",
-      },
-      layoutCount: 2,
-      probeLayoutAt: () => null,
-      classification: {
-        getLayoutId: (index: number) => (index === 0 ? "layout:/" : "layout:/blog"),
-        buildTimeClassifications: null,
-        async runWithIsolatedDynamicScope(fn) {
-          const result = await fn();
-          return { result, dynamicDetected: false };
-        },
-      },
-    });
-
-    await renderAppPageLifecycle(options);
-    // layoutFlags must include ALL layout flags, even for skipped layouts
-    expect(getCapturedElement()[APP_LAYOUT_FLAGS_KEY]).toEqual({
-      "layout:/": "s",
-      "layout:/blog": "s",
-    });
-  });
-
-  it("applies enabled static-layout skip transport after preserving all layout flags", async () => {
-    const { options, getCapturedElement } = createRscOptions({
-      element: {
-        "layout:/": "root-layout",
-        "layout:/blog": "blog-layout",
-        "page:/blog/post": "post-page",
-      },
-      layoutCount: 2,
-      probeLayoutAt: () => null,
-      classification: {
-        getLayoutId: (index: number) => (index === 0 ? "layout:/" : "layout:/blog"),
-        buildTimeClassifications: null,
-        async runWithIsolatedDynamicScope(fn) {
-          const result = await fn();
-          return { result, dynamicDetected: false };
-        },
-      },
-      skipDisposition: {
-        code: "SKIP_STATIC_LAYOUT_VERIFIED",
-        enabled: true,
-        mode: "skipStaticLayout",
-        skippedEntryIds: ["layout:/blog"],
-      },
-    });
-
-    await renderAppPageLifecycle(options);
-    expect(getCapturedElement()["layout:/"]).toBe("root-layout");
-    expect(Object.hasOwn(getCapturedElement(), "layout:/blog")).toBe(false);
-    expect(getCapturedElement()["page:/blog/post"]).toBe("post-page");
-    expect(getCapturedElement()[APP_LAYOUT_FLAGS_KEY]).toEqual({
-      "layout:/": "s",
-      "layout:/blog": "s",
-    });
-  });
-
-  it("does not apply skip transport while producing an HTML response", async () => {
-    const common = createCommonOptions();
-    let capturedElement: Record<string, unknown> | null = null;
-
-    await renderAppPageLifecycle({
-      ...common.options,
-      element: {
-        "layout:/": "root-layout",
-        "layout:/blog": "blog-layout",
-        "page:/blog/post": "post-page",
-      },
-      layoutCount: 2,
-      classification: {
-        getLayoutId: (index: number) => (index === 0 ? "layout:/" : "layout:/blog"),
-        buildTimeClassifications: null,
-        async runWithIsolatedDynamicScope(fn) {
-          const result = await fn();
-          return { result, dynamicDetected: false };
-        },
-      },
-      isRscRequest: false,
-      renderToReadableStream(element) {
-        capturedElement = captureRecord(element);
-        return createStream(["flight-data"]);
-      },
-      skipDisposition: {
-        code: "SKIP_STATIC_LAYOUT_VERIFIED",
-        enabled: true,
-        mode: "skipStaticLayout",
-        skippedEntryIds: ["layout:/blog"],
-      },
-    });
-
-    if (capturedElement === null) {
-      throw new Error("Expected renderToReadableStream to be called");
-    }
-    expect(capturedElement["layout:/"]).toBe("root-layout");
-    expect(capturedElement["layout:/blog"]).toBe("blog-layout");
-    expect(capturedElement["page:/blog/post"]).toBe("post-page");
-  });
-
-  it("keeps the layout in the payload when final skip verification rejects dynamic usage", async () => {
-    const originalBuildId = process.env.__VINEXT_BUILD_ID;
-    process.env.__VINEXT_BUILD_ID = "deploy-test";
-    const layoutId = "layout:/blog";
-    const tracker = createAppLayoutParamAccessTracker();
-    const clientReuseManifest = createVerifiedStaticLayoutManifest({
-      deploymentVersion: "deploy-test",
-      layoutId,
-      rootBoundaryId: "/",
-      routeId: "route:/blog/hello",
-      routePattern: "/blog/[slug]",
-    });
-    const { options, getCapturedElement } = createRscOptions({
-      cleanPathname: "/blog/hello",
-      clientReuseManifest,
-      element: {
-        [APP_ROOT_LAYOUT_KEY]: "/",
-        [layoutId]: "blog-layout",
-        "page:/blog/hello": "post-page",
-      },
-      layoutCount: 1,
-      layoutParamAccess: tracker,
-      probeLayoutAt() {
-        return tracker.runLayoutProbe(layoutId, () => {
-          markDynamicUsage();
-        });
-      },
-      classification: {
-        getLayoutId: () => layoutId,
-        buildTimeClassifications: null,
-        isLayoutObservationDynamic: () => false,
-        async runWithIsolatedDynamicScope(fn) {
-          const result = await fn();
-          return { result, dynamicDetected: false };
-        },
-      },
-      routePattern: "/blog/[slug]",
-    });
-
-    try {
-      await runWithRequestContext(createRequestContext(), () => renderAppPageLifecycle(options));
-    } finally {
-      if (originalBuildId === undefined) {
-        delete process.env.__VINEXT_BUILD_ID;
-      } else {
-        process.env.__VINEXT_BUILD_ID = originalBuildId;
-      }
-    }
-
-    expect(getCapturedElement()[layoutId]).toBe("blog-layout");
-    expect(getCapturedElement()["page:/blog/hello"]).toBe("post-page");
-    expect(getCapturedElement()[APP_LAYOUT_FLAGS_KEY]).toEqual({ [layoutId]: "s" });
-    expect(Object.hasOwn(getCapturedElement(), APP_SKIPPED_LAYOUT_IDS_KEY)).toBe(false);
-  });
-
-  it("wire payload layoutFlags uses only the shorthand 's'/'d' values, never tagged reasons", async () => {
-    const { options, getCapturedElement } = createRscOptions({
-      element: {
-        "layout:/": "root-layout",
-        "layout:/admin": "admin-layout",
-        "page:/admin/users": "users-page",
-      },
-      layoutCount: 2,
-      probeLayoutAt: () => null,
-      classification: {
-        buildTimeClassifications: new Map([
-          [0, "static"],
-          [1, "dynamic"],
-        ]),
-        getLayoutId: (index: number) => (index === 0 ? "layout:/" : "layout:/admin"),
-        async runWithIsolatedDynamicScope(fn) {
-          const result = await fn();
-          return { result, dynamicDetected: false };
-        },
-      },
-    });
-
-    await renderAppPageLifecycle(options);
-
-    const wireFlags = getCapturedElement()[APP_LAYOUT_FLAGS_KEY];
-    expect(wireFlags).toEqual({ "layout:/": "s", "layout:/admin": "d" });
-
-    for (const [_id, flag] of Object.entries(wireFlags as Record<string, unknown>)) {
-      expect(flag === "s" || flag === "d").toBe(true);
-    }
   });
 });
 

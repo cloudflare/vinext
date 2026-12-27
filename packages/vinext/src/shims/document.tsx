@@ -56,6 +56,7 @@ export interface Head {
   context: HtmlProps;
 }
 
+// oxlint-disable-next-line typescript/no-unsafe-declaration-merging
 export class Head extends React.Component<HeadProps> {
   static contextType = HtmlContext;
 
@@ -132,6 +133,7 @@ export interface NextScript {
   context: HtmlProps;
 }
 
+// oxlint-disable-next-line typescript/no-unsafe-declaration-merging
 export class NextScript extends React.Component<OriginProps> {
   static contextType = HtmlContext;
 
@@ -174,6 +176,11 @@ function NextScriptPlaceholder(props: Record<string, string>): React.ReactElemen
     <span {...props} dangerouslySetInnerHTML={{ __html: getDocumentScriptsPlaceholder(token) }} />
   );
 }
+
+// `next/document` is CommonJS in Next.js with `__esModule` set
+// (packages/next/dist/pages/_document.js), so a CommonJS dependency's
+// `__importDefault(require("next/document")).default` is the `Document` class.
+export const __esModule = true;
 
 // oxlint-disable-next-line @typescript-eslint/no-empty-object-type
 export default class Document<P = {}> extends React.Component<DocumentProps & P> {

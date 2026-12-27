@@ -1,0 +1,5 @@
+{
+  "name": "app-strict-execution-order-fixture",
+  "private": true,
+  "type": "module"
+}

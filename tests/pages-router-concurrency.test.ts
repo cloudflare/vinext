@@ -3,7 +3,12 @@ import { build, type ViteDevServer } from "vite";
 import path from "node:path";
 import http from "node:http";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, PAGES_FIXTURE_DIR, startFixtureServer } from "./helpers.js";
+import {
+  createIsolatedFixture,
+  PAGES_FIXTURE_DIR,
+  startFixtureServer,
+  removeIsolatedFixture,
+} from "./helpers.js";
 
 const CONCURRENCY = 15;
 
@@ -151,8 +156,7 @@ describe("Pages Router prod concurrency isolation", () => {
       await new Promise<void>((resolve) => prodServer!.close(() => resolve()));
     }
     if (tmpDir) {
-      const fsp = await import("node:fs/promises");
-      await fsp.rm(tmpDir, { recursive: true, force: true });
+      await removeIsolatedFixture(tmpDir);
     }
   });
 

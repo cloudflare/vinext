@@ -6,6 +6,13 @@ import { describe, expect, it } from "vite-plus/test";
 import { resolveRuntimeEntryModule } from "../packages/vinext/src/entries/runtime-entry-module.js";
 import vinext, { type VinextOptions } from "../packages/vinext/src/index.js";
 
+async function loadVirtualModuleCode(server: ViteDevServer, id: string): Promise<string> {
+  const resolvedId = `\0${id}`;
+  expect((await server.pluginContainer.resolveId(id))?.id).toBe(resolvedId);
+  const loaded = await server.pluginContainer.load(resolvedId);
+  return typeof loaded === "string" ? loaded : (loaded?.code ?? "");
+}
+
 async function loadVirtualModule(
   root: string,
   id: string,
@@ -27,14 +34,17 @@ async function loadVirtualModule(
       logLevel: "silent",
     });
 
-    const resolved = await server.pluginContainer.resolveId(id);
-    expect(resolved?.id).toBe(`\0${id}`);
-
-    const loaded = await server.pluginContainer.load(resolved!.id);
-    return typeof loaded === "string" ? loaded : ((loaded as { code?: string })?.code ?? "");
+    return await loadVirtualModuleCode(server, id);
   } finally {
     await server?.close();
   }
+}
+
+// App Router dev servers regenerate route types in the background, so
+// `.next/types` and `next-env.d.ts` can still be landing in the root after
+// `server.close()`. Retry the removal instead of failing with ENOTEMPTY.
+function removeTempRoot(root: string): void {
+  fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
 }
 
 function loadUnifiedFetchHandler(
@@ -58,7 +68,7 @@ describe("unified Worker fetch handler", () => {
         'export { default } from "vinext/server/app-router-entry";',
       );
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      removeTempRoot(root);
     }
   });
 
@@ -75,7 +85,7 @@ describe("unified Worker fetch handler", () => {
         'export { default } from "vinext/server/pages-router-entry";',
       );
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      removeTempRoot(root);
     }
   });
 
@@ -107,7 +117,7 @@ describe("unified Worker fetch handler", () => {
         'export { default } from "vinext/server/app-router-entry";',
       );
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      removeTempRoot(root);
     }
   });
 
@@ -158,17 +168,20 @@ describe("unified Worker fetch handler", () => {
         logLevel: "silent",
       });
 
-      await expect(server.transformRequest(hostEntry)).resolves.toMatchObject({
-        code: expect.stringContaining("export { CacheMetadata }"),
+      // The App Router's Worker is its `rsc` environment; other environments
+      // (the browser, a Cloudflare auxiliary Worker) keep their own entry.
+      await expect(server.environments.rsc!.transformRequest(hostEntry)).resolves.toMatchObject({
+        // Vite SSR-transforms server environments' modules.
+        code: expect.stringContaining('__vite_ssr_exportName__("CacheMetadata"'),
       });
-      const workerEntry = await server.pluginContainer.resolveId("virtual:vinext-worker-entry");
-      expect(workerEntry?.id).toBe("\0virtual:vinext-worker-entry");
-      await expect(server.pluginContainer.load(workerEntry!.id)).resolves.toBe(
+      const clientEntry = await server.environments.client.transformRequest(hostEntry);
+      expect(clientEntry?.code).not.toContain("CacheMetadata");
+      await expect(loadVirtualModuleCode(server, "virtual:vinext-worker-entry")).resolves.toBe(
         'export { default } from "vinext/server/app-router-entry";',
       );
     } finally {
       await server?.close();
-      fs.rmSync(root, { recursive: true, force: true });
+      removeTempRoot(root);
     }
   });
 
@@ -205,7 +218,7 @@ describe("unified Worker fetch handler", () => {
         ).resolves.not.toMatchObject({ id: "\0virtual:vinext-worker-entry" });
       } finally {
         await server?.close();
-        fs.rmSync(root, { recursive: true, force: true });
+        removeTempRoot(root);
       }
     },
   );
@@ -242,7 +255,7 @@ describe("unified Worker fetch handler", () => {
           `export * from ${JSON.stringify(resolveRuntimeEntryModule(responseEntry))};\n`,
         );
       } finally {
-        fs.rmSync(root, { recursive: true, force: true });
+        removeTempRoot(root);
       }
     },
   );

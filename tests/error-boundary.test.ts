@@ -10,6 +10,7 @@
  * https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/error-boundary/error-boundary.test.ts
  */
 import { describe, it, expect, beforeAll, vi } from "vite-plus/test";
+import React from "react";
 
 // Mock next/navigation since it's a virtual module provided by the vinext plugin.
 // We only need usePathname for the NotFoundBoundary wrapper, not for the static
@@ -367,6 +368,7 @@ describe("RedirectBoundary digest classification", () => {
     getDerivedStateFromError(error: unknown): {
       redirect: string | null;
       redirectType: "push" | "replace" | null;
+      redirectError: unknown;
     };
   } | null = null;
 
@@ -384,6 +386,7 @@ describe("RedirectBoundary digest classification", () => {
     expect(RedirectErrorBoundaryClass?.getDerivedStateFromError(e)).toEqual({
       redirect: "/?auth=required",
       redirectType: "replace",
+      redirectError: e,
     });
   });
 
@@ -396,6 +399,7 @@ describe("RedirectBoundary digest classification", () => {
     expect(RedirectErrorBoundaryClass?.getDerivedStateFromError(e)).toEqual({
       redirect: "/login",
       redirectType: "push",
+      redirectError: e,
     });
   });
 
@@ -408,6 +412,7 @@ describe("RedirectBoundary digest classification", () => {
     expect(RedirectErrorBoundaryClass?.getDerivedStateFromError(e)).toEqual({
       redirect: "javascript:window.location.assign('/boom');",
       redirectType: "replace",
+      redirectError: e,
     });
   });
 
@@ -420,6 +425,7 @@ describe("RedirectBoundary digest classification", () => {
     expect(RedirectErrorBoundaryClass?.getDerivedStateFromError(e)).toEqual({
       redirect: "/docs%2Fguide%3Bpart",
       redirectType: "replace",
+      redirectError: e,
     });
   });
 
@@ -432,6 +438,7 @@ describe("RedirectBoundary digest classification", () => {
     expect(RedirectErrorBoundaryClass?.getDerivedStateFromError(e)).toEqual({
       redirect: "",
       redirectType: "replace",
+      redirectError: e,
     });
   });
 
@@ -470,6 +477,7 @@ describe("RedirectBoundary digest classification", () => {
     expect(RedirectErrorBoundaryClass?.getDerivedStateFromError(e)).toEqual({
       redirect: null,
       redirectType: null,
+      redirectError: null,
     });
   });
 });
@@ -511,36 +519,142 @@ describe("isRedirectToCurrentUrl", () => {
 });
 
 describe("RedirectBoundary reset", () => {
-  type RedirectState = {
-    redirect: string | null;
-    redirectType: "push" | "replace" | null;
-    previousResetKey: string | null;
-  };
-  let getDerivedStateFromProps:
-    | ((props: { resetKey?: string | null }, state: RedirectState) => RedirectState | null)
-    | null = null;
+  let mod: typeof import("../packages/vinext/src/shims/error-boundary.js");
 
   beforeAll(async () => {
-    const mod = await import("../packages/vinext/src/shims/error-boundary.js");
-    getDerivedStateFromProps = (props, state) =>
-      mod.RedirectErrorBoundary.getDerivedStateFromProps(props, state);
+    mod = await import("../packages/vinext/src/shims/error-boundary.js");
   });
 
   // A javascript: redirect is refused by the router, so HandleRedirect never
   // resets the boundary; navigating to another route must clear it.
   it("drops a pending redirect when the route reset key changes", () => {
-    const state: RedirectState = {
+    const state = {
       redirect: "javascript:alert(1)",
-      redirectType: "replace",
+      redirectType: "replace" as const,
+      redirectError: new Error("NEXT_REDIRECT"),
       previousResetKey: "/redirecting",
+      previousCommitId: 1,
     };
+    const getDerivedStateFromProps = (resetKey: string) =>
+      mod.RedirectErrorBoundary.getDerivedStateFromProps({ commitId: 1, resetKey }, state);
 
-    expect(getDerivedStateFromProps?.({ resetKey: "/redirecting" }, state)).toBeNull();
-    expect(getDerivedStateFromProps?.({ resetKey: "/trigger" }, state)).toEqual({
+    expect(getDerivedStateFromProps("/redirecting")).toBeNull();
+    expect(getDerivedStateFromProps("/trigger")).toEqual({
       redirect: null,
       redirectType: null,
+      redirectError: null,
       previousResetKey: "/trigger",
+      previousCommitId: 1,
     });
+  });
+});
+
+// Drives RedirectErrorBoundary's lifecycle methods by hand, as React would,
+// without a DOM renderer.
+describe("RedirectBoundary follows a redirect once per committed tree", () => {
+  type BoundaryProps = { children?: React.ReactNode; commitId?: number; resetKey?: string };
+  let mod: typeof import("../packages/vinext/src/shims/error-boundary.js");
+
+  beforeAll(async () => {
+    mod = await import("../packages/vinext/src/shims/error-boundary.js");
+  });
+
+  function createRedirectError(target: string) {
+    return createErrorWithDigest("NEXT_REDIRECT", `NEXT_REDIRECT;replace;${target};307;`);
+  }
+
+  function mountBoundary(props: BoundaryProps) {
+    const boundary = new mod.RedirectErrorBoundary(props);
+    // setState outside a renderer: apply the update straight away.
+    boundary.setState = (update) => {
+      boundary.state = { ...boundary.state, ...(update as object) };
+    };
+    return {
+      boundary,
+      catchError(error: unknown) {
+        boundary.state = {
+          ...boundary.state,
+          ...mod.RedirectErrorBoundary.getDerivedStateFromError(error),
+        };
+      },
+      receiveProps(nextProps: BoundaryProps) {
+        Reflect.set(boundary, "props", nextProps);
+        const derived = mod.RedirectErrorBoundary.getDerivedStateFromProps(
+          nextProps,
+          boundary.state,
+        );
+        if (derived) boundary.state = { ...boundary.state, ...derived };
+      },
+      /** The reset HandleRedirect calls once it follows the redirect, if rendered. */
+      renderedRedirect(): { redirect: string; reset: () => void } | null {
+        const element = boundary.render();
+        if (!React.isValidElement<{ redirect: string; reset: () => void }>(element)) return null;
+        return element.props;
+      },
+    };
+  }
+
+  // A newer navigation that supersedes the redirect navigation renders the
+  // boundary's reset while the redirecting tree is still mounted.
+  it("does not follow a redirect again when the same tree throws it after the reset", () => {
+    const tree = mountBoundary({ children: "redirecting page", commitId: 1, resetKey: "/redir" });
+    const error = createRedirectError("/redir/index");
+
+    tree.catchError(error);
+    const handle = tree.renderedRedirect();
+    expect(handle?.redirect).toBe("/redir/index");
+    handle?.reset();
+    expect(tree.boundary.render()).toBe("redirecting page");
+
+    tree.catchError(error);
+    expect(tree.boundary.render()).toBeNull();
+    // A client component's redirect() throws a new error each render.
+    tree.catchError(createRedirectError("/redir/index"));
+    expect(tree.boundary.render()).toBeNull();
+    // Re-rendering the same committed tree keeps it that way.
+    tree.receiveProps({ children: "redirecting page", commitId: 1, resetKey: "/redir" });
+    expect(tree.boundary.render()).toBeNull();
+  });
+
+  // A layout the client keeps across a navigation keeps its reset key and
+  // children; the newly committed tree is what renders it again.
+  it("renders the same children again once another tree commits, and follows the redirect", () => {
+    const children = "kept layout";
+    const tree = mountBoundary({ children, commitId: 1, resetKey: "/dash" });
+    const error = createRedirectError("/login");
+
+    tree.catchError(error);
+    tree.renderedRedirect()?.reset();
+    tree.catchError(error);
+    expect(tree.boundary.render()).toBeNull();
+
+    tree.receiveProps({ children, commitId: 2, resetKey: "/dash" });
+    expect(tree.boundary.render()).toBe(children);
+    tree.catchError(error);
+    expect(tree.renderedRedirect()?.redirect).toBe("/login");
+  });
+
+  // The root boundary has no reset key.
+  it("follows a redirect again from a later committed tree without a reset key", () => {
+    const tree = mountBoundary({ children: "redirecting layout", commitId: 1 });
+
+    tree.catchError(createRedirectError("/login"));
+    tree.renderedRedirect()?.reset();
+    tree.catchError(createRedirectError("/login"));
+    expect(tree.boundary.render()).toBeNull();
+
+    tree.receiveProps({ children: "next page", commitId: 2 });
+    expect(tree.boundary.render()).toBe("next page");
+    tree.catchError(createRedirectError("/login"));
+    expect(tree.renderedRedirect()?.redirect).toBe("/login");
+  });
+
+  it("keeps a pending redirect while the committed tree is the same", () => {
+    const tree = mountBoundary({ children: "redirecting page", commitId: 1, resetKey: "/redir" });
+
+    tree.catchError(createRedirectError("/redir/index"));
+    tree.receiveProps({ children: "re-rendered page", commitId: 1, resetKey: "/redir" });
+    expect(tree.renderedRedirect()?.redirect).toBe("/redir/index");
   });
 });
 
@@ -755,5 +869,234 @@ describe("NotFoundBoundary caught in the document", () => {
     );
     expect(render(outer)).toContain("outer not found");
     expect([...caught.rendered]).toEqual(["slot:team:/:0"]);
+  });
+
+  it("renders the page's forbidden or unauthorized boundary caught by its id", async () => {
+    const React = await import("react");
+    const { renderToString } = await import("react-dom/server");
+    const { ForbiddenBoundary, UnauthorizedBoundary } =
+      await import("../packages/vinext/src/shims/error-boundary.js");
+    const { withCaughtNotFoundBoundaries } =
+      await import("../packages/vinext/src/shims/caught-not-found-boundaries.js");
+    const caught = { ids: new Set(["page:403", "page:401"]), rendered: new Set<string>() };
+    type BoundaryComponent = React.ComponentType<{
+      caughtId?: string;
+      children?: React.ReactNode;
+      fallback: React.ReactNode;
+    }>;
+    const render = (boundary: unknown, caughtId?: string) =>
+      renderToString(
+        withCaughtNotFoundBoundaries(
+          caught,
+          React.createElement(
+            boundary as BoundaryComponent,
+            { caughtId, fallback: React.createElement("p", null, "caught") },
+            React.createElement("p", null, "children"),
+          ),
+        ),
+      );
+
+    expect(render(ForbiddenBoundary, "page:403")).toContain("caught");
+    expect(render(UnauthorizedBoundary, "page:401")).toContain("caught");
+    expect(render(ForbiddenBoundary, "page")).toContain("children");
+    expect(render(UnauthorizedBoundary)).toContain("children");
+    expect([...caught.rendered]).toEqual(["page:403", "page:401"]);
+  });
+});
+
+describe("the page entry the document renders", () => {
+  it("counts the shell error's copies only the page's subtree renders", async () => {
+    // Next.js wraps the whole children subtree in the page's boundary, so a
+    // Server Component the page renders throws to it as the page does. The
+    // RSC render can't tell that copy from a layout's child's or a slot's,
+    // so the document counts the copies only the page's entry renders, and
+    // the page's boundary catches only when every copy is one of them.
+    const React = await import("react");
+    const { renderToReadableStream } = await import("react-dom/server.edge");
+    const { loadCacheFlightCodec } = await import("./helpers/cache-flight-codec.js");
+    const { ElementsContext, Slot } = await import("../packages/vinext/src/shims/slot.js");
+    const { countPageEntryRejections, withRenderedPageEntry } =
+      await import("../packages/vinext/src/shims/caught-not-found-boundaries.js");
+    const { resolveAppPageCaughtAccessBoundaries } =
+      await import("../packages/vinext/src/server/app-page-execution.js");
+    const codec = loadCacheFlightCodec();
+    const h = React.createElement;
+    const signal = (status: number) => {
+      const digest = `NEXT_HTTP_ERROR_FALLBACK;${status}`;
+      throw Object.assign(new Error(digest), { digest });
+    };
+    const Thrower = ({ status }: { status: number }) => signal(status);
+    const AsyncThrower = async ({ status }: { status: number }) => {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      return signal(status);
+    };
+    const content = (id: string, child: React.ReactNode) =>
+      h("section", { id }, h("p", null, id), child);
+
+    const renderDocument = async (
+      status: number,
+      record: { page: React.ReactNode; layout: React.ReactNode; sidebar: React.ReactNode },
+    ) => {
+      const copies: unknown[] = [];
+      const elements = (await codec.createFromReadableStream(
+        codec.renderToReadableStream(record, {
+          onError: (error: unknown) => {
+            copies.push(error);
+            return (error as { digest?: string }).digest;
+          },
+        }),
+      )) as Record<string, unknown>;
+      const pageEntry: { id?: string; elements?: Record<string, unknown> } = {};
+      const document = withRenderedPageEntry(
+        pageEntry,
+        h(
+          ElementsContext.Provider,
+          { value: elements as never },
+          h(Slot, { id: "page", page: true }),
+          h(Slot, { id: "layout" }),
+          h(Slot, { id: "sidebar" }),
+        ),
+      );
+      const shellError = await renderToReadableStream(document, { onError() {} }).then(
+        () => null,
+        (error: unknown) => error,
+      );
+      expect(shellError).toMatchObject({ digest: `NEXT_HTTP_ERROR_FALLBACK;${status}` });
+      expect(pageEntry).toEqual({ id: "page", elements });
+      const count = countPageEntryRejections(pageEntry, shellError);
+      return {
+        count,
+        copies: copies.length,
+        caught: resolveAppPageCaughtAccessBoundaries(shellError, copies, {
+          catchesRouteSignals: true,
+          countPageRejections: () => count,
+        }),
+      };
+    };
+    const renderThrower = (thrower: "page" | "page-async" | "layout" | "sidebar") => {
+      const status = { page: 404, "page-async": 403, layout: 401, sidebar: 404 }[thrower];
+      const child = (at: string) =>
+        thrower === at
+          ? h(Thrower, { status })
+          : thrower === `${at}-async`
+            ? h(AsyncThrower, { status })
+            : null;
+      const Page = async () => content("page", child("page"));
+      return renderDocument(status, {
+        page: h(Page),
+        layout: content("layout", child("layout")),
+        sidebar: content("sidebar", child("sidebar")),
+      });
+    };
+
+    expect(await renderThrower("page")).toEqual({ count: 1, copies: 1, caught: ["page"] });
+    expect(await renderThrower("page-async")).toEqual({
+      count: 1,
+      copies: 1,
+      caught: ["page:403"],
+    });
+    // A layout's child component and a sibling slot's subtree render
+    // outside the page's entry.
+    expect(await renderThrower("layout")).toEqual({ count: 0, copies: 1, caught: null });
+    expect(await renderThrower("sidebar")).toEqual({ count: 0, copies: 1, caught: null });
+
+    // A layout's child inside a Suspense boundary leaves the shell to the
+    // page's copy, but it is a copy the page's entry doesn't render.
+    const Page = () => content("page", h(Thrower, { status: 404 }));
+    expect(
+      await renderDocument(404, {
+        page: h(Page),
+        layout: content(
+          "layout",
+          h(React.Suspense, { fallback: null }, h(Thrower, { status: 404 })),
+        ),
+        sidebar: null,
+      }),
+    ).toEqual({ count: 1, copies: 2, caught: null });
+
+    // Flight keeps a Set or a Map of children in the page's subtree.
+    const SetPage = () => content("page", new Set([h(Thrower, { status: 404 })]));
+    const MapPage = () => content("page", new Map([["child", h(AsyncThrower, { status: 403 })]]));
+    expect(await renderDocument(404, { page: h(SetPage), layout: null, sidebar: null })).toEqual({
+      count: 1,
+      copies: 1,
+      caught: ["page"],
+    });
+    expect(await renderDocument(403, { page: h(MapPage), layout: null, sidebar: null })).toEqual({
+      count: 1,
+      copies: 1,
+      caught: ["page:403"],
+    });
+
+    // An element the layout and the page share renders one copy in both.
+    const shared = h(Thrower, { status: 404 });
+    const SharingPage = () => content("page", shared);
+    const sharing = await renderDocument(404, {
+      page: h(SharingPage),
+      layout: content("layout", shared),
+      sidebar: null,
+    });
+    expect(sharing).toEqual({ count: 0, copies: 1, caught: null });
+  });
+
+  it("counts nothing it can't read, and walks a deep or cyclic payload", async () => {
+    const { countPageEntryRejections } =
+      await import("../packages/vinext/src/shims/caught-not-found-boundaries.js");
+    const digest = "NEXT_HTTP_ERROR_FALLBACK;404";
+    const error = Object.assign(new Error(digest), { digest });
+    // A settled chunk, as the Flight client marks a rejected one.
+    const rejected = Object.assign(Promise.reject(error), { status: "rejected", reason: error });
+    rejected.catch(() => {});
+    let deep: unknown = rejected;
+    for (let depth = 0; depth < 100_000; depth++) deep = [{ children: deep }];
+    const cyclic: Record<string, unknown> = { rejected };
+    cyclic.self = cyclic;
+    const unreadable = new Proxy(
+      {},
+      {
+        get() {
+          throw new Error("unreadable");
+        },
+      },
+    );
+
+    expect(countPageEntryRejections({ id: "page", elements: { page: deep } }, error)).toBe(1);
+    expect(countPageEntryRejections({ id: "page", elements: { page: cyclic } }, error)).toBe(1);
+    expect(
+      countPageEntryRejections({ id: "page", elements: { page: cyclic, layout: rejected } }, error),
+    ).toBe(0);
+    expect(
+      countPageEntryRejections({ id: "page", elements: { page: [unreadable, rejected] } }, error),
+    ).toBe(0);
+    expect(countPageEntryRejections({}, error)).toBe(0);
+  });
+
+  it("records only the Slot that renders the route's page", async () => {
+    const React = await import("react");
+    const { renderToString } = await import("react-dom/server");
+    const { ElementsContext, Slot } = await import("../packages/vinext/src/shims/slot.js");
+    const { withRenderedPageEntry } =
+      await import("../packages/vinext/src/shims/caught-not-found-boundaries.js");
+    const h = React.createElement;
+    const elements = { layout: h("p", null, "layout"), page: h("p", null, "page") };
+    const pageEntry: { id?: string; elements?: Record<string, unknown> } = {};
+    renderToString(
+      withRenderedPageEntry(
+        pageEntry,
+        h(ElementsContext.Provider, { value: elements as never }, h(Slot, { id: "layout" })),
+      ),
+    );
+    expect(pageEntry).toEqual({});
+    renderToString(
+      withRenderedPageEntry(
+        pageEntry,
+        h(
+          ElementsContext.Provider,
+          { value: elements as never },
+          h(Slot, { id: "page", page: true }),
+        ),
+      ),
+    );
+    expect(pageEntry).toEqual({ id: "page", elements });
   });
 });

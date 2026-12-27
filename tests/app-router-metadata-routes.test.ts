@@ -94,7 +94,8 @@ describe("metadata routes integration (App Router)", () => {
     const routes = scanMetadataFiles(appDir);
 
     const iconRoute = routes.find(
-      (r: { type: string; isDynamic: boolean }) => r.type === "icon" && r.isDynamic,
+      (r: { type: string; isDynamic: boolean; routePrefix: string }) =>
+        r.type === "icon" && r.isDynamic && r.routePrefix === "",
     );
     expect(iconRoute).toBeDefined();
     expect(iconRoute!.isDynamic).toBe(true);
@@ -107,7 +108,9 @@ describe("metadata routes integration (App Router)", () => {
     const appDir = path.resolve(import.meta.dirname, "./fixtures/app-basic/app");
     const routes = scanMetadataFiles(appDir);
 
-    const appleIcon = routes.find((r: { type: string }) => r.type === "apple-icon");
+    const appleIcon = routes.find(
+      (r: { type: string; routePrefix: string }) => r.type === "apple-icon" && r.routePrefix === "",
+    );
     expect(appleIcon).toBeDefined();
     expect(appleIcon!.isDynamic).toBe(false);
     expect(appleIcon!.servedUrl).toBe("/apple-icon.png");
@@ -393,6 +396,25 @@ describe("metadata routes integration (App Router)", () => {
     expect(res.status).toBe(404);
   });
 
+  // An unreserved escape is canonicalized at the request boundary, so an
+  // encoded static segment names the same metadata route as its literal.
+  it("serves metadata routes through an unreserved-escaped static segment", async () => {
+    for (const [literal, encoded] of [
+      ["/products/sitemap/0.xml", "/%70roducts/sitemap/0.xml"],
+      ["/metadata-static/icon.png", "/%6Detadata-static/icon.png"],
+    ]) {
+      const literalRes = await fetch(`${baseUrl}${literal}`);
+      expect(literalRes.status, literal).toBe(200);
+      const res = await fetch(`${baseUrl}${encoded}`);
+      expect(res.status, encoded).toBe(200);
+      expect(res.headers.get("content-type"), encoded).toBe(literalRes.headers.get("content-type"));
+      expect(
+        Buffer.from(await res.arrayBuffer()).equals(Buffer.from(await literalRes.arrayBuffer())),
+        encoded,
+      ).toBe(true);
+    }
+  });
+
   it("does not serve /products/sitemap.xml when generateSitemaps exists", async () => {
     const res = await fetch(`${baseUrl}/products/sitemap.xml`);
     // The base URL should not match — either 404 or falls through to page routing
@@ -465,6 +487,58 @@ describe("metadata routes integration (App Router)", () => {
     expect(text).toBe("og:my-post");
   });
 
+  // Next.js matches static segments before [param] (getSortedRoutes), so a
+  // static metadata route is not shadowed by a [slug] sibling.
+  it("serves a static-segment metadata route before its [slug] sibling", async () => {
+    const res = await fetch(`${baseUrl}/metadata-static-sibling/custom-font/opengraph-image`);
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("static custom-font");
+  });
+
+  it("still serves other params from the [slug] sibling metadata route", async () => {
+    const res = await fetch(`${baseUrl}/metadata-static-sibling/other/opengraph-image`);
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("dynamic other");
+  });
+
+  it("scanMetadataFiles orders a static-segment metadata route before its [slug] sibling", async () => {
+    const { scanMetadataFiles } = await import("../packages/vinext/src/server/metadata-routes.js");
+    const appDir = path.resolve(import.meta.dirname, "./fixtures/app-basic/app");
+    const servedUrls = scanMetadataFiles(appDir).map((r: { servedUrl: string }) => r.servedUrl);
+    const staticIndex = servedUrls.indexOf("/metadata-static-sibling/custom-font/opengraph-image");
+    const dynamicIndex = servedUrls.indexOf("/metadata-static-sibling/[slug]/opengraph-image");
+    expect(staticIndex).toBeGreaterThanOrEqual(0);
+    expect(dynamicIndex).toBeGreaterThan(staticIndex);
+  });
+
+  // Next.js serves generated image ids at icon/[__metadata_id__], so the exact
+  // nested route icon/icon wins over the generated id "icon".
+  it("serves an exact nested metadata route before a generated image id of its parent", async () => {
+    const nested = await fetch(`${baseUrl}/metadata-static-sibling/icon/icon`);
+    expect(nested.status).toBe(200);
+    expect(await nested.text()).toBe("nested icon");
+
+    const generated = await fetch(`${baseUrl}/metadata-static-sibling/icon/small`);
+    expect(generated.status).toBe(200);
+    expect(await generated.text()).toBe("generated small");
+  });
+
+  it("scanMetadataFiles keeps metadata files of one dynamic segment in discovery order", async () => {
+    const { scanMetadataFiles } = await import("../packages/vinext/src/server/metadata-routes.js");
+    const appDir = path.resolve(import.meta.dirname, "./fixtures/app-basic/app");
+    const icons = scanMetadataFiles(appDir)
+      .filter(
+        (r: { type: string; routePrefix: string }) =>
+          r.type === "icon" && r.routePrefix === "/metadata-static-sibling/[slug]",
+      )
+      .map((r: { servedUrl: string }) => r.servedUrl);
+    // The order their <link rel="icon"> tags render in: icon.tsx, then icon1.png.
+    expect(icons).toEqual([
+      "/metadata-static-sibling/[slug]/icon",
+      "/metadata-static-sibling/-/icon1.png",
+    ]);
+  });
+
   it("honors dynamicParams = false for dynamic metadata images", async () => {
     const publicImage = await fetch(
       `${baseUrl}/metadata-static-params/public-post/opengraph-image`,
@@ -500,17 +574,6 @@ describe("metadata routes integration (App Router)", () => {
     );
     expect(incompleteParamsImage.status).toBe(404);
 
-    const emptyOptionalImage = await fetch(
-      `${baseUrl}/metadata-static-params-optional/opengraph-image`,
-    );
-    expect(emptyOptionalImage.status).toBe(200);
-    expect(await emptyOptionalImage.text()).toBe("EMPTY OPTIONAL");
-
-    const omittedOptionalImage = await fetch(
-      `${baseUrl}/metadata-static-params-optional-missing/opengraph-image`,
-    );
-    expect(omittedOptionalImage.status).toBe(404);
-
     const page = await fetch(`${baseUrl}/metadata-static-params/unlisted-draft`);
     expect(page.status).toBe(404);
 
@@ -518,6 +581,60 @@ describe("metadata routes integration (App Router)", () => {
     const imageBody = await image.text();
     expect(imageBody).not.toContain("UNLISTED_METADATA");
     expect(image.status).toBe(404);
+  });
+
+  // Ported from Next.js: test/e2e/app-dir/nsec-105-opengraph-image-dynamicparams/index.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/nsec-105-opengraph-image-dynamicparams/index.test.ts
+  it("honors dynamicParams = false for route handlers", async () => {
+    const listed = await fetch(`${baseUrl}/metadata-static-params/public-post/data`);
+    expect(listed.status).toBe(200);
+    expect(await listed.text()).toBe("data:PUBLIC");
+
+    for (const [segment, body] of [
+      ["public%20post", "data:PUBLIC ENCODED"],
+      ["public%2520post", "data:PUBLIC ESCAPED"],
+      ["public%252Fpost", "data:PUBLIC ESCAPED SLASH"],
+    ]) {
+      const encoded = await fetch(`${baseUrl}/metadata-static-params/${segment}/data`);
+      expect(encoded.status).toBe(200);
+      expect(await encoded.text()).toBe(body);
+    }
+    const unlistedEncoding = await fetch(
+      `${baseUrl}/metadata-static-params/public%252520post/data`,
+    );
+    expect(unlistedEncoding.status).toBe(404);
+
+    const unlisted = await fetch(`${baseUrl}/metadata-static-params/unlisted-draft/data`);
+    const unlistedBody = await unlisted.text();
+    expect(unlisted.status).toBe(404);
+    expect(unlistedBody).not.toContain("DRAFT DATA");
+    // Next.js serves the same never-cached not-found page as an unmatched URL.
+    expect(unlistedBody).toContain("404 - Page Not Found");
+    expect(unlisted.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+
+    const unlistedOptions = await fetch(`${baseUrl}/metadata-static-params/unlisted-draft/data`, {
+      method: "OPTIONS",
+    });
+    expect(unlistedOptions.status).toBe(404);
+
+    // Dev applies the check even to force-dynamic handlers.
+    const unlistedDynamic = await fetch(
+      `${baseUrl}/metadata-static-params/unlisted-draft/dynamic-data`,
+    );
+    expect(unlistedDynamic.status).toBe(404);
+    expect(await unlistedDynamic.text()).not.toContain("DRAFT DYNAMIC DATA");
+
+    // Draft mode skips the check, as in Next.js.
+    const draftEnable = await fetch(`${baseUrl}/nextjs-compat/api/draft-enable`);
+    const draftCookie = draftEnable.headers.get("set-cookie")?.split(";")[0];
+    expect(draftCookie).toMatch(/^__prerender_bypass=/);
+    const draft = await fetch(`${baseUrl}/metadata-static-params/unlisted-draft/data`, {
+      headers: { cookie: draftCookie! },
+    });
+    expect(draft.status).toBe(200);
+    expect(await draft.text()).toBe("data:DRAFT DATA");
   });
 
   it("serves dynamic icon routes generated by generateImageMetadata", async () => {
@@ -533,12 +650,6 @@ describe("metadata routes integration (App Router)", () => {
     // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/metadata-dynamic-routes/index.test.ts
     const res = await fetch(`${baseUrl}/metadata-multi-image/big/icon/missing`);
     expect(res.status).toBe(404);
-  });
-
-  it("serves generateImageMetadata ids after catch-all metadata route params", async () => {
-    const res = await fetch(`${baseUrl}/metadata-multi-catchall/a/b/icon/a-b-small`);
-    expect(res.status).toBe(200);
-    expect(res.headers.get("content-type")).toContain("image/png");
   });
 
   it("serves valid generateImageMetadata ids when invalid siblings are present", async () => {

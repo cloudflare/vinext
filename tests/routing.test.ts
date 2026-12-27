@@ -18,6 +18,10 @@ import {
   type AppRoute,
 } from "../packages/vinext/src/routing/app-router.js";
 import { toSlash } from "pathslash";
+import {
+  routeSourceOptimizeEntries,
+  scanWithExtensions,
+} from "../packages/vinext/src/routing/file-matcher.js";
 
 /** Expected canonical (forward-slash) path for router-output assertions. */
 function canonical(base: string, relativePath = ""): string {
@@ -109,6 +113,60 @@ describe("pagesRouter - route discovery", () => {
     expect(aboutIndex).not.toBe(-1);
     expect(postIndex).not.toBe(-1);
     expect(aboutIndex).toBeLessThan(postIndex);
+  });
+
+  // Ported from Next.js: test/e2e/404-page/404-page.test.ts
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/404-page/404-page.test.ts
+  // Next.js never treats TypeScript declaration files as pages
+  // (build/route-discovery.ts createPagesMapping, and Turbopack's
+  // crates/next-core/src/pages_structure.rs).
+  it("ignores TypeScript declaration files", async () => {
+    const routes = await pagesRouter(FIXTURE_DIR);
+
+    expect(routes.map((r) => r.pattern)).not.toContain("/declaration-file.d");
+    expect(routes.filter((r) => r.filePath.endsWith(".d.ts"))).toEqual([]);
+  });
+
+  // Webpack only skips declaration files when `ts` is a page extension
+  // (createPagesMapping), so an explicit `d.ts` page extension still routes them.
+  it("routes TypeScript declaration files when `ts` is not a page extension", async () => {
+    const routes = await pagesRouter(FIXTURE_DIR, ["d.ts"]);
+
+    expect(routes.map((r) => r.pattern)).toContain("/declaration-file");
+  });
+
+  // Webpack's app loader resolves layout.d.ts through pageExtensions, so only
+  // page and route scans skip declaration files.
+  it("keeps declaration files in layout scans", async () => {
+    const appDir = path.resolve(
+      import.meta.dirname,
+      "fixtures/check-declaration-page-extensions/app",
+    );
+    const scan = async (stem: string, options?: { keepDeclarationFiles?: boolean }) => {
+      const files: string[] = [];
+      for await (const file of scanWithExtensions(
+        stem,
+        appDir,
+        ["ts", "d.ts"],
+        undefined,
+        options,
+      )) {
+        files.push(file);
+      }
+      return files.sort();
+    };
+
+    expect(await scan("**/page")).toEqual(["page.ts"]);
+    expect(await scan("**/layout", { keepDeclarationFiles: true })).toEqual(["layout.d.ts"]);
+  });
+
+  // The dependency scan can't parse every declaration file, so none of them
+  // are optimizer entries.
+  it("keeps declaration files out of optimizer entries", () => {
+    expect(routeSourceOptimizeEntries("pages")).toEqual([
+      "pages/**/*.{tsx,jsx,js}",
+      "pages/**/!(.*|*.d).ts",
+    ]);
   });
 
   it("ignores _app.tsx and _document.tsx", async () => {
@@ -1667,6 +1725,46 @@ describe("matchAppRoute - URL matching", () => {
     });
   });
 
+  it("finds every error file on a slot's active branch", async () => {
+    await withTempDir("vinext-app-slot-errors-", async (tmpDir) => {
+      const appDir = path.join(tmpDir, "app");
+      const teamDir = path.join(appDir, "@team");
+
+      await mkdir(path.join(teamDir, "x", "[id]"), { recursive: true });
+      await mkdir(path.join(appDir, "x", "[id]"), { recursive: true });
+      await mkdir(path.join(appDir, "y"), { recursive: true });
+
+      await writeFile(path.join(appDir, "layout.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "x", "[id]", "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "y", "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(teamDir, "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(teamDir, "default.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(teamDir, "error.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(teamDir, "x", "[id]", "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(teamDir, "x", "[id]", "error.tsx"), EMPTY_PAGE);
+
+      invalidateAppRouteCache();
+      const routes = await appRouter(appDir);
+      const teamSlot = (pattern: string) =>
+        routes
+          .find((route) => route.pattern === pattern)
+          ?.parallelSlots.find((slot) => slot.name === "team");
+
+      const active = teamSlot("/x/:id");
+      expect(active?.errorPaths).toEqual([
+        canonical(path.join(teamDir, "error.tsx")),
+        canonical(path.join(teamDir, "x", "[id]", "error.tsx")),
+      ]);
+      expect(active?.errorTreePositions).toEqual([0, 2]);
+
+      // A default branch keeps only the slot root's error.
+      const fallback = teamSlot("/y");
+      expect(fallback?.errorPaths).toEqual([canonical(path.join(teamDir, "error.tsx"))]);
+      expect(fallback?.errorTreePositions).toEqual([0]);
+    });
+  });
+
   it("keeps source-route not-found ownership for slot-less sibling intercepts", async () => {
     await withTempDir("vinext-app-sibling-intercept-not-found-", async (tmpDir) => {
       const appDir = path.join(tmpDir, "app");
@@ -1694,7 +1792,7 @@ describe("matchAppRoute - URL matching", () => {
     });
   });
 
-  it("records a sibling intercept's own forbidden and unauthorized boundaries", async () => {
+  it("records a sibling intercept's own error, forbidden and unauthorized boundaries", async () => {
     await withTempDir("vinext-app-sibling-intercept-access-", async (tmpDir) => {
       const appDir = path.join(tmpDir, "app");
       const sourceDir = path.join(appDir, "feed");
@@ -1705,8 +1803,11 @@ describe("matchAppRoute - URL matching", () => {
       await writeFile(path.join(appDir, "layout.tsx"), EMPTY_PAGE);
       await writeFile(path.join(sourceDir, "page.tsx"), EMPTY_PAGE);
       await writeFile(path.join(sourceDir, "forbidden.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(sourceDir, "error.tsx"), EMPTY_PAGE);
       await writeFile(path.join(interceptDir, "forbidden.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(interceptDir, "error.tsx"), EMPTY_PAGE);
       await writeFile(path.join(interceptDir, "[id]", "unauthorized.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(interceptDir, "[id]", "error.tsx"), EMPTY_PAGE);
       await writeFile(path.join(interceptDir, "[id]", "page.tsx"), EMPTY_PAGE);
       await writeFile(path.join(sourceDir, "photo", "[id]", "page.tsx"), EMPTY_PAGE);
 
@@ -1724,6 +1825,74 @@ describe("matchAppRoute - URL matching", () => {
         canonical(path.join(interceptDir, "[id]", "unauthorized.tsx")),
       );
       expect(intercept?.unauthorizedTreePosition).toBe(2);
+      expect(intercept?.forbiddenPaths).toEqual([
+        canonical(path.join(interceptDir, "forbidden.tsx")),
+      ]);
+      expect(intercept?.forbiddenTreePositions).toEqual([1]);
+      expect(intercept?.unauthorizedPaths).toEqual([
+        canonical(path.join(interceptDir, "[id]", "unauthorized.tsx")),
+      ]);
+      expect(intercept?.unauthorizedTreePositions).toEqual([2]);
+      // The source segment's error.tsx stays the source route's.
+      expect(intercept?.errorPaths).toEqual([
+        canonical(path.join(interceptDir, "error.tsx")),
+        canonical(path.join(interceptDir, "[id]", "error.tsx")),
+      ]);
+      expect(intercept?.errorTreePositions).toEqual([1, 2]);
+    });
+  });
+
+  it("records a slot intercept's own error, forbidden and unauthorized boundaries", async () => {
+    await withTempDir("vinext-app-slot-intercept-access-", async (tmpDir) => {
+      const appDir = path.join(tmpDir, "app");
+      const slotDir = path.join(appDir, "feed", "@modal");
+      const interceptDir = path.join(slotDir, "(.)photo");
+
+      await mkdir(path.join(interceptDir, "[id]"), { recursive: true });
+      await mkdir(path.join(appDir, "feed", "photo", "[id]"), { recursive: true });
+      await writeFile(path.join(appDir, "layout.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "feed", "layout.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "feed", "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(slotDir, "default.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(slotDir, "forbidden.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(interceptDir, "forbidden.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(interceptDir, "[id]", "unauthorized.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(interceptDir, "[id]", "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(slotDir, "error.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(interceptDir, "[id]", "error.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "feed", "photo", "[id]", "page.tsx"), EMPTY_PAGE);
+
+      invalidateAppRouteCache();
+      const routes = await appRouter(appDir);
+      const sourceRoute = routes.find((route) => route.pattern === "/feed");
+      const intercept = sourceRoute?.parallelSlots
+        .find((slot) => slot.name === "modal")
+        ?.interceptingRoutes.find((candidate) => candidate.targetPattern === "/feed/photo/:id");
+
+      // Positions count from the slot, as for its not-found files: the slot
+      // root is 0, (.)photo is 1, [id] is 2. The singular fields keep the
+      // nearest boundary; the arrays keep every one so each segment gets its
+      // own.
+      expect(intercept?.forbiddenPath).toBe(canonical(path.join(interceptDir, "forbidden.tsx")));
+      expect(intercept?.forbiddenTreePosition).toBe(1);
+      expect(intercept?.forbiddenPaths).toEqual([
+        canonical(path.join(slotDir, "forbidden.tsx")),
+        canonical(path.join(interceptDir, "forbidden.tsx")),
+      ]);
+      expect(intercept?.forbiddenTreePositions).toEqual([0, 1]);
+      expect(intercept?.unauthorizedPath).toBe(
+        canonical(path.join(interceptDir, "[id]", "unauthorized.tsx")),
+      );
+      expect(intercept?.unauthorizedTreePosition).toBe(2);
+      expect(intercept?.unauthorizedPaths).toEqual([
+        canonical(path.join(interceptDir, "[id]", "unauthorized.tsx")),
+      ]);
+      expect(intercept?.unauthorizedTreePositions).toEqual([2]);
+      expect(intercept?.errorPaths).toEqual([
+        canonical(path.join(slotDir, "error.tsx")),
+        canonical(path.join(interceptDir, "[id]", "error.tsx")),
+      ]);
+      expect(intercept?.errorTreePositions).toEqual([0, 2]);
     });
   });
 

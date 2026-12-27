@@ -2,6 +2,7 @@
 // https://github.com/amannn/next-intl/blob/v4.11.1/examples/example-app-router/tests/main.spec.ts
 // Runs against a Cloudflare production build of tests/fixtures/cf-next-intl-example.
 import {expect, test as it} from '@playwright/test';
+import {waitForAppRouterHydration as waitForHydration} from '../helpers';
 
 it('handles i18n routing', async ({page}) => {
   await page.goto('/');
@@ -10,6 +11,7 @@ it('handles i18n routing', async ({page}) => {
   // A cookie remembers the last locale
   await page.goto('/de');
   await page.goto('/');
+  await waitForHydration(page);
   await expect(page).toHaveURL('/de');
   await page
     .getByRole('combobox', {name: 'Sprache ändern'})
@@ -77,12 +79,29 @@ it('can be used to localize the page', async ({page}) => {
   await expect(page.getByRole('heading', {name: 'next-intl Beispiel'})).toBeVisible();
 });
 
+// vinext: the fixture precompiles its catalogs (`messages.precompile`), and
+// next-intl then only formats messages its catalog loader compiled. Raw
+// catalogs would render the ICU source, e.g. `{locale, select, …}`.
+// https://github.com/cloudflare/vinext/issues/4303
+it('formats arguments and rich text from precompiled catalogs', async ({
+  page
+}) => {
+  await page.goto('/en');
+  const select = page.getByRole('combobox', {name: 'Change language'});
+  await expect(select.getByRole('option')).toHaveText(['English', 'Deutsch']);
+  await expect(page.locator('code', {hasText: 'next-intl'})).toBeVisible();
+
+  await page.goto('/de/pfadnamen');
+  await expect(page.locator('code', {hasText: '/de/pfadnamen'})).toBeVisible();
+});
+
 it('sets a cookie when necessary', async ({page}) => {
   function getCookieValue() {
     return page.evaluate(() => document.cookie);
   }
 
   const response = await page.goto('/en');
+  await waitForHydration(page);
   expect(await response?.headerValue('set-cookie')).toBe(null);
 
   await page

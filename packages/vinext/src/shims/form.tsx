@@ -35,11 +35,12 @@ import { useMergedRef } from "./use-merged-ref.js";
 import {
   getMountedSlotsHeader,
   getPrefetchInterceptionContext,
+  getPrefetchInterceptionSource,
   getPrefetchedUrls,
   hasPrefetchCacheEntryForNavigation,
   navigateClientSide,
   prefetchRscResponse,
-} from "./navigation.js";
+} from "./app-router-navigation.js";
 import { assertSafeNavigationUrl } from "./url-safety.js";
 import { withBasePath } from "./url-utils.js";
 import { createRscRequestHeaders, createRscRequestUrl } from "../server/app-rsc-cache-busting.js";
@@ -326,10 +327,10 @@ const Form = forwardRef(function Form(props: FormProps, ref: ForwardedRef<HTMLFo
               // navigation later looks up matches what we prefetch here. Without
               // this, intercepted routes or pages with mounted parallel slots
               // would key under a different context and miss the cached payload.
-              // (See link.tsx:373-389 and navigation.ts:1909-1916.) The context
+              // (See link.tsx and app-router-navigation.ts.) The context
               // is captured now; the interception context, which reads the
               // RouteManifest, resolves from it once the manifest has loaded.
-              const currentPathname = window.location.pathname;
+              const interceptionSource = getPrefetchInterceptionSource();
               const resolvedAction = new URL(actionHref, window.location.href);
               const prefetchHref = resolvedAction.pathname + resolvedAction.search;
               const mountedSlotsHeader = getMountedSlotsHeader();
@@ -337,7 +338,7 @@ const Form = forwardRef(function Form(props: FormProps, ref: ForwardedRef<HTMLFo
               if (routeManifestLoad !== null && !(await routeManifestLoad)) return;
               const interceptionContext = getPrefetchInterceptionContext(
                 prefetchHref,
-                currentPathname,
+                interceptionSource,
               );
               const headers = createRscRequestHeaders({
                 interceptionContext,
@@ -350,11 +351,20 @@ const Form = forwardRef(function Form(props: FormProps, ref: ForwardedRef<HTMLFo
               const cacheKey = AppElementsWire.encodeCacheKey(rscUrl, interceptionContext);
               // Dedup: skip if already in-flight or a fresh cache entry exists,
               // matching the gate link.tsx applies to avoid double-fetching a
-              // payload that a nearby <Link> already prefetched.
+              // payload that a nearby <Link> already prefetched. A pending Link
+              // prefetch is not reused: this Form prefetches only once, and the
+              // Link cancels its request if it leaves before the request starts.
               const prefetched = getPrefetchedUrls();
               if (prefetched.has(cacheKey)) return;
               if (
-                hasPrefetchCacheEntryForNavigation(rscUrl, interceptionContext, mountedSlotsHeader)
+                hasPrefetchCacheEntryForNavigation(
+                  rscUrl,
+                  interceptionContext,
+                  mountedSlotsHeader,
+                  {
+                    reusePending: false,
+                  },
+                )
               )
                 return;
               prefetched.add(cacheKey);
@@ -488,5 +498,10 @@ const Form = forwardRef(function Form(props: FormProps, ref: ForwardedRef<HTMLFo
     />
   );
 });
+
+// `next/form` is CommonJS in Next.js with `__esModule` set
+// (packages/next/dist/client/form.js), so a CommonJS dependency's
+// `__importDefault(require("next/form")).default` is the component.
+export const __esModule = true;
 
 export default Form;

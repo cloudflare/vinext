@@ -136,7 +136,9 @@ export type AppStaticExportOptions = {
 export async function staticExportApp(
   options: AppStaticExportOptions,
 ): Promise<StaticExportResult> {
-  const metadataRoutes = options.appDir ? scanMetadataFiles(options.appDir) : [];
+  const metadataRoutes = options.appDir
+    ? scanMetadataFiles(options.appDir, options.config.pageExtensions)
+    : [];
 
   const result = await prerenderApp({
     mode: "export",

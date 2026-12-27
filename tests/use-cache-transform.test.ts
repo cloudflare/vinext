@@ -554,6 +554,50 @@ describe("plugin-rsc inline use-cache references", () => {
     expect(result!.code).toContain("registerCachedFunction($$import_getData");
   });
 
+  it("compiles cache modules shipped inside node_modules", async () => {
+    const plugins = await getPlugins();
+    await configurePluginRsc(plugins);
+    const plugin = plugins.find(
+      (candidate) => candidate.name === "vinext:server-function-directives:node-modules",
+    )!;
+    const packageId = path.join(APP_FIXTURE_DIR, "node_modules", "my-pkg", "index.js");
+    const { filter } = plugin.transform as {
+      filter: { id: { include: RegExp; exclude: RegExp }; code: string };
+    };
+    expect(filter.id.include.test(packageId)).toBe(true);
+    for (const extension of [".mjs", ".mts", ".jsx", ".ts", ".tsx"]) {
+      expect(filter.id.include.test(packageId.replace(/\.js$/, extension))).toBe(true);
+    }
+    // CommonJS modules: the transform emits ES module syntax.
+    for (const extension of [".cjs", ".cts"]) {
+      expect(filter.id.include.test(packageId.replace(/\.js$/, extension))).toBe(false);
+    }
+    expect(filter.id.include.test(moduleId)).toBe(false);
+    expect(filter.id.exclude.test(packageId)).toBe(false);
+    expect(filter.code).toBe("use cache");
+    const result = await unwrapHook(plugin.transform)!.call(
+      { environment: { name: "rsc", mode: "build" } },
+      fileCacheCode,
+      packageId,
+    );
+    expect(result!.code).toContain("registerCachedFunction(getData");
+  });
+
+  it("compiles app source modules of every ES module extension", async () => {
+    const plugins = await getPlugins();
+    const plugin = plugins.find(
+      (candidate) => candidate.name === "vinext:server-function-directives",
+    )!;
+    const { filter } = plugin.transform as { filter: { id: { include: RegExp } } };
+    for (const extension of [".js", ".mjs", ".mts", ".jsx", ".ts", ".tsx"]) {
+      expect(filter.id.include.test(moduleId.replace(/\.tsx$/, extension))).toBe(true);
+    }
+    // CommonJS modules: the transform emits ES module syntax.
+    for (const extension of [".cjs", ".cts"]) {
+      expect(filter.id.include.test(moduleId.replace(/\.tsx$/, extension))).toBe(false);
+    }
+  });
+
   it("accepts configured cache kinds containing punctuation", async () => {
     const plugins = await getPlugins();
     await configurePluginRsc(plugins);
@@ -906,6 +950,78 @@ describe("plugin-rsc inline use-cache references", () => {
     expect(isUseCacheFunctionReference(reference)).toBe(true);
   });
 
+  // plugin-rsc prefixes `/* #__PURE__ */` to the registration expression. It
+  // must be a call: before an assignment Rolldown ignores the annotation and
+  // warns INVALID_ANNOTATION.
+  it.each([
+    ["inline", inlineCacheCode],
+    ["file-level", fileCacheCode],
+    [
+      "file-level default and specifier",
+      [
+        `"use cache";`,
+        `async function getData() { return 1; }`,
+        `export { getData as renamed };`,
+        `export default async function Page() { return null; }`,
+      ].join("\n"),
+    ],
+  ])("annotates only call expressions as pure for %s cache functions", async (_label, source) => {
+    const code = await transformRsc(source);
+    const annotations = [...code.matchAll(/\/\* #__PURE__ \*\/\s*([^;\n]+)/g)].map((m) => m[1]);
+    expect(annotations.length).toBeGreaterThan(0);
+    for (const next of annotations) {
+      expect(next).toMatch(/^(?:[$\w.]+|\(\(value\) => value\))\(/);
+    }
+    // The registration sits in the pure call's argument, so dropping that call
+    // keeps it, and the secure export is bound to the registered reference.
+    expect(code).toMatch(
+      /\/\* #__PURE__ \*\/\s*\(\(value\) => value\)\([$]{2}vinext_cache_[0-9a-f]{64} = [$]{2}VinextReactServer\.registerServerReference\([$]{2}cacheRuntime\.registerCachedFunction\(/,
+    );
+  });
+
+  // The pure call resolves in the module's own scope, which may declare any
+  // name: a global's such as `Object` (after the hoisted inline wrapper too),
+  // or one vinext could pick for a helper. So the call adds no binding: its
+  // callee is an inline identity function.
+  it.each([
+    [
+      "inline",
+      [
+        `export async function Page() {`,
+        `  async function get() { "use cache"; return Object.x + $$vinext_identity; }`,
+        `  return get();`,
+        `}`,
+        `const Object = { x: 1 };`,
+        `const $$vinext_identity = 2;`,
+      ].join("\n"),
+    ],
+    [
+      "file-level",
+      [
+        `"use cache";`,
+        `async function getData() { return Object.x + $$vinext_identity; }`,
+        `export { getData as renamed };`,
+        `export async function get() { return Object.x; }`,
+        `const Object = { x: 1 };`,
+        `const $$vinext_identity = 2;`,
+      ].join("\n"),
+    ],
+  ])(
+    "does not call or redeclare a module's own bindings from %s cache function registrations",
+    async (_label, source) => {
+      const code = await transformRsc(source);
+      // Redeclaring a module binding is a semantic error, not a syntax error.
+      expect(() => parseAst(code, { showSemanticErrors: true })).not.toThrow();
+      expect(code).not.toMatch(/\bObject\(/);
+      const annotated = [...code.matchAll(/\/\* #__PURE__ \*\/\s*(\S+)/g)].map((m) => m[1]);
+      const registrations = annotated.filter((next) => !next.startsWith("Object.defineProperty("));
+      expect(registrations.length).toBeGreaterThan(0);
+      for (const next of registrations) {
+        expect(next).toBe("((value)");
+      }
+    },
+  );
+
   // Like Next.js (use-cache-wrapper.ts `isPageSegmentFunction`), page
   // semantics come only from the `$$isPage` invocation marker. A cache function
   // defined in a page module but called directly, without the marker, is an
@@ -1040,6 +1156,30 @@ describe("plugin-rsc inline use-cache references", () => {
       `"use cache";\nexport { generateMetadata } from "./metadata.js";`,
     );
     expect(code).toContain('"acceptsSecondArgument":true');
+  });
+
+  it("records the arity of file-level cached const functions exported by name", async () => {
+    const code = await transformRsc(
+      [
+        `"use cache";`,
+        `const getRandomValue = async () => Math.random();`,
+        `const getValue = async (previousState, formData) => formData;`,
+        `async function reassigned() {}`,
+        `reassigned = async (previousState, formData) => formData;`,
+        `export { getRandomValue, getValue as aliased, reassigned };`,
+      ].join("\n"),
+    );
+    const options = getCacheWrapperOptionsByName(code);
+    expect(options.getRandomValue).toMatchObject({
+      argumentCount: 0,
+      acceptsSecondArgument: false,
+    });
+    expect(options.aliased).toMatchObject({ argumentCount: 2, acceptsSecondArgument: true });
+    // A function declaration is a mutable binding, so its arity stays unknown.
+    expect(options.reassigned).toEqual(
+      expect.not.objectContaining({ argumentCount: expect.anything() }),
+    );
+    expect(options.reassigned).toMatchObject({ acceptsSecondArgument: true });
   });
 
   it("records when a cached function omits the second argument", async () => {

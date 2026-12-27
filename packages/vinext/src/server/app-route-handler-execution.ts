@@ -11,6 +11,7 @@ import type { CachedRouteValue } from "vinext/shims/cache-handler";
 import type { NextRequest } from "vinext/shims/server";
 import { _drainPendingRevalidations } from "vinext/shims/cache-request-state";
 import { runWithRootParamsUsage } from "vinext/shims/root-params";
+import { workUnitAsyncStorage } from "vinext/shims/internal/work-unit-async-storage";
 import {
   applyCdnResponseHeaders,
   hasCdnResponsePolicy,
@@ -32,6 +33,7 @@ import {
   type AppRouteHandlerModule,
 } from "./app-route-handler-policy.js";
 import { copyLinkHeaderProvenance } from "./app-response-header-provenance.js";
+import { takeAppRouteHandlerOwnCachePolicyMarker } from "./route-handler-cache-policy-marker.js";
 import {
   applyRouteHandlerMiddlewareContext,
   applyRouteHandlerRevalidateHeader,
@@ -39,6 +41,7 @@ import {
   buildAppRouteCacheValue,
   finalizeRouteHandlerResponse,
   markRouteHandlerCacheMiss,
+  stripAppRouteHandlerRouteMissMarker,
   type RouteHandlerMiddlewareContext,
 } from "./app-route-handler-response.js";
 import {
@@ -51,6 +54,7 @@ import {
   isRouteCacheabilityEvaluation,
   markRouteCacheabilityExplicitResponsePolicy,
   markRouteCacheabilityResponseBodyComplete,
+  routeCacheabilityResponseBodyEndRecorder,
   recordRouteCacheability,
 } from "vinext/shims/cacheability-classification";
 import {
@@ -59,6 +63,8 @@ import {
 } from "./cacheability-limits.js";
 import { frameworkTracer } from "./tracer.js";
 import type { FrameworkSpan } from "./framework-tracer.js";
+import { logRequestError } from "./request-error-log.js";
+import { isWebSocketUpgradeResponse } from "./websocket-upgrade-response.js";
 
 export type AppRouteParams = Record<string, string | string[]>;
 export type AppRouteDynamicUsageFn = () => boolean;
@@ -134,6 +140,23 @@ function hasExplicitCacheableResponsePolicy(headers: Headers): boolean {
   return !hasExplicitNonCacheableResponsePolicy(headers) && hasCdnResponsePolicy(headers);
 }
 
+/** Whether the route accepts `response` (see `assertSupportedAppRouteHandlerResponse`). */
+function isSupportedAppRouteHandlerResponse(response: Response): boolean {
+  try {
+    assertSupportedAppRouteHandlerResponse(response);
+    return true;
+  } catch {
+    // The route rethrows the same error once the handler's work drains.
+    return false;
+  }
+}
+
+/** Tells an owning prerender that the handler answered (see `markPrerenderAnswer`). */
+function markPrerenderAnswer(answer: "response" | "error"): void {
+  const workUnit = workUnitAsyncStorage.getStore();
+  if (workUnit?.type === "prerender") workUnit.markPrerenderAnswer?.(answer);
+}
+
 export async function completeAppRouteHandlerResponse(
   response: Response,
 ): Promise<CompletedAppRouteHandlerResponse> {
@@ -170,6 +193,17 @@ function deferAppRouteHandlerCleanup(response: Response, cleanup: () => Promise<
     return response;
   }
 
+  const recordEnd = routeCacheabilityResponseBodyEndRecorder();
+  const workUnit = workUnitAsyncStorage.getStore();
+  const markPrerenderBodyEnded =
+    workUnit?.type === "prerender" ? workUnit.markPrerenderBodyEnded : undefined;
+  // Only the handler's own end counts, not one a consumer's cancel caused.
+  let cancelled = false;
+  const recordBodyEnd = () => {
+    if (cancelled) return;
+    recordEnd();
+    markPrerenderBodyEnded?.();
+  };
   const reader = response.body.getReader();
   let cleaned = false;
   const cleanOnce = async () => {
@@ -184,17 +218,20 @@ function deferAppRouteHandlerCleanup(response: Response, cleanup: () => Promise<
         try {
           const result = await reader.read();
           if (result.done) {
+            recordBodyEnd();
             await cleanOnce();
             controller.close();
           } else {
             controller.enqueue(result.value);
           }
         } catch (error) {
+          recordBodyEnd();
           await cleanOnce();
           controller.error(error);
         }
       },
       async cancel(reason) {
+        cancelled = true;
         try {
           await reader.cancel(reason);
         } finally {
@@ -230,6 +267,11 @@ export function applyDraftModeCachePolicy(response: Response, isDraftMode: boole
 type ExecuteAppRouteHandlerOptions = {
   buildPageCacheTags: (pathname: string, extraTags: string[]) => string[];
   bypassSharedCache?: boolean;
+  /**
+   * Called when the response keeps the Cache-Control its handler set, so
+   * dispatch can mark a bypassed handler's response for the request stage.
+   */
+  onHandlerCachePolicy?: () => void;
   clearRequestContext: () => void;
   cleanPathname: string;
   executionContext: ExecutionContextLike | null;
@@ -291,7 +333,9 @@ export async function runAppRouteHandler(
       options.markDynamicUsage();
     },
     requestMode:
-      options.dynamicConfig === "force-static" || options.dynamicConfig === "error"
+      options.dynamicConfig === "force-dynamic" ||
+      options.dynamicConfig === "force-static" ||
+      options.dynamicConfig === "error"
         ? options.dynamicConfig
         : "auto",
     signal: options.requestSignal,
@@ -362,16 +406,18 @@ async function executeAppRouteHandlerImpl(
       tracedResult = await traceAppRouteHandlerExecution(options.routePattern, async () => {
         try {
           try {
-            return {
-              kind: "handler" as const,
-              handlerResult: await runAppRouteHandler({
-                ...options,
-                dynamicConfig: options.handler.dynamic,
-              }),
-            };
+            const handlerResult = await runAppRouteHandler({
+              ...options,
+              dynamicConfig: options.handler.dynamic,
+            });
+            markPrerenderAnswer(
+              isSupportedAppRouteHandlerResponse(handlerResult.response) ? "response" : "error",
+            );
+            return { kind: "handler" as const, handlerResult };
           } catch (error) {
+            markPrerenderAnswer("error");
             if (
-              resolveAppRouteHandlerSpecialError(error, options.request.url, {
+              resolveAppRouteHandlerSpecialError(error, {
                 isAction: isPossibleAppRouteActionRequest(options.request),
               })
             ) {
@@ -405,6 +451,15 @@ async function executeAppRouteHandlerImpl(
     const handlerResult = tracedResult.handlerResult;
     let { dynamicUsedInHandler, response } = handlerResult;
     assertSupportedAppRouteHandlerResponse(response);
+    // Rebuilding an upgrade would throw on its 101 status and drop its
+    // webSocket, and no cache or header policy applies to it.
+    if (isWebSocketUpgradeResponse(response)) {
+      if (dynamicUsedInHandler) markKnownDynamicAppRoute(options.routePattern);
+      recordRouteCacheability({ cacheable: false, dynamicUsage: true });
+      options.clearRequestContext();
+      // The marker is reserved for routing; this rebuild keeps the webSocket.
+      return stripAppRouteHandlerRouteMissMarker(response);
+    }
     const draftModeBeforeCompletion =
       options.getActiveDraftModeState?.() ?? options.isDraftMode === true;
     const handlerDraftCookieBeforeCompletion =
@@ -423,14 +478,20 @@ async function executeAppRouteHandlerImpl(
         requiresCompletedResponseAdmission: isRouteCacheabilityEvaluation(),
       })
     ) {
-      const completed = await completeAppRouteHandlerResponse(response).catch(
-        async (error: unknown) => {
-          // Drain what the body queued before it failed. The body error stays
-          // the response error, as the eager drain above does for handlers.
-          await _drainPendingRevalidations().catch(() => {});
-          throw error;
-        },
-      );
+      const completing = completeAppRouteHandlerResponse(response);
+      const workUnit = workUnitAsyncStorage.getStore();
+      if (workUnit?.type === "prerender") {
+        // A body the capture gave up on at its deadline stays unfinished.
+        workUnit.trackPrerenderBodyRead?.(
+          completing.then((result) => (result.completed ? undefined : new Promise(() => {}))),
+        );
+      }
+      const completed = await completing.catch(async (error: unknown) => {
+        // Drain what the body queued before it failed. The body error stays
+        // the response error, as the eager drain above does for handlers.
+        await _drainPendingRevalidations().catch(() => {});
+        throw error;
+      });
       response = completed.response;
       cleanupDeferredToBody = !completed.completed;
       if (completed.completed) {
@@ -448,6 +509,9 @@ async function executeAppRouteHandlerImpl(
 
     // Stream producers may add, replace, or remove headers while completing.
     // Snapshot user policy only after EOF and before framework ISR headers.
+    response = stripAppRouteHandlerRouteMissMarker(response);
+    // Only dispatch marks a kept policy, never the handler.
+    response = takeAppRouteHandlerOwnCachePolicyMarker(response).response;
     const browserCacheControl = response.headers.get("Cache-Control") ?? undefined;
     const handlerSetCachePolicy = hasCdnResponsePolicy(response.headers);
     if (handlerSetCachePolicy) markRouteCacheabilityExplicitResponsePolicy();
@@ -578,7 +642,14 @@ async function executeAppRouteHandlerImpl(
           console.error("[vinext] ISR route cache write error:", cacheErr);
         }
       })();
-      options.executionContext?.waitUntil(routeWritePromise);
+      // Next.js's ResponseCache awaits an on-demand revalidation's write
+      // before it answers, so `await res.revalidate()` resolves once the entry
+      // is stored.
+      if (options.revalidateReason === "on-demand") {
+        await routeWritePromise;
+      } else {
+        options.executionContext?.waitUntil(routeWritePromise);
+      }
     }
 
     let finalized = applyDraftModeCachePolicy(
@@ -594,10 +665,12 @@ async function executeAppRouteHandlerImpl(
       shouldApplyDraftPolicy,
     );
     // Next.js preserves a Route Handler's explicit Cache-Control even when the
-    // handler used request data. During CDN probe/admission the adapter still
+    // handler used request data, or was reached through a rewrite that keeps
+    // it out of the shared cache (app-route.ts only fills in Cache-Control
+    // when the handler set none). During CDN probe/admission the adapter still
     // owns fail-closed policy until the completed response is authorized.
     const preserveHandlerPolicy = handlerSetCachePolicy;
-    if (options.bypassSharedCache === true || (responseMustStayPrivate && !preserveHandlerPolicy)) {
+    if (responseMustStayPrivate && !preserveHandlerPolicy) {
       const headers = new Headers(finalized.headers);
       applyCdnResponseHeaders(headers, { cacheControl: NEVER_CACHE_CONTROL });
       finalized = new Response(finalized.body, {
@@ -607,6 +680,8 @@ async function executeAppRouteHandlerImpl(
       });
       copyLinkHeaderProvenance(response.headers, finalized.headers);
     }
+    // Draft mode's never-cache policy replaced the handler's own.
+    if (preserveHandlerPolicy && !shouldApplyDraftPolicy) options.onHandlerCachePolicy?.();
 
     if (!cleanupDeferredToBody) {
       options.clearRequestContext();
@@ -631,9 +706,14 @@ async function executeAppRouteHandlerImpl(
     if (handlerDraftCookie != null) {
       markKnownDynamicAppRoute(options.routePattern);
     }
-    const specialError = resolveAppRouteHandlerSpecialError(error, options.request.url, {
+    const specialError = resolveAppRouteHandlerSpecialError(error, {
       isAction: isPossibleAppRouteActionRequest(options.request),
     });
+    // A request read before redirect() or notFound() makes the response
+    // depend on the request, so no provider policy may share it.
+    if (specialError && options.consumeDynamicUsage()) {
+      recordRouteCacheability({ cacheable: false, dynamicUsage: true });
+    }
     options.clearRequestContext();
 
     if (specialError) {
@@ -668,21 +748,28 @@ async function executeAppRouteHandlerImpl(
       );
     }
 
-    console.error("[vinext] Route handler error:", error);
-    await options.reportRequestError(
-      error,
-      {
-        path: options.cleanPathname,
-        method: options.request.method,
-        headers: Object.fromEntries(options.request.headers.entries()),
-      },
-      {
-        routerKind: "App Router",
-        routePath: options.routePattern,
-        routeType: "route",
-        revalidateReason: options.revalidateReason,
-      },
+    logRequestError("[vinext] Route handler error:", error);
+    const reported = Promise.resolve(
+      options.reportRequestError(
+        error,
+        {
+          path: options.cleanPathname,
+          method: options.request.method,
+          headers: Object.fromEntries(options.request.headers.entries()),
+        },
+        {
+          routerKind: "App Router",
+          routePath: options.routePattern,
+          routeType: "route",
+          revalidateReason: options.revalidateReason,
+        },
+      ),
     );
+    // A request API read next to the error must not end a prerender before
+    // its 500 exists.
+    const workUnit = workUnitAsyncStorage.getStore();
+    if (workUnit?.type === "prerender") workUnit.holdPrerenderBailout?.(reported);
+    await reported;
 
     return applyDraftModeCachePolicy(
       applyRouteHandlerMiddlewareContext(

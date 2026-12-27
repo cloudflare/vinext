@@ -9,6 +9,7 @@
 import fs from "node:fs";
 import path from "pathslash";
 import { createRequire } from "node:module";
+import { isUnknownRecord } from "./record.js";
 
 // ─── CJS Config Handling ─────────────────────────────────────────────────────
 
@@ -85,8 +86,8 @@ export function ensureViteConfigCompatibility(
   const pkgPath = path.join(root, "package.json");
   if (!fs.existsSync(pkgPath)) return null;
   try {
-    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf-8")) as Record<string, unknown>;
-    if (pkg.type !== undefined) return null;
+    const pkg: unknown = JSON.parse(fs.readFileSync(pkgPath, "utf-8"));
+    if (!isUnknownRecord(pkg) || pkg.type !== undefined) return null;
     // A CommonJS vite.config.js is already valid; changing its package boundary breaks it.
     if (
       config.endsWith(".js") &&
@@ -165,8 +166,12 @@ function detectPackageManagerFromPackageJson(root: string): PackageManagerName |
   if (!fs.existsSync(pkgPath)) return null;
 
   try {
-    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf-8")) as { packageManager?: string };
-    return parsePackageManagerName(pkg.packageManager);
+    const pkg: unknown = JSON.parse(fs.readFileSync(pkgPath, "utf-8"));
+    return parsePackageManagerName(
+      isUnknownRecord(pkg) && typeof pkg.packageManager === "string"
+        ? pkg.packageManager
+        : undefined,
+    );
   } catch {
     return null;
   }
@@ -272,15 +277,21 @@ export function findViteConfigPath(root: string): string | undefined {
 export function formatMissingCloudflarePluginError(options: {
   isAppRouter: boolean;
   configFile?: string;
+  /** False when configFile is not the root vite.config.* that `vinext init` updates. */
+  initUpdatesConfig?: boolean;
 }): string {
   const cfArg = options.isAppRouter
     ? '{\n      viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] },\n    }'
     : "";
   const configRef = options.configFile ? options.configFile : "your Vite config";
+  const remedy =
+    options.initUpdatesConfig === false
+      ? `Add it to ${configRef}.`
+      : `Run \`vinext init --platform=cloudflare\` to update ${configRef}.`;
   return (
     `[vinext] Missing @cloudflare/vite-plugin in ${configRef}.\n\n` +
     `  Cloudflare Workers builds require the cloudflare() plugin.\n` +
-    `  Run \`vinext init --platform=cloudflare\` to update ${configRef}.\n\n` +
+    `  ${remedy}\n\n` +
     `  Expected plugin shape:\n\n` +
     `    cloudflare(${cfArg})`
   );
@@ -305,8 +316,6 @@ export type ProjectInfo = {
   hasMDX: boolean;
   /** CodeHike is a dependency */
   hasCodeHike: boolean;
-  /** Native Node modules that need stubbing for Workers */
-  nativeModulesToStub: string[];
 };
 
 /** Check whether a wrangler config file exists in the given directory. */
@@ -344,13 +353,14 @@ export function detectProject(root: string): ProjectInfo {
   // root rather than the app root.
   const hasCloudflarePlugin = findInNodeModules(root, "@cloudflare/vite-plugin") !== null;
   const hasRscPlugin = findInNodeModules(root, "@vitejs/plugin-rsc") !== null;
-  const hasWrangler = isPackageResolvable(root, "wrangler/package.json");
+  const hasWrangler = findInNodeModules(root, "wrangler/package.json") !== null;
 
   const pkgPath = path.join(root, "package.json");
   let pkg: Record<string, unknown> | null = null;
   if (fs.existsSync(pkgPath)) {
     try {
-      pkg = JSON.parse(fs.readFileSync(pkgPath, "utf-8")) as Record<string, unknown>;
+      const parsed: unknown = JSON.parse(fs.readFileSync(pkgPath, "utf-8"));
+      if (isUnknownRecord(parsed)) pkg = parsed;
     } catch {
       // ignore parse errors
     }
@@ -397,7 +407,6 @@ export function detectProject(root: string): ProjectInfo {
     ...(pkg?.devDependencies as Record<string, unknown> | undefined),
   };
   const hasCodeHike = "codehike" in allDeps;
-  const nativeModulesToStub = detectNativeModules(allDeps);
 
   return {
     root,
@@ -414,7 +423,6 @@ export function detectProject(root: string): ProjectInfo {
     hasTypeModule,
     hasMDX,
     hasCodeHike,
-    nativeModulesToStub,
   };
 }
 
@@ -450,6 +458,7 @@ function scanTreeForDetection(
     try {
       entries = fs.readdirSync(current, { withFileTypes: true });
     } catch {
+      // An unreadable directory contributes nothing to detection.
       return;
     }
     for (const entry of entries) {
@@ -502,6 +511,15 @@ function detectMDXFromConfig(root: string): boolean {
   return false;
 }
 
+/**
+ * Next.js copies a set legacy `experimental.cacheComponents` over the
+ * top-level key (warnOptionHasBeenMovedOutOfExperimental).
+ */
+function configEnablesCacheComponents(content: string): boolean {
+  if (/\bexperimental\s*:\s*\{[^}]*\bcacheComponents\s*:\s*false\b/.test(content)) return false;
+  return /\bcacheComponents\s*:\s*true\b/.test(content);
+}
+
 function detectCacheComponents(root: string): boolean {
   const configFiles = [
     "next.config.ts",
@@ -514,26 +532,12 @@ function detectCacheComponents(root: string): boolean {
     const configPath = path.join(root, fileName);
     if (!fs.existsSync(configPath)) continue;
     try {
-      if (/\bcacheComponents\s*:\s*true\b/.test(fs.readFileSync(configPath, "utf-8"))) {
-        return true;
-      }
+      if (configEnablesCacheComponents(fs.readFileSync(configPath, "utf-8"))) return true;
     } catch {
       // ignore unreadable config files
     }
   }
   return false;
-}
-
-const NATIVE_MODULES_TO_STUB = [
-  "@resvg/resvg-js",
-  "satori",
-  "lightningcss",
-  "@napi-rs/canvas",
-  "sharp",
-];
-
-function detectNativeModules(allDeps: Record<string, unknown>): string[] {
-  return NATIVE_MODULES_TO_STUB.filter((mod) => mod in allDeps);
 }
 
 type MissingDep = {

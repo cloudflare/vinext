@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { createServer, type ViteDevServer } from "vite-plus";
 import { waitForHydration } from "../helpers";
+import { symlinkDir } from "../../symlink-dir";
 
 const fixtureSource = path.resolve(process.cwd(), "tests/fixtures/pages-css-adoption");
 let fixtureRoot: string;
@@ -13,13 +14,13 @@ let baseUrl: string;
 test.beforeAll(async () => {
   fixtureRoot = await fs.mkdtemp(path.join(os.tmpdir(), "vinext-pages-css-adoption-"));
   await fs.cp(fixtureSource, fixtureRoot, { recursive: true });
-  await fs.symlink(
+  symlinkDir(
     path.resolve(process.cwd(), "tests/fixtures/pages-basic/node_modules"),
     path.join(fixtureRoot, "node_modules"),
-    "junction",
   );
   server = await createServer({
     root: fixtureRoot,
+    cacheDir: path.join(fixtureRoot, ".vite"),
     logLevel: "silent",
     server: { host: "127.0.0.1", port: 0 },
   });

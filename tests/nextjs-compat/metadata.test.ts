@@ -55,22 +55,81 @@ describe("Next.js compat: metadata", () => {
 
   // ── Title template ───────────────────────────────────────────
   // Next.js: 'should support title template'
-  // Source: https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/metadata/metadata.test.ts#L34-L38
+  // Source: https://github.com/vercel/next.js/blob/v16.2.7/test/e2e/app-dir/metadata/metadata.test.ts#L36-L40
 
-  it("should apply title template from layout", async () => {
+  it("should not apply a layout's title template to the page beside it", async () => {
     const { html } = await fetchHtml(baseUrl, "/nextjs-compat/metadata-title-template");
-    // Layout has template "%s | Layout", page has title "Page"
-    // Result should be "Page | Layout"
-    expect(html).toContain("<title>Page | Layout</title>");
+    // The layout's template "%s | Layout" wraps only titles in segments below
+    // it, so the page beside it keeps its own title, as Next.js expects.
+    expect(html).toContain("<title>Page</title>");
   });
-
-  // Next.js: 'should support stashed title in one layer'
-  // Source: https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/metadata/metadata.test.ts#L40-L44
 
   it("should apply title template to child page", async () => {
     const { html } = await fetchHtml(baseUrl, "/nextjs-compat/metadata-title-template/child");
     // Layout template "%s | Layout", child page title "Extra Page"
     expect(html).toContain("<title>Extra Page | Layout</title>");
+  });
+
+  // Next.js: 'should support stashed title in one layer of page and layout'
+  // Source: https://github.com/vercel/next.js/blob/v16.2.7/test/e2e/app-dir/metadata/metadata.test.ts#L42-L46
+
+  it("should apply the parent layout's template beside a nested layout's", async () => {
+    const { html } = await fetchHtml(baseUrl, "/nextjs-compat/metadata-title-template/extra");
+    expect(html).toContain("<title>Extra Page | Layout</title>");
+  });
+
+  // Next.js: 'should use parent layout title when no title is defined in page'
+  // Source: https://github.com/vercel/next.js/blob/v16.2.7/test/e2e/app-dir/metadata/metadata.test.ts#L48-L53
+
+  it("should use parent layout title when no title is defined in page", async () => {
+    const { html } = await fetchHtml(
+      baseUrl,
+      "/nextjs-compat/metadata-title-template/use-layout-title",
+    );
+    expect(html).toContain("<title>title template layout default</title>");
+  });
+
+  // Next.js: 'should support stashed title in two layers of page and layout'
+  // Source: https://github.com/vercel/next.js/blob/v16.2.7/test/e2e/app-dir/metadata/metadata.test.ts#L55-L61
+
+  it("should support stashed title in two layers of page and layout", async () => {
+    const inner = await fetchHtml(baseUrl, "/nextjs-compat/metadata-title-template/extra/inner");
+    expect(inner.html).toContain("<title>Inner Page | Extra Layout</title>");
+
+    const deep = await fetchHtml(
+      baseUrl,
+      "/nextjs-compat/metadata-title-template/extra/inner/deep",
+    );
+    expect(deep.html).toContain("<title>extra layout default | Layout</title>");
+  });
+
+  it("should clear the title template after a plain-string layout title", async () => {
+    // Next.js 16.2.7 titles this "Leaf Page": the resolved title's template
+    // is the plain string's own, null.
+    const { html } = await fetchHtml(baseUrl, "/nextjs-compat/metadata-title-template/plain/leaf");
+    expect(html).toContain("<title>Leaf Page</title>");
+  });
+
+  it("should give openGraph and twitter titles their own templates", async () => {
+    // Each pair is og:title and twitter:title as Next.js 16.2.7 renders them
+    // (Turbopack and webpack, `next dev`).
+    const socialTitles = async (path: string) => {
+      const { html } = await fetchHtml(
+        baseUrl,
+        `/nextjs-compat/metadata-title-template/social${path}`,
+      );
+      return [
+        html.match(/<meta property="og:title" content="([^"]*)"/)?.[1],
+        html.match(/<meta name="twitter:title" content="([^"]*)"/)?.[1],
+      ];
+    };
+    expect(await socialTitles("")).toEqual(["Beside", "Beside"]);
+    expect(await socialTitles("/child")).toEqual(["Child | OG", "Child | TW"]);
+    expect(await socialTitles("/inherit")).toEqual(["OG Default", "TW Default"]);
+    expect(await socialTitles("/extra")).toEqual(["Extra | OG", "TW Default"]);
+    expect(await socialTitles("/plain/leaf")).toEqual(["Leaf", "Leaf"]);
+    expect(await socialTitles("/og-only")).toEqual(["OG Only | OG", "OG Only | OG"]);
+    expect(await socialTitles("/cleared")).toEqual(["Cleared | OG", "Cleared | TW"]);
   });
 
   // ── Basic metadata tags ──────────────────────────────────────
@@ -121,8 +180,9 @@ describe("Next.js compat: metadata", () => {
 
   it("should render format-detection meta tag", async () => {
     const { html } = await fetchHtml(baseUrl, "/nextjs-compat/metadata-basic");
-    expect(html).toMatch(/meta\s+name="format-detection"/);
-    expect(html).toMatch(/telephone=no/);
+    expect(html).toContain(
+      '<meta name="format-detection" content="telephone=no, date=no, address=no, email=no, url=no"/>',
+    );
   });
 
   // ── OpenGraph ────────────────────────────────────────────────
@@ -189,6 +249,43 @@ describe("Next.js compat: metadata", () => {
     expect(html).toMatch(
       /meta\s+name="twitter:image"\s+content="https:\/\/example\.com\/twitter-single\.png"/,
     );
+  });
+
+  // ── Social image descriptor tags ─────────────────────────────
+  // Next.js 16.2.7 (dist/lib/metadata/metadata.js) renders `secureUrl` on
+  // image descriptors. Its per-image order is url, secure_url, type, width,
+  // height, alt for openGraph, and url, alt, secure_url, type, width, height
+  // for twitter.
+
+  function socialImageTags(html: string, prefix: "og:image" | "twitter:image"): string[] {
+    return Array.from(
+      html.matchAll(/<meta\s+(?:property|name)="([^"]*)"\s+content="([^"]*)"/g),
+      (match) => `${match[1]}=${match[2]}`,
+    ).filter((tag) => tag.startsWith(prefix));
+  }
+
+  it("should render og:image:secure_url in Next.js tag order", async () => {
+    const { html } = await fetchHtml(baseUrl, "/nextjs-compat/metadata-opengraph-image-secure-url");
+    expect(socialImageTags(html, "og:image")).toEqual([
+      "og:image=http://example.com/og.png",
+      "og:image:secure_url=https://example.com/og.png",
+      "og:image:type=image/png",
+      "og:image:width=1200",
+      "og:image:height=630",
+      "og:image:alt=OG image",
+    ]);
+  });
+
+  it("should render twitter:image:secure_url in Next.js tag order", async () => {
+    const { html } = await fetchHtml(baseUrl, "/nextjs-compat/metadata-opengraph-image-secure-url");
+    expect(socialImageTags(html, "twitter:image")).toEqual([
+      "twitter:image=http://example.com/tw.png",
+      "twitter:image:alt=Twitter image",
+      "twitter:image:secure_url=https://example.com/tw.png",
+      "twitter:image:type=image/png",
+      "twitter:image:width=1200",
+      "twitter:image:height=630",
+    ]);
   });
 
   // ── OpenGraph videos and audio ───────────────────────────────
@@ -289,6 +386,29 @@ describe("Next.js compat: metadata", () => {
     );
   });
 
+  // Next.js 16.2.7 picks twitter.card in resolveTwitter as each segment
+  // resolves (lib/metadata/resolvers/resolve-opengraph.ts). Images copied in
+  // later, by postProcessMetadata's openGraph auto-fill or mergeStaticMetadata's
+  // twitter-image file, keep the card already picked (resolve-metadata.ts).
+  it("keeps twitter:card summary when openGraph images fill an existing twitter object", async () => {
+    const { html } = await fetchHtml(baseUrl, "/nextjs-compat/metadata-twitter-card/og-images");
+    expect(html).toMatch(/meta\s+name="twitter:card"\s+content="summary"/);
+    expect(html).toMatch(/meta\s+name="twitter:image"\s+content="https:\/\/example\.com\/og\.png"/);
+  });
+
+  it("keeps twitter:card summary when a twitter-image file fills an existing twitter object", async () => {
+    const { html } = await fetchHtml(baseUrl, "/nextjs-compat/metadata-twitter-card/file-image");
+    expect(html).toMatch(/meta\s+name="twitter:card"\s+content="summary"/);
+    expect(html).toMatch(
+      /meta\s+name="twitter:image"\s+content="[^"]*\/nextjs-compat\/metadata-twitter-card\/file-image\/twitter-image\.png/,
+    );
+  });
+
+  it("picks twitter:card summary_large_image for a twitter-image file without a twitter object", async () => {
+    const { html } = await fetchHtml(baseUrl, "/metadata-static");
+    expect(html).toMatch(/meta\s+name="twitter:card"\s+content="summary_large_image"/);
+  });
+
   // ── Robots (complex) ────────────────────────────────────────
   // Next.js: 'should support robots tags'
   // Source: https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/metadata/metadata.test.ts#L113-L121
@@ -320,6 +440,23 @@ describe("Next.js compat: metadata", () => {
     // React JSX renders as hrefLang (camelCase) in HTML output
     expect(html).toMatch(/hrefLang="en-US"/i);
     expect(html).toMatch(/hrefLang="de-DE"/i);
+  });
+
+  it("should render media alternate links", async () => {
+    const { html } = await fetchHtml(baseUrl, "/nextjs-compat/metadata-alternates");
+    expect(html).toContain(
+      '<link rel="alternate" media="only screen and (max-width: 600px)" href="https://example.com/mobile"/>',
+    );
+  });
+
+  it("should render the title of type alternate link descriptors", async () => {
+    const { html } = await fetchHtml(baseUrl, "/nextjs-compat/metadata-alternates");
+    expect(html).toContain(
+      '<link rel="alternate" type="application/rss+xml" href="https://example.com/blog.rss" title="rss"/>',
+    );
+    expect(html).toContain(
+      '<link rel="alternate" type="application/rss+xml" href="https://example.com/blog/js.rss" title="js title"/>',
+    );
   });
 
   // ── generateMetadata with dynamic params ─────────────────────

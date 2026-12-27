@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { imageSize } from "image-size";
+import path from "pathslash";
 import { routePatternParts } from "../routing/route-pattern.js";
 import {
   getMetadataRouteKind,
@@ -31,6 +32,7 @@ type MetadataRouteEntryData = {
   isDynamic: boolean;
   routePrefix: string;
   routeSegments: readonly string[];
+  childrenFolderHasPage?: boolean;
   servedUrl: string;
   contentType: string;
   contentHash: string;
@@ -70,7 +72,41 @@ function readMetadataRouteAltText(route: MetadataFileRoute): string | undefined 
   return route.altFilePath ? readMetadataRouteTextFile(route.altFilePath, route) : undefined;
 }
 
-function readMetadataImageDimensions(buffer: Buffer, route: MetadataFileRoute): ImageDimensions {
+function isSvgMetadataRoute(route: MetadataFileRoute): boolean {
+  return route.contentType === "image/svg+xml" || route.servedUrl.toLowerCase().endsWith(".svg");
+}
+
+/**
+ * The file a build issue names: `./app/favicon.ico`, relative to the project
+ * root, as Turbopack prints an issue's file path. Without a root, the
+ * absolute path.
+ */
+function metadataIssueFilePath(filePath: string, projectRoot: string | undefined): string {
+  if (!projectRoot) {
+    return path.normalize(filePath);
+  }
+  const relativePath = path.relative(projectRoot, filePath);
+  return relativePath.startsWith("../") || path.isAbsolute(relativePath)
+    ? path.normalize(filePath)
+    : `./${relativePath}`;
+}
+
+/**
+ * Reads a static metadata image's dimensions, failing as Turbopack does when
+ * it can't: its `ImageProcessingIssue` names the file, is titled
+ * "Processing image failed" and describes the failed step, with the decoder's
+ * error as the cause.
+ * @see https://github.com/vercel/next.js/blob/canary/turbopack/crates/turbopack-image/src/process/mod.rs
+ */
+function readMetadataImageDimensions(
+  buffer: Buffer,
+  route: MetadataFileRoute,
+  projectRoot: string | undefined,
+): ImageDimensions {
+  // Only what both bundlers reject fails: webpack's metadata image loader
+  // reads every image with image-size alone (next-metadata-image-loader.ts),
+  // so an SVG it can read builds even when Turbopack's stricter parse would
+  // reject it, such as one that isn't valid UTF-8.
   try {
     const dimensions = imageSize(buffer);
     return {
@@ -78,9 +114,13 @@ function readMetadataImageDimensions(buffer: Buffer, route: MetadataFileRoute): 
       height: dimensions.height,
     };
   } catch (error) {
-    const reason = error instanceof Error && error.message ? `: ${error.message}` : "";
+    // Turbopack's wording: the SVG branch of `get_meta_data`, and
+    // `load_image_internal` for every other image.
+    const description = isSvgMetadataRoute(route)
+      ? "Failed to parse svg source code for image dimensions"
+      : "unable to decode image data";
     throw new Error(
-      `[vinext] Failed to read metadata image dimensions for ${route.filePath} (${route.servedUrl})${reason}`,
+      `${metadataIssueFilePath(route.filePath, projectRoot)}\nProcessing image failed\n${description}`,
       { cause: error },
     );
   }
@@ -114,8 +154,7 @@ function createMetadataHeadData(input: MetadataHeadDataInput): MetadataRouteHead
   }
 
   const href = `${route.servedUrl}?${contentHash}`;
-  const isSvgRoute =
-    route.contentType === "image/svg+xml" || route.servedUrl.toLowerCase().endsWith(".svg");
+  const isSvgRoute = isSvgMetadataRoute(route);
 
   if (routeKind === "favicon" || routeKind === "icon" || routeKind === "apple") {
     return {
@@ -145,6 +184,7 @@ function createBaseEntryData(
     isDynamic: route.isDynamic,
     routePrefix: route.routePrefix,
     routeSegments: route.routeSegments ?? [],
+    ...(route.childrenFolderHasPage ? { childrenFolderHasPage: true } : {}),
     servedUrl: route.servedUrl,
     contentType: route.contentType,
     contentHash,
@@ -154,11 +194,26 @@ function createBaseEntryData(
 function readStaticMetadataImageDimensions(
   route: MetadataFileRoute,
   buffer: Buffer,
+  projectRoot: string | undefined,
 ): ImageDimensions {
-  return route.contentType.startsWith("image/") ? readMetadataImageDimensions(buffer, route) : {};
+  return route.contentType.startsWith("image/")
+    ? readMetadataImageDimensions(buffer, route, projectRoot)
+    : {};
 }
 
-export function createMetadataRouteEntryData(route: MetadataFileRoute): MetadataRouteEntryData {
+/** The content hash a build gives a metadata route file for its links. */
+export function createMetadataRouteContentHash(route: MetadataFileRoute): string {
+  return createMetadataContentHash(readMetadataRouteFile(route));
+}
+
+/**
+ * The data a route entry holds for a metadata route file. `projectRoot` names
+ * the file relative to it in the build issue for an image that can't be read.
+ */
+export function createMetadataRouteEntryData(
+  route: MetadataFileRoute,
+  projectRoot?: string,
+): MetadataRouteEntryData {
   const buffer = readMetadataRouteFile(route);
   const contentHash = createMetadataContentHash(buffer);
   const entryData = createBaseEntryData(route, contentHash);
@@ -178,7 +233,7 @@ export function createMetadataRouteEntryData(route: MetadataFileRoute): Metadata
     headData: createMetadataHeadData({
       route,
       contentHash,
-      dimensions: readStaticMetadataImageDimensions(route, buffer),
+      dimensions: readStaticMetadataImageDimensions(route, buffer, projectRoot),
       altText: readMetadataRouteAltText(route),
     }),
     fileDataBase64: buffer.toString("base64"),
@@ -222,6 +277,7 @@ export function createMetadataRouteEntrySource(input: MetadataRouteEntrySourceIn
   pushEntryProperty(lines, "isDynamic", entryData.isDynamic);
   pushEntryProperty(lines, "routePrefix", entryData.routePrefix);
   pushEntryProperty(lines, "routeSegments", entryData.routeSegments);
+  pushEntryProperty(lines, "childrenFolderHasPage", entryData.childrenFolderHasPage);
   pushEntryProperty(lines, "servedUrl", entryData.servedUrl);
   pushEntryProperty(lines, "contentType", entryData.contentType);
   pushEntryProperty(lines, "contentHash", entryData.contentHash);
@@ -241,10 +297,11 @@ export function createMetadataRouteEntrySource(input: MetadataRouteEntrySourceIn
 export function createMetadataRouteEntriesSource(
   routes: readonly MetadataFileRoute[],
   moduleNames: ReadonlyMap<string, string>,
+  projectRoot?: string,
 ): string[] {
   return routes.map((route) =>
     createMetadataRouteEntrySource({
-      entryData: createMetadataRouteEntryData(route),
+      entryData: createMetadataRouteEntryData(route, projectRoot),
       moduleName: getDynamicMetadataRouteModuleName(route, moduleNames),
       patternParts: createMetadataRoutePatternParts(route),
     }),

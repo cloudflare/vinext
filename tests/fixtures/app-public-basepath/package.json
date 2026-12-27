@@ -1,0 +1,5 @@
+{
+  "name": "app-public-basepath-fixture",
+  "private": true,
+  "type": "module"
+}

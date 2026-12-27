@@ -1,7 +1,12 @@
 import { createHash } from "node:crypto";
 import path from "pathslash";
-import type { Rollup } from "vite";
-import { parseModuleRecord } from "../plugins/ast-utils.js";
+import { parseSync, type Rollup } from "vite";
+import type { AppRoute } from "../routing/app-route-graph.js";
+import {
+  ROUTE_PAGE_ELEMENT_KEY,
+  slotSegmentElementKey,
+} from "../server/app-client-reference-preloader.js";
+import { AppElementsWire } from "../server/app-elements-wire.js";
 import { actionOwnerRouteEntryIds } from "./action-owner-manifest.js";
 
 /**
@@ -52,15 +57,100 @@ function inRenderOrder(files: readonly string[]): string[] {
     .map(({ file }) => file);
 }
 
+type ClientReferencePreloadRoute = ClientReferenceGroupRoute &
+  Partial<
+    Pick<
+      AppRoute,
+      "childrenSlot" | "layoutTreePositions" | "routeSegments" | "templateTreePositions"
+    >
+  >;
+
+// As `createAppPageTreePath()` in `app-page-route-wiring.tsx` names them.
+function routeTreePath(route: ClientReferencePreloadRoute, treePosition: number): string {
+  const segments = (route.routeSegments ?? []).slice(0, treePosition);
+  return segments.length === 0 ? "/" : `/${segments.join("/")}`;
+}
+
+/**
+ * The files a route renders whatever its render does: its page, layouts and
+ * templates, and each slot's page with its layouts, or its default without
+ * one. A slot's own layout wraps only its page (see
+ * `app-page-route-wiring.tsx`). Boundaries (loading, error, not-found and the
+ * like) render only when something triggers them.
+ *
+ * Each file maps to the id of the App Router element that renders it, as
+ * `buildAppPageElements()` keys them; the route's page to
+ * `ROUTE_PAGE_ELEMENT_KEY`, since its id names the request's path, and a
+ * slot's layouts and page, when it has layouts, to `slotSegmentElementKey`.
+ */
+function renderedRouteFiles(route: ClientReferencePreloadRoute): Map<string, string> {
+  const layoutPath = (index: number) =>
+    routeTreePath(route, route.layoutTreePositions?.[index] ?? 0);
+  const entries: Array<[file: string | null | undefined, elementId: string]> = [
+    [
+      route.pagePath,
+      route.childrenSlot
+        ? AppElementsWire.encodeSlotId("children", route.childrenSlot.ownerTreePath)
+        : ROUTE_PAGE_ELEMENT_KEY,
+    ],
+    ...route.layouts.map((file, index): [string, string] => [
+      file,
+      AppElementsWire.encodeLayoutId(layoutPath(index)),
+    ]),
+    ...route.templates.map((file, index): [string, string] => [
+      file,
+      AppElementsWire.encodeTemplateId(
+        routeTreePath(route, route.templateTreePositions?.[index] ?? 0),
+      ),
+    ]),
+    ...route.parallelSlots.flatMap((slot): Array<[string | null | undefined, string]> => {
+      const ownerIndex = slot.layoutIndex >= 0 ? slot.layoutIndex : route.layouts.length - 1;
+      const slotId = AppElementsWire.encodeSlotId(
+        slot.name,
+        ownerIndex >= 0 ? layoutPath(ownerIndex) : "/",
+      );
+      if (!slot.pagePath) return [[slot.defaultPath, slotId]];
+      // The slot's layouts and page render inside its element, as Next.js's
+      // segments, each with its CSS beside it. Below its outermost layout,
+      // which renders with the element, each renders beside a marker of its
+      // own.
+      const configLayoutPaths = slot.configLayoutPaths ?? [];
+      const hasLayouts = !!slot.layoutPath || configLayoutPaths.length > 0;
+      return [
+        [slot.pagePath, hasLayouts ? slotSegmentElementKey(slotId, "page") : slotId],
+        [slot.layoutPath, slotId],
+        ...configLayoutPaths.map((file, index): [string, string] => {
+          const treePosition = slot.configLayoutTreePositions?.[index];
+          return [
+            file,
+            treePosition === undefined || (!slot.layoutPath && index === 0)
+              ? slotId
+              : slotSegmentElementKey(slotId, treePosition),
+          ];
+        }),
+      ];
+    }),
+  ];
+  const files = new Map<string, string>();
+  for (const [file, elementId] of entries) {
+    if (typeof file === "string" && !files.has(file)) files.set(file, elementId);
+  }
+  return files;
+}
+
 function interceptEntryIds(intercept: ClientReferenceGroupIntercept): string[] {
   return [
     intercept.pagePath,
+    intercept.ownerDefaultPath,
     ...intercept.layoutPaths,
     ...(intercept.loadingPaths ?? []),
     intercept.notFoundPath,
     intercept.forbiddenPath,
     intercept.unauthorizedPath,
     ...(intercept.notFoundPaths ?? []),
+    ...(intercept.forbiddenPaths ?? []),
+    ...(intercept.unauthorizedPaths ?? []),
+    ...(intercept.errorPaths ?? []),
   ].filter((value): value is string => typeof value === "string");
 }
 
@@ -201,6 +291,21 @@ export type ClientReferencePreloadPlan = {
   files: string[][];
   /** Each route pattern's files, as indices into `files`. */
   routes: Map<string, number[]>;
+  /**
+   * Each route pattern's files that render whatever its render does (see
+   * `renderedRouteFiles`), in render order, as indices into `files`.
+   */
+  rendered: Map<string, number[]>;
+  /**
+   * The id of the element that renders each of `rendered`'s files, aligned
+   * with it (see `renderedRouteFiles`).
+   */
+  renderedElements: Map<string, string[]>;
+  /**
+   * The client references each file in `rendered` reaches through static
+   * imports alone, by its index in `files`; empty for the other files.
+   */
+  staticFiles: string[][];
   /** The files of a render without a route, as indices into `files`. */
   routeless: number[];
   /**
@@ -228,7 +333,7 @@ export function collectClientReferencePreloadPlan(options: {
   entryIds: readonly string[];
   getModuleInfo: (id: string) => ModuleGraphInfo | null;
   routelessFiles?: readonly string[];
-  routes: readonly ClientReferenceGroupRoute[];
+  routes: readonly ClientReferencePreloadRoute[];
 }): ClientReferencePreloadPlan {
   const canonicalize = options.canonicalizeModuleId ?? ((id: string) => id);
   const moduleInfoCache = new Map<string, ModuleGraphInfo | null>();
@@ -241,7 +346,11 @@ export function collectClientReferencePreloadPlan(options: {
     return info;
   };
   const reached = new Set<string>();
-  const referencesReachedFrom = (roots: readonly string[], stopAt?: ReadonlySet<string>) => {
+  const referencesReachedFrom = (
+    roots: readonly string[],
+    stopAt?: ReadonlySet<string>,
+    staticOnly = false,
+  ) => {
     const references: string[] = [];
     const visited = new Set<string>();
     const stack = roots.map(canonicalize).reverse();
@@ -259,7 +368,9 @@ export function collectClientReferencePreloadPlan(options: {
       }
       const info = getModuleInfo(id);
       if (!info) continue;
-      const imports = [...info.importedIds, ...info.dynamicallyImportedIds];
+      const imports = staticOnly
+        ? info.importedIds
+        : [...info.importedIds, ...info.dynamicallyImportedIds];
       for (let index = imports.length - 1; index >= 0; index--) stack.push(imports[index]!);
     }
     return references;
@@ -278,6 +389,8 @@ export function collectClientReferencePreloadPlan(options: {
     return index;
   };
   const routes = new Map<string, number[]>();
+  const rendered = new Map<string, number[]>();
+  const renderedElements = new Map<string, Map<number, string>>();
   const interceptFiles: string[] = [];
   for (const route of options.routes) {
     const indices = inRenderOrder(
@@ -289,6 +402,19 @@ export function collectClientReferencePreloadPlan(options: {
     ).map(fileIndex);
     // Patterns are unique, but a duplicate must still preload both routes.
     routes.set(route.pattern, [...new Set([...(routes.get(route.pattern) ?? []), ...indices])]);
+    const renderedFiles = renderedRouteFiles(route);
+    let elements = renderedElements.get(route.pattern);
+    if (!elements) renderedElements.set(route.pattern, (elements = new Map()));
+    for (const [file, elementId] of renderedFiles) {
+      const index = fileIndex(file);
+      if (!elements.has(index)) elements.set(index, elementId);
+    }
+    rendered.set(route.pattern, [
+      ...new Set([
+        ...(rendered.get(route.pattern) ?? []),
+        ...inRenderOrder([...renderedFiles.keys()]).map(fileIndex),
+      ]),
+    ]);
     for (const intercept of [
       ...route.parallelSlots.flatMap((slot) => slot.interceptingRoutes),
       ...route.siblingIntercepts,
@@ -297,6 +423,11 @@ export function collectClientReferencePreloadPlan(options: {
     }
   }
   const routeless = [...new Set((options.routelessFiles ?? []).map(fileIndex))];
+  const fileIds = [...fileIndices.keys()];
+  const staticFiles = files.map((): string[] => []);
+  for (const index of new Set([...rendered.values()].flat())) {
+    staticFiles[index] = referencesReachedFrom([fileIds[index]!], undefined, true);
+  }
   // Only for `reached`: an intercept's references load during its render.
   referencesReachedFrom(interceptFiles);
 
@@ -339,7 +470,21 @@ export function collectClientReferencePreloadPlan(options: {
   const staticOnly = [...new Set(files.flat())].filter(
     (id) => !always.has(id) && !dynamicallyReached.has(id),
   );
-  return { always: [...always], files, routes, routeless, staticOnly };
+  return {
+    always: [...always],
+    files,
+    routes,
+    rendered,
+    renderedElements: new Map(
+      [...rendered].map(([pattern, indices]) => [
+        pattern,
+        indices.map((index) => renderedElements.get(pattern)!.get(index)!),
+      ]),
+    ),
+    staticFiles,
+    routeless,
+    staticOnly,
+  };
 }
 
 /** Export names an importer uses from a module, or `"*"` for all of them. */
@@ -385,8 +530,9 @@ export async function readClientModuleBindings(options: {
   resolve: (specifier: string) => Promise<string | null>;
 }): Promise<ModuleBindings | undefined> {
   const { code } = options;
-  const record = parseModuleRecord(code, "js");
-  if (!record) return undefined;
+  const parsed = parseSync("file.js", code, { lang: "js" });
+  if (parsed.errors.length) return undefined;
+  const record = parsed.module;
   const specifiers = new Set([
     ...record.staticImports.map((statement) => statement.moduleRequest.value),
     ...record.staticExports.flatMap((statement) =>
@@ -406,22 +552,29 @@ export async function readClientModuleBindings(options: {
     ids.set(specifier, id);
   }
 
-  // The record lists `import { a } from "./a"; export { a };` as an indirect
-  // export entry on the import statement, located at the `a` specifier.
+  // Oxc records re-exported imports on the import statement, including
+  // namespace imports since https://github.com/oxc-project/oxc/pull/29196.
   const isIndirect = (statement: { start: number }) => code.startsWith("import", statement.start);
 
-  // Import statements and `export { … }` / `export * …` lists emit no code of
-  // their own. Their removal also shows which imported bindings the rest of
-  // the module never references.
-  const exportList = /export\s*[{*]/y;
-  const ranges = [
-    ...record.staticImports,
-    ...record.staticExports.filter((statement) => {
+  // Exclude imports and export lists from both the size and the binding usage check.
+  let ranges: { start: number; end: number }[];
+  if (record.staticExports.some(isIndirect)) {
+    // Only the lazy AST has the full export statements in source order.
+    ranges = parsed.program.body.filter(
+      (node) =>
+        node.type === "ImportDeclaration" ||
+        node.type === "ExportAllDeclaration" ||
+        (node.type === "ExportNamedDeclaration" && !node.declaration),
+    );
+  } else {
+    const exportList = /export\s*[{*]/y;
+    ranges = [...record.staticImports];
+    for (const statement of record.staticExports) {
       exportList.lastIndex = statement.start;
-      return exportList.test(code);
-    }),
-    ...record.staticExports.filter(isIndirect).flatMap((statement) => statement.entries),
-  ].sort((a, b) => a.start - b.start);
+      if (exportList.test(code)) ranges.push(statement);
+    }
+    ranges.sort((a, b) => a.start - b.start);
+  }
   let body = "";
   let offset = 0;
   for (const range of ranges) {
@@ -431,18 +584,20 @@ export async function readClientModuleBindings(options: {
   body += code.slice(offset);
 
   const reexports: { id: string; exportName: string; importName: string }[] = [];
-  // Export names of local bindings, keyed by local name, or for indirect
-  // exports by the position of the imported name in the import statement
-  // (their recorded import name is the local name for default imports).
-  const localExports = new Map<string, string[]>();
-  const addLocalExport = (key: string, exportName: string) =>
-    localExports.set(key, [...(localExports.get(key) ?? []), exportName]);
+  // Local exports use the binding name. Indirect exports use its source offset.
+  // A namespace has no name offset, but is unique within its import statement.
+  const localExports = new Map<string | number, string[]>();
+  function addLocalExport(key: string | number, exportName: string): void {
+    const names = localExports.get(key);
+    if (names) names.push(exportName);
+    else localExports.set(key, [exportName]);
+  }
   for (const statement of record.staticExports) {
     for (const entry of statement.entries) {
       const exportName = importedName(entry.exportName.kind, entry.exportName.name);
       const importName = importedName(entry.importName.kind, entry.importName.name);
       if (entry.moduleRequest && isIndirect(statement)) {
-        addLocalExport(`\0${entry.importName.start}`, exportName);
+        addLocalExport(entry.importName.start ?? statement.start, exportName);
       } else if (entry.moduleRequest) {
         reexports.push({ id: ids.get(entry.moduleRequest.value)!, exportName, importName });
       } else if (entry.localName.name !== null) {
@@ -461,8 +616,7 @@ export async function readClientModuleBindings(options: {
       const local = entry.localName.value;
       const exportNames = [
         ...(localExports.get(local) ?? []),
-        ...((entry.importName.start !== null && localExports.get(`\0${entry.importName.start}`)) ||
-          []),
+        ...(localExports.get(entry.importName.start ?? statement.start) ?? []),
       ];
       if (
         exportNames.length > 0 &&
@@ -741,45 +895,65 @@ export type ClientReferenceGroup = {
 };
 
 /**
- * Group client references that share a route signature. References without a
- * signature, references whose cost is unknown or above `maxCostBytes`, and
- * signatures with a single member stay ungrouped. Group keys derive from the
- * members' `referenceKeys`, so a group keeps its chunk name when routes change
- * but its members do not.
+ * Group client references that share a route signature, in runs a reference
+ * without rendered exports of the same signature ends. References without a
+ * signature, references without rendered exports, references whose cost is
+ * unknown or above `maxCostBytes`, and runs with a single member stay
+ * ungrouped. Group keys derive from the members' `referenceKeys`, so a group
+ * keeps its chunk name when routes change but its members do not.
+ *
+ * A reference without rendered exports, such as a `"use client"` module a
+ * server component imports only for its side effects, is one no Flight row can
+ * name. Next.js' Turbopack build never evaluates it in the browser, so it keeps
+ * its own lazy chunk, which nothing loads, rather than run whenever its group
+ * loads. Its stylesheets still link with the route's document (see
+ * server/app-streamed-client-references.ts), and with the Flight rows of the
+ * references that share its signature (see build/client-reference-chunks.ts).
  */
 export function planClientReferenceGroups(options: {
   referenceIds: ReadonlySet<string>;
   /** Stable, machine-independent key of each client reference. */
   referenceKeys: ReadonlyMap<string, string>;
+  /** References with no rendered exports. */
+  exportless: ReadonlySet<string>;
   signatures: ReadonlyMap<string, string>;
   costs: ReadonlyMap<string, number | null>;
   maxCostBytes: number;
 }): ClientReferenceGroup[] {
-  const membersBySignature = new Map<string, string[]>();
+  // Each signature's members in runs: a reference without rendered exports
+  // ends a run, so its stylesheets keep their place between the stylesheets of
+  // the references its routes import before and after it, which a group chunk's
+  // single stylesheet couldn't hold.
+  const runsBySignature = new Map<string, string[][]>();
   for (const [referenceId, signature] of options.signatures) {
     if (!options.referenceIds.has(referenceId)) continue;
+    let runs = runsBySignature.get(signature);
+    if (!runs) {
+      runs = [[]];
+      runsBySignature.set(signature, runs);
+    }
+    if (options.exportless.has(referenceId)) {
+      if (runs.at(-1)!.length > 0) runs.push([]);
+      continue;
+    }
     const cost = options.costs.get(referenceId);
     if (cost == null || cost > options.maxCostBytes) continue;
-    let members = membersBySignature.get(signature);
-    if (!members) {
-      members = [];
-      membersBySignature.set(signature, members);
-    }
-    members.push(referenceId);
+    runs.at(-1)!.push(referenceId);
   }
 
   const groups: ClientReferenceGroup[] = [];
   const usedKeys = new Set<string>();
-  for (const signature of [...membersBySignature.keys()].sort()) {
-    const members = membersBySignature.get(signature)!;
-    if (members.length < 2) continue;
-    const memberKeys = members.map((referenceId) => options.referenceKeys.get(referenceId)!);
-    const hash = createHash("sha256").update(memberKeys.sort().join("\0")).digest("hex");
-    let length = 10;
-    while (usedKeys.has(hash.slice(0, length))) length++;
-    const key = hash.slice(0, length);
-    usedKeys.add(key);
-    groups.push({ key, referenceIds: members });
+  for (const signature of [...runsBySignature.keys()].sort()) {
+    for (const members of runsBySignature.get(signature)!) {
+      if (members.length < 2) continue;
+      const memberKeys = members.map((referenceId) => options.referenceKeys.get(referenceId)!);
+      const hash = createHash("sha256").update(memberKeys.sort().join("\0")).digest("hex");
+      let length = 10;
+      while (usedKeys.has(hash.slice(0, length))) length++;
+      const key = hash.slice(0, length);
+      usedKeys.add(key);
+      groups.push({ key, referenceIds: members });
+    }
   }
   return groups;
 }

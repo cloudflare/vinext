@@ -16,6 +16,14 @@ function writeFile(root: string, relativePath: string, content: string): void {
   fs.writeFileSync(target, content, "utf-8");
 }
 
+/**
+ * The `vinext-externals.json` the build writes: `packages` the bundle left
+ * external, and the ones whose every import the bundler couldn't resolve.
+ */
+function externalsManifest(packages: string[], unresolved: string[] = []): string {
+  return JSON.stringify({ packages, unresolved });
+}
+
 function writePackage(
   root: string,
   packageName: string,
@@ -84,7 +92,7 @@ describe("emitStandaloneOutput", () => {
     writeFile(
       appRoot,
       "dist/server/vinext-externals.json",
-      JSON.stringify(["react", "react-server-dom-webpack"]),
+      externalsManifest(["react", "react-server-dom-webpack"]),
     );
     writeFile(appRoot, "public/robots.txt", "User-agent: *\n");
 
@@ -177,7 +185,7 @@ describe("emitStandaloneOutput", () => {
     writeFile(appRoot, "dist/client/_next/static/main.js", "console.log('client');\n");
     writeFile(appRoot, "dist/server/entry.js", 'console.log("server");\n');
     // dep-a is in the manifest; dep-b is dep-a's dependency (transitive).
-    writeFile(appRoot, "dist/server/vinext-externals.json", JSON.stringify(["dep-a"]));
+    writeFile(appRoot, "dist/server/vinext-externals.json", externalsManifest(["dep-a"]));
 
     writePackage(appRoot, "dep-a", { "dep-b": "1.0.0" });
     writePackage(appRoot, "dep-b");
@@ -256,6 +264,24 @@ describe("emitStandaloneOutput", () => {
     ).toThrow("Run vite build first.");
   });
 
+  it("refuses a standalone directory that is or contains the project root", () => {
+    // build.outDir ".." in a project named "standalone" (or nested below one)
+    // puts <outDir>/standalone at or above the project root.
+    for (const appRoot of [
+      path.join(tmpDir, "standalone"),
+      path.join(tmpDir, "standalone", "apps", "web"),
+    ]) {
+      writeFile(appRoot, "package.json", JSON.stringify({ name: "app" }, null, 2));
+      fs.mkdirSync(path.join(tmpDir, "client"), { recursive: true });
+      fs.mkdirSync(path.join(tmpDir, "server"), { recursive: true });
+
+      expect(() => emitStandaloneOutput({ root: appRoot, outDir: tmpDir })).toThrow(
+        "contains the project root",
+      );
+      expect(fs.existsSync(path.join(appRoot, "package.json"))).toBe(true);
+    }
+  });
+
   it("falls back when package.json is hidden by exports map", () => {
     const appRoot = path.join(tmpDir, "app");
     fs.mkdirSync(appRoot, { recursive: true });
@@ -277,7 +303,7 @@ describe("emitStandaloneOutput", () => {
     );
     writeFile(appRoot, "dist/client/_next/static/main.js", "console.log('client');\n");
     writeFile(appRoot, "dist/server/entry.js", "import 'dep-hidden';\n");
-    writeFile(appRoot, "dist/server/vinext-externals.json", JSON.stringify(["dep-hidden"]));
+    writeFile(appRoot, "dist/server/vinext-externals.json", externalsManifest(["dep-hidden"]));
 
     writePackage(appRoot, "dep-hidden", {}, { exports: { ".": "./index.js" } });
 
@@ -327,7 +353,13 @@ describe("emitStandaloneOutput", () => {
     writeFile(appRoot, "dist/client/_next/static/main.js", "console.log('client');\n");
     writeFile(appRoot, "dist/server/entry.js", "console.log('server');\n");
     // missing-required is in the manifest but not installed in node_modules.
-    writeFile(appRoot, "dist/server/vinext-externals.json", JSON.stringify(["missing-required"]));
+    // The app declares it, so it stays required even though the bundler
+    // couldn't resolve it.
+    writeFile(
+      appRoot,
+      "dist/server/vinext-externals.json",
+      externalsManifest(["missing-required"], ["missing-required"]),
+    );
 
     const fakeVinextRoot = path.join(tmpDir, "fake-vinext");
     writeFile(
@@ -350,6 +382,86 @@ describe("emitStandaloneOutput", () => {
     ).toThrow('Failed to resolve required runtime dependency "missing-required"');
   });
 
+  it("skips an unresolved external the app doesn't declare when it isn't installed", () => {
+    // The bundler leaves external a `require()` it can't resolve in a
+    // try/catch: a bundled sharp names `@img/sharp-libvips-dev` from
+    // `try { require("@img/sharp-libvips-dev/include") } catch {}`.
+    const appRoot = path.join(tmpDir, "app");
+    fs.mkdirSync(appRoot, { recursive: true });
+
+    writeFile(
+      appRoot,
+      "package.json",
+      JSON.stringify({ name: "app", dependencies: { "dep-a": "1.0.0" } }, null, 2),
+    );
+    writeFile(appRoot, "dist/client/_next/static/main.js", "console.log('client');\n");
+    writeFile(appRoot, "dist/server/entry.js", "console.log('server');\n");
+    writeFile(
+      appRoot,
+      "dist/server/vinext-externals.json",
+      externalsManifest(["dep-a", "@img/sharp-libvips-dev"], ["@img/sharp-libvips-dev"]),
+    );
+    writePackage(appRoot, "dep-a");
+
+    const fakeVinextRoot = path.join(tmpDir, "fake-vinext");
+    writeFile(
+      fakeVinextRoot,
+      "package.json",
+      JSON.stringify({ name: "vinext", type: "module" }, null, 2),
+    );
+    writeFile(
+      fakeVinextRoot,
+      "dist/server/prod-server.js",
+      "export async function startProdServer() {}\n",
+    );
+
+    const result = emitStandaloneOutput({
+      root: appRoot,
+      outDir: path.join(appRoot, "dist"),
+      vinextPackageRoot: fakeVinextRoot,
+    });
+
+    expect(result.copiedPackages).toContain("dep-a");
+    expect(result.copiedPackages).not.toContain("@img/sharp-libvips-dev");
+  });
+
+  it("fails for an external a plugin or the config decided that isn't installed", () => {
+    // `serverExternalPackages`, `ssr.external`, the `external` option or a
+    // plugin leave a live import of the package in the bundle, whether or not
+    // the app declares it.
+    const appRoot = path.join(tmpDir, "app");
+    fs.mkdirSync(appRoot, { recursive: true });
+
+    writeFile(appRoot, "package.json", JSON.stringify({ name: "app" }, null, 2));
+    writeFile(appRoot, "dist/client/_next/static/main.js", "console.log('client');\n");
+    writeFile(appRoot, "dist/server/entry.js", "console.log('server');\n");
+    writeFile(
+      appRoot,
+      "dist/server/vinext-externals.json",
+      externalsManifest(["missing-explicit"]),
+    );
+
+    const fakeVinextRoot = path.join(tmpDir, "fake-vinext");
+    writeFile(
+      fakeVinextRoot,
+      "package.json",
+      JSON.stringify({ name: "vinext", type: "module" }, null, 2),
+    );
+    writeFile(
+      fakeVinextRoot,
+      "dist/server/prod-server.js",
+      "export async function startProdServer() {}\n",
+    );
+
+    expect(() =>
+      emitStandaloneOutput({
+        root: appRoot,
+        outDir: path.join(appRoot, "dist"),
+        vinextPackageRoot: fakeVinextRoot,
+      }),
+    ).toThrow('Failed to resolve required runtime dependency "missing-explicit"');
+  });
+
   it("copies vinext's own runtime dependencies into standalone node_modules", () => {
     const appRoot = path.join(tmpDir, "app");
     fs.mkdirSync(appRoot, { recursive: true });
@@ -358,7 +470,7 @@ describe("emitStandaloneOutput", () => {
     writeFile(appRoot, "dist/client/_next/static/main.js", "console.log('client');\n");
     writeFile(appRoot, "dist/server/entry.js", 'console.log("server");\n');
     // No app-level externals; the manifest is empty.
-    writeFile(appRoot, "dist/server/vinext-externals.json", JSON.stringify([]));
+    writeFile(appRoot, "dist/server/vinext-externals.json", externalsManifest([]));
 
     // Set up a fake vinext package that has its own runtime dependency (rsc-html-stream),
     // which the app does NOT depend on but vinext's prod-server needs at runtime.
@@ -409,7 +521,7 @@ describe("emitStandaloneOutput", () => {
     writeFile(appRoot, "package.json", JSON.stringify({ name: "app" }, null, 2));
     writeFile(appRoot, "dist/client/_next/static/main.js", "console.log('client');\n");
     writeFile(appRoot, "dist/server/entry.js", 'console.log("server");\n');
-    writeFile(appRoot, "dist/server/vinext-externals.json", JSON.stringify([]));
+    writeFile(appRoot, "dist/server/vinext-externals.json", externalsManifest([]));
 
     const fakeVinextRoot = path.join(tmpDir, "fake-vinext");
     writeFile(
@@ -471,7 +583,7 @@ describe("emitStandaloneOutput", () => {
     );
     writeFile(appRoot, "dist/client/_next/static/main.js", "console.log('client');\n");
     writeFile(appRoot, "dist/server/entry.js", "import 'dep-link';\n");
-    writeFile(appRoot, "dist/server/vinext-externals.json", JSON.stringify(["dep-link"]));
+    writeFile(appRoot, "dist/server/vinext-externals.json", externalsManifest(["dep-link"]));
 
     const storeDir = path.join(tmpDir, "store", "dep-link");
     fs.mkdirSync(storeDir, { recursive: true });

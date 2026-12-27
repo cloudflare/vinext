@@ -110,6 +110,33 @@ describe("resolveHybridClientRouteOwner", () => {
     expect(resolveHybridClientRouteOwner("/a/foobar", "")).toBe("app");
   });
 
+  it("owns an unreserved escape as its canonical pathname", () => {
+    // `/%61bout` is a request to `/about`, so the static App route owns it
+    // rather than the dynamic Pages route.
+    installWindow({
+      app: [appRoute(["about"])],
+      pages: [pagesRoute([":slug"])],
+    });
+    expect(resolveHybridClientRouteOwner("/about", "")).toBe("app");
+    expect(resolveHybridClientRouteOwner("/%61bout", "")).toBe("app");
+    expect(resolveHybridClientRouteOwner("/%61bout?q=1", "")).toBe("app");
+  });
+
+  it("applies a client rewrite to an unreserved escape of its source", () => {
+    // The server matches config rewrites against the canonical pathname.
+    installWindow({
+      app: [appRoute(["app-destination"])],
+      pages: [pagesRoute([":slug"])],
+      rewrites: {
+        afterFiles: [],
+        beforeFiles: [{ source: "/source", destination: "/app-destination" }],
+        fallback: [],
+      },
+    });
+    expect(resolveHybridClientRouteOwner("/source", "")).toBe("app");
+    expect(resolveHybridClientRouteOwner("/%73ource", "")).toBe("app");
+  });
+
   it("returns 'pages' when only the Pages manifest matched", () => {
     installWindow({
       app: [appRoute(["a"])],
@@ -524,5 +551,129 @@ describe("resolveHybridClientRouteOwner", () => {
     // matching the server's normalisation.
     expect(resolveHybridClientRouteOwner("/base/pages-dir/foobar", "/base")).toBe("pages");
     expect(resolveHybridClientRouteOwner("/base/a", "/base")).toBe("app");
+  });
+});
+
+describe("client rewrite request context", () => {
+  let savedDocument: unknown;
+  let savedHeaders: typeof Headers;
+  let savedURL: typeof URL;
+  let cookieReads = 0;
+  let headersConstructed = 0;
+  let urlsConstructed = 0;
+
+  beforeEach(() => {
+    savedDocument = (globalThis as any).document;
+    savedHeaders = globalThis.Headers;
+    savedURL = globalThis.URL;
+    const RealURL = globalThis.URL;
+    (globalThis as any).URL = class extends RealURL {
+      constructor(url: string | URL, base?: string | URL) {
+        super(url, base);
+        urlsConstructed++;
+      }
+    };
+    const RealHeaders = globalThis.Headers;
+    (globalThis as any).Headers = class extends RealHeaders {
+      constructor(init?: HeadersInit) {
+        super(init);
+        headersConstructed++;
+      }
+    };
+    (globalThis as any).document = {
+      get cookie() {
+        cookieReads++;
+        return "a=1; session=" + "x".repeat(2048);
+      },
+    };
+  });
+
+  afterEach(() => {
+    (globalThis as any).document = savedDocument;
+    (globalThis as any).Headers = savedHeaders;
+    (globalThis as any).URL = savedURL;
+  });
+
+  // None of these can match the hrefs below.
+  const unmatchedRewrites = (count: number, phase: string) =>
+    Array.from({ length: count }, (_, i) => ({
+      source: i % 5 === 0 ? `/${phase}/page-${i}/:slug` : `/${phase}/page-${i}`,
+      destination: `/internal/${i}`,
+    }));
+
+  function countContextWork(ruleCount: number, resolve: () => void) {
+    installWindow({
+      app: [appRoute([":slug"])],
+      pages: [],
+      rewrites: toClientRewrites({
+        beforeFiles: unmatchedRewrites(ruleCount, "before"),
+        afterFiles: unmatchedRewrites(ruleCount, "after"),
+        fallback: unmatchedRewrites(ruleCount, "fallback"),
+      }),
+    });
+    cookieReads = 0;
+    headersConstructed = 0;
+    urlsConstructed = 0;
+    resolve();
+    return { cookieReads, headersConstructed, urlsConstructed };
+  }
+
+  it("does not rebuild the request context per rule for an unmatched href", () => {
+    const work = [10, 400].map((ruleCount) =>
+      countContextWork(ruleCount, () => {
+        // `/item-1` matches the dynamic App route, so afterFiles run too, and
+        // `/a/b` matches no route, so every phase runs.
+        expect(resolveHybridClientRewriteHref("/item-1", "")).toBeNull();
+        expect(resolveHybridClientRewriteHref("/a/b", "")).toBeNull();
+        expect(resolveHybridClientRouteOwner("/item-1", "")).toBe("app");
+        expect(resolveHybridClientRouteOwner("/a/b", "")).toBeNull();
+      }),
+    );
+    for (const { cookieReads, headersConstructed } of work) {
+      expect({ cookieReads, headersConstructed }).toEqual({
+        cookieReads: 0,
+        headersConstructed: 0,
+      });
+    }
+    // The URL context is built per href, so 40x the rules parse no more URLs.
+    expect(work[1]!.urlsConstructed).toBe(work[0]!.urlsConstructed);
+  });
+
+  it("resolves a malformed href to no rewrite instead of throwing", () => {
+    installWindow({
+      app: [appRoute([":slug"])],
+      pages: [],
+      rewrites: toClientRewrites({
+        beforeFiles: [{ source: "/:path*", destination: "/internal/:path*" }],
+        afterFiles: [],
+        fallback: [],
+      }),
+    });
+
+    expect(() => new savedURL("http://[", APP_BASE)).toThrow();
+    expect(resolveHybridClientRewriteHref("http://[", "")).toBeNull();
+    expect(resolveHybridClientRouteOwner("http://[", "")).toBeNull();
+  });
+
+  it("evaluates conditions against the href each earlier rewrite produced", () => {
+    installWindow({
+      app: [appRoute(["app-destination"], false)],
+      pages: [],
+      rewrites: {
+        beforeFiles: [
+          { source: "/source", destination: "/intermediate?step=1" },
+          {
+            source: "/intermediate",
+            destination: "/app-destination",
+            has: [{ type: "query", key: "step", value: "1" }],
+          },
+        ],
+        afterFiles: [],
+        fallback: [],
+      },
+    });
+
+    expect(resolveHybridClientRewriteHref("/source", "")).toBe("/app-destination?step=1");
+    expect(resolveHybridClientRewriteHref("/intermediate", "")).toBeNull();
   });
 });

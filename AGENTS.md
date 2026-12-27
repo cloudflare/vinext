@@ -106,15 +106,15 @@ The `.nextjs-ref` directory is gitignored. Use it for searching source, tests, a
 
 ```bash
 # Search test suite for how Next.js handles a behavior
-rg -rn "javascript:" .nextjs-ref/test/ --include "*.test.*" -l
-rg -rn "router\.push" .nextjs-ref/test/e2e/ -l | head -20
+rg -l "javascript:" .nextjs-ref/test/ -g "*.test.*"
+rg -l "router\.push" .nextjs-ref/test/e2e/ | head -20
 
 # Search source for implementation details
-rg -rn "x-middleware-override-headers" .nextjs-ref/packages/next/src/
-rg -rn "isExternalUrl" .nextjs-ref/packages/next/src/
+rg -n "x-middleware-override-headers" .nextjs-ref/packages/next/src/
+rg -n "isExternalUrl" .nextjs-ref/packages/next/src/
 
 # Search for how config headers/redirects are ordered relative to middleware
-rg -rn "headers.*redirect.*middleware" .nextjs-ref/packages/next/src/server/
+rg -n "headers.*redirect.*middleware" .nextjs-ref/packages/next/src/server/
 ```
 
 **Use `gh search code` when the local clone is not available:**
@@ -165,7 +165,7 @@ pnpm test -t "middleware"
 | Build/deploy                                   | `tests/deploy.test.ts`, `tests/build-optimization.test.ts`                               |
 | Next.js compat features                        | `tests/nextjs-compat/` (the relevant file)                                               |
 
-**Let CI run the full suite.** The full `pnpm test` and all 5 Playwright E2E projects run in CI on every PR. You do not need to run the full suite locally before pushing. CI will catch any cross-cutting regressions.
+**Let CI run the full suite.** The full Vitest suite and the Playwright E2E matrix in `.github/workflows/ci.yml` run in CI on PRs. You do not need to run the full suite locally before pushing. CI will catch any cross-cutting regressions.
 
 **When to run the full suite locally:** Only if you're making a broad change that touches shared infrastructure (e.g., the Vite plugin's `resolveId` hook, virtual module generation, or the test helpers themselves). Even then, consider pushing and letting CI do it.
 
@@ -190,6 +190,22 @@ If Next.js and vinext should behave differently (defense-in-depth, Cloudflare-sp
 The App Router production server delegates to the built RSC entry, so it inherits fixes from `entries/app-rsc-entry.ts`. But the Pages Router production server has its own middleware/routing/SSR logic that must be updated separately.
 
 When fixing a bug in any of these files, check whether the same bug exists in the others. Do not leave known bugs as "follow-ups" — fix them in the same PR.
+
+### Parity Target, Scope and Accepted Deviations
+
+These are the rules the merge judge (`.alcora/merge-judge`) applies. They are also the rules for anyone writing a fix.
+
+- **Next.js canary is the parity target, in every area.** Check behaviour against `.nextjs-ref` (canary), not against the `next` version the workspace pins or the latest stable release. When canary and stable differ, follow canary. The pinned `next` is a build input (types, test tooling), not a behaviour reference.
+- **A fix's scope** is the bug the issue reports, plus the same mistake at every other site: dev and production, the Node and Workers servers, the other adapters, and an untaken branch of the same logic. A case the issue names is in scope whatever the pull request says about it. A different bug, even a closely related one (another field, option, header or behaviour), is out of scope: list it as a follow-up and don't fix it in the same pull request. A small extra fix that came naturally with the in-scope one (in the code the fix touches, a few lines) can stay; one that grows the pull request goes in its own.
+- **A parity gap left** is an in-scope case the fix leaves broken: where vinext, after the fix, still behaves differently from canary, or, for vinext's own behaviour (its build, CLI or Cloudflare adapter), still has the bug. Leaving one on purpose doesn't make it out of scope: fix it, or, for a case with a Next.js counterpart, decline it with canary evidence that it matches one of the accepted deviations below.
+- **Every changed or removed test assertion must follow from the behaviour change**, shown against canary when the behaviour has a Next.js counterpart. Loosening, skipping or deleting a test to make it pass is never acceptable. A test marked "Ported from Next.js" keeps the upstream assertion unless canary changed it.
+
+**Accepted deviations.** A gap that matches one of these, with the evidence it names, can be left:
+
+- **Vite answers the dev request first.** In `vp dev`, Vite's own middleware (its transform middleware, its `base` handling) answers some requests before vinext sees them. Acceptable when a checked-in test shows the response is still the same kind of answer (for example a 404 that renders nothing), only not vinext's exact body. A probe described in the pull request isn't evidence: the judge can't run it.
+- **Documented differences.** The maintainers signed off on a gap that `docs/` (for example `docs/reference/differences.mdx`) already documented on the default branch before the pull request. The evidence is the doc's path and the passage. A pull request can't add its own gap to the docs to make it acceptable.
+- **Edge cases vinext can't read reliably.** A static-analysis or emulation edge case (an unusual config or code shape, a parser disagreement) where vinext, after the fix, does what it did before, listed under the pull request's Known limitations. Never the case the issue names, never the same bug on another path, and never anything the change makes worse.
+- **Platform limits.** A runtime vinext supports can't do what Next.js does there (for example, Workers can't send a body with a 205, a null-body status in the Fetch spec), and the change keeps one behaviour on every runtime. The evidence is the spec or the platform's docs.
 
 ### Debugging
 
@@ -330,6 +346,15 @@ One deliberate exception to the rule above: **source files under `packages/vinex
 - A few files legitimately stay on `node:path` with an inline `oxlint-disable` and a reason: `build/standalone.ts` (native-space tree copier), `utils/commonjs-loader.ts` (Node's CJS machinery is native-keyed). Follow that pattern if you find another genuine native-space need.
 
 **Tests are the opposite:** keep building fixture **inputs** with native `node:path` (`mkdtemp`, `path.join`, `path.resolve`) so a Windows run feeds real backslash paths into the source and actually exercises the conversion. Only the **expectations** that compare against source output move to canonical form — wrap them with `toSlash(path.join(...))` (many test files define a local `canonical()` helper for this). Switching test inputs to pathslash would make Windows runs vacuous: both sides would be forward-slash by construction and a source regression that stops normalizing would pass silently.
+
+### Repository Lint Rules (`vinext/*`)
+
+`oxlint-plugins/vinext.ts` holds lint rules that keep known-bad patterns out of the codebase. `vite.config.ts` decides which files each one covers. When one fires, fix the code. If the pattern is genuinely needed, disable the rule on that line with `oxlint-disable-next-line` and a comment giving the reason.
+
+- `vinext/no-shell-true` (whole repository): no `shell: true` in `child_process` options. Pass the executable and an argument array.
+- `vinext/no-client-hooks-in-server-runtime` (`packages/vinext/src/server`, except the browser-only modules exempted in `vite.config.ts`: the `app-browser-*` modules and the helpers only they import): no client-only React hooks (`useState`, `useEffect`, `useRef`, `useTransition` and the like) in server runtime modules.
+- `vinext/no-json-parse-assertion` (`packages/*/src`): don't assert a type on `JSON.parse` output (`JSON.parse(text) as T`, `const value: T = JSON.parse(text)`). Parse into `unknown` and narrow it with type guards (`isUnknownRecord` from `utils/record.ts`, `typeof`, `Array.isArray`).
+- `vinext/no-silent-catch` (`packages/*/src`): a `catch` block that is empty, or holds only `return;`, needs a comment inside it saying why ignoring the error is safe. Otherwise handle, rethrow or log the error.
 
 ### Never Install With `--no-frozen-lockfile`
 
@@ -480,7 +505,7 @@ This repo currently resolves `vite` to `@voidzero-dev/vite-plus-core`, which bun
 - **Split state from heavy implementations.** Request-scoped state, handler registration, and small public facades should live in lightweight modules so importing a setter or context helper does not pull the full cache, navigation, or rendering runtime into every environment.
 - **Filter Vite hooks before JavaScript runs.** Add native hook `filter` patterns to `resolveId`, `load`, and `transform` hooks, and skip defensive early returns inside the handler in favor of the filter. Avoid broad compatibility transforms over `node_modules`, generated runtimes, prebundles, and modules that cannot contain the syntax being rewritten.
 - **Prefer lazily loaded chunks.** Keep code that is only needed for specific request types behind dynamic imports so it stays off startup and common request paths. Do not eagerly merge lazy RSC chunks into shared chunks merely to reduce chunk count.
-- **App Router client references are grouped by route in production.** `vinext:rsc-client-reference-loaders` (with `build/client-reference-groups.ts`) loads the `"use client"` modules that the same set of routes reaches through one group chunk, like Next.js' per-route client entries. A reference stays in its own lazy chunk when its estimated cost is over 100 KiB, when route code reaches it through a dynamic import (`next/dynamic`, `React.lazy`), or when its browser module lacks an export the RSC build rendered. Grouping is off in dev, when the client build has any chunk group other than vinext's own (`codeSplitting.groups`, `advancedChunks`, `manualChunks`), and with `disableNextLikeChunking: true`. Keep the cost estimate cheap: it must not add per-module resolution or I/O that would regress build time.
+- **App Router client references are grouped by route in production.** `vinext:rsc-client-reference-loaders` (with `build/client-reference-groups.ts`) loads the `"use client"` modules that the same set of routes reaches through one group chunk, like Next.js' per-route client entries. A reference stays in its own lazy chunk when its estimated cost is over 100 KiB, or when route code reaches it through a dynamic import (`next/dynamic`, `React.lazy`). As in Next.js, each client reference's Flight row names the chunks it loads (its module chunk, the chunks that module imports, and its stylesheets; see `utils/client-reference-chunks.ts`), and `shims/internal/client-reference-loader.ts` loads them through `__webpack_chunk_load__`, so the browser entry names no client reference chunk. References in chunks every page loads (vinext's own client components) register with the browser entry instead, and their rows name no chunks. Grouping is off in dev, when the client build has any chunk group other than vinext's own (`codeSplitting.groups`, `advancedChunks`, `manualChunks`), and with `disableNextLikeChunking: true`. Keep the cost estimate cheap: it must not add per-module resolution or I/O that would regress build time.
 - **Avoid repeated hot-path work.** Reuse already-computed cache keys and request derivations, hoist immutable regular expressions and lookup tables to module scope, and move deterministic parsing or asset selection to build time when possible. Do not add caching until ownership and invalidation are explicit.
 
 Performance changes must preserve dev/production parity and all supported runtimes. A smaller dev module graph is not a win if it causes stale source-checkout code, changes RSC conditions, or breaks Cloudflare/Nitro bundling.
@@ -538,8 +563,9 @@ This is critical to get right. Many security reports and bug fixes depend on und
 When adding support for third-party Next.js libraries:
 
 - **`next/navigation.js` (with .js extension):** Libraries like `nuqs` import with the `.js` extension. Vite's `resolve.alias` does exact matching, so a `resolveId` hook strips `.js` from `next/*` imports and redirects through the shim map.
+- **Shims and the dep optimizer:** An installed vinext lives in `node_modules`, so Vite would pre-bundle `next/*` and `vinext/*` specifiers into a second copy of the shim and its module state (router state, instrumentation hooks). The App Router runtime loads raw, so App Router clients and every server optimizer exclude every shim specifier (`shimOptimizeDepsExclude`) and drop them from `optimizeDeps.include`. The dependency scan does not crawl excluded shims, so a client shim's third-party import must be listed in `CLIENT_OPTIONAL_OPTIMIZE_DEPS_INCLUDE` or the first request that renders it re-optimizes and reloads. The Pages Router client entry imports `next/router` through the optimizer, so Pages-only clients keep pre-bundling the shims with their runtime (one copy, far fewer requests); state shared with the few raw runtime modules must live on `globalThis` (see `instrumentation-client-state.ts`). In dev, Vite adds `?v=<browserHash>` to files in `node_modules` and to relative imports from them, so shim paths that vinext's `resolveId` returns go through `this.resolve` too. A bare absolute path would load a second, unversioned instance next to the runtime's. This repo's workspace symlink hides the duplicate-state bug, so `tests/dep-scan-bundled-deps.test.ts` guards both layouts.
 - **next-themes:** Works out of the box. ThemeProvider, `useTheme`, SSR script injection all function correctly.
-- **next-intl:** Works with `createNextIntlPlugin`, or without it when the request config is at `(src/)i18n/request.*`. vinext picks up the plugin's `next-intl/config` alias (including a custom `requestConfig` path) from its webpack/Turbopack config, or auto-detects that default location when the plugin is absent. The plugin's experimental options (`messages` catalogs, `precompile`, `extract`) depend on webpack/Turbopack loaders that don't run. `tests/fixtures/cf-next-intl` ports next-intl's App Router playground and `tests/fixtures/cf-next-intl-example` its canonical App Router example (static rendering); both run their Playwright suites against a Workers build.
+- **next-intl:** Works with `createNextIntlPlugin`, or without it when the request config is at `(src/)i18n/request.*`. vinext picks up the plugin's `next-intl/config` alias (including a custom `requestConfig` path) from its webpack/Turbopack config, or auto-detects that default location when the plugin is absent. vinext also runs the plugin's catalog loader on its experimental `messages` catalogs (including `precompile`), but not its `extract` loader. `tests/fixtures/cf-next-intl` ports next-intl's App Router playground and `tests/fixtures/cf-next-intl-example` its canonical App Router example (static rendering); both run their Playwright suites against a Workers build.
 - **General pattern:** Libraries that only import from `next/*` public APIs tend to work. Libraries that depend on Next.js build plugins or internal APIs need custom shimming.
 
 <!--VITE PLUS START-->
@@ -553,6 +579,10 @@ Docs are local at `node_modules/vite-plus/docs` or online at https://viteplus.de
 ## Built-in Commands vs Scripts
 
 `vp <name>` runs a built-in command. `vp run <name>` runs a `package.json` script or a `vite.config.ts` task. Scripts cannot overwrite built-ins, so `vp dev` and `vp run dev` may do different things. Check `package.json` and `vite.config.ts` first, and run `vp run <name>` when the project defines a script or task with that name.
+
+## Running Scripts
+
+Run TypeScript and JavaScript files with `vpx <file>`, for example `vpx ./scripts/seed.ts --dry-run`. It handles enums, decorators, JSX, and tsconfig `paths`, so do not add `tsx` or `ts-node` to run scripts. `vpx --watch <file>` reruns the file when a file it uses changes, in place of `tsx watch`. `vp node <file>` runs plain Node.js.
 
 ## Tool Versions
 

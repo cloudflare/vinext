@@ -1,5 +1,8 @@
 import { getOrCreateAls } from "./internal/als-registry.js";
-import { _recordUseCacheRootParamRead } from "./internal/cache-context-accessor.js";
+import {
+  _recordUseCacheRootParamRead,
+  getRegisteredCacheContext,
+} from "./internal/cache-context-accessor.js";
 import {
   getRequestContext,
   isInsideUnifiedScope,
@@ -15,7 +18,8 @@ export type RootParamsState = {
 export type RootParamsUsage =
   | { kind: "route" }
   | { kind: "server-action" }
-  | { kind: "route-handler"; routePattern: string };
+  | { kind: "route-handler"; routePattern: string }
+  | { kind: "generate-static-params"; route: string };
 
 type RootParamsUsageState = RootParamsUsage & {
   phase: "active" | "render";
@@ -33,6 +37,10 @@ const _FALLBACK_KEY = Symbol.for("vinext.rootParams.fallback");
 const _g = globalThis as unknown as Record<PropertyKey, unknown>;
 const _als = getOrCreateAls<RootParamsState>("vinext.rootParams.als");
 const _usageAls = getOrCreateAls<RootParamsUsageState>("vinext.rootParams.usage.als");
+// The "use cache" scope an unstable_cache() callback started in, set by cache.ts.
+const _unstableCacheCallbackAls = getOrCreateAls<{ useCacheContext: unknown }>(
+  "vinext.unstableCache.callbackAls",
+);
 
 const _fallbackState = (_g[_FALLBACK_KEY] ??= {
   rootParams: null,
@@ -56,6 +64,19 @@ export function pickRootParams(
   return picked;
 }
 
+/**
+ * Like Next.js's `unstable-cache` work unit, an unstable_cache() callback has
+ * no root params, and neither does a "use cache" scope entered from it: the
+ * callback's entry is keyed by its source and arguments alone.
+ */
+function getUnstableCacheScope(): "callback" | "use-cache" | null {
+  const callback = _unstableCacheCallbackAls.getStore();
+  if (!callback) return null;
+  return (callback.useCacheContext ?? null) === getRegisteredCacheContext()
+    ? "callback"
+    : "use-cache";
+}
+
 export function setRootParams(params: RootParams | null): void {
   getState().rootParams = params;
 }
@@ -72,13 +93,38 @@ export function getRootParam(name: string): Promise<string | string[] | undefine
       `Route ${usage.routePattern} used \`import('next/root-params').${name}()\` inside a Route Handler. Support for this API in Route Handlers is planned for a future version of Next.js.`,
     );
   }
+  const unstableCacheScope = getUnstableCacheScope();
+  if (unstableCacheScope === "callback") {
+    throw createRootParamsUsageError(
+      `\`import('next/root-params').${name}()\` was used inside \`unstable_cache\`. This is not supported. Use \`"use cache"\` instead.`,
+    );
+  }
+  if (unstableCacheScope === "use-cache") {
+    throw createRootParamsUsageError(
+      `\`import('next/root-params').${name}()\` was used inside \`"use cache"\` nested within \`unstable_cache\`. Root params are not available in this context.`,
+    );
+  }
+  const rootParams = getState().rootParams;
+  // Like Next.js's `generate-static-params` work unit, a generator sees only
+  // the root params its parent generators provided. A "use cache" scope
+  // inside it reads its root params without this check, as Next.js's `cache`
+  // work unit does.
+  if (
+    usage?.kind === "generate-static-params" &&
+    getRegisteredCacheContext() === null &&
+    !(rootParams && name in rootParams)
+  ) {
+    throw createRootParamsUsageError(
+      `Route ${usage.route} used \`import('next/root-params').${name}()\` inside \`generateStaticParams\`, but the \`${name}\` parameter was not provided by a parent \`generateStaticParams\`. In \`generateStaticParams\`, root params are only available for segments nested below the segment that provides them.`,
+    );
+  }
   _recordUseCacheRootParamRead(name);
-  return Promise.resolve(getState().rootParams?.[name]);
+  return Promise.resolve(rootParams?.[name]);
 }
 
 /** @internal Current route root params for `"use cache"` key derivation. */
 export function getCurrentRootParams(): RootParams | null {
-  return getState().rootParams;
+  return getUnstableCacheScope() ? null : getState().rootParams;
 }
 
 export function runWithRootParamsUsage<T>(
@@ -125,4 +171,27 @@ export function runWithRootParamsScope<T>(
   } else {
     return _als.run({ rootParams: params }, fn);
   }
+}
+
+/**
+ * Run one generateStaticParams call with the root params its parent params
+ * provide, as Next.js's build/static-paths/app.ts `callGenerateStaticParams`
+ * does. Root params the parents did not provide are left out of the scope, so
+ * reading one throws. `route` is the route in Next.js form (`/[lang]/[locale]`).
+ */
+export function runWithGenerateStaticParamsRootParams<T>(
+  route: string,
+  parentParams: Readonly<Record<string, unknown>>,
+  rootParamNames: readonly string[],
+  fn: () => T | Promise<T>,
+): Promise<T> {
+  const rootParams: RootParams = {};
+  for (const name of rootParamNames) {
+    if (name in parentParams) {
+      rootParams[name] = parentParams[name] as RootParams[string];
+    }
+  }
+  return runWithRootParamsScope(rootParams, () =>
+    _usageAls.run({ kind: "generate-static-params", route, phase: "active" }, async () => fn()),
+  );
 }

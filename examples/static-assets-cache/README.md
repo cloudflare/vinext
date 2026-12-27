@@ -2,7 +2,7 @@
 
 An App Router application that serves its prerendered routes from Workers Static Assets through `staticAssetsAdapter()`.
 
-`vite build` prerenders the static routes in Node, then packages their HTML, RSC payloads, and cached metadata responses into `.cloudflare/output/v0/workers/default/assets/_vinext/static-cache`. At runtime the Worker reads those entries through its `ASSETS` binding and returns them as cache hits (`X-Vinext-Cache: HIT`). Routes that were not prerendered keep rendering in the Worker.
+`vite build` prerenders the static routes in Node, then packages their HTML, RSC payloads, and cached metadata responses into `.cloudflare/output/v1/workers/default/assets/_vinext/static-cache`. At runtime the Worker reads those entries through its `ASSETS` binding and returns them as cache hits (`X-Vinext-Cache: HIT`). Routes that were not prerendered keep rendering in the Worker.
 
 ## Run it
 

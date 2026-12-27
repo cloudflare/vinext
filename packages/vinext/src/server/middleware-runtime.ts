@@ -1,7 +1,10 @@
 import "./server-globals.js";
 import type { NextI18nConfig } from "../config/next-config.js";
 import { normalizeHost } from "../config/request-context.js";
-import { normalizePathnameForRouteMatchStrict } from "../routing/utils.js";
+import {
+  canonicalizeLocalDestination,
+  normalizePathnameForRouteMatchStrict,
+} from "../routing/utils.js";
 import path from "pathslash";
 import {
   getRequestExecutionContext,
@@ -10,6 +13,7 @@ import {
 } from "vinext/shims/request-context";
 import { NextFetchEvent, NextRequest } from "vinext/shims/server";
 import { runInWorkStoreScope } from "vinext/shims/internal/work-store-scope";
+import { runWithMiddlewareRequestHeaders } from "vinext/shims/internal/middleware-request-headers-scope";
 import { normalizePath } from "./normalize-path.js";
 import {
   MIDDLEWARE_HEADER_PREFIX,
@@ -37,6 +41,8 @@ import { nextDataMiddlewareMatchPathname } from "./pages-data-route.js";
 import { reportRequestError } from "./instrumentation.js";
 import { isValidNavigationSignalError } from "../utils/navigation-signal.js";
 import { frameworkTracer } from "./tracer.js";
+import { logRequestError } from "./request-error-log.js";
+import { fromFetchRequestMethod } from "./fetch-forbidden-method.js";
 
 export type MiddlewareModule = Record<string, unknown>;
 
@@ -107,6 +113,11 @@ type ExecuteMiddlewareOptions = {
    * second tee whose preserved side would never be consumed.
    */
   requestBodyAlreadyIsolated?: boolean;
+  /**
+   * `shouldRestoreLocaleRootTrailingSlash` for the raw request pathname. Next.js
+   * then tests the as-requested root as `/en/` after default-locale insertion.
+   */
+  restoreLocaleRootTrailingSlash?: boolean;
   request: Request;
   /**
    * The user's `trailingSlash` config. Plumbed into the NextRequest's NextURL
@@ -163,24 +174,46 @@ function middlewareDisplayPath(filePath: string): string {
   return path.basename(path.dirname(filePath)) === "src" ? `./src/${fileName}` : `./${fileName}`;
 }
 
+function middlewareMissingExportDescription(isProxy: boolean): string {
+  const expectedExport = middlewareExpectedExport(isProxy);
+  const migrationReason = isProxy
+    ? "- You are migrating from `middleware` to `proxy`, but haven't updated the exported function.\n"
+    : "";
+  return (
+    `This function is what Next.js runs for every request handled by this ${isProxy ? "proxy (previously called middleware)" : "middleware"}.\n\n` +
+    `Why this happens:\n` +
+    migrationReason +
+    `- The file exists but doesn't export a function.\n` +
+    `- The export is not a function (e.g., an object or constant).\n` +
+    `- There's a syntax error preventing the export from being recognized.\n\n` +
+    `To fix it:\n` +
+    `- Ensure this file has either a default or "${expectedExport}" function export.\n\n` +
+    `Learn more: https://nextjs.org/docs/messages/middleware-to-proxy`
+  );
+}
+
 export function createMiddlewareMissingExportError(filePath: string | undefined, isProxy: boolean) {
   const expectedExport = middlewareExpectedExport(isProxy);
   const displayPath = filePath ? middlewareDisplayPath(filePath) : undefined;
   const resolvedPath = displayPath ? ` "${displayPath}"` : "";
-  const migrationReason = isProxy
-    ? "- You are migrating from `middleware` to `proxy`, but haven't updated the exported function.\n"
-    : "";
   return new Error(
     `The file${resolvedPath} must export a function, either as a default export or as a named "${expectedExport}" export.\n` +
-      `This function is what Next.js runs for every request handled by this ${isProxy ? "proxy (previously called middleware)" : "middleware"}.\n\n` +
-      `Why this happens:\n` +
-      migrationReason +
-      `- The file exists but doesn't export a function.\n` +
-      `- The export is not a function (e.g., an object or constant).\n` +
-      `- There's a syntax error preventing the export from being recognized.\n\n` +
-      `To fix it:\n` +
-      `- Ensure this file has either a default or "${expectedExport}" function export.\n\n` +
-      `Learn more: https://nextjs.org/docs/messages/middleware-to-proxy`,
+      middlewareMissingExportDescription(isProxy),
+  );
+}
+
+/**
+ * The missing-export error `next build` reports. Turbopack, the default
+ * bundler, raises it as a build issue (`MiddlewareMissingExportIssue` in
+ * crates/next-core/src/middleware.rs) printed as the file, then the severity
+ * and title, then the description. Dev and runtime keep the
+ * get-page-static-info.ts wording above, which Next uses there.
+ */
+export function createMiddlewareMissingExportBuildError(filePath: string, isProxy: boolean) {
+  return new Error(
+    `${middlewareDisplayPath(filePath)}\n` +
+      `Error: ${isProxy ? "Proxy" : "Middleware"} is missing expected function export name\n` +
+      middlewareMissingExportDescription(isProxy),
   );
 }
 
@@ -200,9 +233,36 @@ function middlewareMatcher(mod: MiddlewareModule): MatcherConfig | undefined {
   return config.matcher;
 }
 
+// Next.js drops these from every middleware response before using its
+// headers (`ipcForbiddenHeaders` plus `content-length` in resolve-routes.ts).
+// They describe middleware's own message, so they must not frame the response
+// that is actually sent: a stale Content-Length on a streamed page leaves
+// surplus bytes on a kept-alive connection.
+// https://github.com/vercel/next.js/blob/canary/packages/next/src/server/lib/router-utils/resolve-routes.ts
+// https://github.com/vercel/next.js/blob/canary/packages/next/src/server/lib/server-ipc/utils.ts
+const MIDDLEWARE_MESSAGE_HEADER_NAMES = [
+  "accept-encoding",
+  "connection",
+  "content-encoding",
+  "content-length",
+  "expect",
+  "keep-alive",
+  "keepalive",
+  "transfer-encoding",
+];
+
+function deleteMiddlewareMessageHeaders(headers: Headers): void {
+  for (const name of MIDDLEWARE_MESSAGE_HEADER_NAMES) headers.delete(name);
+}
+
+function processMiddlewareResponseHeaders(headers: Headers): void {
+  processMiddlewareHeaders(headers);
+  deleteMiddlewareMessageHeaders(headers);
+}
+
 function stripMiddlewareHeadersFromResponse(response: Response): Response {
   const headers = new Headers(response.headers);
-  processMiddlewareHeaders(headers);
+  processMiddlewareResponseHeaders(headers);
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,
@@ -245,7 +305,7 @@ function relativizeLocation(location: string, requestUrl: string): string {
  */
 function dataRedirectResponse(target: string, originalResponse: Response): Response {
   const headers = new Headers(originalResponse.headers);
-  processMiddlewareHeaders(headers);
+  processMiddlewareResponseHeaders(headers);
   // Headers.delete is case-insensitive per the Fetch spec, so a single call
   // covers `Location` / `location` / `LOCATION`.
   headers.delete("Location");
@@ -261,6 +321,7 @@ function collectMiddlewareHeaders(response: Response): Headers {
     }
   }
   dropEmptyMiddlewareSetCookie(responseHeaders);
+  deleteMiddlewareMessageHeaders(responseHeaders);
   return responseHeaders;
 }
 
@@ -418,11 +479,10 @@ async function executeMiddlewareModule(
   // match, while preserving encoded delimiters misses matchers that Next.js
   // evaluates against their decoded path structure.
   // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/next-server.ts
-  // Next.js removes the request pathname's terminal slash before evaluating
-  // the compiled middleware matcher. The matcher compiler still appends its
+  // The slash-stripped pathname decides locale provenance. The matcher itself
+  // tests the pathname as requested (below). The matcher compiler appends its
   // own optional terminal delimiter, so a source without a slash matches both
   // request spellings while a source that includes a slash remains distinct.
-  // https://github.com/vercel/next.js/blob/v16.2.6/packages/next/src/server/next-server.ts
   const encodedRequestPathname = removeTrailingSlash(normalizePath(requestPathname));
   const matcher = middlewareMatcher(options.module);
   const prepareMatcherPathname = (candidate: string): string | null => {
@@ -456,24 +516,25 @@ async function executeMiddlewareModule(
     candidate !== null && options.isDataRequest && !isStaleDataRequest
       ? (nextDataMiddlewareMatchPathname(candidate) ?? candidate)
       : candidate;
-  const encodedMatchPathname = toPageMatcherPathname(
-    prepareMatcherPathname(encodedRequestPathname),
-  );
-  let decodedMatchPathname = encodedMatchPathname;
-  try {
-    if (encodedMatchPathname !== null) {
-      decodedMatchPathname = decodeURIComponent(encodedMatchPathname);
-    } else if (!options.i18nConfig) {
-      // Without i18n, Next.js can discover an encoded basePath on the decoded
-      // matcher attempt. With i18n, default-locale insertion has already made
-      // that path ineligible for the compiled basePath-prefixed matcher.
-      decodedMatchPathname = toPageMatcherPathname(
-        prepareMatcherPathname(decodeURIComponent(encodedRequestPathname)),
-      );
+  const toMatchPathnames = (candidate: string) => {
+    const encoded = toPageMatcherPathname(prepareMatcherPathname(candidate));
+    let decoded = encoded;
+    try {
+      if (encoded !== null) {
+        decoded = decodeURIComponent(encoded);
+      } else if (!options.i18nConfig) {
+        // Without i18n, Next.js can discover an encoded basePath on the decoded
+        // matcher attempt. With i18n, default-locale insertion has already made
+        // that path ineligible for the compiled basePath-prefixed matcher.
+        decoded = toPageMatcherPathname(prepareMatcherPathname(decodeURIComponent(candidate)));
+      }
+    } catch {
+      // Match Next.js: malformed encoding is non-fatal for matcher eligibility.
     }
-  } catch {
-    // Match Next.js: malformed encoding is non-fatal for matcher eligibility.
-  }
+    return { decoded, encoded };
+  };
+  const { decoded: decodedMatchPathname, encoded: encodedMatchPathname } =
+    toMatchPathnames(encodedRequestPathname);
 
   let localeContext: MiddlewareLocaleMatchContext | undefined;
   if (isStaleDataRequest) {
@@ -505,47 +566,60 @@ async function executeMiddlewareModule(
             };
     }
   }
-  const encodedPathMatches =
-    encodedMatchPathname !== null &&
-    matchesMiddlewarePathname(encodedMatchPathname, matcher, options.i18nConfig, localeContext);
-  const decodedPathMatches =
-    !encodedPathMatches &&
-    decodedMatchPathname !== null &&
-    decodedMatchPathname !== encodedMatchPathname &&
-    matchesMiddlewarePathname(decodedMatchPathname, matcher, options.i18nConfig, localeContext);
-  if (encodedPathMatches || decodedPathMatches) {
+  // Test the pathname as requested, terminal slash included, so a source that
+  // keeps that slash ("/admin/", "/admin/(.*)") runs middleware for /admin/.
+  // Next.js tests this spelling first, then retests without the slash and
+  // ends a request only the first test accepts with an empty 200. vinext runs
+  // middleware there instead: the request reaches middleware as its matcher
+  // describes it.
+  // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/server/lib/router-utils/resolve-routes.ts
+  // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/server/next-server.ts
+  // Under i18n, the requested default-locale root is tested as `/en/` where
+  // Next.js restores the root's slash after inserting the default locale.
+  const slashedRequestPathname = normalizePath(requestPathname);
+  const requestedMatchPathnames =
+    slashedRequestPathname !== encodedRequestPathname
+      ? toMatchPathnames(slashedRequestPathname)
+      : { decoded: decodedMatchPathname, encoded: encodedMatchPathname };
+  const candidatePathnames: string[] = [];
+  if (requestedMatchPathnames.encoded !== null) {
+    candidatePathnames.push(requestedMatchPathnames.encoded);
+  }
+  if (
+    requestedMatchPathnames.decoded !== null &&
+    requestedMatchPathnames.decoded !== requestedMatchPathnames.encoded
+  ) {
+    candidatePathnames.push(requestedMatchPathnames.decoded);
+  }
+  const requestedLocaleContext: MiddlewareLocaleMatchContext | undefined =
+    options.restoreLocaleRootTrailingSlash && localeContext?.kind === "defaulted"
+      ? { ...localeContext, restoreRootTrailingSlash: true }
+      : localeContext;
+  if (
+    candidatePathnames.some((candidate) =>
+      matchesMiddlewarePathname(candidate, matcher, options.i18nConfig, requestedLocaleContext),
+    )
+  ) {
     options.onPathMatch?.();
   }
-
-  const encodedMatches =
-    encodedMatchPathname !== null &&
-    matchesMiddleware(
-      encodedMatchPathname,
-      matcher,
-      options.request,
-      options.i18nConfig,
-      localeContext,
-    );
-  const decodedMatches =
-    !encodedMatches &&
-    decodedMatchPathname !== null &&
-    decodedMatchPathname !== encodedMatchPathname &&
-    matchesMiddleware(
-      decodedMatchPathname,
-      matcher,
-      options.request,
-      options.i18nConfig,
-      localeContext,
-    );
-
-  if (!encodedMatches && !decodedMatches) {
+  if (
+    !candidatePathnames.some((candidate) =>
+      matchesMiddleware(
+        candidate,
+        matcher,
+        options.request,
+        options.i18nConfig,
+        requestedLocaleContext,
+      ),
+    )
+  ) {
     return { continue: true };
   }
 
   options.onMatch?.();
 
   // Middleware sees, and its redirects and rewrites are resolved against, the
-  // server's own origin. The Node server supplies it because its request URL
+  // server's own origin. Node servers supply it because their request URL
   // carries the client's Host header, which must not decide whether a rewrite
   // to another host is external (Next.js uses its configured hostname here).
   const middlewareUrl = withOrigin(
@@ -569,6 +643,8 @@ async function executeMiddlewareModule(
     });
   }
   const fetchEvent = new NextFetchEvent({ page: removeTrailingSlash(matchPathname) });
+  // On Node a TRACE request carries a stand-in method; trace the real one.
+  const tracedMethod = fromFetchRequestMethod(options.request.method);
 
   let response: Response | undefined | void;
   try {
@@ -577,13 +653,18 @@ async function executeMiddlewareModule(
         frameworkTracer.trace(
           {
             attributes: {
-              "http.method": options.request.method,
+              "http.method": tracedMethod,
               "http.target": nextRequest.nextUrl.pathname,
             },
-            name: `middleware ${options.request.method}`,
+            name: `middleware ${tracedMethod}`,
             type: "Middleware.execute",
           },
-          () => middlewareFn(nextRequest, fetchEvent),
+          // `headers()` inside middleware reads through to the NextRequest's
+          // own headers, so it observes the writes middleware makes to them.
+          () =>
+            runWithMiddlewareRequestHeaders(nextRequest.headers, () =>
+              middlewareFn(nextRequest, fetchEvent),
+            ),
         ),
       ),
     );
@@ -593,8 +674,11 @@ async function executeMiddlewareModule(
     if (isDevelopmentNavigationSignal && e instanceof Error) {
       e.message = `Next.js navigation API is not allowed to be used in ${options.isProxy ? "Proxy" : "Middleware"}.`;
     }
-    console.error("[vinext] Middleware error:", e);
-    if (!isDevelopmentNavigationSignal) {
+    if (isDevelopmentNavigationSignal) {
+      // Not reported, so VINEXT_QUIET doesn't silence it.
+      console.error("[vinext] Middleware error:", e);
+    } else {
+      logRequestError("[vinext] Middleware error:", e);
       await reportProxyError(options, e);
     }
     const waitUntilPromises = drainFetchEvent(fetchEvent);
@@ -673,7 +757,7 @@ async function executeMiddlewareModule(
 
       const responseHeaders = new Headers(response.headers);
       responseHeaders.delete("location");
-      processMiddlewareHeaders(responseHeaders);
+      processMiddlewareResponseHeaders(responseHeaders);
       // Rebuild the response with the relativized Location so consumers that
       // forward `result.response` (rather than `result.redirectUrl`) also send
       // the correct header.
@@ -725,11 +809,15 @@ async function executeMiddlewareModule(
         // but callers (pages pipeline, App Router handler) always operate on
         // basePath-stripped paths. This mirrors the Next.js behavior where the
         // rewrite target is normalized via getNextPathnameInfo before routing.
-        rewriteHadBasePath =
-          !options.basePath || hasBasePath(rewriteParsed.pathname, options.basePath);
+        //
+        // Routed like a request to it, whose unreserved escapes are decoded
+        // at the request boundary, so a rewrite to `/%64ocs/%61bout` is
+        // `/docs/about`, basePath included.
+        const canonicalPathname = canonicalizeLocalDestination(rewriteParsed.pathname);
+        rewriteHadBasePath = !options.basePath || hasBasePath(canonicalPathname, options.basePath);
         const rewritePathname = options.basePath
-          ? stripBasePath(rewriteParsed.pathname, options.basePath)
-          : rewriteParsed.pathname;
+          ? stripBasePath(canonicalPathname, options.basePath)
+          : canonicalPathname;
         rewritePath = rewritePathname + rewriteParsed.search;
       } else {
         // External rewrites are proxied as-is; don't smuggle local query params

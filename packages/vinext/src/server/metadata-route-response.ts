@@ -6,11 +6,13 @@ import {
   robotsToText,
   sitemapToXml,
   type ManifestConfig,
+  metadataRouteLinkSearch,
   type MetadataFileRoute,
   type RobotsConfig,
   type SitemapEntry,
 } from "./metadata-routes.js";
 import { notFoundResponse } from "./http-error-responses.js";
+import { isEdgeRuntime } from "./app-segment-config.js";
 import {
   closeAfterResponse,
   createRequestContext,
@@ -18,13 +20,21 @@ import {
   runWithRequestContext,
 } from "vinext/shims/unified-request-context";
 import { runInWorkStoreScope } from "vinext/shims/internal/work-store-scope";
-import { isrCacheControl, type ISRCacheEntry, type IsrWritePolicy } from "./isr-cache.js";
+import { runStaticParamsGeneration } from "./static-params-generation.js";
+import {
+  coalesceOnDemandResponse,
+  isrCacheControl,
+  type ISRCacheEntry,
+  type IsrWritePolicy,
+} from "./isr-cache.js";
 import {
   buildAppRouteCacheValue,
   buildRouteHandlerCachedResponse,
+  stripRouteHandlerFramingHeaders,
 } from "./app-route-handler-response.js";
 import {
   _consumeRequestScopedCacheLife,
+  _isOnDemandRevalidate,
   type CacheLifeConfig,
 } from "vinext/shims/cache-request-state";
 import {
@@ -44,12 +54,16 @@ import {
   recordRouteCacheability,
 } from "vinext/shims/cacheability-classification";
 import {
+  applyCdnResponseBuildIdentityHeaders,
   applyCdnResponseHeaders,
   hasCdnResponsePolicy,
   NEVER_CACHE_CONTROL,
 } from "./cache-control.js";
 import type { CachedRouteValue } from "vinext/shims/cache-handler";
 import { buildPageCacheTags } from "./implicit-tags.js";
+import { interceptionMarkerPatternParam, patternToNextRoute } from "../routing/route-pattern.js";
+import { logPrerenderPageError, PrerenderPageDataError } from "./prerender-error-log.js";
+import { isStaticGenerationAccessError } from "vinext/shims/internal/headers-state";
 import { resolveClientStaleTimeSeconds } from "../utils/cache-control-metadata.js";
 import { VINEXT_METADATA_ROUTE_CACHE_HEADER } from "./headers.js";
 import {
@@ -62,10 +76,11 @@ import {
 import { completeAppRouteHandlerResponse } from "./app-route-handler-execution.js";
 import { buildAppRouteMissIsrCacheControl } from "./isr-decision.js";
 import { canonicalizeAppPageParams } from "./app-page-segment-state.js";
-import { decodeMatchedParams } from "../routing/utils.js";
+import { staticParamsToJson } from "./prerender-static-params-json.js";
+import { decodeMatchedParams, normalizePathnameForRouteMatch } from "../routing/utils.js";
 
 type AppPageParams = Record<string, string | string[]>;
-type MetadataRouteFunction = (props: Record<string, unknown>) => unknown;
+type MetadataRouteFunction = (props?: Record<string, unknown>) => unknown;
 type MetadataRouteMakeThenableParams = (params: AppPageParams) => unknown;
 type MetadataRouteCacheGetter = (key: string) => Promise<ISRCacheEntry | null>;
 type MetadataRouteCacheSetter = (
@@ -94,6 +109,11 @@ type MetadataRouteRequestOptions = {
   isrRouteKey?: (pathname: string) => string;
   isrSet?: MetadataRouteCacheSetter;
   makeThenableParams: MetadataRouteMakeThenableParams;
+  /**
+   * The pathname params are read from. A direct request passes its raw path
+   * here and its decoded path as `cleanPathname`; a rewrite passes its
+   * destination, still percent-encoded, as both.
+   */
   routePathname?: string;
   scheduleBackgroundRegeneration?: MetadataRouteBackgroundRegenerator;
 };
@@ -112,11 +132,37 @@ type MetadataRouteFunctions = {
   hasGeneratedImageMetadata: boolean;
 };
 
-export type PrerenderableMetadataRoute = {
-  path: string;
+/**
+ * A code-generated metadata route for build prerendering: a concrete path, or,
+ * under a dynamic segment, the raw `generateStaticParams` results to fill into
+ * `routePattern`.
+ */
+export type PrerenderableMetadataRoute = { routePattern: string; routeSegments: string[] } & (
+  | { path: string }
+  | GeneratedMetadataStaticParams
+);
+
+/**
+ * A route's own `generateStaticParams` results. validateOnly: the build checks
+ * the params as Next.js does, but stores none of their paths (a route with
+ * dynamic config).
+ */
+type GeneratedMetadataStaticParams = { staticParams: unknown; validateOnly?: true };
+
+/** The paths a Next.js build prerenders for one code-generated metadata route. */
+type GeneratedMetadataRoutePaths = { paths: string[] } | GeneratedMetadataStaticParams;
+
+/**
+ * A metadata route for CDN warming: its concrete paths, the raw
+ * `generateStaticParams` results to fill into `routePattern`, or, when dynamic
+ * paths aren't enumerated, the shape of the paths it serves (`params` fills
+ * `routePattern`, `image` adds an image id, `sitemap` replaces `.xml` with
+ * `/<id>.xml`). `search` is the query a page links it with.
+ */
+export type WarmableMetadataRoute = {
   routePattern: string;
-  routeSegments: string[];
-};
+  search?: string;
+} & GeneratedMetadataRoutePaths;
 
 type RenderedMetadataRoute = {
   browserCacheControl?: string;
@@ -132,7 +178,6 @@ function isOuterMetadataCacheEnabled(): boolean {
 
 const routeFunctionCache = new WeakMap<MetadataRuntimeRoute, MetadataRouteFunctions>();
 const userMetadataResponses = new WeakSet<Response>();
-const USE_CACHE_FUNCTION_SYMBOL = Symbol.for("vinext.useCacheFunction");
 const CACHE_HEADERS = {
   noCache: "no-cache, no-store",
   revalidate: "public, max-age=0, must-revalidate",
@@ -153,11 +198,8 @@ function readFunction(
   if (typeof value !== "function") {
     return null;
   }
-  const fn: MetadataRouteFunction = (props) => Reflect.apply(value, module, [props]);
-  if (Reflect.get(value, USE_CACHE_FUNCTION_SYMBOL) === true) {
-    Reflect.set(fn, USE_CACHE_FUNCTION_SYMBOL, true);
-  }
-  return fn;
+  // Forward the arguments as given: Next.js calls generateSitemaps() with none.
+  return (...args) => Reflect.apply(value, module, args);
 }
 
 function isSitemapEntries(value: unknown): value is SitemapEntry[] {
@@ -203,10 +245,11 @@ function beginMetadataRouteCacheability(route: MetadataRuntimeRoute): void {
     });
     replaceHeadersContext(staticContext);
   }
-  beginRouteCacheability(
-    "app-route",
-    route.patternParts ? `/${route.patternParts.join("/")}` : route.servedUrl,
-  );
+  beginRouteCacheability("app-route", metadataRouteCacheabilityPattern(route));
+}
+
+function metadataRouteCacheabilityPattern(route: MetadataRuntimeRoute): string {
+  return route.patternParts ? `/${route.patternParts.join("/")}` : route.servedUrl;
 }
 
 function getMetadataRouteFunctions(route: MetadataRuntimeRoute): MetadataRouteFunctions {
@@ -240,53 +283,310 @@ function getMetadataRouteFunctions(route: MetadataRuntimeRoute): MetadataRouteFu
   return functions;
 }
 
-function isUseCacheFunction(value: MetadataRouteFunction | null): boolean {
-  return value !== null && Reflect.get(value, USE_CACHE_FUNCTION_SYMBOL) === true;
+/**
+ * Next.js compiles a metadata route into a Route Handler, and under a dynamic
+ * segment its build stores it only when the route's own module generates its
+ * params or is `force-static`/`error` (collectAppRouteSegments reads no parent
+ * layout). Its metadata loader adds generateStaticParams for
+ * generateImageMetadata. Probed on next@16.2.7: a parent layout's
+ * generateStaticParams, `revalidate` or `dynamicParams` leave the route
+ * dynamic. Generated sitemaps are only served below a static prefix.
+ */
+function isMetadataRouteStaticGenEnabled(route: MetadataRuntimeRoute): boolean {
+  if (!route.isDynamic || !route.patternParts) return true;
+  const functions = getMetadataRouteFunctions(route);
+  return (
+    route.module?.dynamic === "force-static" ||
+    route.module?.dynamic === "error" ||
+    functions.generateStaticParams !== null ||
+    functions.generateImageMetadata !== null
+  );
 }
 
 /**
- * Enumerate metadata URLs whose default export is an explicit public
- * `"use cache"` function. These are safe to invoke during prerendering and the
- * resulting response can be seeded as an App Route artifact.
+ * Next.js never prerenders an app route on the edge runtime: its build sets
+ * `isStatic = false; isSSG = false` for it ("Using edge runtime on a page
+ * currently disables static generation for that page", build/index.ts in
+ * next@16.2.7), so it stores no body for an edge metadata route.
+ */
+function isEdgeMetadataRoute(route: MetadataRuntimeRoute): boolean {
+  const runtime = route.module?.runtime;
+  return isEdgeRuntime(typeof runtime === "string" ? runtime : undefined);
+}
+
+/**
+ * Whether discovery skips an edge metadata route. Next.js fails the build for
+ * an edge route whose module has a generateStaticParams, its own (re-exported
+ * by the metadata loader, at a static prefix too) or the one the loader adds
+ * for generateSitemaps / generateImageMetadata, before running it:
+ * collectAppRouteSegments' attach (build/segment-config/app/app-segments.ts).
+ * This reads config only. Without a generator, the build succeeds but
+ * prerenders nothing.
+ */
+function skipsEdgeMetadataRoute(
+  route: MetadataRuntimeRoute,
+  functions: MetadataRouteFunctions,
+): boolean {
+  if (!isEdgeMetadataRoute(route)) return false;
+  if (
+    (route.type === "sitemap" && functions.generateSitemaps) ||
+    functions.generateImageMetadata ||
+    functions.generateStaticParams
+  ) {
+    throw new Error("Edge runtime is not supported with `generateStaticParams`.");
+  }
+  return true;
+}
+
+/**
+ * List the code-generated metadata routes a Next.js build prerenders, for
+ * build prerendering. Next.js statically optimizes them by default, with no
+ * `"use cache"`: the rule is getGeneratedMetadataRoutePaths', and a render
+ * that turns out dynamic is skipped by the prerender's cacheability check.
+ * Ported from Next.js: test/e2e/app-dir/metadata-dynamic-routes/index.test.ts
+ * ("should contain generated routes in prerender manifest").
  */
 export async function getPrerenderableMetadataRoutePaths(
   metadataRoutes: readonly MetadataRuntimeRoute[],
 ): Promise<PrerenderableMetadataRoute[]> {
-  const paths: PrerenderableMetadataRoute[] = [];
+  const routes: PrerenderableMetadataRoute[] = [];
 
   for (const route of metadataRoutes) {
-    if (!route.isDynamic || route.servedUrl.includes("[")) continue;
-
-    const functions = getMetadataRouteFunctions(route);
-    if (!isUseCacheFunction(functions.defaultExport)) continue;
-
-    if (route.type !== "sitemap" || !functions.generateSitemaps) {
-      paths.push({
-        path: route.servedUrl,
-        routePattern: route.servedUrl,
-        routeSegments: route.routeSegments ?? [],
-      });
+    if (!route.isDynamic) continue;
+    let generated: GeneratedMetadataRoutePaths | null;
+    try {
+      generated = await getGeneratedMetadataRoutePaths(route, { enumerateDynamicPaths: true });
+    } catch (error) {
+      // Name the page whose data failed, as `next build` reports it
+      // (build/utils.ts isPageStatic).
+      const functions = getMetadataRouteFunctions(route);
+      const generatesIds = Boolean(
+        (route.type === "sitemap" && functions.generateSitemaps) || functions.generateImageMetadata,
+      );
+      throw new PrerenderPageDataError(
+        patternToNextRoute(metadataRouteGeneratorPattern(route, generatesIds)),
+        error,
+      );
+    }
+    if (!generated) continue;
+    const base = {
+      routePattern: metadataRouteCacheabilityPattern(route),
+      routeSegments: route.routeSegments ?? [],
+    };
+    if ("staticParams" in generated) {
+      routes.push({ ...base, ...generated });
       continue;
     }
-
-    const entries = await functions.generateSitemaps({});
-    if (!Array.isArray(entries)) continue;
-    const sitemapPrefix = route.servedUrl.slice(0, -4);
-    for (const entry of entries) {
-      if (!isObject(entry) || Reflect.get(entry, "id") == null) {
-        throw new Error("id property is required for every item returned from generateSitemaps");
-      }
-      const id = String(Reflect.get(entry, "id"));
-      if (!id || id.includes("/")) continue;
-      paths.push({
-        path: `${sitemapPrefix}/${encodeURIComponent(id)}.xml`,
-        routePattern: route.servedUrl,
-        routeSegments: route.routeSegments ?? [],
-      });
-    }
+    for (const path of generated.paths) routes.push({ ...base, path });
   }
 
-  return paths;
+  return routes;
+}
+
+/**
+ * Runs one of a metadata route's generators for discovery the way Next.js'
+ * build does, through the generateStaticParams its metadata loader gives the
+ * route: request APIs throw, and the discovery request's state stays its own.
+ */
+function runMetadataRouteGenerator<T>(
+  route: MetadataRuntimeRoute,
+  fn: () => Promise<T>,
+  generatesIds = false,
+): Promise<T> {
+  return runStaticParamsGeneration(
+    route.module ?? {},
+    metadataRouteCacheabilityPattern(route),
+    route.routeSegments ?? [],
+    fn,
+    metadataRouteGeneratorPattern(route, generatesIds),
+  );
+}
+
+/**
+ * The route a metadata route's generators run as. Next.js serves a route whose
+ * generateSitemaps or generateImageMetadata makes ids as a route handler below
+ * the metadata route's page, which its errors name: /sitemap.xml as
+ * /sitemap/[__metadata_id__]
+ * (lib/metadata/get-metadata-route.ts normalizeMetadataPageToRoute).
+ */
+function metadataRouteGeneratorPattern(route: MetadataRuntimeRoute, generatesIds: boolean): string {
+  const pattern = metadataRouteCacheabilityPattern(route);
+  return generatesIds
+    ? `${route.type === "sitemap" ? pattern.replace(/\.xml$/, "") : pattern}/[__metadata_id__]`
+    : pattern;
+}
+
+/**
+ * The items a generator returned. Next.js' generated generateStaticParams
+ * iterates them with `for...of`, so a result that isn't iterable fails the
+ * build.
+ */
+function generatorItems(result: unknown, generator: string): Iterable<unknown> {
+  if (result == null || typeof Reflect.get(Object(result), Symbol.iterator) !== "function") {
+    throw new TypeError(`${generator}() must return an array`);
+  }
+  return result as Iterable<unknown>;
+}
+
+/**
+ * The ids a generator returned, checked as Next.js' generated
+ * generateStaticParams checks them. Below a dynamic segment, that is all
+ * Next.js does with them: buildAppStaticPaths builds no path, as the segment's
+ * param is missing.
+ */
+function generatedIds(
+  result: unknown,
+  generator: "generateSitemaps" | "generateImageMetadata",
+): string[] {
+  const ids: string[] = [];
+  for (const item of generatorItems(result, generator)) {
+    if (!isObject(item) || Reflect.get(item, "id") == null) {
+      throw new Error(`id property is required for every item returned from ${generator}`);
+    }
+    ids.push(String(Reflect.get(item, "id")));
+  }
+  return ids;
+}
+
+/**
+ * The ids below a static prefix. buildAppStaticPaths encodes each one's path
+ * (encodeURIComponent), whichever are served and whatever the route's config,
+ * so an id no URL can encode fails the build.
+ */
+function prefixedGeneratedIds(
+  result: unknown,
+  generator: "generateSitemaps" | "generateImageMetadata",
+): string[] {
+  const ids = generatedIds(result, generator);
+  for (const id of ids) encodeURIComponent(id);
+  return ids;
+}
+
+function generatedSitemapPaths(route: MetadataRuntimeRoute, entries: unknown): string[] {
+  const sitemapPrefix = route.servedUrl.slice(0, -4);
+  return prefixedGeneratedIds(entries, "generateSitemaps")
+    .filter((id) => id && !id.includes("/"))
+    .map((id) => `${sitemapPrefix}/${encodeURIComponent(id)}.xml`);
+}
+
+function generatedImagePaths(route: MetadataRuntimeRoute, imageMetadata: unknown): string[] {
+  // The request handler serves only valid ids (findGeneratedImageId).
+  return prefixedGeneratedIds(imageMetadata, "generateImageMetadata")
+    .filter(isValidMetadataImageId)
+    .map((id) => `${route.servedUrl}/${id}`);
+}
+
+/**
+ * The paths a Next.js build prerenders for one code-generated metadata route,
+ * or null for none. Next.js compiles each into a GET Route Handler that is
+ * static unless it uses a request-time API or dynamic config (`dynamic =
+ * "force-dynamic"`, `revalidate = 0`); a render that turns out dynamic is left
+ * to the caller's cacheability check. Like any Route Handler, one under a
+ * dynamic segment is prerendered only for its own `generateStaticParams`
+ * (collectAppRouteSegments reads no page or layout).
+ * `generateSitemaps` and `generateImageMetadata` give the ids below a static
+ * prefix; under a dynamic segment their ids lack the segment's params, so none
+ * is prerendered, but the generator still runs and its errors fail discovery.
+ * Probed on next@16.2.7 with webpack and Turbopack.
+ *
+ * Without `enumerateDynamicPaths` (traffic-aware warming), a route whose paths
+ * need generating is skipped.
+ */
+async function getGeneratedMetadataRoutePaths(
+  route: MetadataRuntimeRoute,
+  options: { enumerateDynamicPaths: boolean },
+): Promise<GeneratedMetadataRoutePaths | null> {
+  const functions = getMetadataRouteFunctions(route);
+  if (!functions.defaultExport) return null;
+  // Dynamic config keeps a route from being prerendered, but Next.js still
+  // runs its generators below (isPageStatic calls buildAppStaticPaths for
+  // every dynamic route whatever its config).
+  const forceDynamic = route.module?.dynamic === "force-dynamic" || route.module?.revalidate === 0;
+
+  // This reads config only, so it holds without enumeration too.
+  if (skipsEdgeMetadataRoute(route, functions)) return null;
+
+  const generatesPaths =
+    (route.type === "sitemap" && functions.generateSitemaps) ||
+    functions.generateImageMetadata ||
+    route.patternParts;
+  // Without enumeration (traffic-aware warming), only one-URL routes are
+  // listed; generating the others' paths is left to request time.
+  if (generatesPaths && !options.enumerateDynamicPaths) return null;
+
+  // Below a dynamic segment, Next.js still runs the generator through the
+  // generateStaticParams its metadata loader adds, with `{}` as no parent
+  // provides params (build/static-paths/app.ts buildAppStaticPaths), so its
+  // errors fail the build; its ids lack the segment's params, so no path is
+  // listed.
+  if (route.type === "sitemap" && functions.generateSitemaps) {
+    const generateSitemaps = functions.generateSitemaps;
+    const sitemaps = await runMetadataRouteGenerator(route, async () => generateSitemaps(), true);
+    if (route.patternParts) {
+      generatedIds(sitemaps, "generateSitemaps");
+      return null;
+    }
+    const paths = generatedSitemapPaths(route, sitemaps);
+    return forceDynamic ? null : { paths };
+  }
+  if (functions.generateImageMetadata) {
+    // Next.js's generated generateStaticParams passes its plain params.
+    const generateImageMetadata = functions.generateImageMetadata;
+    const imageMetadata = await runMetadataRouteGenerator(
+      route,
+      async () => generateImageMetadata({ params: {} }),
+      true,
+    );
+    if (route.patternParts) {
+      generatedIds(imageMetadata, "generateImageMetadata");
+      return null;
+    }
+    const paths = generatedImagePaths(route, imageMetadata);
+    return forceDynamic ? null : { paths };
+  }
+  if (route.patternParts) {
+    const generateStaticParams = functions.generateStaticParams;
+    if (!generateStaticParams) return null;
+    const staticParams = await runMetadataRouteGenerator(route, async () =>
+      generateStaticParams({ params: {} }),
+    );
+    // JSON drops an undefined value, so send null to keep the route named in
+    // the discovery error, and mark a present undefined param.
+    return {
+      staticParams: staticParamsToJson(staticParams) ?? null,
+      ...(forceDynamic ? { validateOnly: true as const } : {}),
+    };
+  }
+  return forceDynamic ? null : { paths: [route.servedUrl] };
+}
+
+/**
+ * List the metadata routes a Next.js build prerenders, for CDN warming: the
+ * code-generated ones as getGeneratedMetadataRoutePaths lists them, and static
+ * metadata files, which are always static, at the hash this build links them
+ * with.
+ */
+export async function getWarmableMetadataRoutes(
+  metadataRoutes: readonly MetadataRuntimeRoute[],
+  options: { enumerateDynamicPaths: boolean },
+): Promise<WarmableMetadataRoute[]> {
+  const routes: WarmableMetadataRoute[] = [];
+
+  for (const route of metadataRoutes) {
+    const search = metadataRouteLinkSearch(route);
+    const base = {
+      routePattern: metadataRouteCacheabilityPattern(route),
+      ...(search ? { search } : {}),
+    };
+    if (!route.isDynamic) {
+      routes.push({ ...base, paths: [route.servedUrl] });
+      continue;
+    }
+    const generated = await getGeneratedMetadataRoutePaths(route, options);
+    if (generated) routes.push({ ...base, ...generated });
+  }
+
+  return routes;
 }
 
 function getCachedMetadataRouteValue(entry: ISRCacheEntry | null): CachedRouteValue | null {
@@ -347,12 +647,15 @@ async function captureRenderedMetadataRoute(
   const frameworkRevalidate = Math.min(observedCacheLife?.revalidate ?? Infinity, revalidate);
   const cacheLife = { ...observedCacheLife, revalidate: frameworkRevalidate };
   const cacheable =
-    (response.status < 400 || response.status === 404) &&
+    // Like Next.js's ResponseCache, an on-demand revalidation stores whatever
+    // status the route answers with, as route handlers do.
+    (_isOnDemandRevalidate() || response.status < 400 || response.status === 404) &&
     completed &&
     !isRenderDynamicLatched() &&
     !getActiveDraftModeState() &&
     !hasDraftModeCookieHeader() &&
     route.module?.dynamic !== "force-dynamic" &&
+    isMetadataRouteStaticGenEnabled(route) &&
     frameworkRevalidate > 0 &&
     !response.headers.has("set-cookie");
   const cacheControl = cacheable
@@ -447,24 +750,65 @@ async function runMetadataRouteRegeneration(
   }
 }
 
+/** The outer ISR key for a matched metadata route, or null if it's never cached. */
+function getOuterMetadataCacheKey(
+  options: MetadataRouteRequestOptions,
+  route: MetadataRuntimeRoute,
+): string | null {
+  if (
+    !isOuterMetadataCacheEnabled() ||
+    !options.isrRouteKey ||
+    getActiveDraftModeState() ||
+    hasDraftModeCookieHeader() ||
+    route.module?.dynamic === "force-dynamic" ||
+    route.module?.revalidate === 0 ||
+    !isMetadataRouteStaticGenEnabled(route)
+  ) {
+    return null;
+  }
+  return options.isrRouteKey(options.cleanPathname);
+}
+
+/**
+ * Renders a matched metadata route that wasn't served from the cache, and
+ * stores it. Concurrent on-demand revalidations of one entry share a single
+ * render, as Next.js batches ResponseCache work by its key and
+ * isOnDemandRevalidate.
+ */
+async function renderMetadataRouteMiss(
+  options: MetadataRouteRequestOptions,
+  route: MetadataRuntimeRoute,
+  render: () => Promise<RenderedMetadataRoute | null>,
+  cachedEntry: ISRCacheEntry | null,
+): Promise<Response | null> {
+  const renderAndStore = async () => {
+    const rendered = await render();
+    if (!rendered) return null;
+    await writeMetadataRouteMiss(options, route, rendered, cachedEntry);
+    return stripRouteHandlerFramingHeaders(rendered.response);
+  };
+  const routeKey = _isOnDemandRevalidate() ? getOuterMetadataCacheKey(options, route) : null;
+  if (routeKey === null || !options.isrSet) return renderAndStore();
+  // A metadata route answers every method with the same response.
+  return coalesceOnDemandResponse(routeKey, "GET", renderAndStore);
+}
+
 async function readMatchedPrerenderedMetadataRouteResponse(
   options: MetadataRouteRequestOptions,
   route: MetadataRuntimeRoute,
   render: () => Promise<RenderedMetadataRoute | null>,
 ): Promise<{ cachedEntry: ISRCacheEntry | null; response: Response | null }> {
+  const routeKey = getOuterMetadataCacheKey(options, route);
   if (
-    !isOuterMetadataCacheEnabled() ||
+    routeKey === null ||
     !options.isrGet ||
-    !options.isrRouteKey ||
-    getActiveDraftModeState() ||
-    hasDraftModeCookieHeader() ||
-    route.module?.dynamic === "force-dynamic" ||
-    route.module?.revalidate === 0
+    // Like Next.js's ResponseCache, an authorized on-demand revalidation never
+    // serves the stored entry: it renders in the foreground and stores that.
+    _isOnDemandRevalidate()
   ) {
     return { cachedEntry: null, response: null };
   }
 
-  const routeKey = options.isrRouteKey(options.cleanPathname);
   let cached: ISRCacheEntry | null;
   try {
     cached = await options.isrGet(routeKey);
@@ -557,19 +901,6 @@ function matchMetadataRoute(
   return cleanPathname === route.servedUrl ? { params: null, imageId: null } : null;
 }
 
-function metadataRouteParamNames(patternParts: readonly string[]): string[] {
-  return patternParts.flatMap((part) => {
-    if (!part.startsWith(":")) return [];
-    return [part.slice(1, part.endsWith("+") || part.endsWith("*") ? -1 : undefined)];
-  });
-}
-
-function metadataRouteOptionalCatchAllParamNames(patternParts: readonly string[]): string[] {
-  return patternParts.flatMap((part) =>
-    part.startsWith(":") && part.endsWith("*") ? [part.slice(1, -1)] : [],
-  );
-}
-
 function metadataRouteRawParams(
   route: MetadataRuntimeRoute,
   match: MatchedMetadataRoute,
@@ -581,6 +912,12 @@ function metadataRouteRawParams(
   const params: AppPageParams = Object.create(null);
   let urlIndex = 0;
   for (const part of route.patternParts ?? []) {
+    const markerParam = interceptionMarkerPatternParam(part);
+    if (markerParam) {
+      const value = urlParts[urlIndex++];
+      if (value !== undefined) params[markerParam.name] = value.slice(markerParam.marker.length);
+      continue;
+    }
     if (!part.startsWith(":")) {
       urlIndex++;
       continue;
@@ -603,22 +940,16 @@ function metadataRouteRawParams(
   return params;
 }
 
+/** Like Next.js' generated sitemap GET, which reads every item with `for...of`. */
 function findGeneratedSitemapId(entries: unknown, rawId: string): string | null {
-  if (!Array.isArray(entries)) {
-    return null;
-  }
-
-  for (const entry of entries) {
+  let found: string | null = null;
+  for (const entry of generatorItems(entries, "generateSitemaps")) {
     if (!isObject(entry) || Reflect.get(entry, "id") == null) {
       throw new Error("id property is required for every item returned from generateSitemaps");
     }
-    const id = Reflect.get(entry, "id");
-    if (String(id) === rawId) {
-      return rawId;
-    }
+    if (String(Reflect.get(entry, "id")) === rawId) found = rawId;
   }
-
-  return null;
+  return found;
 }
 
 function makeThenableMetadataRouteId(id: string) {
@@ -654,7 +985,7 @@ async function handleGeneratedSitemap(
     return null;
   }
 
-  const matchedId = findGeneratedSitemapId(await functions.generateSitemaps({}), rawId);
+  const matchedId = findGeneratedSitemapId(await functions.generateSitemaps(), rawId);
   if (!matchedId) {
     return notFoundResponse();
   }
@@ -842,6 +1173,44 @@ export function isMetadataRouteRequestPath(
   return false;
 }
 
+/**
+ * Whether a metadata route answers a rewrite destination, as
+ * `renderMetadataRouteRequest` selects one, without running the route. The
+ * base of a sitemap with generateSitemaps, a child of a sitemap without it,
+ * and an image child without generateImageMetadata get no response there and
+ * fall through to later routing.
+ */
+export function metadataRouteAnswersRewrittenPath(
+  metadataRoutes: readonly MetadataRuntimeRoute[],
+  routePathname: string,
+): boolean {
+  const cleanPathname = normalizePathnameForRouteMatch(routePathname);
+  let urlParts: string[] | undefined;
+  const getUrlParts = () => (urlParts ??= cleanPathname.split("/").filter(Boolean));
+  let routeUrlParts: string[] | undefined;
+  const getRouteUrlParts = () => (routeUrlParts ??= routePathname.split("/").filter(Boolean));
+  for (const route of metadataRoutes) {
+    const functions = getMetadataRouteFunctions(route);
+    if (route.type === "sitemap" && route.isDynamic && functions.generateSitemaps) {
+      if (
+        functions.defaultExport &&
+        isGeneratedSitemapPath(route, cleanPathname) &&
+        isGeneratedSitemapPath(route, routePathname)
+      ) {
+        return true;
+      }
+      continue;
+    }
+    if (
+      matchMetadataRoute(route, cleanPathname, functions, getUrlParts) &&
+      matchMetadataRoute(route, routePathname, functions, getRouteUrlParts)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 async function writeMetadataRouteMiss(
   options: MetadataRouteRequestOptions,
   route: MetadataRuntimeRoute,
@@ -871,19 +1240,70 @@ async function writeMetadataRouteMiss(
 }
 
 export async function handleMetadataRouteRequest(
-  options: MetadataRouteRequestOptions,
+  requestOptions: MetadataRouteRequestOptions,
 ): Promise<Response | null> {
+  // Like a Route Handler response, a metadata route response carries the
+  // adapter's build identity, which deploy warm-up checks against the staged
+  // version.
+  let response: Response | null;
+  try {
+    response = await renderMetadataRouteRequest(requestOptions);
+  } catch (error) {
+    // A metadata route that throws while it prerenders fails the build. Next.js
+    // exports it as an App Route (export/routes/app-route.ts), and exportPage
+    // logs the failure with its prerender-error line, then the error.
+    if (process.env.VINEXT_PRERENDER === "1") {
+      logPrerenderPageError(requestOptions.cleanPathname, error, {
+        staticGenBailout: isStaticGenerationAccessError(error),
+      });
+    }
+    throw error;
+  }
+  return response ? applyCdnResponseBuildIdentityHeaders(response) : null;
+}
+
+async function renderMetadataRouteRequest(
+  requestOptions: MetadataRouteRequestOptions,
+): Promise<Response | null> {
+  // Serve a rewrite like a direct request to its destination: match, key and
+  // tag the decoded pathname, and read params from the encoded one, so an
+  // entry only holds the params its key spells. Next.js keys the resolved
+  // pathname: a rewrite shares the destination's entry, and a double-encoded
+  // spelling of it keeps its own.
+  const options =
+    requestOptions.routePathname === requestOptions.cleanPathname
+      ? {
+          ...requestOptions,
+          cleanPathname: normalizePathnameForRouteMatch(requestOptions.cleanPathname),
+        }
+      : requestOptions;
   // `cleanPathname` is invariant across the loop, so its split is computed
   // lazily and memoized: only dynamic (`patternParts`) routes need it, and the
   // common case of zero dynamic metadata routes never splits at all.
   let urlParts: string[] | undefined;
   const getUrlParts = () => (urlParts ??= options.cleanPathname.split("/").filter(Boolean));
+  // Next.js selects a metadata route by the pathname as sent, like any App
+  // route, so `/%70ortal/sitemap.xml` is not `/portal/sitemap.xml`. The
+  // decoded `cleanPathname` still supplies the match, cache key and tags.
+  const routePathname = options.routePathname ?? options.cleanPathname;
+  let routeUrlParts: string[] | undefined;
+  const getRouteUrlParts = () => (routeUrlParts ??= routePathname.split("/").filter(Boolean));
+  // The shared cache entry under `cleanPathname` belongs to the first route
+  // the decoded pathname names. Once the raw pathname skips that route, a later
+  // one renders without reading or writing the entry.
+  let cacheOptions = options;
+  const skipDecodedOwner = () => {
+    cacheOptions = { ...options, isrGet: undefined, isrRouteKey: undefined, isrSet: undefined };
+  };
 
   for (const route of options.metadataRoutes) {
     const functions = getMetadataRouteFunctions(route);
     if (route.type === "sitemap" && route.isDynamic) {
       if (functions.generateSitemaps) {
-        if (isGeneratedSitemapPath(route, options.cleanPathname)) {
+        if (!isGeneratedSitemapPath(route, options.cleanPathname)) continue;
+        if (!isGeneratedSitemapPath(route, routePathname)) {
+          skipDecodedOwner();
+        } else {
           beginMetadataRouteCacheability(route);
           const render = async (): Promise<RenderedMetadataRoute | null> => {
             setCurrentFetchSoftTags(buildMetadataRouteTags(route, options.cleanPathname, []));
@@ -892,13 +1312,19 @@ export async function handleMetadataRouteRequest(
               ? captureRenderedMetadataRoute(response, route, options.cleanPathname)
               : null;
           };
-          const cached = await readMatchedPrerenderedMetadataRouteResponse(options, route, render);
+          const cached = await readMatchedPrerenderedMetadataRouteResponse(
+            cacheOptions,
+            route,
+            render,
+          );
           if (cached.response) return cached.response;
-          const rendered = await render();
-          if (rendered) {
-            await writeMetadataRouteMiss(options, route, rendered, cached.cachedEntry);
-            return rendered.response;
-          }
+          const response = await renderMetadataRouteMiss(
+            cacheOptions,
+            route,
+            render,
+            cached.cachedEntry,
+          );
+          if (response) return response;
         }
 
         // Next.js serves only generated sitemap children when generateSitemaps()
@@ -908,13 +1334,15 @@ export async function handleMetadataRouteRequest(
     }
 
     const match = matchMetadataRoute(route, options.cleanPathname, functions, getUrlParts);
-    if (!match) {
+    if (!match) continue;
+    if (!matchMetadataRoute(route, routePathname, functions, getRouteUrlParts)) {
+      skipDecodedOwner();
       continue;
     }
     beginMetadataRouteCacheability(route);
 
     const rawParams = route.patternParts
-      ? metadataRouteRawParams(route, match, options.routePathname ?? options.cleanPathname)
+      ? metadataRouteRawParams(route, match, routePathname)
       : Object.create(null);
     if (route.patternParts) {
       const runtimeParams = { ...rawParams };
@@ -929,7 +1357,7 @@ export async function handleMetadataRouteRequest(
         : serveStaticMetadataRoute(route);
       return captureRenderedMetadataRoute(response, route, options.cleanPathname);
     };
-    const cached = await readMatchedPrerenderedMetadataRouteResponse(options, route, render);
+    const cached = await readMatchedPrerenderedMetadataRouteResponse(cacheOptions, route, render);
     if (cached.response) return cached.response;
 
     // A deployment stores only the params it allows, so a cached response
@@ -938,23 +1366,26 @@ export async function handleMetadataRouteRequest(
     if (route.isDynamic && isImageMetadataRoute(route) && functions.dynamicParams === false) {
       const validationParams = { ...rawParams };
       canonicalizeAppPageParams(validationParams);
-      const { validateAppPageDynamicParams } = await import("./app-page-request.js");
+      const {
+        routePatternOptionalCatchAllParamNames,
+        routePatternParamNames,
+        validateAppPageDynamicParams,
+      } = await import("./app-page-request.js");
       const dynamicParamsResponse = await validateAppPageDynamicParams({
         enforceStaticParamsOnly: true,
         generateStaticParams: functions.generateStaticParams,
         isDynamicRoute: Boolean(route.patternParts),
-        optionalCatchAllParamNames: metadataRouteOptionalCatchAllParamNames(
+        optionalCatchAllParamNames: routePatternOptionalCatchAllParamNames(
           route.patternParts ?? [],
         ),
         params: validationParams,
-        requiredParamNames: metadataRouteParamNames(route.patternParts ?? []),
+        requiredParamNames: routePatternParamNames(route.patternParts ?? []),
+        routePattern: metadataRouteCacheabilityPattern(route),
       });
       if (dynamicParamsResponse) return dynamicParamsResponse;
     }
 
-    const rendered = await render();
-    await writeMetadataRouteMiss(options, route, rendered, cached.cachedEntry);
-    return rendered.response;
+    return renderMetadataRouteMiss(cacheOptions, route, render, cached.cachedEntry);
   }
 
   return null;

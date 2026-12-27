@@ -1,117 +1,26 @@
-import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import { request as sendHttpRequest } from "node:http";
-import { createServer } from "node:net";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import {
   createHttpStageCacheAdapter,
   KNOWN_ROUTE_FALLBACK_MARKER,
 } from "./fixtures/multi-stage-http/http-stage-cache.runtime";
+import {
+  findEntry as findManifestEntry,
+  startMultiStageHttpApp,
+  type ManifestEntry,
+  type MultiStageHttpApp,
+  type StageServer,
+} from "./multi-stage-http-harness";
 
 const ROOT = process.cwd();
 const FIXTURE_ROOT = path.join(ROOT, "tests/fixtures/multi-stage-http");
-const VP_CLI = path.join(ROOT, "node_modules/.bin/vp");
-const READY_PREFIX = "VINEXT_HTTP_STAGE_READY:";
-const STAGE_TOKEN = "multi-stage-http-test-token";
 
-type ManifestEntry = {
-  dynamicImports?: string[];
-  file: string;
-  imports?: string[];
-  isEntry?: boolean;
-  src?: string;
-};
-
-type StageServer = {
-  logs: string[];
-  origin: string;
-  process: ChildProcess;
-};
-
+let app: MultiStageHttpApp | undefined;
 let requestServer: StageServer;
 let responseServer: StageServer;
 let manifest: Record<string, ManifestEntry>;
-let createdNodeModules = false;
-
-function spawnAndWait(
-  command: string,
-  args: string[],
-  env?: Record<string, string | undefined>,
-): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(command, args, {
-      cwd: FIXTURE_ROOT,
-      env: { ...process.env, ...env },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    const output: string[] = [];
-    child.stdout?.on("data", (chunk) => output.push(String(chunk)));
-    child.stderr?.on("data", (chunk) => output.push(String(chunk)));
-    child.once("error", reject);
-    child.once("exit", (code) => {
-      if (code === 0) resolve(output.join(""));
-      else reject(new Error(`${command} exited with code ${code}\n${output.join("")}`));
-    });
-  });
-}
-
-function startStageServer(
-  entry: string,
-  port: number,
-  env?: Record<string, string | undefined>,
-): Promise<StageServer> {
-  return new Promise((resolve, reject) => {
-    const logs: string[] = [];
-    const child = spawn(process.execPath, [entry], {
-      cwd: FIXTURE_ROOT,
-      env: { ...process.env, PORT: String(port), ...env },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    const timeout = setTimeout(() => {
-      child.kill("SIGTERM");
-      reject(new Error(`Timed out starting ${entry}\n${logs.join("")}`));
-    }, 10_000);
-    let pending = "";
-    const onOutput = (chunk: Buffer) => {
-      const text = String(chunk);
-      logs.push(text);
-      pending += text;
-      const match = pending.match(/VINEXT_HTTP_STAGE_READY:(\d+)/);
-      if (!match) return;
-      clearTimeout(timeout);
-      resolve({ logs, origin: `http://127.0.0.1:${match[1]}`, process: child });
-    };
-    child.stdout?.on("data", onOutput);
-    child.stderr?.on("data", onOutput);
-    child.once("error", (error) => {
-      clearTimeout(timeout);
-      reject(error);
-    });
-    child.once("exit", (code) => {
-      clearTimeout(timeout);
-      if (!pending.includes(READY_PREFIX)) {
-        reject(new Error(`${entry} exited with code ${code}\n${logs.join("")}`));
-      }
-    });
-  });
-}
-
-function reservePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = createServer();
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const address = server.address();
-      if (!address || typeof address === "string") {
-        server.close();
-        reject(new Error("Missing reserved HTTP stage address"));
-        return;
-      }
-      server.close((error) => (error ? reject(error) : resolve(address.port)));
-    });
-  });
-}
 
 function fetchWithAuthority(url: string, authority: string): Promise<Response> {
   return new Promise((resolve, reject) => {
@@ -151,20 +60,8 @@ function fetchWithAuthority(url: string, authority: string): Promise<Response> {
   });
 }
 
-async function stopStageServer(server: StageServer | undefined): Promise<void> {
-  if (!server || server.process.exitCode !== null) return;
-  const exited = new Promise<void>((resolve) => server.process.once("exit", () => resolve()));
-  server.process.kill("SIGTERM");
-  await exited;
-}
-
 function findEntry(sourceSuffix: string): [string, ManifestEntry] {
-  const match = Object.entries(manifest).find(
-    ([key, entry]) =>
-      entry.isEntry && (key.endsWith(sourceSuffix) || entry.src?.endsWith(sourceSuffix)),
-  );
-  if (!match) throw new Error(`Missing built entry for ${sourceSuffix}`);
-  return match;
+  return findManifestEntry(manifest, sourceSuffix);
 }
 
 function readClosure(root: string): { code: string; keys: Set<string> } {
@@ -216,36 +113,14 @@ function renderToken(body: string): string {
 }
 
 beforeAll(async () => {
-  const fixtureNodeModules = path.join(FIXTURE_ROOT, "node_modules");
-  if (!fs.existsSync(fixtureNodeModules)) {
-    fs.symlinkSync(path.join(ROOT, "tests/fixtures/pages-basic/node_modules"), fixtureNodeModules);
-    createdNodeModules = true;
-  }
-  const buildOutput = await spawnAndWait(VP_CLI, ["build"]);
-  const manifestPath = path.join(FIXTURE_ROOT, "dist/server/.vite/manifest.json");
-  if (!fs.existsSync(manifestPath)) {
-    throw new Error(`HTTP stage build did not emit a server manifest\n${buildOutput}`);
-  }
-  manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as Record<string, ManifestEntry>;
-  const [, responseEntry] = findEntry("http-stage-response.ts");
-  const [, requestEntry] = findEntry("http-stage-request.ts");
-  const [requestPort, responsePort] = await Promise.all([reservePort(), reservePort()]);
-  [requestServer, responseServer] = await Promise.all([
-    startStageServer(path.join(FIXTURE_ROOT, "dist/server", requestEntry.file), requestPort, {
-      VINEXT_RESPONSE_STAGE_ORIGIN: `http://127.0.0.1:${responsePort}`,
-      VINEXT_STAGE_TOKEN: STAGE_TOKEN,
-    }),
-    startStageServer(path.join(FIXTURE_ROOT, "dist/server", responseEntry.file), responsePort, {
-      VINEXT_REQUEST_STAGE_ORIGIN: `http://127.0.0.1:${requestPort}`,
-      VINEXT_HTTP_STAGE_FALLBACK_SHELL: "1",
-      VINEXT_STAGE_TOKEN: STAGE_TOKEN,
-    }),
-  ]);
+  app = await startMultiStageHttpApp(FIXTURE_ROOT, {
+    responseEnv: { VINEXT_HTTP_STAGE_FALLBACK_SHELL: "1" },
+  });
+  ({ manifest, requestServer, responseServer } = app);
 }, 60_000);
 
 afterAll(async () => {
-  await Promise.all([stopStageServer(requestServer), stopStageServer(responseServer)]);
-  if (createdNodeModules) fs.rmSync(path.join(FIXTURE_ROOT, "node_modules"));
+  await app?.stop();
 });
 
 describe("generic HTTP multi-stage transport", () => {
@@ -448,6 +323,63 @@ describe("generic HTTP multi-stage transport", () => {
       'Basic realm="middleware", Bearer realm="handler"',
     );
     expect(res.headers.get("x-auth-source")).toBe("middleware");
+  });
+
+  it("keeps a response-stage redirect()'s status over a status middleware set", async () => {
+    const results = [];
+    for (const pathname of ["/status-redirect-page", "/status-redirect-route"]) {
+      const res = await fetch(`${requestServer.origin}${pathname}`, { redirect: "manual" });
+      results.push({ pathname, status: res.status, location: res.headers.get("location") });
+    }
+    expect(results).toEqual([
+      { pathname: "/status-redirect-page", status: 307, location: "/app-stage/redirected" },
+      { pathname: "/status-redirect-route", status: 307, location: "/app-stage/redirected" },
+    ]);
+  });
+
+  // Ported from Next.js: fetchInternalImage runs the route a local source
+  // reaches and rejects its status outside 200-299
+  // (packages/next/src/server/image-optimizer.ts).
+  it("keeps the status a response-stage route or a miss answers an image source with", async () => {
+    const results = [];
+    for (const source of ["/api/auth-challenge", "/missing/image-source.png"]) {
+      const res = await fetch(
+        `${requestServer.origin}/_next/image?url=${encodeURIComponent(source)}&w=640&q=75`,
+        { headers: { accept: "image/webp" } },
+      );
+      results.push({ source, status: res.status, body: await res.text() });
+    }
+    const body = '"url" parameter is valid but internal response is invalid';
+    expect(results).toEqual([
+      { source: "/api/auth-challenge", status: 401, body },
+      { source: "/missing/image-source.png", status: 404, body },
+    ]);
+  });
+
+  it("does not answer an image source with middleware's status when a route overrides it", async () => {
+    // Middleware's 404 is not final: the page's redirect() keeps its 307,
+    // which is followed to an HTML page, an invalid image.
+    const res = await fetch(
+      `${requestServer.origin}/_next/image?url=${encodeURIComponent("/status-redirect-page.png")}&w=640&q=75`,
+      { headers: { accept: "image/webp" } },
+    );
+    expect(res.status).toBe(400);
+    expect(await res.text()).toBe("The requested resource isn't a valid image.");
+  });
+
+  // The fixture enables cacheComponents, which rejects `runtime = "edge"`, so
+  // only the Node.js runtime's collision rules are covered here. The edge
+  // runtime's are in multi-stage-http-edge.test.ts.
+  it("resolves config header collisions with a response-stage Route Handler", async () => {
+    const res = await fetch(`${requestServer.origin}/api/config-header-collision`);
+    await res.text();
+    expect({
+      collision: res.headers.get("x-config-collision"),
+      challenge: res.headers.get("www-authenticate"),
+    }).toEqual({
+      collision: "config",
+      challenge: "Bearer realm=config, Basic realm=handler",
+    });
   });
 
   it("clears stale shared-cache policy when an admitted response becomes private", () => {
@@ -711,6 +643,22 @@ describe("generic HTTP multi-stage transport", () => {
     expect(post.status).toBe(405);
     expect(post.headers.get("allow")).toBe("GET, HEAD");
     await expect(post.text()).resolves.toBe("Method Not Allowed");
+  });
+
+  // Ported from Next.js: test/e2e/og-api/index.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/og-api/index.test.ts
+  // ("should work in app route in node runtime after image optimization").
+  // The Route Handler that serves the source renders in the response stage.
+  it("serves a /_next/image source a response-stage Route Handler sends", async () => {
+    const response = await fetch(
+      `${requestServer.origin}/_next/image?url=%2Fpixel%2Fstage-image&w=640&q=75`,
+    );
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("image/png");
+    expect(response.headers.get("x-nextjs-cache")).toBe("MISS");
+    const body = Buffer.from(await response.arrayBuffer());
+    expect(body.subarray(0, 4)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
   });
 
   it("does not trust a user response carrying the stage signal header", async () => {

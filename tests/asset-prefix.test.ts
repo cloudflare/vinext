@@ -40,6 +40,16 @@ import { createWorkerFileNames } from "../packages/vinext/src/build/client-build
 import { resolveAppRouterAssetPath } from "../packages/vinext/src/server/prod-server.js";
 import { normalizeAssetPrefix } from "../packages/vinext/src/config/next-config.js";
 import { renderVinextBuiltUrl } from "../packages/vinext/src/utils/built-asset-url.js";
+import {
+  assertSupportedViteVersion,
+  supportsQueryStylesheetPreload,
+} from "../packages/vinext/src/utils/vite-version.js";
+
+vi.mock("../packages/vinext/src/utils/vite-version.js", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../packages/vinext/src/utils/vite-version.js")>();
+  return { ...actual, assertSupportedViteVersion: vi.fn(actual.assertSupportedViteVersion) };
+});
 
 const APP_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-basic");
 const ROOT_NODE_MODULES = path.resolve(import.meta.dirname, "../node_modules");
@@ -124,6 +134,49 @@ describe("renderVinextBuiltUrl", () => {
     );
   });
 
+  it("versions stylesheets that JavaScript hosts preload", () => {
+    // The server links a Pages stylesheet as `/_next/static/css/app.css?dpl=…`
+    // (Next.js `getAssetQueryString`). Vite's preload helper only skips a
+    // stylesheet whose `<link>` has the same href, so the copy in
+    // `__vite__mapDeps` has to carry the same query, or the browser gets a
+    // second link after the server-rendered styled-jsx styles.
+    expect(
+      renderVinextBuiltUrl(
+        "_next/static/css/app.css",
+        "",
+        "dpl_123",
+        "js",
+        "_next/static/chunks/main.js",
+      ),
+    ).toBe("/_next/static/css/app.css?dpl=dpl_123");
+    expect(
+      renderVinextBuiltUrl(
+        "cdn/_next/static/css/app.css",
+        "/cdn",
+        "dpl_123",
+        "js",
+        "cdn/_next/static/chunks/main.js",
+      ),
+    ).toBe("/cdn/_next/static/css/app.css?dpl=dpl_123");
+  });
+
+  it("keeps stylesheets in JavaScript unversioned before Vite 8.3.2", () => {
+    // Vite before 8.3.2 (vitejs/vite#23611) modulepreloads a stylesheet URL
+    // with a query instead of applying it.
+    expect(
+      renderVinextBuiltUrl(
+        "_next/static/css/app.css",
+        "",
+        "dpl_123",
+        "js",
+        "_next/static/chunks/main.js",
+        supportsQueryStylesheetPreload("8.3.1"),
+      ),
+    ).toBe("/_next/static/css/app.css");
+    expect(supportsQueryStylesheetPreload("8.3.2")).toBe(true);
+    expect(supportsQueryStylesheetPreload("8.4.0-beta.1")).toBe(true);
+  });
+
   it("versions worker entries and worker-owned assets without versioning app chunks", () => {
     expect(
       renderVinextBuiltUrl(
@@ -143,6 +196,20 @@ describe("renderVinextBuiltUrl", () => {
         "_next/static/workers/image-worker.js",
       ),
     ).toBe("/_next/static/test-image.png?dpl=dpl_123");
+  });
+
+  it("names font files in stylesheets with the deployment ID", () => {
+    // Next.js adds `?dpl=` to next/font file URLs and CSS `url()`s:
+    // packages/next/src/build/webpack/loaders/next-font-loader/index.ts
+    expect(
+      renderVinextBuiltUrl(
+        "_next/static/media/geist.B1a2C3d4.woff2",
+        "",
+        "dpl_123",
+        "css",
+        "layout.tsx.__vinext_font.css",
+      ),
+    ).toBe("/_next/static/media/geist.B1a2C3d4.woff2?dpl=dpl_123");
   });
 
   it("combines path asset prefixes and deployment IDs", () => {
@@ -170,6 +237,29 @@ describe("renderVinextBuiltUrl", () => {
 
     expect(renderBuiltUrl).toBeTypeOf("function");
     expect(renderBuiltUrl("_next/static/chunk.js", {})).toBe("/_next/static/chunk.js?dpl=dpl_123");
+  });
+
+  it.each([
+    { assetPrefix: "/cdn" },
+    { assetPrefix: "https://cdn.example.com", basePath: "/docs" },
+    { deploymentId: "dpl_123" },
+  ])("defers public/ files to Vite's base URL (%o)", async (nextConfig) => {
+    const plugins = vinext({ nextConfig: () => nextConfig }) as any[];
+    const configPlugin = plugins.find((plugin) => plugin.name === "vinext:config");
+    const config = await configPlugin.config(
+      { root: APP_FIXTURE_DIR, plugins: [] },
+      { command: "build", mode: "production" },
+    );
+    const renderBuiltUrl = config.experimental?.renderBuiltUrl;
+
+    expect(renderBuiltUrl).toBeTypeOf("function");
+    for (const hostType of ["css", "js", "html"] as const) {
+      // `undefined` makes Vite fall back to `base + url`, so public/ files
+      // stay under basePath with no assetPrefix, `_next/static` or `?dpl=`.
+      expect(
+        renderBuiltUrl("icon.svg", { type: "public", hostType, hostId: "x", ssr: false }),
+      ).toBeUndefined();
+    }
   });
 
   it.each(["array", "factory"] as const)(
@@ -522,6 +612,30 @@ function directoryContainsFileWithExtension(dir: string, extension: string): boo
   return false;
 }
 
+/**
+ * Return the `url(...)` emitted for `url(/heart-mask.svg)` in
+ * `app/asset-prefix-public-css/public-css.css`. The file lives in `public/`,
+ * so Next.js never applies `assetPrefix` (or `_next/static`, or `?dpl=`) to it.
+ */
+function findPublicCssMaskUrl(clientDir: string): string {
+  const cssFiles: string[] = [];
+  const collect = (dir: string) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const entryPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) collect(entryPath);
+      else if (entry.isFile() && entry.name.endsWith(".css")) cssFiles.push(entryPath);
+    }
+  };
+  collect(clientDir);
+  for (const file of cssFiles) {
+    const css = fs.readFileSync(file, "utf8");
+    if (!css.includes(".public-css-mask")) continue;
+    const match = css.match(/url\(\s*["']?([^"')]*heart-mask\.svg[^"')]*)["']?\s*\)/);
+    if (match) return match[1];
+  }
+  throw new Error(`no built CSS under ${clientDir} references heart-mask.svg`);
+}
+
 // Pages Router build pipeline — server then client. Matches the pattern
 // in tests/pages-router.test.ts for the SSR-manifest basePath test.
 async function buildInlinePagesApp(root: string): Promise<string> {
@@ -578,9 +692,23 @@ describe("assetPrefix end-to-end build", () => {
       }
     };
     collectFiles(clientDir);
+    const stylesheetUrlsInJs: string[] = [];
     for (const file of builtFiles.filter((file) => /\.[cm]?js$/.test(file))) {
-      expect(fs.readFileSync(file, "utf8"), file).not.toContain("?dpl=dpl_123");
+      const code = fs.readFileSync(file, "utf8");
+      expect(code.replaceAll(".css?dpl=dpl_123", ".css"), file).not.toContain("?dpl=dpl_123");
+      for (const match of code.matchAll(/\/_next\/static\/[^"'`\s]+\.css(?:\?[^"'`\s]*)?/g)) {
+        stylesheetUrlsInJs.push(match[0]);
+      }
     }
+    // A stylesheet has no module identity. It keeps the query the server links
+    // it with, so Vite's preload helper finds that `<link>` instead of
+    // appending an unversioned copy after the server-rendered styles.
+    expect(stylesheetUrlsInJs.length).toBeGreaterThan(0);
+    for (const url of stylesheetUrlsInJs) {
+      expect(url).toMatch(/\.css\?dpl=dpl_123$/);
+    }
+    // public/ files are not versioned build assets.
+    expect(findPublicCssMaskUrl(clientDir)).toBe("/heart-mask.svg");
 
     const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
     const { server } = await startProdServer({
@@ -604,6 +732,99 @@ describe("assetPrefix end-to-end build", () => {
       expect(bootstrapModuleUrl).not.toContain("dpl=");
       for (const assetUrl of assetUrls.filter((url) => /\.js(?:[?#]|$)/.test(url))) {
         expect(assetUrl).not.toContain("dpl=");
+      }
+      for (const assetUrl of assetUrls.filter((url) => /\.css(?:[?#]|$)/.test(url))) {
+        expect(assetUrl).toContain("dpl=dpl_123");
+      }
+
+      // A client reference's Flight row names its stylesheets for the
+      // client-reference loader, which only skips one whose `<link>` has the
+      // same href. They carry the query the server links them with; its
+      // module chunks stay unversioned.
+      const bannerResponse = await fetch(`http://localhost:${port}/cookie-notice-chunks`, {
+        headers: { RSC: "1" },
+      });
+      expect(bannerResponse.status).toBe(200);
+      const flight = await bannerResponse.text();
+      const flightStylesheets = Array.from(
+        flight.matchAll(/\/_next\/static\/[^"\\,\s]+\.css(?:\?[^"\\,\s]*)?/g),
+        (match) => match[0],
+      );
+      expect(flightStylesheets.length).toBeGreaterThan(0);
+      for (const url of flightStylesheets) {
+        expect(url).toMatch(/\.css\?dpl=dpl_123$/);
+      }
+      expect(flight).not.toMatch(/\.[cm]?js\?dpl=/);
+      const bannerHtml = await (
+        await fetch(`http://localhost:${port}/cookie-notice-chunks`)
+      ).text();
+      const linkedStylesheets = Array.from(
+        bannerHtml.matchAll(/<link[^>]+rel="stylesheet"[^>]+href="([^"]+)"/g),
+        (match) => match[1],
+      );
+      for (const url of flightStylesheets) {
+        expect(linkedStylesheets).toContain(url);
+      }
+    } finally {
+      server.close();
+    }
+  }, 180_000);
+
+  it("deployment ID before Vite 8.3.2: names every stylesheet unversioned", async () => {
+    // Vite's preload helper before 8.3.2 (vitejs/vite#23611) modulepreloads a
+    // stylesheet URL with a query instead of applying it. Stylesheets stay
+    // unversioned in JavaScript there, so the server's links and the Flight
+    // rows have to match them.
+    const actual = await vi.importActual<
+      typeof import("../packages/vinext/src/utils/vite-version.js")
+    >("../packages/vinext/src/utils/vite-version.js");
+    vi.mocked(assertSupportedViteVersion).mockReturnValueOnce({
+      ...actual.assertSupportedViteVersion(),
+      supportsQueryStylesheetPreload: false,
+    });
+    const built = await buildFixtureWithConfig(`deploymentId: "dpl_old",`, register);
+    const clientFiles: string[] = [];
+    const collectJs = (dir: string) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const entryPath = path.join(dir, entry.name);
+        if (entry.isDirectory()) collectJs(entryPath);
+        else if (/\.[cm]?js$/.test(entry.name)) clientFiles.push(entryPath);
+      }
+    };
+    collectJs(path.join(built.outDir, "client"));
+    expect(clientFiles.length).toBeGreaterThan(0);
+    for (const file of clientFiles) {
+      expect(fs.readFileSync(file, "utf8"), file).not.toContain(".css?dpl=");
+    }
+
+    const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
+    const { server } = await startProdServer({
+      port: 0,
+      outDir: built.outDir,
+      noCompression: true,
+    });
+    try {
+      const address = server.address();
+      const port = typeof address === "object" && address ? address.port : 0;
+      const flight = await (
+        await fetch(`http://localhost:${port}/cookie-notice-chunks`, { headers: { RSC: "1" } })
+      ).text();
+      const flightStylesheets = Array.from(
+        flight.matchAll(/\/_next\/static\/[^"\\,\s]+\.css(?:\?[^"\\,\s]*)?/g),
+        (match) => match[0],
+      );
+      expect(flightStylesheets.length).toBeGreaterThan(0);
+      const html = await (await fetch(`http://localhost:${port}/cookie-notice-chunks`)).text();
+      const linkedStylesheets = Array.from(
+        html.matchAll(/<link[^>]+rel="stylesheet"[^>]+href="([^"]+)"/g),
+        (match) => match[1],
+      );
+      expect(linkedStylesheets.length).toBeGreaterThan(0);
+      for (const url of [...flightStylesheets, ...linkedStylesheets]) {
+        expect(url).not.toContain("dpl=");
+      }
+      for (const url of flightStylesheets) {
+        expect(linkedStylesheets).toContain(url);
       }
     } finally {
       server.close();
@@ -675,6 +896,13 @@ describe("assetPrefix end-to-end build", () => {
       const bundleRes = await fetch(`${baseUrl}${bootstrapMatch![1]}`);
       expect(bundleRes.status).toBe(200);
       expect(bundleRes.headers.get("content-type")).toContain("javascript");
+
+      // CSS references to public/ files keep their public URL, which the
+      // server actually serves, instead of a non-existent _next/static path.
+      const publicCssUrl = findPublicCssMaskUrl(path.join(built.outDir, "client"));
+      expect(publicCssUrl).toBe("/heart-mask.svg");
+      const publicRes = await fetch(`${baseUrl}${publicCssUrl}`);
+      expect(publicRes.status).toBe(200);
     } finally {
       server.close();
     }
@@ -709,6 +937,9 @@ describe("assetPrefix end-to-end build", () => {
 
       // No emitted asset URL should leak the historical /assets/ default.
       expect(html).not.toMatch(/<script[^>]+src="\/assets\//);
+
+      // public/ files are served by the deployment, not the CDN prefix.
+      expect(findPublicCssMaskUrl(path.join(built.outDir, "client"))).toBe("/heart-mask.svg");
     } finally {
       server.close();
     }
@@ -749,6 +980,12 @@ describe("assetPrefix end-to-end build", () => {
       // Fetching the asset URL succeeds (no basePath redirect).
       const bundleRes = await fetch(`${baseUrl}${bootstrapMatch![1]}`);
       expect(bundleRes.status).toBe(200);
+
+      // public/ files are served under basePath, never under assetPrefix.
+      const publicCssUrl = findPublicCssMaskUrl(path.join(built.outDir, "client"));
+      expect(publicCssUrl).toBe("/app/heart-mask.svg");
+      const publicRes = await fetch(`${baseUrl}${publicCssUrl}`);
+      expect(publicRes.status).toBe(200);
     } finally {
       server.close();
     }
@@ -800,6 +1037,12 @@ describe("assetPrefix end-to-end build", () => {
       const bundleRes = await fetch(`${baseUrl}${bootstrapMatch![1]}`);
       expect(bundleRes.status).toBe(200);
       expect(bundleRes.headers.get("content-type")).toContain("javascript");
+
+      // The basePath fallback for assetPrefix must not move public/ files.
+      const publicCssUrl = findPublicCssMaskUrl(path.join(built.outDir, "client"));
+      expect(publicCssUrl).toBe("/app/heart-mask.svg");
+      const publicRes = await fetch(`${baseUrl}${publicCssUrl}`);
+      expect(publicRes.status).toBe(200);
     } finally {
       server.close();
     }

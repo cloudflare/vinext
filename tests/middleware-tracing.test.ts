@@ -80,6 +80,20 @@ describe("middleware tracing", () => {
     ]);
   });
 
+  it("names a TRACE request's span for TRACE, not its Fetch stand-in", async () => {
+    await executeMiddleware({
+      isProxy: false,
+      module: { default: () => new Response(null, { headers: { "x-middleware-next": "1" } }) },
+      request: new Request("https://example.com/products/42", {
+        method: "VINEXT-FORBIDDEN-TRACE",
+      }),
+    });
+
+    expect(spans).toHaveLength(1);
+    expect(spans[0]?.descriptor.name).toBe("middleware TRACE");
+    expect(spans[0]?.descriptor.attributes["http.method"]).toBe("TRACE");
+  });
+
   it("does not trace matcher misses", async () => {
     await executeMiddleware({
       isProxy: false,

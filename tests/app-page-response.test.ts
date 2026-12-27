@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import {
   buildAppPageHtmlResponse,
   buildAppPageRscResponse,
@@ -12,7 +12,11 @@ import {
 } from "../packages/vinext/src/server/app-rsc-cache-busting.js";
 import {
   VINEXT_DYNAMIC_STALE_TIME_HEADER,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_RENDERED_PATH_AND_SEARCH_HEADER,
+  VINEXT_PRERENDER_RESUMED_ROUTE_HEADER,
+  VINEXT_PRERENDER_REWRITTEN_HEADER,
+  VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER,
 } from "../packages/vinext/src/server/headers.js";
 import { withEnvVar } from "./env-test-helpers.js";
 
@@ -23,6 +27,22 @@ function createBody(text: string): ReadableStream {
       controller.close();
     },
   });
+}
+
+/**
+ * Pin both clocks so the wall-clock `handlerStart` in X-Vinext-Timing is
+ * deterministic. Workerd's performance.now() returns Date.now(); Node's counts
+ * from process start.
+ */
+function withClocks<T>(clocks: { dateNow: number; performanceNow: number }, run: () => T): T {
+  const dateNow = vi.spyOn(Date, "now").mockReturnValue(clocks.dateNow);
+  const performanceNow = vi.spyOn(performance, "now").mockReturnValue(clocks.performanceNow);
+  try {
+    return run();
+  } finally {
+    dateNow.mockRestore();
+    performanceNow.mockRestore();
+  }
 }
 
 describe("app page response helpers", () => {
@@ -508,22 +528,26 @@ describe("app page response helpers", () => {
     middlewareHeaders.append("set-cookie", "session=abc; Path=/");
     middlewareHeaders.append("vary", "Next-Router-State-Tree");
 
-    const response = buildAppPageRscResponse(createBody("flight"), {
-      middlewareContext: {
-        headers: middlewareHeaders,
-        status: 202,
-      },
-      params: { slug: "test" },
-      policy: {
-        cacheControl: "s-maxage=60, stale-while-revalidate",
-        cacheState: "MISS",
-      },
-      timing: {
-        compileEnd: 15,
-        handlerStart: 10,
-        responseKind: "rsc",
-      },
-    });
+    // Node clocks: performance.now() counts from process start, so handlerStart
+    // is shifted onto the wall clock (20ms before Date.now()).
+    const response = withClocks({ dateNow: 1_700_000_000_000, performanceNow: 30 }, () =>
+      buildAppPageRscResponse(createBody("flight"), {
+        middlewareContext: {
+          headers: middlewareHeaders,
+          status: 202,
+        },
+        params: { slug: "test" },
+        policy: {
+          cacheControl: "s-maxage=60, stale-while-revalidate",
+          cacheState: "MISS",
+        },
+        timing: {
+          compileEnd: 15,
+          handlerStart: 10,
+          responseKind: "rsc",
+        },
+      }),
+    );
 
     expect(response.status).toBe(202);
     expect(response.headers.get("content-type")).toBe("text/x-component");
@@ -532,7 +556,7 @@ describe("app page response helpers", () => {
     expect(response.headers.get("x-vinext-cache")).toBe("MISS");
     expect(response.headers.get("x-nextjs-cache")).toBe("MISS");
     expect(response.headers.get("vary")).toBe(VINEXT_RSC_VARY_HEADER);
-    expect(response.headers.get("x-vinext-timing")).toBe("10,5,-1");
+    expect(response.headers.get("x-vinext-timing")).toBe("1699999999980,5,-1");
     await expect(response.text()).resolves.toBe("flight");
   });
 
@@ -642,24 +666,30 @@ describe("app page response helpers", () => {
     middlewareHeaders.set("cache-control", "private, max-age=5");
     middlewareHeaders.set("link", "</middleware.css>; rel=preload; as=style");
 
-    const response = buildAppPageHtmlResponse(createBody("<h1>page</h1>"), {
-      draftCookie: "__prerender_bypass=token; Path=/",
-      linkHeader: "</font.woff2>; rel=preload; as=font; type=font/woff2; crossorigin",
-      middlewareContext: {
-        headers: middlewareHeaders,
-        status: 203,
-      },
-      policy: {
-        cacheControl: "s-maxage=31536000, stale-while-revalidate",
-        cacheState: "STATIC",
-      },
-      timing: {
-        compileEnd: 12,
-        handlerStart: 10,
-        renderEnd: 20,
-        responseKind: "html",
-      },
-    });
+    // Workerd clocks: performance.now() is epoch-based, so handlerStart is
+    // already wall-clock time and passes through unchanged.
+    const response = withClocks(
+      { dateNow: 1_700_000_000_050, performanceNow: 1_700_000_000_050 },
+      () =>
+        buildAppPageHtmlResponse(createBody("<h1>page</h1>"), {
+          draftCookie: "__prerender_bypass=token; Path=/",
+          linkHeader: "</font.woff2>; rel=preload; as=font; type=font/woff2; crossorigin",
+          middlewareContext: {
+            headers: middlewareHeaders,
+            status: 203,
+          },
+          policy: {
+            cacheControl: "s-maxage=31536000, stale-while-revalidate",
+            cacheState: "STATIC",
+          },
+          timing: {
+            compileEnd: 1_700_000_000_012,
+            handlerStart: 1_700_000_000_010,
+            renderEnd: 1_700_000_000_020,
+            responseKind: "html",
+          },
+        }),
+    );
 
     expect(response.status).toBe(203);
     expect(response.headers.get("content-type")).toBe("text/html; charset=utf-8");
@@ -672,7 +702,7 @@ describe("app page response helpers", () => {
         "</font.woff2>; rel=preload; as=font; type=font/woff2; crossorigin",
     );
     expect(response.headers.get("x-extra")).toBe("present");
-    expect(response.headers.get("x-vinext-timing")).toBe("10,2,8");
+    expect(response.headers.get("x-vinext-timing")).toBe("1700000000010,2,8");
 
     const setCookies = response.headers.getSetCookie();
     expect(setCookies).toContain("__prerender_bypass=token; Path=/");
@@ -721,6 +751,50 @@ describe("mergeMiddlewareResponseHeaders", () => {
 
     expect(target.get("Cache-Control")).toBe("private, max-age=5");
     expect(target.get("X-Custom")).toBe("from-middleware");
+  });
+
+  it("drops vinext's route-handler own-policy marker", () => {
+    const target = new Headers();
+
+    mergeMiddlewareResponseHeaders(
+      target,
+      new Headers({ [VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER]: "1", "X-Custom": "kept" }),
+    );
+
+    expect(target.has(VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER)).toBe(false);
+    expect(target.get("X-Custom")).toBe("kept");
+  });
+
+  it("drops vinext's prerender render error marker", () => {
+    const target = new Headers();
+
+    mergeMiddlewareResponseHeaders(
+      target,
+      new Headers({ [VINEXT_PRERENDER_RENDER_ERROR_HEADER]: "not-found", "X-Custom": "kept" }),
+    );
+
+    expect(target.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+    expect(target.get("X-Custom")).toBe("kept");
+  });
+
+  it("drops vinext's resumed-route and rewritten prerender markers", () => {
+    // The build seeds a page under this route's own cache key, or leaves it to
+    // runtime, only when the handler sets these past a dynamicParams = false
+    // rejection or a rewrite.
+    const target = new Headers();
+
+    mergeMiddlewareResponseHeaders(
+      target,
+      new Headers({
+        [VINEXT_PRERENDER_RESUMED_ROUTE_HEADER]: "/blog/:slug",
+        [VINEXT_PRERENDER_REWRITTEN_HEADER]: "1",
+        "X-Custom": "kept",
+      }),
+    );
+
+    expect(target.has(VINEXT_PRERENDER_RESUMED_ROUTE_HEADER)).toBe(false);
+    expect(target.has(VINEXT_PRERENDER_REWRITTEN_HEADER)).toBe(false);
+    expect(target.get("X-Custom")).toBe("kept");
   });
 
   it("ignores empty middleware Link values", () => {

@@ -29,6 +29,7 @@ import { loadDotenv } from "./config/dotenv.js";
 import { loadNextConfig, resolveNextConfig, PHASE_PRODUCTION_BUILD } from "./config/next-config.js";
 import { parseArgs } from "./cli-args.js";
 import { generateRouteTypes } from "./typegen.js";
+import { isUnknownRecord } from "./utils/record.js";
 import {
   findViteRoot,
   getViteCliInvocation,
@@ -107,10 +108,14 @@ function resolveProjectViteCli(root: string): string {
     }
 
     const packageRoot = path.dirname(packagePath);
-    const packageJson = JSON.parse(fs.readFileSync(packagePath, "utf-8")) as {
-      bin?: string | Record<string, string>;
-    };
-    const bin = typeof packageJson.bin === "string" ? packageJson.bin : packageJson.bin?.vite;
+    const packageJson: unknown = JSON.parse(fs.readFileSync(packagePath, "utf-8"));
+    const binField = isUnknownRecord(packageJson) ? packageJson.bin : undefined;
+    const bin =
+      typeof binField === "string"
+        ? binField
+        : isUnknownRecord(binField) && typeof binField.vite === "string"
+          ? binField.vite
+          : undefined;
     const cliPath = bin
       ? path.resolve(packageRoot, bin)
       : path.join(path.dirname(require.resolve("vite")), "cli.js");
@@ -123,6 +128,16 @@ function resolveProjectViteCli(root: string): string {
 }
 
 async function proxyVite(command: ViteCommand): Promise<void> {
+  if (command === "build") {
+    // `next build` frames every build failure without an error code of its
+    // own with this line (packages/next/src/cli/next-build.ts), and vinext
+    // throws none of those codes. Registered before vinext's own preflight
+    // checks, which fail the build too. Vite's CLI logs its error and exits
+    // with code 1, so the line follows its output.
+    process.once("exit", (code) => {
+      if (code !== 0) console.error("\n> Build error occurred");
+    });
+  }
   console.warn(`[vinext] Tip: migrate from \`vinext ${command}\` to \`vite ${command}\`.`);
   rejectRetiredVinextFlags();
   const { root, configPath } = configPreflight(command);
@@ -183,7 +198,7 @@ async function start() {
   await startProdServer({
     port,
     host,
-    outDir: path.resolve(process.cwd(), "dist"),
+    outDir: path.resolve(process.cwd(), parsed.outDir ?? "dist"),
   });
 }
 
@@ -270,25 +285,37 @@ async function typegen() {
   const parsed = parseArgs(rawArgs);
   if (parsed.help) return printHelp("typegen");
 
+  // Like `next typegen`, default to production so next.config and its
+  // callbacks take their production paths.
+  if (!process.env.NODE_ENV) Reflect.set(process.env, "NODE_ENV", "production");
+
   const root = path.resolve(parsed.positionals?.[0] ?? process.cwd());
   loadDotenv({
     root,
     mode: "production",
   });
+  // Like `next typegen`, whose loadConfig call is silent, so the config isn't
+  // validated.
   const resolvedNextConfig = await resolveNextConfig(
-    await loadNextConfig(root, PHASE_PRODUCTION_BUILD),
+    await loadNextConfig(root, PHASE_PRODUCTION_BUILD, { silent: true }),
     root,
   );
   const result = await generateRouteTypes({
     root,
     pageExtensions: resolvedNextConfig.pageExtensions,
+    typedRoutes: resolvedNextConfig.typedRoutes,
+    redirects: resolvedNextConfig.unprocessedCustomRoutes.redirects,
+    rewrites: resolvedNextConfig.unprocessedCustomRoutes.rewrites,
   });
   const nextEnvMessage =
     result.nextEnvStatus === "unchanged"
       ? `${path.relative(root, result.nextEnvPath)} is up to date`
       : `${result.nextEnvStatus === "created" ? "Created" : "Updated"} ${path.relative(root, result.nextEnvPath)}`;
+  const linkTypesMessage = result.linkTypesPath
+    ? `\n  Generated typed links at ${path.relative(root, result.linkTypesPath)}`
+    : "";
   console.log(
-    `\n  Generated route types at ${path.relative(root, result.routeTypesPath)}\n  ${nextEnvMessage}\n`,
+    `\n  Generated route types at ${path.relative(root, result.routeTypesPath)}${linkTypesMessage}\n  ${nextEnvMessage}\n`,
   );
 }
 
@@ -327,10 +354,13 @@ function printHelp(cmd?: string) {
   Serves the output from \`vinext build\`. Supports SSR, static files,
   compression, and all middleware.
   For output: "standalone", you can also run: node dist/standalone/server.js
+  (<build.outDir>/standalone/server.js when Vite's build.outDir is set)
 
   Options:
     -p, --port <port>        Port to listen on (default: 3000, or PORT env)
     -H, --hostname <host>    Hostname to bind to (default: 0.0.0.0)
+    --outDir <dir>           Build output to serve, when Vite's build.outDir
+                             is set (default: dist)
     -h, --help               Show this help
 `);
     return;
@@ -376,9 +406,12 @@ function printHelp(cmd?: string) {
     --prerender          Configure Vite builds to pre-render static routes
                          (Cloudflare deploy won't serve them unless using Static Assets)
     --warm-cache         Add cache warming to the Cloudflare deploy script
-                         (Response Store or Workers Cache, default: prompt with No)
+                         (requires a --cdn-cache other than none, default: prompt with No)
     --legacy-wrangler-cloudflare-init
                          Use the legacy Wrangler setup instead of cf
+    --ignore-wrangler-config
+                         Set up cf even if a root Wrangler config exists
+                         (use when it belongs to an unrelated Worker)
     --cdn-cache <type>   Cloudflare CDN cache: none, response-store, workers-cache,
                          static-assets, or data-cache
                          (default: none; response-store is the default cache choice)
@@ -422,7 +455,9 @@ function printHelp(cmd?: string) {
 
   Generates Next-compatible global route helpers for App Router projects:
   PageProps, LayoutProps, and RouteContext. Output is written to
-  .next/types/routes.d.ts under the target directory.
+  .next/types/routes.d.ts under the target directory. With typedRoutes
+  in next.config, typed links for next/link, next/navigation and
+  next/form are also written to .next/types/link.d.ts.
 
   Options:
     -h, --help    Show this help

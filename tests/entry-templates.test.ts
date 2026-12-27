@@ -8,6 +8,7 @@ import path from "node:path";
 import fs from "node:fs";
 import os from "node:os";
 import vm from "node:vm";
+import { toSlash } from "pathslash";
 import { parseAst } from "vite";
 import { describe, it, expect } from "vite-plus/test";
 import {
@@ -16,8 +17,16 @@ import {
   toLinkPrefetchRoute,
   toLinkPrefetchRoutes,
 } from "../packages/vinext/src/entries/app-browser-entry.js";
-import { buildAppRscManifestCode } from "../packages/vinext/src/entries/app-rsc-manifest.js";
-import { isAppPageRouteRenderedDynamically } from "../packages/vinext/src/build/app-page-static-eligibility.js";
+import {
+  buildAppRscManifestCode,
+  rootBoundaryFiles,
+  rootBoundaryRouteFiles,
+} from "../packages/vinext/src/entries/app-rsc-manifest.js";
+import {
+  classifyAppPageRouteStaticEligibility,
+  isAppInterceptRenderedDynamically,
+  isAppPageRouteRenderedDynamically,
+} from "../packages/vinext/src/build/app-page-static-eligibility.js";
 import {
   generateAppRequestRscEntry,
   generateAppResponseRscEntry,
@@ -30,6 +39,10 @@ import {
   generateServerEntry,
 } from "../packages/vinext/src/entries/pages-server-entry.js";
 import { resolveNextConfig } from "../packages/vinext/src/config/next-config.js";
+import {
+  VIRTUAL_USE_CACHE_MEMORY_SIZE,
+  generateUseCacheMemorySizeModule,
+} from "../packages/vinext/src/entries/use-cache-memory-size-module.js";
 import {
   buildAppRouteGraph,
   type RouteManifest,
@@ -49,6 +62,8 @@ import {
   loadMdxEsmReader,
   pageExtensionsIncludeMdx,
 } from "../packages/vinext/src/utils/mdx-scan.js";
+
+const USE_CACHE_MEMORY_SIZE_IMPORT = `import ${JSON.stringify(VIRTUAL_USE_CACHE_MEMORY_SIZE)};`;
 
 // ── Minimal App Router route fixtures ─────────────────────────────────
 // Use stable absolute paths so tests don't depend on the machine.
@@ -223,6 +238,15 @@ describe("App Router generated manifest construction", () => {
     expect(reactBootstrapIndex).toBeGreaterThanOrEqual(0);
     expect(browserRuntimeIndex).toBeGreaterThanOrEqual(0);
     expect(reactBootstrapIndex).toBeLessThan(browserRuntimeIndex);
+  });
+
+  it("canonicalizes the address bar before the App Router browser runtime reads it", () => {
+    const code = generateBrowserEntry();
+    const canonicalLocationIndex = code.indexOf("canonical-location");
+    const browserRuntimeIndex = code.indexOf("app-browser-entry");
+
+    expect(canonicalLocationIndex).toBeGreaterThan(code.indexOf("react-instance-bootstrap"));
+    expect(canonicalLocationIndex).toBeLessThan(browserRuntimeIndex);
   });
 
   it("embeds only client-safe rewrite data in the App browser entry", () => {
@@ -566,14 +590,15 @@ describe("App Router generated manifest construction", () => {
         layouts = [layoutPath],
       ): AppRoute => {
         const patternParts = pattern.split("/").filter(Boolean);
+        const routeSegments = patternParts.map((part) =>
+          part.startsWith(":") ? `[${part.slice(1)}]` : part,
+        );
         return {
           ...minimalAppRoutes[0],
           pattern,
           patternParts,
-          routeSegments: patternParts.map((part) =>
-            part.startsWith(":") ? `[${part.slice(1)}]` : part,
-          ),
-          pagePath: writeSource(`${patternParts.join("/")}/page.tsx`, pageSource),
+          routeSegments,
+          pagePath: writeSource(`${routeSegments.join("/")}/page.tsx`, pageSource),
           layouts,
           layoutTreePositions: layouts.map((_, index) => index),
           isDynamic,
@@ -597,9 +622,10 @@ describe("App Router generated manifest construction", () => {
         ),
       ];
 
-      const prefetchRoutes = toLinkPrefetchRoutes(routes, (route) =>
-        isAppPageRouteRenderedDynamically(route, null),
-      );
+      const prefetchRoutes = toLinkPrefetchRoutes(routes, {
+        route: (route) => isAppPageRouteRenderedDynamically(route, null),
+        intercept: () => false,
+      });
       expect(
         prefetchRoutes.map(({ patternParts, rendersDynamically }) => [
           patternParts.join("/"),
@@ -613,8 +639,186 @@ describe("App Router generated manifest construction", () => {
         ["posts/:slug", undefined],
       ]);
       expect(toLinkPrefetchRoutes(routes).some((route) => route.rendersDynamically)).toBe(false);
+
+      // A layout generator above the last dynamic segment makes the route SSG
+      // only if it gives every param, which only running it tells.
+      const langLayoutPath = writeSource(
+        "[lang]/layout.tsx",
+        "export function generateStaticParams() { return []; }\nexport default function Layout({ children }) { return children; }",
+      );
+      const langRoute = (pageSource: string) =>
+        pageRoute("/:lang/:slug", true, pageSource, [layoutPath, langLayoutPath]);
+      const staticParamsOnly = langRoute(`export const dynamicParams = false;\n${page}`);
+      expect(classifyAppPageRouteStaticEligibility(staticParamsOnly, null)).toBe("every-param");
+      expect(isAppPageRouteRenderedDynamically(staticParamsOnly, null)).toBe(true);
+      // vinext never stores one whose parallel route slot exports a generator.
+      const withSlotGenerator: AppRoute = {
+        ...staticParamsOnly,
+        parallelSlots: [
+          {
+            configLayoutPaths: [],
+            defaultPath: null,
+            layoutPath: writeSource(
+              "@modal/layout.tsx",
+              "export function generateStaticParams() { return []; }\nexport default function Layout({ children }) { return children; }",
+            ),
+            name: "modal",
+            ownerTreePosition: 0,
+            pagePath: writeSource("@modal/[lang]/[slug]/page.tsx", page),
+            routeSegments: ["[lang]", "[slug]"],
+          } as unknown as AppRoute["parallelSlots"][number],
+        ],
+      };
+      expect(classifyAppPageRouteStaticEligibility(withSlotGenerator, null)).toBe("ineligible");
+      expect(classifyAppPageRouteStaticEligibility(langRoute(page), null)).toBe("ineligible");
     } finally {
       fs.rmSync(appDir, { force: true, recursive: true });
+    }
+  });
+
+  it("classifies each intercepting page as its own route for its target", async () => {
+    // Next.js builds an intercepting page as its own route: `ƒ /feed/(..)photos/[id]`
+    // without generateStaticParams, `●` with it, whatever its target is.
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-intercept-classification-"));
+    const appDir = path.join(tmpDir, "app");
+    const page = "export default function Page() { return null; }\n";
+    const gsp = `export function generateStaticParams() { return []; }\n${page}`;
+    const forceDynamic = `export const dynamic = "force-dynamic";\n`;
+    const write = (relativePath: string, source = page) => {
+      fs.mkdirSync(path.dirname(path.join(appDir, relativePath)), { recursive: true });
+      fs.writeFileSync(path.join(appDir, relativePath), source);
+    };
+    try {
+      write("layout.tsx", "export default function Layout({ children }) { return children; }\n");
+      write("feed/page.tsx");
+      write("feed/@modal/default.tsx");
+      write("feed/@modal/(..)photos/[id]/page.tsx");
+      write("photos/[id]/page.tsx", gsp);
+      write("feed/@modal/(..)posts/[id]/page.tsx", gsp);
+      write("posts/[id]/page.tsx", `${forceDynamic}${page}`);
+      write("feed/@modal/(..)tags/layout.tsx", `${forceDynamic}${page}`);
+      write("feed/@modal/(..)tags/[id]/page.tsx", gsp);
+      write("tags/[id]/page.tsx", gsp);
+      write("feed/@modal/(.)[slug]/page.tsx");
+      write("feed/[slug]/page.tsx", gsp);
+      write("gallery/page.tsx");
+      write("gallery/(.)items/[id]/page.tsx", `${forceDynamic}${page}`);
+      write("gallery/items/[id]/page.tsx", gsp);
+      // A static route that the `/photos/:id` intercept also matches.
+      write("photos/featured/page.tsx");
+      // A source route that renders dynamically.
+      write("board/page.tsx", `${forceDynamic}${page}`);
+      write("board/@modal/default.tsx");
+      write("board/@modal/(..)cards/[id]/page.tsx", gsp);
+      write("cards/[id]/page.tsx", gsp);
+      // An intercept target that crosses a route at `/foo/crossed/x`.
+      write("feed/@modal/(..)[name]/crossed/x/page.tsx");
+      write("[name]/crossed/x/page.tsx", gsp);
+      write("foo/[id]/x/page.tsx", gsp);
+      // A slot owner whose default renders dynamically.
+      write("deck/page.tsx");
+      write("deck/default.tsx", `${forceDynamic}${page}`);
+      write("deck/@modal/default.tsx");
+      write("deck/@modal/(..)slides/[id]/page.tsx", gsp);
+      write("slides/[id]/page.tsx", gsp);
+      // A slot beside the intercepted one whose default renders dynamically.
+      write("shelf/page.tsx");
+      write("shelf/@aside/page.tsx");
+      write("shelf/@aside/default.tsx", `${forceDynamic}${page}`);
+      write("shelf/@modal/default.tsx");
+      write("shelf/@modal/(..)books/[id]/page.tsx", gsp);
+      write("books/[id]/page.tsx", gsp);
+      // A slot owner whose default runs on the edge runtime.
+      write("rack/page.tsx");
+      write("rack/default.tsx", `export const runtime = "edge";\n${page}`);
+      write("rack/@modal/default.tsx");
+      write("rack/@modal/(..)crates/[id]/page.tsx", gsp);
+      write("crates/[id]/page.tsx", gsp);
+      // A slot whose default has generateStaticParams, beside an intercept
+      // with a dynamic segment below the owner and none.
+      write("tray/page.tsx");
+      write("tray/@zone/page.tsx");
+      write("tray/@zone/default.tsx", gsp);
+      write("tray/@modal/default.tsx");
+      write("tray/@modal/(..)cups/[id]/page.tsx");
+      write("cups/[id]/page.tsx", gsp);
+      // The same beside an intercept whose last dynamic segment is the owner's.
+      write("vault/[vid]/page.tsx", gsp);
+      write("vault/[vid]/@zone/page.tsx");
+      write("vault/[vid]/@zone/default.tsx", gsp);
+      write("vault/[vid]/@modal/default.tsx");
+      write("vault/[vid]/@modal/(.)coins/page.tsx");
+      write("vault/[vid]/coins/page.tsx", gsp);
+      // A slot default whose `dynamic` the walk visits after the owner's.
+      write("dock/page.tsx");
+      write("dock/default.tsx", `export const dynamic = "force-static";\n${page}`);
+      write("dock/@aside/page.tsx");
+      write("dock/@aside/default.tsx", `export const dynamic = "auto";\n${page}`);
+      write("dock/@modal/default.tsx");
+      write("dock/@modal/(..)boats/[id]/page.tsx");
+      write("boats/[id]/page.tsx", gsp);
+
+      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+      const classifier = {
+        route: (route: AppRoute) => isAppPageRouteRenderedDynamically(route, null),
+        intercept: (
+          intercept: AppRoute["siblingIntercepts"][number],
+          layoutPaths: readonly string[],
+          slotDefaultPaths: readonly (string | null)[],
+        ) => isAppInterceptRenderedDynamically(intercept, layoutPaths, null, slotDefaultPaths),
+      };
+      const byPattern = new Map(
+        toLinkPrefetchRoutes(graph.routes, classifier).map((route) => [
+          route.patternParts.join("/"),
+          route,
+        ]),
+      );
+      const summarize = (pattern: string) => {
+        const route = byPattern.get(pattern);
+        return [
+          route?.rendersDynamically,
+          route?.intercepts?.map((intercept) => [
+            intercept.sourcePatternParts.join("/"),
+            intercept.targetPatternParts.join("/"),
+            intercept.rendersDynamically,
+          ]),
+        ];
+      };
+      expect(summarize("photos/:id")).toEqual([undefined, [["feed", "photos/:id", true]]]);
+      expect(summarize("photos/featured")).toEqual([undefined, [["feed", "photos/:id", true]]]);
+      expect(summarize("posts/:id")).toEqual([true, [["feed", "posts/:id", undefined]]]);
+      expect(summarize("tags/:id")).toEqual([undefined, [["feed", "tags/:id", true]]]);
+      expect(summarize("gallery/items/:id")).toEqual([
+        undefined,
+        [["gallery", "gallery/items/:id", true]],
+      ]);
+      // The marker folder's own dynamic segment counts.
+      expect(summarize("feed/:slug")).toEqual([undefined, [["feed", "feed/:slug", true]]]);
+      // The intercepted response also renders the dynamic source route's branches.
+      expect(summarize("cards/:id")).toEqual([undefined, [["board", "cards/:id", true]]]);
+      expect(summarize("foo/:id/x")).toEqual([undefined, [["feed", ":name/crossed/x", true]]]);
+      // The intercepting route renders the owner's default in its children.
+      expect(summarize("slides/:id")).toEqual([undefined, [["deck", "slides/:id", true]]]);
+      expect(summarize("deck")).toEqual([undefined, undefined]);
+      // And every other slot's default beside the intercept.
+      expect(summarize("books/:id")).toEqual([undefined, [["shelf", "books/:id", true]]]);
+      expect(summarize("shelf")).toEqual([undefined, undefined]);
+      // Their runtime and generateStaticParams count too. Next.js walks the
+      // tree breadth-first, so a default beside the slot comes before the
+      // intercept's own deeper segments, and after the owner's.
+      expect(summarize("crates/:id")).toEqual([undefined, [["rack", "crates/:id", true]]]);
+      expect(summarize("cups/:id")).toEqual([undefined, [["tray", "cups/:id", true]]]);
+      expect(summarize("vault/:vid/coins")).toEqual([
+        undefined,
+        [["vault/:vid", "vault/:vid/coins", undefined]],
+      ]);
+      // Next.js visits children before the other slots, and the last value
+      // wins, so the other slot's default overrides the owner's.
+      expect(summarize("boats/:id")).toEqual([undefined, [["dock", "boats/:id", true]]]);
+      expect(summarize("feed")).toEqual([undefined, undefined]);
+      expect(toLinkPrefetchRoutes(graph.routes).some((route) => route.intercepts)).toBe(false);
+    } finally {
+      fs.rmSync(tmpDir, { force: true, recursive: true });
     }
   });
 
@@ -1365,6 +1569,185 @@ describe("App Router generated manifest construction", () => {
     expect(routeEntry).toContain("interceptNotFoundTreePositions: [2]");
   });
 
+  it("emits positional error modules for named slots", () => {
+    const route = {
+      ...minimalAppRoutes[0],
+      parallelSlots: [
+        {
+          id: "slot:modal:/",
+          key: "modal@modal",
+          name: "modal",
+          ownerDir: "/tmp/test/app/@modal",
+          ownerTreePath: "/",
+          ownerTreePosition: 0,
+          hasPage: true,
+          pagePath: "/tmp/test/app/@modal/nested/page.tsx",
+          defaultPath: null,
+          layoutPath: null,
+          configLayoutPaths: [],
+          configLayoutTreePositions: [],
+          loadingPath: null,
+          errorPath: "/tmp/test/app/@modal/error.tsx",
+          errorPaths: ["/tmp/test/app/@modal/error.tsx", "/tmp/test/app/@modal/nested/error.tsx"],
+          errorTreePositions: [0, 1],
+          interceptingRoutes: [],
+          layoutIndex: 0,
+          routeSegments: ["nested"],
+        },
+      ],
+    } satisfies AppRoute;
+
+    const manifest = buildAppRscManifestCode({ routes: [route] });
+    const imports = manifest.imports.join("\n");
+    const routeEntry = manifest.routeEntries[0];
+
+    expect(imports).toContain("/tmp/test/app/@modal/nested/error.tsx");
+    expect(routeEntry).toContain("errors: [null, null]");
+    expect(routeEntry).toContain("__loadErrors: [load_");
+    expect(routeEntry).toContain("errorTreePositions: [0,1]");
+  });
+
+  it("keeps a grouped root page's layout and not-found out of the root boundaries", () => {
+    const routes = [
+      {
+        pattern: "/",
+        patternParts: [],
+        pagePath: "/tmp/test/app/(marketing)/page.tsx",
+        routePath: null,
+        layouts: ["/tmp/test/app/layout.tsx", "/tmp/test/app/(marketing)/layout.tsx"],
+        templates: [],
+        parallelSlots: [],
+        loadingPath: null,
+        errorPath: null,
+        layoutErrorPaths: [null, null],
+        notFoundPath: "/tmp/test/app/(marketing)/not-found.tsx",
+        notFoundPaths: ["/tmp/test/app/not-found.tsx", "/tmp/test/app/(marketing)/not-found.tsx"],
+        forbiddenPath: null,
+        forbiddenPaths: [null, null],
+        unauthorizedPath: null,
+        unauthorizedPaths: [null, null],
+        routeSegments: ["(marketing)"],
+        templateTreePositions: [],
+        layoutTreePositions: [0, 1],
+        isDynamic: false,
+        params: [],
+        siblingIntercepts: [],
+      },
+    ] satisfies AppRoute[];
+
+    const manifest = buildAppRscManifestCode({ routes, metadataRoutes: [], globalErrorPath: null });
+    const imports = manifest.imports.join("\n");
+
+    expect(rootBoundaryRouteFiles(routes, "/tmp/test/app/not-found.tsx")).toEqual([
+      "/tmp/test/app/layout.tsx",
+      "/tmp/test/app/not-found.tsx",
+    ]);
+    expect(manifest.rootLayoutVars).toHaveLength(1);
+    expect(imports).toContain(
+      `import * as ${manifest.rootLayoutVars[0]} from "/tmp/test/app/layout.tsx";`,
+    );
+    expect(imports).toContain(
+      `import * as ${manifest.rootNotFoundVar} from "/tmp/test/app/not-found.tsx";`,
+    );
+  });
+
+  it("renders app/not-found in an app without app/layout", () => {
+    const routes = [
+      {
+        pattern: "/:locale",
+        patternParts: [":locale"],
+        pagePath: "/tmp/test/app/[locale]/page.tsx",
+        routePath: null,
+        layouts: ["/tmp/test/app/[locale]/layout.tsx"],
+        templates: [],
+        parallelSlots: [],
+        loadingPath: null,
+        errorPath: null,
+        layoutErrorPaths: [null],
+        notFoundPath: "/tmp/test/app/[locale]/not-found.tsx",
+        notFoundPaths: ["/tmp/test/app/[locale]/not-found.tsx"],
+        segmentNotFoundPaths: [
+          "/tmp/test/app/not-found.tsx",
+          "/tmp/test/app/[locale]/not-found.tsx",
+        ],
+        segmentNotFoundTreePositions: [0, 1],
+        forbiddenPath: null,
+        forbiddenPaths: [null],
+        unauthorizedPath: null,
+        unauthorizedPaths: [null],
+        routeSegments: ["[locale]"],
+        templateTreePositions: [],
+        layoutTreePositions: [1],
+        isDynamic: true,
+        params: ["locale"],
+        siblingIntercepts: [],
+      },
+    ] satisfies AppRoute[];
+
+    const manifest = buildAppRscManifestCode({
+      routes,
+      metadataRoutes: [],
+      globalErrorPath: null,
+      appNotFoundPath: "/tmp/test/app/not-found.tsx",
+    });
+
+    expect(manifest.hasAppRootLayout).toBe(false);
+    expect(manifest.imports.join("\n")).toContain(
+      `import * as ${manifest.appNotFoundVar} from "/tmp/test/app/not-found.tsx";`,
+    );
+    // A render without a matched route ships only the not-found's client
+    // references, not those of a route group's root layout it never renders.
+    expect(rootBoundaryRouteFiles(routes, "/tmp/test/app/not-found.tsx")).toEqual([
+      "/tmp/test/app/not-found.tsx",
+    ]);
+    // Nor does any render load a route group's boundaries outside its routes.
+    expect(rootBoundaryFiles(routes)).toEqual([]);
+  });
+
+  it("renders app/not-found in an app with only route handlers, also below a nearer not-found", () => {
+    const routes = [
+      {
+        pattern: "/api",
+        patternParts: ["api"],
+        pagePath: null,
+        routePath: "/tmp/test/app/api/route.ts",
+        layouts: [],
+        templates: [],
+        parallelSlots: [],
+        loadingPath: null,
+        errorPath: null,
+        layoutErrorPaths: [],
+        notFoundPath: "/tmp/test/app/api/not-found.tsx",
+        notFoundTreePosition: 1,
+        notFoundPaths: [],
+        segmentNotFoundPaths: [],
+        segmentNotFoundTreePositions: [],
+        forbiddenPath: null,
+        forbiddenPaths: [],
+        unauthorizedPath: null,
+        unauthorizedPaths: [],
+        routeSegments: ["api"],
+        templateTreePositions: [],
+        layoutTreePositions: [],
+        isDynamic: false,
+        params: [],
+        siblingIntercepts: [],
+      },
+    ] satisfies AppRoute[];
+
+    const manifest = buildAppRscManifestCode({
+      routes,
+      metadataRoutes: [],
+      globalErrorPath: null,
+      appNotFoundPath: "/tmp/test/app/not-found.tsx",
+    });
+
+    expect(manifest.hasAppRootLayout).toBe(false);
+    expect(manifest.imports.join("\n")).toContain(
+      `import * as ${manifest.appNotFoundVar} from "/tmp/test/app/not-found.tsx";`,
+    );
+  });
+
   it("derives route-miss root boundaries when the app has no root page", () => {
     const routes = [
       {
@@ -1829,6 +2212,62 @@ describe("App Router generated manifest construction", () => {
 // ── App Router entry template error paths ────────────────────────────
 
 describe("App Router entry templates", () => {
+  it('sizes plain "use cache" memory in the App request stage before user modules evaluate', () => {
+    // Middleware and instrumentation can run "use cache" at top level, before (or
+    // without) the response stage that configures the memory cache handler.
+    // Imports evaluate in order, before the entry's body.
+    for (const instrumentationPath of [null, "/tmp/test/instrumentation.ts"]) {
+      const code = generateAppRequestRscEntry(
+        "/tmp/test/app",
+        minimalAppRoutes,
+        "/tmp/test/middleware.ts",
+        [],
+        null,
+        "",
+        false,
+        { cacheMaxMemorySize: 0 },
+        instrumentationPath,
+      );
+      const sizeImport = code.indexOf(USE_CACHE_MEMORY_SIZE_IMPORT);
+      expect(sizeImport).toBeGreaterThan(-1);
+      expect(sizeImport).toBeLessThan(code.indexOf('"/tmp/test/middleware.ts"'));
+      if (instrumentationPath) {
+        expect(sizeImport).toBeLessThan(code.indexOf(JSON.stringify(instrumentationPath)));
+      }
+      expect(code).not.toContain("configureMemoryCacheHandler");
+    }
+  });
+
+  it('sizes plain "use cache" memory in the App response entry before user modules evaluate', () => {
+    const code = generateRscEntry(
+      "/tmp/test/app",
+      minimalAppRoutes,
+      "/tmp/test/middleware.ts",
+      [],
+      null,
+      "",
+      false,
+      { cacheMaxMemorySize: 0 },
+      "/tmp/test/instrumentation.ts",
+    );
+    const sizeImport = code.indexOf(USE_CACHE_MEMORY_SIZE_IMPORT);
+    expect(sizeImport).toBeGreaterThan(-1);
+    expect(sizeImport).toBeLessThan(code.indexOf('"/tmp/test/instrumentation.ts"'));
+    expect(sizeImport).toBeLessThan(code.indexOf('"/tmp/test/app/page.tsx"'));
+    // The data cache handler is still configured in the body.
+    expect(code).toContain("__configureMemoryCacheHandler({ cacheMaxMemorySize: 0 });");
+  });
+
+  it('generates the module that sizes plain "use cache" memory', () => {
+    expect(generateUseCacheMemorySizeModule(0)).toBe(
+      'import { configureUseCacheMemorySize } from "vinext/shims/cache-handler";\n' +
+        "configureUseCacheMemorySize({ cacheMaxMemorySize: 0 });\n",
+    );
+    expect(generateUseCacheMemorySizeModule(undefined)).toContain(
+      "configureUseCacheMemorySize({ cacheMaxMemorySize: undefined });",
+    );
+  });
+
   it("generates a parseable module-free App request stage", () => {
     const code = generateAppRequestRscEntry(
       "/tmp/test/app",
@@ -1848,6 +2287,9 @@ describe("App Router entry templates", () => {
     expect(code).toContain(
       'import * as __pagesRequestEntry from "virtual:vinext-pages-request-entry"',
     );
+    expect(code).toContain(
+      "matchPagesRoute(pathname, request, noFallbackRoutes) {\n    return __matchPagesFallbackRoute(__pagesRequestEntry, pathname, request, noFallbackRoutes);",
+    );
     expect(code).not.toContain("virtual:vinext-rsc-entry");
     expect(code).toContain(
       'import { createAppRscRequestHandler } from "vinext/server/app-rsc-handler"',
@@ -1862,7 +2304,10 @@ describe("App Router entry templates", () => {
     expect(code).not.toContain("virtual:vinext-cacheability-manifest");
     expect(code).toContain('dispatchPagesResponseStage(stageRequest, "api")');
     expect(code).toContain(
-      'dispatchPagesResponseStage(stageRequest, "page", dataKind, __pagesRequestEntry.hasRequestAwareDocument)',
+      "const route = __pagesRequestEntry.matchPageRoute?.(pagesUrl, stageRequest, excluded)?.route;",
+    );
+    expect(code).toContain(
+      'dispatchPagesResponseStage(stageRequest, "page", route?.dataKind, __pagesRequestEntry.hasRequestAwareDocument, route?.runsInitialProps === true, renderOptions?.reportNoFallback ? { routes: renderOptions.noFallbackRoutes ?? [] } : undefined)',
     );
     expect(code).toContain("buildId: process.env.__VINEXT_BUILD_ID ?? null");
     expect(code).toContain("return __dispatchAppRequestStage(request, ctx, dispatchResponseStage");
@@ -1963,9 +2408,12 @@ describe("App Router entry templates", () => {
       ]);
       const serializedRoutes = code.match(/^const __routes = (.+);$/m)?.[1];
       expect(serializedRoutes).toBeDefined();
+      type Intercept = { forceDynamic: boolean; targetPattern: string };
       const routes = JSON.parse(serializedRoutes!) as Array<{
         forceDynamic: boolean;
         pattern: string;
+        siblingIntercepts?: Intercept[];
+        slots?: Record<string, { intercepts: Intercept[] }>;
       }>;
 
       expect(
@@ -1974,13 +2422,66 @@ describe("App Router entry templates", () => {
         "/api": true,
         "/layout": true,
         "/page": true,
-        "/sibling-intercept": true,
-        "/slot-intercept": true,
+        // An interceptor's config applies only to the render it intercepts.
+        "/sibling-intercept": false,
+        "/slot-intercept": false,
         "/static": false,
+      });
+      const interceptForceDynamic = Object.fromEntries(
+        routes.flatMap((route) =>
+          [
+            ...Object.values(route.slots ?? {}).flatMap((slot) => slot.intercepts),
+            ...(route.siblingIntercepts ?? []),
+          ].map((intercept) => [intercept.targetPattern, intercept.forceDynamic]),
+        ),
+      );
+      expect(interceptForceDynamic).toEqual({
+        "/sibling-intercept/photo": true,
+        "/slot-intercept/photo": true,
       });
     } finally {
       fs.rmSync(tmpDir, { force: true, recursive: true });
     }
+  });
+
+  it("serializes a slot's pattern params for the request stage's useParams()", () => {
+    const code = generateAppRequestRscEntry("/tmp/test/app", [
+      {
+        ...minimalAppRoutes[0],
+        isDynamic: true,
+        params: ["teamID"],
+        pattern: "/:teamID/sub/folder",
+        parallelSlots: [
+          {
+            key: "slot@app/[teamID]/@slot",
+            name: "slot",
+            ownerDir: "/tmp/test/app/[teamID]",
+            ownerTreePath: "/[teamID]",
+            hasPage: true,
+            pagePath: "/tmp/test/app/[teamID]/@slot/[...catchAll]/page.tsx",
+            defaultPath: null,
+            layoutPath: null,
+            loadingPath: null,
+            errorPath: null,
+            interceptingRoutes: [],
+            layoutIndex: 0,
+            routeSegments: ["[...catchAll]"],
+            slotParamNames: ["teamID", "catchAll"],
+            slotPatternParts: [":teamID", ":catchAll+"],
+          },
+        ],
+      },
+    ]);
+    const serializedRoutes = code.match(/^const __routes = (.+);$/m)?.[1];
+    const [route] = JSON.parse(serializedRoutes!) as Array<{ slots: Record<string, unknown> }>;
+
+    expect(route.slots["slot@app/[teamID]/@slot"]).toMatchObject({
+      __loadDefault: null,
+      __loadPage: true,
+      slotParamNames: ["teamID", "catchAll"],
+      slotPatternParts: [":teamID", ":catchAll+"],
+    });
+    expect(code).not.toContain("/tmp/test/app/[teamID]/@slot/[...catchAll]/page.tsx");
   });
 
   it("reads MDX exports for plain and compound MDX page extensions", () => {
@@ -2098,6 +2599,10 @@ describe("App Router entry templates", () => {
         expect(
           code.match(/^const __routeMatcher = __createAppRscRouteMatcher\(\w+, (.+)\);$/m)?.[1],
         ).toBe(expected);
+        // The matcher answers another spelling of a page only once its
+        // prerender is recorded, so each stage loads the records itself.
+        expect(code).toContain('import "virtual:vinext-pregenerated-concrete-paths";');
+        expect(code).toMatch(/^__initPregeneratedPathsFromGlobals\(\);$/m);
       }
     } finally {
       fs.rmSync(tmpDir, { force: true, recursive: true });
@@ -2154,20 +2659,29 @@ describe("App Router entry templates", () => {
   it("promotes interception-only RSC targets before not-found dispatch", () => {
     const code = generateRscEntry("/tmp/test/app", minimalAppRoutes, null, [], null, "", false);
 
-    expect(code).toContain("matchInterceptRoute(pathname, sourcePathname, interceptionId)");
+    expect(code).toContain(
+      "matchInterceptRoute(pathname, sourcePathname, interceptionId, acceptsSourceWithoutSlot)",
+    );
     expect(code).toContain("hasInterceptionId(interceptionId)");
     expect(code).toContain("return __routeMatcher.hasInterceptionId(interceptionId)");
     expect(code).toContain(
-      "const intercept = findIntercept(pathname, sourcePathname, interceptionId)",
+      "const intercept = findIntercept(pathname, sourcePathname, interceptionId, acceptsSourceWithoutSlot)",
     );
     expect(code).toContain("interceptionSourceIsConcrete: intercept.sourceRouteIsConcrete");
+    expect(code).toContain("interceptionSourceLacksSlot: intercept.sourceRouteLacksSlot");
     expect(
       code.match(
         /findIntercept\(\s*interceptionPathname,\s*interceptionContext,\s*interceptionId,?\s*\)/g,
       ),
     ).toHaveLength(2);
     expect(code).toContain("const route = routes[intercept.sourceRouteIndex]");
-    expect(code).toContain("intercept.sourceMatchedParams");
+    expect(code).toContain("params: pickParams(route, intercept.sourceMatchedParams)");
+    expect(code).toContain(
+      "const authorizationRoute = routes[intercept.authorizationSourceRouteIndex]",
+    );
+    expect(code).toContain(
+      "authorizationParams: pickParams(authorizationRoute, intercept.authorizationSourceParams)",
+    );
   });
 
   it("installs server globals before App Router user modules are imported", () => {
@@ -2183,6 +2697,39 @@ describe("App Router entry templates", () => {
     expect(globalsImportIndex).toBeGreaterThanOrEqual(0);
     expect(firstUserImportIndex).toBeGreaterThanOrEqual(0);
     expect(globalsImportIndex).toBeLessThan(firstUserImportIndex);
+  });
+
+  it("generateRscEntry decides rewritten metadata paths from the loaded route modules", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-entry-metadata-"));
+    const filePath = path.join(tmpDir, "sitemap.ts");
+    fs.writeFileSync(filePath, "export default function sitemap() { return []; }");
+    const metadataRoutes: MetadataFileRoute[] = [
+      {
+        type: "sitemap",
+        isDynamic: true,
+        filePath,
+        routePrefix: "",
+        servedUrl: "/sitemap.xml",
+        contentType: "application/xml",
+      },
+    ];
+
+    try {
+      const code = generateRscEntry(
+        "/tmp/test/app",
+        minimalAppRoutes,
+        null,
+        metadataRoutes,
+        null,
+        "",
+        false,
+      );
+      expect(code).toContain(
+        "async metadataRouteAnswersPath(pathname) {\n    const { metadataRouteAnswersRewrittenPath: __metadataRouteAnswersRewrittenPath } =\n      await __loadMetadataRouteResponse();\n    return __metadataRouteAnswersRewrittenPath(metadataRoutes, pathname);",
+      );
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
   it("generateRscEntry fails with a path-specific error when a static metadata file cannot be read", () => {
@@ -2219,28 +2766,33 @@ describe("App Router entry templates", () => {
     ).toThrow("[vinext] Failed to read metadata route file /tmp/test/app/missing-icon.tsx");
   });
 
-  it("generateRscEntry fails with a path-specific error when static image dimensions cannot be read", () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-entry-metadata-"));
-    const filePath = path.join(tmpDir, "icon.png");
-    fs.writeFileSync(filePath, "not a png");
+  it("generateRscEntry fails with Turbopack's image processing issue when a static image cannot be decoded", () => {
+    // Turbopack's ImageProcessingIssue names the file relative to the project
+    // root: turbopack/crates/turbopack-image/src/process/mod.rs
+    const projectRoot = path.resolve("tests/fixtures/app-metadata-invalid-image-file");
     const metadataRoutes: MetadataFileRoute[] = [
       {
-        type: "icon",
+        type: "favicon",
         isDynamic: false,
-        filePath,
+        filePath: path.join(projectRoot, "app/favicon.ico"),
         routePrefix: "",
-        servedUrl: "/icon.png",
-        contentType: "image/png",
+        servedUrl: "/favicon.ico",
+        contentType: "image/x-icon",
       },
     ];
 
-    try {
-      expect(() =>
-        generateRscEntry("/tmp/test/app", minimalAppRoutes, null, metadataRoutes, null, "", false),
-      ).toThrow(`[vinext] Failed to read metadata image dimensions for ${filePath} (/icon.png)`);
-    } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
+    expect(() =>
+      generateRscEntry(
+        path.join(projectRoot, "app"),
+        minimalAppRoutes,
+        null,
+        metadataRoutes,
+        null,
+        "",
+        false,
+        { projectRoot },
+      ),
+    ).toThrow("./app/favicon.ico\nProcessing image failed\nunable to decode image data");
   });
 
   it("generateRscEntry does not read image dimensions for static text metadata files", () => {
@@ -2287,6 +2839,17 @@ describe("App Router entry templates", () => {
     expect(code).toContain("__hybridPagesApplication ??= __shareIsolatePromise((async () => {");
     expect(code).toContain("await __pagesEntry.__ensureInstrumentation?.(ctx);");
     expect(code).toContain("})(), ctx);");
+  });
+
+  it("matches hybrid Pages routes against the initialized Pages application", () => {
+    const code = generateRscEntry("/tmp/test/app", minimalAppRoutes, null, [], null, "", false, {
+      hasPagesDir: true,
+    });
+
+    expect(() => parseAst(code)).not.toThrow();
+    expect(code).toContain(
+      "async matchPagesRoute(pathname, request, noFallbackRoutes) {\n    return __matchPagesFallbackRoute(await __ensureHybridPagesApplication(), pathname, request, noFallbackRoutes);",
+    );
   });
 
   // Ported from Next.js: test/e2e/app-dir/instrumentation-order/instrumentation-order.test.ts
@@ -2511,7 +3074,7 @@ describe("App Router entry templates", () => {
       hasServerActions: false,
     });
 
-    expect(code).toContain('from "@vitejs/plugin-rsc/react/rsc"');
+    expect(code).not.toContain('"@vitejs/plugin-rsc/rsc"');
     expect(code).not.toContain("app-server-action-execution.js");
     expect(code).not.toContain("decodeAction,");
     expect(code).not.toContain("decodeFormState,");
@@ -2598,13 +3161,23 @@ describe("App Router entry templates", () => {
     expect(code).not.toContain("global-not-found.tsx");
   });
 
+  // Next.js checks forbidden and unauthorized files' default exports only with
+  // experimental.authInterrupts, which both the route tree and the route-miss
+  // renderer receive.
+  it("generateRscEntry passes experimental.authInterrupts to the page and fallback renderers", () => {
+    const off = generateRscEntry("/tmp/test/app", minimalAppRoutes, null, [], null, "", false);
+    expect(off.match(/authInterrupts: false/g)).toHaveLength(2);
+    const on = generateRscEntry("/tmp/test/app", minimalAppRoutes, null, [], null, "", false, {
+      authInterrupts: true,
+    });
+    expect(on.match(/authInterrupts: true/g)).toHaveLength(2);
+  });
+
   it("generateRscEntry delegates React Flight preload hint normalization", () => {
     const code = generateRscEntry("/tmp/test/app", minimalAppRoutes, null, [], null, "", false);
 
     expect(code).toContain("createRscRenderer");
-    expect(code).toContain(
-      "const renderToReadableStream = createRscRenderer(_renderToReadableStream",
-    );
+    expect(code).toContain("const renderToReadableStream = createRscRenderer(");
     expect(code).not.toContain("const _hlFixRe =");
   });
 });
@@ -2781,45 +3354,53 @@ describe("Pages Router entry template", () => {
     }
   });
 
-  it("reports trusted _next/data classification from URL normalization", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-pages-data-entry-"));
-    const pagesDir = path.join(tmpDir, "pages");
-    const middlewarePath = path.join(tmpDir, "middleware.ts");
+  it.each([
+    ["server", generateServerEntry],
+    ["request-stage", generatePagesRequestEntry],
+  ] as const)(
+    "reports trusted _next/data classification from URL normalization in the %s entry",
+    async (_, generate) => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-pages-data-entry-"));
+      const pagesDir = path.join(tmpDir, "pages");
+      const middlewarePath = path.join(tmpDir, "middleware.ts");
 
-    try {
-      fs.mkdirSync(pagesDir, { recursive: true });
-      fs.writeFileSync(
-        path.join(pagesDir, "index.tsx"),
-        "export default function Page() { return null; }",
-      );
-      fs.writeFileSync(
-        middlewarePath,
-        'export function middleware() { return new Response(null, { headers: { "x-middleware-next": "1" } }); }',
-      );
+      try {
+        fs.mkdirSync(pagesDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(pagesDir, "index.tsx"),
+          "export default function Page() { return null; }",
+        );
+        fs.writeFileSync(
+          middlewarePath,
+          'export function middleware() { return new Response(null, { headers: { "x-middleware-next": "1" } }); }',
+        );
 
-      const code = await generateServerEntry(
-        pagesDir,
-        await resolveNextConfig({
-          basePath: "/root",
-          generateBuildId: () => "test-build-id",
-          skipProxyUrlNormalize: true,
-        }),
-        createValidFileMatcher(),
-        middlewarePath,
-        null,
-      );
+        const code = await generate(
+          pagesDir,
+          await resolveNextConfig({
+            basePath: "/root",
+            generateBuildId: () => "test-build-id",
+            skipProxyUrlNormalize: true,
+          }),
+          createValidFileMatcher(),
+          middlewarePath,
+          null,
+        );
 
-      expect(code).toContain("export function normalizeDataRequest(request)");
-      expect(code).toContain(
-        "vinextConfig.basePath,\n    __shouldAddTrailingSlashToPagesDataPath(\n      hasMiddleware,\n      vinextConfig.trailingSlash,\n      vinextConfig.skipProxyUrlNormalize",
-      );
-      expect(code).toContain("export const hasMiddleware = true");
-      expect(code).toContain('"skipProxyUrlNormalize":true');
-      expect(code).not.toContain('request.headers.get("x-nextjs-data")');
-    } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
-  });
+        expect(code).toContain("export function normalizeDataRequest(request)");
+        // The Worker request stage strips basePath before calling it, so it must
+        // not strip it again.
+        expect(code).toContain(
+          'buildId,\n    "",\n    __shouldAddTrailingSlashToPagesDataPath(\n      hasMiddleware,\n      vinextConfig.trailingSlash,\n      vinextConfig.skipProxyUrlNormalize',
+        );
+        expect(code).toContain("export const hasMiddleware = true");
+        expect(code).toContain('"skipProxyUrlNormalize":true');
+        expect(code).not.toContain('request.headers.get("x-nextjs-data")');
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("installs server globals before Pages Router user modules are imported", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-pages-entry-"));
@@ -2846,7 +3427,7 @@ describe("Pages Router entry template", () => {
       );
       const globalsImportIndex = code.indexOf("/server-globals.js");
       const firstUserImportIndex = code.indexOf(
-        `import * as page_0 from ${JSON.stringify(path.join(pagesDir, "index.tsx"))}`,
+        `import * as page_0 from ${JSON.stringify(toSlash(path.join(pagesDir, "index.tsx")))}`,
       );
 
       expect(globalsImportIndex).toBeGreaterThanOrEqual(0);
@@ -2897,6 +3478,60 @@ describe("Pages Router entry template", () => {
     }
   });
 
+  // Next.js serves a page without data functions as one static file only when
+  // neither it nor a custom _app defines getInitialProps:
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/build/utils.ts
+  it.each([
+    ["server", generateServerEntry],
+    ["request-stage", generatePagesRequestEntry],
+  ] as const)(
+    "marks Pages routes whose getInitialProps runs in the %s entry",
+    async (_, generate) => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-pages-initial-props-"));
+      const pagesDir = path.join(tmpDir, "pages");
+      const routeFlag = (code: string, pattern: string) =>
+        code.match(new RegExp(`pattern: "${pattern}",[^\\n]*runsInitialProps: (true|false)`))?.[1];
+      const entry = async () =>
+        generate(pagesDir, await resolveNextConfig({}), createValidFileMatcher(), null, null);
+
+      try {
+        fs.mkdirSync(pagesDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(pagesDir, "gsp.tsx"),
+          "export function getStaticProps() { return { props: {} }; } export default function Page() { return null; }",
+        );
+        fs.writeFileSync(
+          path.join(pagesDir, "plain.tsx"),
+          "export default function Page() { return null; }",
+        );
+        fs.writeFileSync(
+          path.join(pagesDir, "assigned.tsx"),
+          "function Page() { return null; } Page.getInitialProps = () => ({}); export default Page;",
+        );
+        fs.writeFileSync(
+          path.join(pagesDir, "class.tsx"),
+          "export default class Page { static async getInitialProps() { return {}; } render() { return null; } }",
+        );
+
+        const withoutApp = await entry();
+        expect(routeFlag(withoutApp, "/gsp")).toBe("false");
+        expect(routeFlag(withoutApp, "/plain")).toBe("false");
+        expect(routeFlag(withoutApp, "/assigned")).toBe("true");
+        expect(routeFlag(withoutApp, "/class")).toBe("true");
+
+        fs.writeFileSync(
+          path.join(pagesDir, "_app.tsx"),
+          "function App({ Component, pageProps }) { return <Component {...pageProps} />; } App.getInitialProps = async () => ({ pageProps: {} }); export default App;",
+        );
+        const withApp = await entry();
+        expect(routeFlag(withApp, "/gsp")).toBe("false");
+        expect(routeFlag(withApp, "/plain")).toBe("true");
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+  );
+
   it("keeps user page and API modules out of the Pages request-stage entry", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-pages-request-stage-"));
     const pagesDir = path.join(tmpDir, "pages");
@@ -2932,7 +3567,15 @@ describe("Pages Router entry template", () => {
         ["/public.txt"],
       );
 
-      expect(code).toContain('export const buildId = "split-build"');
+      // The build ID comes from the server define, never a literal (#5140).
+      expect(code).toContain("export const buildId = process.env.__VINEXT_BUILD_ID ?? null");
+      expect(code).not.toContain('"split-build"');
+      // Middleware and instrumentation can run plain "use cache" at top level in
+      // this stage, so its memory is sized before they evaluate.
+      const sizeImport = code.indexOf(USE_CACHE_MEMORY_SIZE_IMPORT);
+      expect(sizeImport).toBeGreaterThan(-1);
+      expect(sizeImport).toBeLessThan(code.indexOf(JSON.stringify(toSlash(instrumentationPath))));
+      expect(code).not.toContain("configureMemoryCacheHandler");
       expect(code).toContain("export const hasRequestAwareDocument = true");
       expect(code).toContain('dataKind: "static"');
       expect(code).toContain('pattern: "/api/hello"');
@@ -2977,8 +3620,13 @@ describe("Pages Router entry template", () => {
         instrumentationPath,
       );
 
-      expect(code).toContain(JSON.stringify(pagePath));
-      expect(code).toContain(JSON.stringify(apiPath));
+      expect(code).toContain(JSON.stringify(toSlash(pagePath)));
+      expect(code).toContain(JSON.stringify(toSlash(apiPath)));
+      // Plain "use cache" memory is sized before pages or instrumentation evaluate.
+      const sizeImport = code.indexOf(USE_CACHE_MEMORY_SIZE_IMPORT);
+      expect(sizeImport).toBeGreaterThan(-1);
+      expect(sizeImport).toBeLessThan(code.indexOf(JSON.stringify(toSlash(pagePath))));
+      expect(sizeImport).toBeLessThan(code.indexOf(JSON.stringify(toSlash(instrumentationPath))));
       expect(code).toContain("createPagesPageHandler");
       expect(code).toContain("handlePagesApiRoute");
       expect(code).toContain("return _reportRequestError(");
@@ -3022,7 +3670,9 @@ describe("Pages Router entry template", () => {
         '__registerOpenTelemetryLoader("@opentelemetry/instrumentation/hook.mjs"',
       );
       const registrationIndex = code.indexOf("await __ensureInstrumentationRegistered(");
-      const userModuleIndex = code.indexOf(`page_0 = await import(${JSON.stringify(pagePath)})`);
+      const userModuleIndex = code.indexOf(
+        `page_0 = await import(${JSON.stringify(toSlash(pagePath))})`,
+      );
 
       expect(loaderIndex).toBeGreaterThanOrEqual(0);
       expect(registrationIndex).toBeGreaterThan(loaderIndex);
@@ -3031,7 +3681,9 @@ describe("Pages Router entry template", () => {
       expect(code).toContain(
         "return __applicationInitialization ??= __shareIsolatePromise(__initializeApplication(), ctx)",
       );
-      expect(code).not.toContain(`const page_0 = await import(${JSON.stringify(pagePath)})`);
+      expect(code).not.toContain(
+        `const page_0 = await import(${JSON.stringify(toSlash(pagePath))})`,
+      );
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -3112,7 +3764,9 @@ describe("Pages Router entry template", () => {
         createValidFileMatcher(nextConfig.pageExtensions),
       );
 
-      expect(clientCode).toContain(`"/_error": () => import(${JSON.stringify(errorFilePath)})`);
+      expect(clientCode).toContain(
+        `"/_error": () => import(${JSON.stringify(toSlash(errorFilePath))})`,
+      );
       expect(clientCode).not.toContain('"/_error": () => import("next/error")');
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -3154,7 +3808,9 @@ describe("Pages Router entry template", () => {
       // The user's `instrumentation-client.ts` must be imported as a
       // side-effect import (no `from`, no `as`) so its top-level statements
       // execute when the client entry module is evaluated.
-      const userImportIndex = code.indexOf(`import ${JSON.stringify(instrumentationClientPath)}`);
+      const userImportIndex = code.indexOf(
+        `import ${JSON.stringify(toSlash(instrumentationClientPath))}`,
+      );
       const reactBootstrapIndex = code.indexOf("react-instance-bootstrap");
       const hydrateRootIndex = code.indexOf("hydrateRoot(");
 
@@ -3163,6 +3819,10 @@ describe("Pages Router entry template", () => {
       expect(hydrateRootIndex).toBeGreaterThanOrEqual(0);
       expect(reactBootstrapIndex).toBeLessThan(userImportIndex);
       expect(userImportIndex).toBeLessThan(hydrateRootIndex);
+      // The address bar is canonical before user instrumentation reads it.
+      const canonicalLocationIndex = code.indexOf("canonical-location");
+      expect(canonicalLocationIndex).toBeGreaterThan(reactBootstrapIndex);
+      expect(canonicalLocationIndex).toBeLessThan(userImportIndex);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -3186,6 +3846,9 @@ describe("Pages Router entry template", () => {
     expect(reactBootstrapIndex).toBeLessThan(instrumentationIndex);
     expect(reactBootstrapIndex).toBeLessThan(pageImportIndex);
     expect(reactBootstrapIndex).toBeLessThan(hydrateRootIndex);
+    const canonicalLocationIndex = code.indexOf("canonical-location");
+    expect(canonicalLocationIndex).toBeGreaterThan(reactBootstrapIndex);
+    expect(canonicalLocationIndex).toBeLessThan(instrumentationIndex);
   });
 
   it("omits the user instrumentation-client import when no file is present", async () => {
@@ -3433,6 +4096,7 @@ describe("Pages Router entry template", () => {
       expect(overlayImportIndex).toBeGreaterThanOrEqual(0);
       expect(pageLoadIndex).toBeGreaterThanOrEqual(0);
       expect(hydrateRootIndex).toBeGreaterThanOrEqual(0);
+      expect(code).toContain("overlay.interceptPagesDevConsoleErrors()");
       expect(code).toContain("overlay.installDevErrorOverlay()");
       expect(code).toContain("overlay.installViteHmrErrorHandler(import.meta.hot)");
       expect(code).toContain("overlay.reportInitialDevServerErrors()");

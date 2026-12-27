@@ -11,9 +11,12 @@ import {
 import {
   VINEXT_CACHEABILITY_PROBE_HEADER,
   VINEXT_CACHEABILITY_PROBE_ROUTE_HEADER,
+  VINEXT_PAGES_NO_FALLBACK_HEADER,
   VINEXT_PRERENDER_SECRET_HEADER,
+  VINEXT_ROUTE_MISS_HEADER,
 } from "../packages/vinext/src/server/headers.js";
 import { serializeWorkerCacheabilityProbeRoute } from "../packages/vinext/src/server/cacheability-request.js";
+import { pagesNoFallbackHeaderValue } from "../packages/vinext/src/server/pages-no-fallback.js";
 import { registerDataCacheHandler } from "../packages/vinext/src/shims/cache-handler.js";
 import { setImageOptimizer } from "../packages/vinext/src/server/image-optimization.js";
 
@@ -90,6 +93,28 @@ export default async function rscHandler(request, _ctx, dispatchResponseStage, _
   if (new URL(request.url).pathname === "/__vinext/prerender/readiness") {
     return dispatchResponseStage(request, { kind: "readiness-test" }, { cache: "bypass" });
   }
+  if (new URL(request.url).pathname === "/rejected-terminal") {
+    // A Pages \`fallback: false\` page rejects the path, then a fallback
+    // rewrite to an external URL answers in request routing.
+    const rejected = await dispatchResponseStage(
+      request,
+      { kind: "hybrid-pages", isDataRequest: false, noFallbackRoutes: [] },
+      { cache: "bypass" },
+    );
+    await rejected.body?.cancel();
+    return Response.redirect("https://example.com/elsewhere", 307);
+  }
+  if (new URL(request.url).pathname === "/app-rejected-terminal") {
+    // A closed App route rejects the slug in the response stage, then a
+    // fallback rewrite to an external URL answers in request routing.
+    const rejected = await dispatchResponseStage(
+      request,
+      { kind: "app-page", reportRouteMiss: true },
+      { cache: "bypass" },
+    );
+    await rejected.body?.cancel();
+    return Response.redirect("https://example.com/elsewhere", 307);
+  }
   if (new URL(request.url).pathname === "/middleware-terminal") {
     globalThis.${CAPTURE_RSC_REQUEST}(request);
     return Response.redirect("https://example.com/login", 307);
@@ -124,6 +149,9 @@ export default async function rscHandler(request, _ctx, dispatchResponseStage, _
   }
   if (new URL(request.url).pathname === "/page.png") {
     return dispatchResponseStage(request, { kind: "page" }, {});
+  }
+  if (new URL(request.url).pathname === "/missing.png") {
+    return dispatchResponseStage(request, { kind: "app-not-found" }, {});
   }
   if (new URL(request.url).pathname === "/public-signal") {
     const { createStaticFileSignal } = await import(${JSON.stringify(STATIC_FILE_SIGNAL_MODULE)});
@@ -368,6 +396,87 @@ describe("App Router Production server worker entry compatibility", () => {
     }
   });
 
+  it.each([
+    {
+      name: "a Pages `fallback: false`",
+      pathname: "/rejected-terminal",
+      kind: "pages-page" as const,
+      rejectionHeaders: [
+        [VINEXT_PAGES_NO_FALLBACK_HEADER, pagesNoFallbackHeaderValue("/closed/:id")],
+      ] satisfies [string, string][],
+    },
+    {
+      name: "an App dynamicParams = false",
+      pathname: "/app-rejected-terminal",
+      kind: "app-page" as const,
+      rejectionHeaders: [[VINEXT_ROUTE_MISS_HEADER, "1"]] satisfies [string, string][],
+    },
+  ])(
+    "classifies a probe that request routing answers past $name rejection",
+    async ({ pathname, kind, rejectionHeaders }) => {
+      const dispatch = vi.fn(
+        async () => new Response(null, { status: 404, headers: rejectionHeaders }),
+      );
+
+      let server: Awaited<ReturnType<typeof createServer>> | undefined;
+      try {
+        server = await createServer({
+          appType: "custom",
+          configFile: false,
+          logLevel: "silent",
+          plugins: [workerEntryVirtualModules()],
+          resolve: {
+            alias: {
+              "vinext/shims": path.resolve(import.meta.dirname, "../packages/vinext/src/shims"),
+            },
+          },
+          server: { middlewareMode: true },
+        });
+        const entry = (await server.ssrLoadModule(
+          path.resolve(
+            import.meta.dirname,
+            "../packages/vinext/src/server/app-request-stage-independent-entry.ts",
+          ),
+        )) as {
+          handleRequestStage(
+            request: Request,
+            env: unknown,
+            ctx: undefined,
+            dispatchResponseStage: typeof dispatch,
+          ): Promise<Response>;
+        };
+        const response = await entry.handleRequestStage(
+          new Request(`https://example.com${pathname}?__vinext_cacheability_probe=one`, {
+            headers: {
+              [VINEXT_CACHEABILITY_PROBE_HEADER]: "1",
+              [VINEXT_CACHEABILITY_PROBE_ROUTE_HEADER]: serializeWorkerCacheabilityProbeRoute({
+                kind,
+                pattern: "/closed/:id",
+              }),
+              [VINEXT_PRERENDER_SECRET_HEADER]: "worker-prerender-secret",
+            },
+          }),
+          undefined,
+          undefined,
+          dispatch,
+        );
+
+        expect(dispatch).toHaveBeenCalledOnce();
+        expect(response.status).toBe(200);
+        await expect(response.json()).resolves.toMatchObject({
+          kind,
+          pattern: "/closed/:id",
+          scope: "identity",
+          state: "dynamic",
+          status: 307,
+          version: 1,
+        });
+      } finally {
+        await server?.close();
+      }
+    },
+  );
+
   it("validates CDN routing and stamps build identity at the request-stage boundary", async () => {
     // No Next.js test port applies: CDN adapter validation and staged Worker
     // boundaries are vinext deployment contracts.
@@ -606,10 +715,19 @@ describe("App Router Production server worker entry compatibility", () => {
           request: Request,
           env: unknown,
           ctx: undefined,
-          dispatchResponseStage: () => Promise<Response>,
+          dispatchResponseStage: (
+            request: Request,
+            props: { kind: string },
+            options: unknown,
+          ) => Promise<Response>,
         ): Promise<Response>;
       };
-      const dispatchResponseStage = vi.fn(async () => new Response("page"));
+      const dispatchResponseStage = vi.fn(
+        async (_request: Request, props: { kind: string }, _options: unknown) =>
+          props.kind === "app-not-found"
+            ? new Response("not found", { status: 404 })
+            : new Response("page"),
+      );
       const requestImage = (source: string) =>
         entry.handleRequestStage(
           new Request(
@@ -621,9 +739,10 @@ describe("App Router Production server worker entry compatibility", () => {
           dispatchResponseStage,
         );
 
+      // Next.js keeps the status the source's internal response answered with.
       const denied = await requestImage("/members.png");
-      expect(denied.status).toBe(400);
-      expect(await denied.text()).toBe("The requested resource isn't a valid image.");
+      expect(denied.status).toBe(403);
+      expect(await denied.text()).toBe('"url" parameter is valid but internal response is invalid');
       expect(sourceRequests).toHaveLength(1);
       expect(sourceRequests[0].method).toBe("GET");
       expect(sourceRequests[0].headers.has("cookie")).toBe(false);
@@ -635,9 +754,27 @@ describe("App Router Production server worker entry compatibility", () => {
       expect(admitted.headers.get("x-middleware-image")).toBe("admitted");
       expect(fetchAsset).toHaveBeenCalledOnce();
 
-      // A source is served only as a public file; it never renders a page.
-      expect((await requestImage("/page.png")).status).toBe(400);
-      expect(dispatchResponseStage).not.toHaveBeenCalled();
+      // A source a route serves renders in the response stage, like a direct
+      // request (Next.js: test/e2e/og-api/index.test.ts). This one's body is
+      // not an image, which Next.js' imageOptimizerTransform refuses as no
+      // valid image.
+      const page = await requestImage("/page.png");
+      expect(page.status).toBe(400);
+      expect(await page.text()).toBe("The requested resource isn't a valid image.");
+      expect(dispatchResponseStage).toHaveBeenCalledOnce();
+      const [pageRequest] = dispatchResponseStage.mock.calls[0] as unknown as [Request];
+      expect(new URL(pageRequest.url).pathname).toBe("/page.png");
+      expect(pageRequest.headers.has("cookie")).toBe(false);
+      // A miss keeps the 404 its not-found page answers with.
+      const missing = await requestImage("/missing.png");
+      expect(missing.status).toBe(404);
+      expect(await missing.text()).toBe(
+        '"url" parameter is valid but internal response is invalid',
+      );
+      expect(dispatchResponseStage.mock.calls.map(([, props]) => props.kind)).toEqual([
+        "page",
+        "app-not-found",
+      ]);
       expect(fetchAsset).toHaveBeenCalledOnce();
 
       // A probe of a route that resolves to the image endpoint still receives
@@ -907,8 +1044,8 @@ export default {
           outDir: writeWorkerEntry(manifest),
         });
         servers.push(server);
-        const res = await fetch(`http://localhost:${port}/page.rsc`, {
-          headers: { "Accept-Encoding": "gzip" },
+        const res = await fetch(`http://localhost:${port}/page`, {
+          headers: { "Accept-Encoding": "gzip", RSC: "1" },
         });
         expect(res.status).toBe(200);
         expect(res.headers.get("content-encoding")).toBe(expectedEncoding);
@@ -1009,14 +1146,107 @@ export default {
       expect(image.headers.getSetCookie()).toEqual(["mw=1"]);
       await expect(image.text()).resolves.toBe("/open.png");
 
+      // Next.js keeps the status the source's internal response answered with.
       const denied = await get("/protected/private.png");
-      expect(denied.status).toBe(400);
+      expect(denied.status).toBe(403);
       expect(denied.headers.get("x-mw")).toBe("1");
-      await expect(denied.text()).resolves.toBe("The requested resource isn't a valid image.");
+      // Only an image replaces the Content-Type middleware or config set.
+      expect(denied.headers.get("content-type")).toBe("text/plain");
+      await expect(denied.text()).resolves.toBe(
+        '"url" parameter is valid but internal response is invalid',
+      );
       expect(fetchedAssets).toEqual(["/open.png"]);
     } finally {
       setImageOptimizer(null);
       await server?.close();
+    }
+  });
+
+  it("serves an admitted image source unoptimized without an image optimizer", async () => {
+    // The Pages Router Worker and the Node server pass a source through when no
+    // optimizer is configured. The App Router Worker sent the handler's
+    // internal redirect to the source instead.
+    const entryPaths = [
+      "../packages/vinext/src/server/app-router-entry.ts",
+      "../packages/vinext/src/server/app-request-stage-independent-entry.ts",
+    ];
+    let server: Awaited<ReturnType<typeof createServer>> | undefined;
+    try {
+      server = await createServer({
+        appType: "custom",
+        configFile: false,
+        logLevel: "silent",
+        plugins: [workerEntryVirtualModules()],
+        resolve: {
+          alias: {
+            "vinext/shims": path.resolve(import.meta.dirname, "../packages/vinext/src/shims"),
+          },
+        },
+        server: { middlewareMode: true },
+      });
+      const workerEntry = (await server.ssrLoadModule(
+        path.resolve(import.meta.dirname, entryPaths[0]),
+      )) as {
+        default: {
+          fetch(request: Request, env?: unknown, ctx?: { waitUntil(): void }): Promise<Response>;
+        };
+      };
+      const env = {
+        ASSETS: {
+          fetch(request: Request) {
+            const { pathname } = new URL(request.url);
+            return new Response(pathname, { headers: { "content-type": "image/png" } });
+          },
+        },
+      };
+      const image = await workerEntry.default.fetch(
+        new Request("https://example.com/_next/image?source=%2Fopen.png", {
+          headers: { accept: "image/webp", host: "example.com" },
+        }),
+        env,
+        { waitUntil() {} },
+      );
+      expect(image.status).toBe(200);
+      expect(image.headers.get("location")).toBeNull();
+      expect(image.headers.get("content-type")).toBe("image/png");
+      expect(image.headers.get("cache-control")).toBe("public, max-age=14400, must-revalidate");
+      expect(image.headers.get("x-mw")).toBe("1");
+      await expect(image.text()).resolves.toBe("/open.png");
+
+      const fetchAsset = vi.fn(
+        async () => new Response("visible", { headers: { "content-type": "image/png" } }),
+      );
+      const adapter = Object.assign(new DefaultCdnCacheAdapter(), {
+        assets: { fetch: fetchAsset },
+      });
+      Reflect.set(globalThis, REGISTER_CDN_ADAPTER, () => setCdnCacheAdapter(adapter));
+      const stageEntry = (await server.ssrLoadModule(
+        path.resolve(import.meta.dirname, entryPaths[1]),
+      )) as {
+        handleRequestStage(
+          request: Request,
+          env: unknown,
+          ctx: undefined,
+          dispatchResponseStage: () => Promise<Response>,
+        ): Promise<Response>;
+      };
+      const staged = await stageEntry.handleRequestStage(
+        new Request("https://example.com/_next/image?url=%2Fvisible.png&w=64&q=75", {
+          headers: { accept: "image/webp" },
+        }),
+        {},
+        undefined,
+        async () => new Response("page"),
+      );
+      expect(staged.status).toBe(200);
+      expect(staged.headers.get("location")).toBeNull();
+      expect(staged.headers.get("content-type")).toBe("image/png");
+      expect(staged.headers.get("x-middleware-image")).toBe("admitted");
+      await expect(staged.text()).resolves.toBe("visible");
+    } finally {
+      await server?.close();
+      setCdnCacheAdapter(new DefaultCdnCacheAdapter());
+      Reflect.deleteProperty(globalThis, REGISTER_CDN_ADAPTER);
     }
   });
 });

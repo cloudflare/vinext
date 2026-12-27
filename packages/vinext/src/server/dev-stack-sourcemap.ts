@@ -3,6 +3,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import path, { toSlash } from "pathslash";
 import { VINEXT_ORIGINAL_STACK_TRACE_ENDPOINT } from "../utils/dev-stack-sourcemap-endpoint.js";
+import { isUnknownRecord } from "../utils/record.js";
 
 export { VINEXT_ORIGINAL_STACK_TRACE_ENDPOINT } from "../utils/dev-stack-sourcemap-endpoint.js";
 
@@ -126,8 +127,10 @@ async function handleOriginalStackTraceRequest(
 
 function parseStackTraceRequestBody(body: string): { stack: string } | null {
   try {
-    const payload = JSON.parse(body) as { stack?: unknown };
-    return typeof payload.stack === "string" ? { stack: payload.stack } : null;
+    const payload: unknown = JSON.parse(body);
+    return isUnknownRecord(payload) && typeof payload.stack === "string"
+      ? { stack: payload.stack }
+      : null;
   } catch {
     return null;
   }
@@ -590,6 +593,10 @@ async function loadServerSourceMapForLocalPath(
   server: ViteDevServer,
   localPath: string,
 ): Promise<SourceMapPayload | null> {
+  // The mapped frames go to the browser, so apply the client environment's
+  // file access rules. Vite 8.4 resolves `server.fs` per environment; earlier
+  // versions expose the top-level `server.fs` through this config too.
+  const clientConfig = server.environments.client.config;
   for (const environmentName of ["rsc", "ssr"]) {
     const environment = server.environments[environmentName];
     if (!environment) continue;
@@ -603,7 +610,7 @@ async function loadServerSourceMapForLocalPath(
       // HTTP; real server frames name virtual modules by id, not by disk path.
       const resolved = await environment.pluginContainer.resolveId(localPath);
       if (!resolved || resolved.external || resolved.id.startsWith("\0")) continue;
-      if (!isFileLoadingAllowed(server.config, stripQuery(resolved.id))) continue;
+      if (!isFileLoadingAllowed(clientConfig, stripQuery(resolved.id))) continue;
       // transformRequest resolves its argument itself, so pass the same id that
       // was just resolved and checked. Passing the resolved id would resolve it
       // a second time, which an alias chain could point at an unchecked file.

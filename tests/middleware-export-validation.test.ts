@@ -54,6 +54,52 @@ describe("middleware/proxy static export validation", () => {
     );
   });
 
+  // Ported from Next.js: test/e2e/app-dir/proxy-missing-export/proxy-missing-export.test.ts
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-dir/proxy-missing-export/proxy-missing-export.test.ts
+  // `next build` with Turbopack reports MiddlewareMissingExportIssue
+  // (crates/next-core/src/middleware.rs): the file, then "Error: <title>",
+  // then the description.
+  it("throws the Turbopack build diagnostic during builds", () => {
+    let error: unknown;
+    try {
+      validateMiddlewareModuleExports(
+        "export function middleware() {}",
+        "/app/proxy.ts",
+        "/app/proxy.ts",
+        true,
+        true,
+      );
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toBe(
+      "./proxy.ts\n" +
+        "Error: Proxy is missing expected function export name\n" +
+        "This function is what Next.js runs for every request handled by this proxy (previously called middleware).\n\n" +
+        "Why this happens:\n" +
+        "- You are migrating from `middleware` to `proxy`, but haven't updated the exported function.\n" +
+        "- The file exists but doesn't export a function.\n" +
+        "- The export is not a function (e.g., an object or constant).\n" +
+        "- There's a syntax error preventing the export from being recognized.\n\n" +
+        "To fix it:\n" +
+        '- Ensure this file has either a default or "proxy" function export.\n\n' +
+        "Learn more: https://nextjs.org/docs/messages/middleware-to-proxy",
+    );
+  });
+
+  it("names middleware files in the build diagnostic", () => {
+    expect(() =>
+      validateMiddlewareModuleExports(
+        "export function proxy() {}",
+        "/app/src/middleware.ts",
+        "/app/src/middleware.ts",
+        false,
+        true,
+      ),
+    ).toThrow("./src/middleware.ts\nError: Middleware is missing expected function export name\n");
+  });
+
   it("analyzes original CommonJS source before interop transforms", () => {
     expect(hasValidMiddlewareModuleExport("module.exports = () => {}", "/app/proxy.js", true)).toBe(
       false,

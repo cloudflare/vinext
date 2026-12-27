@@ -26,7 +26,6 @@ import type { ESTree } from "vite";
 import type { Route } from "../routing/pages-router.js";
 import type { AppRoute } from "../routing/app-router.js";
 import { findDir } from "../utils/project.js";
-import type { LayoutBuildClassification } from "./layout-classification-types.js";
 import type { PrerenderResult } from "./prerender.js";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -388,6 +387,20 @@ function isStaticMatcherConditions(value: unknown): value is Array<Record<string
 }
 
 /**
+ * Extracts the value of `export const <name> = true` or `= false`.
+ * Handles TypeScript annotations/assertions.
+ * Returns null if the export is absent or not a boolean literal.
+ */
+export function extractExportConstBoolean(code: string, name: string): boolean | null {
+  const initializer = findExportedConstInitializer(code, name);
+  if (initializer === null) return null;
+  const expression = unwrapStaticExpression(initializer);
+  return expression.type === "Literal" && typeof expression.value === "boolean"
+    ? expression.value
+    : null;
+}
+
+/**
  * Extracts the numeric value of `export const <name> = <number|false>`.
  * Supports integers, decimals, negative values, `Infinity`, and `false`.
  * `false` is returned as `Infinity` because `export const revalidate = false`
@@ -629,55 +642,6 @@ function propertyName(key: PropertyKey): string | null {
   return null;
 }
 
-// ─── Layout segment config classification ────────────────────────────────────
-
-/**
- * Classifies a layout file by its segment config exports (`dynamic`, `revalidate`).
- *
- * Returns a tagged `LayoutBuildClassification` carrying both the decision and
- * the specific segment-config field that produced it. `{ kind: "absent" }`
- * means no segment config is present and the caller should defer to the next
- * layer (module graph analysis).
- *
- * Unlike page classification, positive `revalidate` values are not meaningful
- * for layout skip decisions — ISR is a page-level concept. Only the extremes
- * (`revalidate = 0` → dynamic, `revalidate = Infinity` → static) are decisive.
- */
-export function classifyLayoutSegmentConfig(code: string): LayoutBuildClassification {
-  const program = parseRouteModule(code);
-  const dynamicValue = program ? extractExportConstStringFromProgram(program, "dynamic") : null;
-  if (dynamicValue === "force-dynamic") {
-    return {
-      kind: "dynamic",
-      reason: { layer: "segment-config", key: "dynamic", value: "force-dynamic" },
-    };
-  }
-  if (dynamicValue === "force-static" || dynamicValue === "error") {
-    return {
-      kind: "static",
-      reason: { layer: "segment-config", key: "dynamic", value: dynamicValue },
-    };
-  }
-
-  const revalidateValue = program
-    ? extractExportConstNumberFromProgram(program, "revalidate")
-    : null;
-  if (revalidateValue === Infinity) {
-    return {
-      kind: "static",
-      reason: { layer: "segment-config", key: "revalidate", value: Infinity },
-    };
-  }
-  if (revalidateValue === 0) {
-    return {
-      kind: "dynamic",
-      reason: { layer: "segment-config", key: "revalidate", value: 0 },
-    };
-  }
-
-  return { kind: "absent" };
-}
-
 // ─── Route classification ─────────────────────────────────────────────────────
 
 /**
@@ -688,6 +652,11 @@ export function classifyLayoutSegmentConfig(code: string): LayoutBuildClassifica
  */
 export function classifyPagesRoute(filePath: string): {
   hasStaticProps?: boolean;
+  /**
+   * Set for a page that exports `getStaticProps`, whatever its `revalidate`:
+   * whether it also exports `getStaticPaths`.
+   */
+  hasStaticPaths?: boolean;
   hasServerSideProps?: boolean;
   type: RouteType;
   revalidate?: number;
@@ -713,15 +682,16 @@ export function classifyPagesRoute(filePath: string): {
 
   if (program && hasNamedExportInProgram(program, "getStaticProps")) {
     const revalidate = extractGetStaticPropsRevalidateFromProgram(program, code);
+    const hasStaticPaths = hasNamedExportInProgram(program, "getStaticPaths");
 
     if (revalidate === null || revalidate === false || revalidate === Infinity) {
-      return { hasStaticProps: true, type: "static" };
+      return { hasStaticProps: true, hasStaticPaths, type: "static" };
     }
     if (revalidate === 0) {
-      return { type: "ssr" };
+      return { hasStaticPaths, type: "ssr" };
     }
     // Positive number → ISR
-    return { hasStaticProps: true, type: "isr", revalidate };
+    return { hasStaticProps: true, hasStaticPaths, type: "isr", revalidate };
   }
 
   return { type: "static" };

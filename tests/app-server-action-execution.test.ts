@@ -11,6 +11,7 @@ import {
 import { getRootParam, runWithRootParamsScope } from "../packages/vinext/src/shims/root-params.js";
 import {
   createServerActionNotFoundResponse,
+  getUnrecognizedServerActionStatus,
   throwOnServerActionNotFound,
 } from "../packages/vinext/src/server/server-action-not-found.js";
 import {
@@ -33,6 +34,7 @@ import {
 import { registerCachedFunction } from "../packages/vinext/src/shims/cache-runtime.js";
 import {
   getDataCacheHandler,
+  MemoryCacheHandler,
   setDataCacheHandler,
 } from "../packages/vinext/src/shims/cache-handler.js";
 import {
@@ -241,7 +243,7 @@ function createFetchActionRequest(headers?: HeadersInit): Request {
     "content-type": "text/plain;charset=UTF-8",
     host: "example.com",
     origin: "https://example.com",
-    "x-rsc-action": "action-id",
+    "x-rsc-action": "0123456789ab#action",
   });
   if (headers) {
     for (const [key, value] of new Headers(headers)) {
@@ -256,16 +258,20 @@ function createFetchActionRequest(headers?: HeadersInit): Request {
   });
 }
 
-function createRscOptions(
-  overrides: Partial<
-    HandleServerActionRscRequestOptions<
-      string,
-      TestRoute,
-      TestInterceptOptions,
-      TestTemporaryReferences
-    >
-  > = {},
-): HandleServerActionRscRequestOptions<
+type TestRscOptions = HandleServerActionRscRequestOptions<
+  string,
+  TestRoute,
+  TestInterceptOptions,
+  TestTemporaryReferences
+>;
+
+function createRscOptions({
+  matchRoute: matchRouteOverride,
+  ...overrides
+}: Partial<TestRscOptions> & {
+  /** Resolves the current route and the redirect targets the test dispatches. */
+  matchRoute?: (pathname: string) => TestRscOptions["currentRouteMatch"];
+} = {}): HandleServerActionRscRequestOptions<
   string,
   TestRoute,
   TestInterceptOptions,
@@ -275,7 +281,7 @@ function createRscOptions(
 
   const cleanPathname = overrides.cleanPathname ?? "/dashboard";
   const matchRoute =
-    overrides.matchRoute ??
+    matchRouteOverride ??
     (() => ({
       params: {},
       route,
@@ -291,7 +297,7 @@ function createRscOptions(
     TestInterceptOptions,
     TestTemporaryReferences
   > = {
-    actionId: "action-id",
+    actionId: "0123456789ab#action",
     allowedOrigins: [],
     buildPageElement,
     clearRequestContext() {},
@@ -399,7 +405,6 @@ function createRscOptions(
         ? overrides.currentRouteMatch
         : matchRoute(cleanPathname),
     currentRoutePathname: overrides.currentRoutePathname ?? cleanPathname,
-    matchRoute,
   };
   const loadServerAction = options.loadServerAction;
   options.loadServerAction = async (actionId) =>
@@ -412,7 +417,7 @@ describe("app server action execution helpers", () => {
   // https://github.com/vercel/next.js/blob/v16.2.6/test/e2e/app-dir/app-root-params-getters/simple.test.ts
   it("rejects next/root-params inside progressive server actions", async () => {
     const formData = new FormData();
-    formData.set("$ACTION_ID_test", "");
+    formData.set("$ACTION_ID_0123456789ab#test", "");
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 
     const result = await handleProgressiveServerActionRequest(
@@ -436,7 +441,7 @@ describe("app server action execution helpers", () => {
 
   it("allows deferred root params reads after failed progressive actions", async () => {
     const formData = new FormData();
-    formData.set("$ACTION_ID_test", "");
+    formData.set("$ACTION_ID_0123456789ab#test", "");
     let deferredRead!: Promise<string | string[] | undefined>;
     let releaseDeferred!: () => void;
     const deferred = new Promise<void>((resolve) => {
@@ -532,7 +537,7 @@ describe("app server action execution helpers", () => {
       isProgressiveServerActionRequest(
         { method: "POST" },
         "multipart/form-data; boundary=vinext",
-        "action-id",
+        "0123456789ab#action",
       ),
     ).toBe(false);
     expect(isProgressiveServerActionRequest({ method: "GET" }, "multipart/form-data", null)).toBe(
@@ -544,7 +549,7 @@ describe("app server action execution helpers", () => {
   it("returns null for non-progressive action requests", async () => {
     const response = await handleProgressiveServerActionRequest(
       createOptions({
-        actionId: "action-id",
+        actionId: "0123456789ab#action",
         decodeAction: vi.fn(),
       }),
     );
@@ -576,9 +581,9 @@ describe("app server action execution helpers", () => {
 
   it("routes bound progressive actions before decoding their modules", async () => {
     const body = new FormData();
-    body.set("$ACTION_ID_earlier-action", "");
+    body.set("$ACTION_ID_0123456789ab#earlierAction", "");
     body.set("$ACTION_REF_1", "");
-    body.set("$ACTION_1:0", JSON.stringify({ id: "bound-action", bound: "$@1" }));
+    body.set("$ACTION_1:0", JSON.stringify({ id: "0123456789ab#boundAction", bound: "$@1" }));
     const decodeAction = vi.fn();
     const forwardAction = vi.fn(async () => new Response("forwarded"));
 
@@ -593,8 +598,167 @@ describe("app server action execution helpers", () => {
     );
 
     expect(await response.text()).toBe("forwarded");
-    expect(forwardAction).toHaveBeenCalledWith("bound-action");
+    expect(forwardAction).toHaveBeenCalledWith("0123456789ab#boundAction");
     expect(decodeAction).not.toHaveBeenCalled();
+  });
+
+  // plugin-rsc's dev ids are Vite module URLs, and React writes the descriptor
+  // with JSON.stringify(), so an id can hold JSON escapes. Like Next.js'
+  // isInvalidStringActionDescriptor(), only the leading id is read; the rest of
+  // the descriptor is left to React.
+  it.each([
+    {
+      name: "an escaped quote in a dev id",
+      descriptor: JSON.stringify({ id: '/app/a"b.ts#submit', bound: null }),
+      actionId: '/app/a"b.ts#submit',
+    },
+    {
+      name: "malformed JSON after the id",
+      descriptor: '{"id":"0123456789ab#test"',
+      actionId: "0123456789ab#test",
+    },
+  ])("reads the leading bound action id, with $name", async ({ descriptor, actionId }) => {
+    const body = new FormData();
+    body.set("$ACTION_REF_1", "");
+    body.set("$ACTION_1:0", descriptor);
+    const decodeAction = vi.fn();
+    const forwardAction = vi.fn(async () => new Response("forwarded"));
+
+    const response = requireProgressiveActionResponse(
+      await handleProgressiveServerActionRequest(
+        createOptions({
+          decodeAction,
+          forwardAction,
+          readFormDataWithLimit: async () => body,
+        }),
+      ),
+    );
+
+    expect(await response.text()).toBe("forwarded");
+    expect(forwardAction).toHaveBeenCalledWith(actionId);
+    expect(decodeAction).not.toHaveBeenCalled();
+  });
+
+  // Without an action-owner manifest (dev), only the action React's
+  // decodeAction() runs, the last field, is loaded before decoding. Loading the
+  // others would evaluate modules React never loads, and plugin-rsc's
+  // registration would move a re-exported function's `$$id` to them.
+  it("loads only the action field React runs to check its availability", async () => {
+    const body = new FormData();
+    body.set("$ACTION_ID_/app/other-actions.ts#submit", "");
+    body.set("$ACTION_ID_/app/actions.ts#submit", "");
+    const action = Object.assign(
+      vi.fn(async () => "ok"),
+      { $$id: "/app/actions.ts#submit" },
+    );
+    const loadServerAction = vi.fn(async () => action);
+    const decodeAction = vi.fn(async () => action);
+
+    await handleProgressiveServerActionRequest(
+      createOptions({
+        decodeAction,
+        forwardAction: async () => null,
+        loadServerAction,
+        readFormDataWithLimit: async () => body,
+      }),
+    );
+
+    expect(loadServerAction).toHaveBeenCalledTimes(1);
+    expect(loadServerAction).toHaveBeenCalledWith("/app/actions.ts#submit");
+    expect(decodeAction).toHaveBeenCalledOnce();
+  });
+
+  // React's decodeAction() decodes a bound descriptor before it loads the
+  // action, so an invalid descriptor never imports the module.
+  it("leaves a bound action for React to load after decoding its descriptor", async () => {
+    const body = new FormData();
+    body.set("$ACTION_REF_1", "");
+    body.set("$ACTION_1:0", '{"id":"/app/actions.ts#submit","bound":');
+    const loadServerAction = vi.fn();
+    const decodeAction = vi.fn(async () => {
+      throw new SyntaxError("Unexpected end of JSON input");
+    });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    try {
+      await handleProgressiveServerActionRequest(
+        createOptions({
+          decodeAction,
+          forwardAction: async () => null,
+          loadServerAction,
+          readFormDataWithLimit: async () => body,
+        }),
+      );
+
+      expect(loadServerAction).not.toHaveBeenCalled();
+      expect(decodeAction).toHaveBeenCalledOnce();
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  // Like Next.js' areAllActionIdsValid(), a bound action whose module lacks the
+  // export is unavailable (409). Dev checks it once React has decoded the
+  // descriptor, resolved the id and failed to bind the missing export.
+  it("rejects an unavailable bound action once React has decoded its descriptor", async () => {
+    const body = new FormData();
+    body.set("$ACTION_REF_1", "");
+    body.set("$ACTION_1:0", JSON.stringify({ id: "/app/actions.ts#missing", bound: "$@1" }));
+    body.set("$ACTION_1:1", "[]");
+    const loadServerAction = vi.fn(async () => undefined);
+    const decodeAction = vi.fn(async (_body: FormData, serverManifest: object) => {
+      Reflect.get(serverManifest, "/app/actions.ts#missing");
+      throw new TypeError("Cannot read properties of undefined (reading 'bind')");
+    });
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    try {
+      const response = requireProgressiveActionResponse(
+        await handleProgressiveServerActionRequest(
+          createOptions({
+            // plugin-rsc's dev manifest resolves any `<module>#<export>` id.
+            createServerManifest: () =>
+              new Proxy({}, { get: (_target, id) => ({ id, chunks: [], async: true }) }),
+            decodeAction,
+            forwardAction: async () => null,
+            loadServerAction,
+            readFormDataWithLimit: async () => body,
+          }),
+        ),
+      );
+
+      expect(response.status).toBe(409);
+      expect(response.headers.get("x-nextjs-action-not-found")).toBe("1");
+      expect(loadServerAction).toHaveBeenCalledExactlyOnceWith("/app/actions.ts#missing");
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
+  it("rejects an unavailable action field React would run before decoding", async () => {
+    const body = new FormData();
+    body.set("$ACTION_ID_/app/actions.ts#$$hoist_0_missing", "");
+    const decodeAction = vi.fn();
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    try {
+      const response = requireProgressiveActionResponse(
+        await handleProgressiveServerActionRequest(
+          createOptions({
+            decodeAction,
+            forwardAction: async () => null,
+            loadServerAction: async () => undefined,
+            readFormDataWithLimit: async () => body,
+          }),
+        ),
+      );
+
+      expect(response.status).toBe(409);
+      expect(response.headers.get("x-nextjs-action-not-found")).toBe("1");
+      expect(decodeAction).not.toHaveBeenCalled();
+    } finally {
+      warning.mockRestore();
+    }
   });
 
   it("rejects outlined action metadata before decoding its module", async () => {
@@ -617,7 +781,7 @@ describe("app server action execution helpers", () => {
         ),
       );
 
-      expect(response.status).toBe(404);
+      expect(response.status).toBe(400);
       expect(response.headers.get("x-nextjs-action-not-found")).toBe("1");
       expect(decodeAction).not.toHaveBeenCalled();
       expect(forwardAction).not.toHaveBeenCalled();
@@ -644,7 +808,126 @@ describe("app server action execution helpers", () => {
         ),
       );
 
-      expect(response.status).toBe(404);
+      expect(response.status).toBe(400);
+      expect(decodeAction).not.toHaveBeenCalled();
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
+  // Next.js' areAllActionIdsValid() checks every `$ACTION_*` field, not only
+  // the one React's decodeAction() ends up running.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/action-handler.ts
+  it.each([
+    {
+      name: "a malformed id before a valid one",
+      fields: [
+        ["$ACTION_ID_123", ""],
+        ["$ACTION_ID_0123456789ab#test", ""],
+      ],
+      status: 400,
+    },
+    {
+      name: "more than two bound action references",
+      fields: [
+        ["$ACTION_REF_1", ""],
+        ["$ACTION_1:0", JSON.stringify({ id: "0123456789ab#a", bound: null })],
+        ["$ACTION_REF_2", ""],
+        ["$ACTION_2:0", JSON.stringify({ id: "0123456789ab#b", bound: null })],
+        ["$ACTION_REF_3", ""],
+        ["$ACTION_3:0", JSON.stringify({ id: "0123456789ab#c", bound: null })],
+      ],
+      status: 400,
+    },
+    // Next.js' isInvalidStringActionDescriptor() reads the descriptor
+    // lexically: it must start with `{"id":"`.
+    {
+      name: "a bound descriptor with leading whitespace",
+      fields: [
+        ["$ACTION_REF_1", ""],
+        ["$ACTION_1:0", ' {"id":"0123456789ab#test","bound":null}'],
+      ],
+      status: 400,
+    },
+    {
+      name: "a bound descriptor with another property before its id",
+      fields: [
+        ["$ACTION_REF_1", ""],
+        ["$ACTION_1:0", '{"bound":null,"id":"0123456789ab#test"}'],
+      ],
+      status: 400,
+    },
+    {
+      name: "a bound descriptor whose id string is unterminated",
+      fields: [
+        ["$ACTION_REF_1", ""],
+        ["$ACTION_1:0", '{"id":"0123456789ab#test\\"}'],
+      ],
+      status: 400,
+    },
+    {
+      name: "an unowned id before an owned one",
+      fields: [
+        ["$ACTION_ID_0123456789ab#unowned", ""],
+        ["$ACTION_ID_0123456789ab#test", ""],
+      ],
+      status: 409,
+    },
+    // Next.js' mightBeServerReferenceId() accepts any 42-character id, so an
+    // unknown one is unavailable (409), and the first rejected field decides.
+    {
+      name: "a Next.js-format id before an owned one",
+      fields: [
+        [`$ACTION_ID_${"0".repeat(42)}`, ""],
+        ["$ACTION_ID_0123456789ab#test", ""],
+      ],
+      status: 409,
+    },
+    {
+      name: "a bound Next.js-format id",
+      fields: [
+        ["$ACTION_REF_1", ""],
+        ["$ACTION_1:0", JSON.stringify({ id: "0".repeat(42), bound: null })],
+      ],
+      status: 409,
+    },
+    {
+      name: "a Next.js-format id before a malformed one",
+      fields: [
+        [`$ACTION_ID_${"0".repeat(42)}`, ""],
+        ["$ACTION_ID_123", ""],
+      ],
+      status: 409,
+    },
+    {
+      name: "a malformed id before a Next.js-format one",
+      fields: [
+        ["$ACTION_ID_123", ""],
+        [`$ACTION_ID_${"0".repeat(42)}`, ""],
+      ],
+      status: 400,
+    },
+  ])("rejects a progressive request with $name before decoding", async ({ fields, status }) => {
+    const body = new FormData();
+    for (const [key, value] of fields) body.append(key, value);
+    const decodeAction = vi.fn();
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    try {
+      const response = requireProgressiveActionResponse(
+        await handleProgressiveServerActionRequest(
+          createOptions({
+            decodeAction,
+            forwardAction: async () => null,
+            readFormDataWithLimit: async () => body,
+            validateActionReferences: (actionIds) =>
+              actionIds.every((actionId) => actionId !== "0123456789ab#unowned"),
+          }),
+        ),
+      );
+
+      expect(response.status).toBe(status);
+      expect(response.headers.get("x-nextjs-action-not-found")).toBe("1");
       expect(decodeAction).not.toHaveBeenCalled();
     } finally {
       warning.mockRestore();
@@ -654,10 +937,10 @@ describe("app server action execution helpers", () => {
   it("resolves bound server references through the route-scoped manifest", async () => {
     const body = new FormData();
     body.set("$ACTION_REF_1", "");
-    body.set("$ACTION_1:0", JSON.stringify({ id: "selected-action", bound: "$@1" }));
+    body.set("$ACTION_1:0", JSON.stringify({ id: "0123456789ab#selectedAction", bound: "$@1" }));
     const action = vi.fn();
     const validateActionReferences = vi.fn((actionIds: readonly string[]) =>
-      actionIds.every((actionId) => actionId === "selected-action"),
+      actionIds.every((actionId) => actionId === "0123456789ab#selectedAction"),
     );
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
 
@@ -670,7 +953,7 @@ describe("app server action execution helpers", () => {
             // React resolves the action and each bound `$h` reference with
             // `serverManifest[id]`.
             async decodeAction(_body, serverManifest) {
-              Reflect.get(serverManifest, "selected-action");
+              Reflect.get(serverManifest, "0123456789ab#selectedAction");
               Reflect.get(serverManifest, "nested-action");
               return action;
             },
@@ -810,7 +1093,7 @@ describe("app server action execution helpers", () => {
 
     const response = await handleServerActionRscRequest(
       createRscOptions({
-        actionId: "stale-action-id",
+        actionId: "0123456789ab#staleAction",
         contentType: "multipart/form-data; boundary=VINEXTDOS",
         loadServerAction,
         maxActionBodySize: 10,
@@ -878,7 +1161,7 @@ describe("app server action execution helpers", () => {
     const phaseCalls: string[] = [];
     const clearContext = vi.fn();
     const formData = new FormData();
-    formData.set("$ACTION_ID_test", "");
+    formData.set("$ACTION_ID_0123456789ab#test", "");
 
     const response = requireProgressiveActionResponse(
       await handleProgressiveServerActionRequest(
@@ -923,7 +1206,7 @@ describe("app server action execution helpers", () => {
   // packages/next/src/server/web/spec-extension/adapters/request-cookies.ts.
   it("deduplicates pending Set-Cookie headers by name (last value wins) on action redirects", async () => {
     const formData = new FormData();
-    formData.set("$ACTION_ID_test", "");
+    formData.set("$ACTION_ID_0123456789ab#test", "");
 
     const response = requireProgressiveActionResponse(
       await handleProgressiveServerActionRequest(
@@ -982,7 +1265,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.getSetCookie()).toEqual([
       "session=new; Path=/; HttpOnly",
       "lang=en; Path=/",
@@ -997,7 +1280,7 @@ describe("app server action execution helpers", () => {
   // ResponseCookies (last-wins) behaviour.
   it("deduplicates pending Set-Cookie headers by name on non-redirect form-state actions (#1976)", async () => {
     const formData = new FormData();
-    formData.set("$ACTION_ID_test", "");
+    formData.set("$ACTION_ID_0123456789ab#test", "");
 
     const result = await handleProgressiveServerActionRequest(
       createOptions({
@@ -1032,7 +1315,7 @@ describe("app server action execution helpers", () => {
   // form-state and never read them out of the request scope.
   it("captures pending cookies, draft cookie, and revalidation kind from non-redirect actions (#1483)", async () => {
     const formData = new FormData();
-    formData.set("$ACTION_ID_test", "");
+    formData.set("$ACTION_ID_0123456789ab#test", "");
     const phaseCalls: string[] = [];
 
     const result = await handleProgressiveServerActionRequest(
@@ -1070,7 +1353,7 @@ describe("app server action execution helpers", () => {
   // client router cache is not unnecessarily invalidated.
   it("reports a zero revalidation kind when a non-redirect action does not mutate cookies (#1483)", async () => {
     const formData = new FormData();
-    formData.set("$ACTION_ID_test", "");
+    formData.set("$ACTION_ID_0123456789ab#test", "");
 
     const result = await handleProgressiveServerActionRequest(
       createOptions({
@@ -1094,7 +1377,7 @@ describe("app server action execution helpers", () => {
 
   it("returns decoded form state after successful non-redirect actions without consuming the original body", async () => {
     const formData = new FormData();
-    formData.set("$ACTION_ID_test", "");
+    formData.set("$ACTION_ID_0123456789ab#test", "");
     formData.set("field", "value");
     const request = createMultipartBodyRequest(formData);
     const formState = ["action-result", "key-path", "reference-id", 1] as never;
@@ -1113,7 +1396,7 @@ describe("app server action execution helpers", () => {
         },
         async decodeFormState(actionResult, body, serverManifest) {
           expect(actionResult).toEqual({ count: 1 });
-          expect(body.get("$ACTION_ID_test")).toBe("");
+          expect(body.get("$ACTION_ID_0123456789ab#test")).toBe("");
           expect(body.get("field")).toBe("value");
           // Form state decodes the bound references again, through the same scope.
           expect(serverManifest).toBe(actionManifest);
@@ -1272,9 +1555,9 @@ describe("app server action execution helpers", () => {
       ),
     );
 
-    expect(response.status).toBe(404);
+    expect(response.status).toBe(409);
     expect(response.headers.get("x-nextjs-action-not-found")).toBe("1");
-    expect(await response.text()).toBe("Server action not found.");
+    expect(await response.text()).toBe("Server Action unavailable.");
     expect(reportedErrors).toEqual([]);
     expect(clearContext).toHaveBeenCalledTimes(1);
   });
@@ -1294,9 +1577,9 @@ describe("app server action execution helpers", () => {
       ),
     );
 
-    expect(response.status).toBe(404);
+    expect(response.status).toBe(409);
     expect(response.headers.get("x-nextjs-action-not-found")).toBe("1");
-    expect(await response.text()).toBe("Server action not found.");
+    expect(await response.text()).toBe("Server Action unavailable.");
   });
 
   it("returns action-not-found for progressive decode misses that include an action id", async () => {
@@ -1312,19 +1595,15 @@ describe("app server action execution helpers", () => {
       ),
     );
 
-    expect(response.status).toBe(404);
+    expect(response.status).toBe(409);
     expect(response.headers.get("x-nextjs-action-not-found")).toBe("1");
   });
 
-  // Ported from Next.js: test/e2e/app-dir/no-server-actions/no-server-actions.test.ts
-  // ("should error when triggering an MPA action on an app with no server actions")
-  //
   // A multipart form POST to a *page* route that decodes to no action at all
-  // (e.g. the build has no server actions, so `decodeAction` returns null
-  // rather than throwing) must surface Next.js' 404 + action-not-found, not
-  // fall through to a 200 page render. The fetch-action variant of this case
-  // (handled via the `Next-Action` header) already worked; the MPA/form-POST
-  // variant did not. See issue #1340.
+  // (`decodeAction` returns null rather than throwing) carries no action
+  // reference. Next.js' areAllActionIdsValid() rejects it with 400 +
+  // action-not-found, not a fall through to a 200 page render. See issue #1340.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/action-handler.ts
   it("returns action-not-found when an MPA action targets a page with no server actions", async () => {
     const clearContext = vi.fn();
     const reportedErrors: unknown[] = [];
@@ -1346,9 +1625,9 @@ describe("app server action execution helpers", () => {
         ),
       );
 
-      expect(response.status).toBe(404);
+      expect(response.status).toBe(400);
       expect(response.headers.get("x-nextjs-action-not-found")).toBe("1");
-      expect(await response.text()).toBe("Server action not found.");
+      expect(await response.text()).toBe("Invalid Server Action request.");
       expect(reportedErrors).toEqual([]);
       expect(clearContext).toHaveBeenCalledTimes(1);
       expect(warnSpy).toHaveBeenCalledWith(
@@ -1414,7 +1693,7 @@ describe("app server action execution helpers", () => {
           return "draft=1; Path=/";
         },
         loadServerAction(actionId) {
-          expect(actionId).toBe("action-id");
+          expect(actionId).toBe("0123456789ab#action");
           return Promise.resolve(
             (first: unknown, second: unknown) => `${String(first)}:${String(second)}`,
           );
@@ -1545,6 +1824,29 @@ describe("app server action execution helpers", () => {
         }),
       );
       expect(errorSpy).toHaveBeenCalledWith("[vinext] Server action error:", error);
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("logs a production fetch action that throws a string under VINEXT_QUIET, as it isn't reported", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await withEnvVar("VINEXT_QUIET", "1", () =>
+        withEnvVar("NODE_ENV", "production", () =>
+          handleServerActionRscRequest(
+            createRscOptions({
+              loadServerAction() {
+                return Promise.resolve(() => {
+                  throw "string failure";
+                });
+              },
+            }),
+          ),
+        ),
+      );
+
+      expect(errorSpy).toHaveBeenCalledWith("[vinext] Server action error:", "string failure");
     } finally {
       errorSpy.mockRestore();
     }
@@ -1720,7 +2022,7 @@ describe("app server action execution helpers", () => {
     expect(response?.headers.get("x-action-revalidated")).toBe("1");
     expect(buildPageElement).toHaveBeenCalledWith(
       expect.objectContaining({
-        interceptOpts: { slot: "modal" },
+        interceptOpts: { rendersInterceptionSource: true, slot: "modal" },
         params: sourceParams,
         route: sourceRoute,
       }),
@@ -1973,7 +2275,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-redirect")).toBe("/redirect-target");
     expect(JSON.parse(await response!.text())).toEqual({
       root: "redirect-target:{}:none",
@@ -2122,7 +2424,7 @@ describe("app server action execution helpers", () => {
     let targetRequest: Request | null = null;
     const actionRequest = createFetchActionRequest({
       cookie: "session=1; deleted=stale",
-      "next-action": "action-id",
+      "next-action": "0123456789ab#action",
       "x-vinext-mw-ctx": "action-path-context",
     });
     Object.defineProperty(actionRequest, "cf", { value: { country: "AU" }, enumerable: true });
@@ -2148,7 +2450,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-redirect")).toBe("/redirect-target?from=action");
     expect(response?.headers.get("x-target-pipeline")).toBe("1");
     expect(await response?.text()).toBe("target-flight");
@@ -2222,7 +2524,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-redirect")).toBe("/redirect-target");
     expect(response?.headers.get("content-type")).toBeNull();
     expect(await response?.text()).toBe("");
@@ -2247,7 +2549,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-redirect")).toBe("/redirect-target");
     expect(response?.headers.get("content-type")).toBeNull();
     expect(await response?.text()).toBe("");
@@ -2280,7 +2582,7 @@ describe("app server action execution helpers", () => {
         }),
       );
 
-      expect(response?.status).toBe(303);
+      expect(response?.status).toBe(200);
       expect(response?.headers.get("x-action-redirect")).toBe(target);
       expect(await response?.text()).toBe("");
       expect(dispatchRedirectTargetRequest).not.toHaveBeenCalled();
@@ -2332,7 +2634,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-redirect")).toBe("/pages-target");
     expect(response?.headers.get("content-type")).toBeNull();
     expect(response?.headers.get("vary")).toBeNull();
@@ -2369,7 +2671,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-redirect")).toBe("/api/logout");
     expect(response?.headers.get("content-type")).toBeNull();
     expect(response?.headers.get("vary")).toBeNull();
@@ -2401,7 +2703,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-redirect")).toBe("/layout-only");
     expect(response?.headers.get("content-type")).toBeNull();
     expect(response?.headers.get("vary")).toBeNull();
@@ -2426,7 +2728,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-redirect")).toBe("/protected");
     expect(response?.headers.get("content-type")).toBeNull();
     expect(await response?.text()).toBe("");
@@ -2610,13 +2912,13 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    // The wrapper's protocol headers steer the action client: a Location on the
-    // 303 would make fetch follow it before the client reads x-action-redirect,
-    // a foreign Content-Type flips the client to a hard navigation, a stale
+    // The wrapper's protocol headers steer the action client: a stray Location
+    // would turn it into an HTTP redirect, which a fetch action's isn't, a
+    // foreign Content-Type flips the client to a hard navigation, a stale
     // Content-Length misframes the generated Flight stream, and
     // x-action-redirect is the destination itself. Ordinary middleware headers
     // must still come through.
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-redirect")).toBe("/redirect-target");
     expect(response?.headers.get("location")).toBeNull();
     expect(response?.headers.get("content-type")).toContain("text/x-component");
@@ -2791,6 +3093,88 @@ describe("app server action execution helpers", () => {
     }
   });
 
+  // Ported from Next.js: test/e2e/app-dir/use-cache/use-cache.test.ts
+  // ("should not use stale caches in server actions that have revalidated").
+  // Next.js runs an action in its page's request store, whose implicit tags
+  // let a cache read inside the action observe the action's own revalidatePath().
+  // "use cache: remote" reads the configured adapter, which sees the soft tags;
+  // plain "use cache" stays in isolate memory, which revalidatePath() also reaches.
+  it.each([
+    { kind: "fetch", pathname: "/dashboard", variant: "remote", directive: "use cache: remote" },
+    {
+      kind: "progressive",
+      pathname: "/action-source",
+      variant: "remote",
+      directive: "use cache: remote",
+    },
+    { kind: "fetch", pathname: "/dashboard", variant: "", directive: "use cache" },
+    { kind: "progressive", pathname: "/action-source", variant: "", directive: "use cache" },
+  ])(
+    "reads caches inside a $kind action with its page's implicit tags ($directive)",
+    async ({ kind, pathname, variant }) => {
+      const previousHandler = getDataCacheHandler();
+      const memoryHandler = new MemoryCacheHandler();
+      const getSoftTags: string[][] = [];
+      setDataCacheHandler({
+        get(key, ctx) {
+          getSoftTags.push([...((ctx as { softTags?: string[] } | undefined)?.softTags ?? [])]);
+          return memoryHandler.get(key, ctx);
+        },
+        set: memoryHandler.set.bind(memoryHandler),
+        revalidateTag: memoryHandler.revalidateTag.bind(memoryHandler),
+      });
+      let calls = 0;
+      const readCached = registerCachedFunction(
+        async () => ++calls,
+        `test:action-implicit-tags-${kind}-${variant}`,
+        variant,
+      );
+      const values: unknown[] = [];
+      const action = async () => {
+        values.push(await readCached());
+        revalidatePath(pathname);
+        values.push(await readCached());
+        return "done";
+      };
+
+      try {
+        await runWithRequestContext(createRequestContext(), () => readCached());
+        getSoftTags.length = 0;
+        await runWithRequestContext(createRequestContext(), () =>
+          kind === "fetch"
+            ? handleServerActionRscRequest(
+                createRscOptions({
+                  loadServerAction() {
+                    return Promise.resolve(action);
+                  },
+                }),
+              )
+            : handleProgressiveServerActionRequest(
+                createOptions({
+                  currentRoute: { pattern: pathname, routeSegments: [pathname.slice(1)] },
+                  async decodeAction() {
+                    return action;
+                  },
+                  readFormDataWithLimit() {
+                    const formData = new FormData();
+                    formData.set("$ACTION_ID_0123456789ab#test", "");
+                    return Promise.resolve(formData);
+                  },
+                }),
+              ),
+        );
+        if (variant === "remote") {
+          expect(getSoftTags[0]).toContain(`_N_T_${pathname}`);
+        } else {
+          expect(getSoftTags).toEqual([]);
+        }
+        expect(values).toEqual([1, 2]);
+      } finally {
+        setDataCacheHandler(previousHandler);
+      }
+    },
+  );
+
   it("emits dynamic-only x-action-revalidated when a fetch action refreshes", async () => {
     const response = await handleServerActionRscRequest(
       createRscOptions({
@@ -2955,13 +3339,62 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(404);
+    expect(response?.status).toBe(409);
     expect(response?.headers.get("x-nextjs-action-not-found")).toBe("1");
-    expect(await response?.text()).toBe("Server action not found.");
+    expect(await response?.text()).toBe("Server Action unavailable.");
     expect(renderToReadableStream).not.toHaveBeenCalled();
     expect(reportRequestError).not.toHaveBeenCalled();
     expect(clearRequestContext).toHaveBeenCalledTimes(1);
   });
+
+  // Like Next.js' getActionModIdOrError(), a malformed id is a 400 before any
+  // module is loaded for it.
+  it.each(["#submit", "123", "/app/actions.ts#submit#junk"])(
+    "rejects the malformed fetch action id %j before loading it",
+    async (actionId) => {
+      const loadServerAction = vi.fn();
+      const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+      try {
+        const response = await handleServerActionRscRequest(
+          createRscOptions({ actionId, loadServerAction }),
+        );
+
+        expect(response?.status).toBe(400);
+        expect(response?.headers.get("x-nextjs-action-not-found")).toBe("1");
+        expect(await response?.text()).toBe("Invalid Server Action request.");
+        expect(loadServerAction).not.toHaveBeenCalled();
+      } finally {
+        warning.mockRestore();
+      }
+    },
+  );
+
+  // Next.js treats any 42-character id as plausible (mightBeServerReferenceId),
+  // so it is a 409. plugin-rsc never produces such an id unless it also has its
+  // own shape, so it can't be in this deployment and is never loaded: plugin-rsc
+  // would load `<key>#<export>#junk` as `<key>#<export>`.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/shared/lib/server-reference-info.ts
+  it.each(["0".repeat(42), "0123456789ab#submit#".padEnd(42, "x")])(
+    "rejects the Next.js-format fetch action id %j with 409 before loading it",
+    async (actionId) => {
+      const loadServerAction = vi.fn();
+      const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+      try {
+        const response = await handleServerActionRscRequest(
+          createRscOptions({ actionId, loadServerAction }),
+        );
+
+        expect(response?.status).toBe(409);
+        expect(response?.headers.get("x-nextjs-action-not-found")).toBe("1");
+        expect(await response?.text()).toBe("Server Action unavailable.");
+        expect(loadServerAction).not.toHaveBeenCalled();
+      } finally {
+        warning.mockRestore();
+      }
+    },
+  );
 
   // Ported from Next.js: test/e2e/app-dir/no-server-actions/no-server-actions.test.ts
   // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/no-server-actions/no-server-actions.test.ts
@@ -2974,12 +3407,14 @@ describe("app server action execution helpers", () => {
 
     const response = await handleServerActionRscRequest(
       createRscOptions({
-        actionId: "stale-action-id",
+        actionId: "0123456789ab#staleAction",
         clearRequestContext,
         contentType: "multipart/form-data; boundary=VINEXTDOS",
         decodeReply,
         loadServerAction() {
-          return Promise.reject(new Error("[vite-rsc] invalid server reference 'stale-action-id'"));
+          return Promise.reject(
+            new Error("[vite-rsc] invalid server reference '0123456789ab#staleAction'"),
+          );
         },
         readFormDataWithLimit,
         renderToReadableStream,
@@ -2987,10 +3422,10 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(404);
+    expect(response?.status).toBe(409);
     expect(response?.headers.get("x-nextjs-action-not-found")).toBe("1");
     expect(response?.headers.get("content-type")).toBe("text/plain");
-    expect(await response?.text()).toBe("Server action not found.");
+    expect(await response?.text()).toBe("Server Action unavailable.");
     expect(readFormDataWithLimit).not.toHaveBeenCalled();
     expect(decodeReply).not.toHaveBeenCalled();
     expect(renderToReadableStream).not.toHaveBeenCalled();
@@ -3010,9 +3445,9 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(404);
+    expect(response?.status).toBe(409);
     expect(response?.headers.get("x-nextjs-action-not-found")).toBe("1");
-    expect(await response?.text()).toBe("Server action not found.");
+    expect(await response?.text()).toBe("Server Action unavailable.");
     expect(decodeReply).not.toHaveBeenCalled();
   });
 
@@ -3107,7 +3542,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(404);
+    expect(response?.status).toBe(409);
     expect(response?.headers.get("x-nextjs-action-not-found")).toBe("1");
     expect(hidden).not.toHaveBeenCalled();
   });
@@ -3180,9 +3615,9 @@ describe("app server action execution helpers", () => {
 
     const response = await handleServerActionRscRequest(
       createRscOptions({
-        actionId: "abc123",
+        actionId: "0123456789ab#missing",
         loadServerAction() {
-          return Promise.reject(new Error("server reference not found 'abc123'"));
+          return Promise.reject(new Error("server reference not found '0123456789ab#missing'"));
         },
         renderToReadableStream,
         reportRequestError(error) {
@@ -3191,10 +3626,10 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(404);
+    expect(response?.status).toBe(409);
     expect(response?.headers.get("x-nextjs-action-not-found")).toBe("1");
     expect(response?.headers.get("content-type")).toBe("text/plain");
-    expect(await response?.text()).toBe("Server action not found.");
+    expect(await response?.text()).toBe("Server Action unavailable.");
     expect(reportedErrors).toEqual([]);
     expect(renderToReadableStream).not.toHaveBeenCalled();
   });
@@ -3245,7 +3680,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-redirect")).toBe("/target?ok=1");
     expect(response?.headers.get("x-action-redirect-type")).toBe("push");
     expect(response?.headers.get("x-action-redirect-status")).toBe("308");
@@ -3271,7 +3706,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-revalidated")).toBe("1");
     expect(response?.headers.get("x-action-redirect")).toBe("/target");
   });
@@ -3422,7 +3857,7 @@ describe("app server action execution helpers", () => {
           return null;
         },
         request: createFetchActionRequest({
-          "next-action": "action-id",
+          "next-action": "0123456789ab#action",
           rsc: "1",
         }),
       }),
@@ -3437,8 +3872,8 @@ describe("app server action execution helpers", () => {
   });
 
   it("returns cross-runtime action redirects with a 200 wrapper response", async () => {
-    // Ported from Next.js: test/e2e/app-dir/actions/app-action.test.ts
-    // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/actions/app-action.test.ts
+    // Ported from Next.js: test/e2e/app-dir/actions/app-action-runtime.test.ts
+    // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/actions/app-action-runtime.test.ts
     const response = await handleServerActionRscRequest(
       createRscOptions({
         cleanPathname: "/delayed-action/edge/other",
@@ -3471,11 +3906,8 @@ describe("app server action execution helpers", () => {
           }
           return null;
         },
-        resolveRouteRuntime(route) {
-          return route.runtime ?? null;
-        },
         request: createFetchActionRequest({
-          "next-action": "action-id",
+          "next-action": "0123456789ab#action",
           rsc: "1",
         }),
       }),
@@ -3522,11 +3954,8 @@ describe("app server action execution helpers", () => {
           }
           return null;
         },
-        resolveRouteRuntime(route) {
-          return route.runtime ?? null;
-        },
         request: createFetchActionRequest({
-          "next-action": "action-id",
+          "next-action": "0123456789ab#action",
           rsc: "1",
         }),
       }),
@@ -3574,7 +4003,7 @@ describe("app server action execution helpers", () => {
           return null;
         },
         request: createFetchActionRequest({
-          "next-action": "action-id",
+          "next-action": "0123456789ab#action",
           rsc: "1",
         }),
       }),
@@ -3692,7 +4121,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-edge-runtime")).toBe("1");
   });
 
@@ -3757,6 +4186,283 @@ describe("app server action execution helpers", () => {
     revalidateSpy.mockRestore();
     forceDynamicSpy.mockRestore();
   });
+
+  it("takes an intercepted re-render's fetch defaults from the interception, not its source route", async () => {
+    const fetchCacheShims = await import("../packages/vinext/src/shims/fetch-cache.js");
+    const modeSpy = vi.spyOn(fetchCacheShims, "setCurrentFetchCacheMode");
+    const revalidateSpy = vi.spyOn(fetchCacheShims, "setCurrentFetchRevalidate");
+    const forceDynamicSpy = vi.spyOn(fetchCacheShims, "setCurrentForceDynamicFetchDefault");
+    // app/feed/page.tsx is force-static; app/feed/@modal/(.)photos/[id] isn't.
+    const sourceRoute: TestRoute = {
+      id: "feed",
+      page: {},
+      params: [],
+      pattern: "/feed",
+      routeSegments: ["feed"],
+    };
+
+    const buildPageElement = vi.fn(() => "intercepted-page");
+
+    const response = await handleServerActionRscRequest(
+      createRscOptions({
+        buildPageElement,
+        cleanPathname: "/photos/42",
+        currentRouteMatch: { params: {}, route: sourceRoute },
+        currentRoutePathname: "/photos/42",
+        findIntercept() {
+          return {
+            matchedParams: { id: "42" },
+            page: { default: "modal-photo", fetchCache: "force-no-store", revalidate: 30 },
+            slotKey: "modal",
+            sourceRouteIndex: 0,
+          };
+        },
+        getSourceRoute() {
+          return sourceRoute;
+        },
+        loadServerAction() {
+          return Promise.resolve(async () => {
+            await Promise.resolve(revalidatePath("/photos/42"));
+            return "revalidated";
+          });
+        },
+        resolveRouteDynamicConfig: () => "force-static",
+        resolveRouteFetchCacheMode: () => "force-cache",
+        resolveRouteRevalidateSeconds: () => 3600,
+        toInterceptOpts(intercept) {
+          const interceptOpts = {
+            interceptBranchSegments: ["photos", "[id]"],
+            interceptPage: intercept.page,
+            interceptSlotKey: intercept.slotKey,
+            slot: intercept.slotKey,
+          };
+          return interceptOpts;
+        },
+      }),
+    );
+
+    expect(response?.status).toBe(200);
+    expect(modeSpy).toHaveBeenLastCalledWith("force-no-store");
+    expect(revalidateSpy).toHaveBeenLastCalledWith(30);
+    expect(forceDynamicSpy).toHaveBeenLastCalledWith(false);
+    // The source's force-static would have emptied the query.
+    expect(buildPageElement).toHaveBeenCalledWith(
+      expect.objectContaining({
+        isForceStatic: false,
+        searchParams: new URLSearchParams("tab=activity"),
+      }),
+    );
+
+    modeSpy.mockRestore();
+    revalidateSpy.mockRestore();
+    forceDynamicSpy.mockRestore();
+  });
+
+  // Like an intercepted navigation, the whole intercepting route re-renders
+  // under its source's params, root params included.
+  it("re-renders a whole intercepting route under its source's root params", async () => {
+    const ownerRoute: TestRoute = {
+      id: "[lang]/club/[slug]",
+      page: {},
+      params: ["lang", "slug"],
+      pattern: "/:lang/club/:slug",
+      rootParamNames: ["lang"],
+      routeSegments: ["[lang]", "club", "[slug]"],
+    };
+    const targetRoute: TestRoute = {
+      id: "[lang]/club/[slug]/pics/[id]",
+      page: {},
+      params: ["lang", "slug", "id"],
+      pattern: "/:lang/club/:slug/pics/:id",
+      rootParamNames: ["lang"],
+      routeSegments: ["[lang]", "club", "[slug]", "pics", "[id]"],
+    };
+    let rendered!: { lang: Promise<string | string[] | undefined>; route: TestRoute };
+    const buildPageElement = vi.fn((options: { route: TestRoute }) => {
+      rendered = { lang: getRootParam("lang"), route: options.route };
+      return "intercepted-page";
+    });
+
+    const response = await runWithRootParamsScope({ lang: "fr" }, () =>
+      handleServerActionRscRequest(
+        createRscOptions({
+          buildPageElement,
+          cleanPathname: "/fr/club/static/pics/1",
+          currentRouteMatch: {
+            params: { id: "1", lang: "fr", slug: "static" },
+            route: targetRoute,
+          },
+          currentRoutePathname: "/fr/club/static/pics/1",
+          findIntercept() {
+            return {
+              matchedParams: { id: "1", lang: "en", slug: "static" },
+              page: { default: "modal-pic" },
+              rendersWholeInterceptingRoute: true,
+              slotKey: "modal",
+              sourceMatchedParams: { lang: "en", slug: "static" },
+              sourceRouteIndex: 1,
+            };
+          },
+          getSourceRoute(sourceRouteIndex) {
+            return sourceRouteIndex === 1 ? ownerRoute : undefined;
+          },
+          loadServerAction() {
+            return Promise.resolve(async () => {
+              await Promise.resolve(revalidatePath("/fr/club/static/pics/1"));
+              return "revalidated";
+            });
+          },
+          toInterceptOpts(intercept) {
+            return {
+              interceptBranchSegments: ["(.)pics", "[id]"],
+              interceptPage: intercept.page,
+              interceptSlotKey: intercept.slotKey,
+              slot: intercept.slotKey,
+            };
+          },
+        }),
+      ),
+    );
+
+    expect(response?.status).toBe(200);
+    expect(rendered.route).toBe(ownerRoute);
+    await expect(rendered.lang).resolves.toBe("en");
+  });
+
+  it("re-renders a slot interception's source under the source's root params", async () => {
+    const sourceRoute: TestRoute = {
+      id: "[lang]/feed",
+      page: {},
+      params: ["lang"],
+      pattern: "/:lang/feed",
+      rootParamNames: ["lang"],
+      routeSegments: ["[lang]", "feed"],
+    };
+    const targetRoute: TestRoute = {
+      id: "[lang]/photos/[id]",
+      page: {},
+      params: ["lang", "id"],
+      pattern: "/:lang/photos/:id",
+      rootParamNames: ["lang"],
+      routeSegments: ["[lang]", "photos", "[id]"],
+    };
+    let rendered!: { lang: Promise<string | string[] | undefined>; route: TestRoute };
+    const buildPageElement = vi.fn((options: { route: TestRoute }) => {
+      rendered = { lang: getRootParam("lang"), route: options.route };
+      return "intercepted-page";
+    });
+
+    const response = await runWithRootParamsScope({ lang: "fr" }, () =>
+      handleServerActionRscRequest(
+        createRscOptions({
+          buildPageElement,
+          cleanPathname: "/fr/photos/1",
+          currentRouteMatch: { params: { id: "1", lang: "fr" }, route: targetRoute },
+          currentRoutePathname: "/fr/photos/1",
+          findIntercept() {
+            return {
+              matchedParams: { id: "1", lang: "fr" },
+              page: { default: "modal-photo" },
+              slotKey: "modal",
+              sourceMatchedParams: { lang: "en" },
+              sourceRouteIndex: 1,
+            };
+          },
+          getSourceRoute(sourceRouteIndex) {
+            return sourceRouteIndex === 1 ? sourceRoute : undefined;
+          },
+          loadServerAction() {
+            return Promise.resolve(async () => {
+              await Promise.resolve(revalidatePath("/fr/photos/1"));
+              return "revalidated";
+            });
+          },
+          toInterceptOpts(intercept) {
+            return {
+              interceptBranchSegments: ["photos", "[id]"],
+              interceptPage: intercept.page,
+              interceptSlotKey: intercept.slotKey,
+              slot: intercept.slotKey,
+            };
+          },
+        }),
+      ),
+    );
+
+    expect(response?.status).toBe(200);
+    expect(rendered.route).toBe(sourceRoute);
+    await expect(rendered.lang).resolves.toBe("en");
+  });
+
+  it("takes a same-route intercepted re-render's fetch defaults from the interception", async () => {
+    const fetchCacheShims = await import("../packages/vinext/src/shims/fetch-cache.js");
+    const modeSpy = vi.spyOn(fetchCacheShims, "setCurrentFetchCacheMode");
+    const revalidateSpy = vi.spyOn(fetchCacheShims, "setCurrentFetchRevalidate");
+    // app/shots/[id]/page.tsx is force-static; app/shots/@modal/(.)[id] isn't.
+    const shotRoute: TestRoute = {
+      id: "shots/[id]",
+      page: {},
+      params: ["id"],
+      pattern: "/shots/:id",
+      routeSegments: ["shots", "[id]"],
+    };
+
+    const buildPageElement = vi.fn(() => "intercepted-page");
+
+    const response = await handleServerActionRscRequest(
+      createRscOptions({
+        buildPageElement,
+        cleanPathname: "/shots/2",
+        currentRouteMatch: { params: { id: "2" }, route: shotRoute },
+        // The direct page's runtime, which the interception doesn't choose.
+        isEdgeRuntime: true,
+        currentRoutePathname: "/shots/2",
+        findIntercept() {
+          return {
+            matchedParams: { id: "2" },
+            page: { default: "modal-shot", fetchCache: "force-no-store", revalidate: 30 },
+            slotKey: "modal",
+            sourceRouteIndex: 0,
+          };
+        },
+        getSourceRoute() {
+          return shotRoute;
+        },
+        loadServerAction() {
+          return Promise.resolve(async () => {
+            await Promise.resolve(revalidatePath("/shots/2"));
+            return "revalidated";
+          });
+        },
+        resolveRouteDynamicConfig: () => "force-static",
+        resolveRouteFetchCacheMode: () => "force-cache",
+        resolveRouteRevalidateSeconds: () => 3600,
+        toInterceptOpts(intercept) {
+          const interceptOpts = {
+            interceptBranchSegments: ["[id]"],
+            interceptPage: intercept.page,
+            interceptSlotKey: intercept.slotKey,
+            slot: intercept.slotKey,
+          };
+          return interceptOpts;
+        },
+      }),
+    );
+
+    expect(response?.status).toBe(200);
+    expect(response?.headers.get("x-edge-runtime")).toBeNull();
+    expect(modeSpy).toHaveBeenLastCalledWith("force-no-store");
+    expect(revalidateSpy).toHaveBeenLastCalledWith(30);
+    expect(buildPageElement).toHaveBeenCalledWith(
+      expect.objectContaining({
+        isForceStatic: false,
+        searchParams: new URLSearchParams("tab=activity"),
+      }),
+    );
+
+    modeSpy.mockRestore();
+    revalidateSpy.mockRestore();
+  });
 });
 
 // The client-side counterpart of `createServerActionNotFoundResponse`: when the
@@ -3784,6 +4490,58 @@ describe("client recognition of unrecognized server actions", () => {
   it("does not throw for a recognized action response", () => {
     // A recognized action returns an ordinary response without the not-found header.
     expect(() => throwOnServerActionNotFound(new Response("ok"), "abc")).not.toThrow();
+  });
+
+  it.each([400, 409] as const)("raises the same error for a %i response", (status) => {
+    expect(() =>
+      throwOnServerActionNotFound(createServerActionNotFoundResponse(status), "abc"),
+    ).toThrow('Server Action "abc" was not found');
+  });
+});
+
+// Next.js answers a malformed action id with 400 and a well-formed id missing
+// from the deployment with 409 (getUnrecognizedActionStatusCode in
+// https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/action-handler.ts).
+// plugin-rsc ids are `<12-hex hash>#<export>` in builds and
+// `<Vite module URL>#<export>` in dev. Any 42-character id is plausible too, as
+// in Next.js' mightBeServerReferenceId (`id.length === 42`):
+// https://github.com/vercel/next.js/blob/canary/packages/next/src/shared/lib/server-reference-info.ts
+describe("unrecognized server action classification", () => {
+  it.each([
+    ["0123456789ab#submit", 409],
+    ["0123456789ab#$$hoist_0_submit", 409],
+    ["/app/actions.ts#submit", 409],
+    ["/app/actions.ts$$cache=1#submit", 409],
+    ["/@fs/home/app/actions.ts#default", 409],
+    ["/@id/__x00__virtual:actions#submit", 409],
+    ["0".repeat(42), 409],
+    ["x#y#z".padEnd(42, "!"), 409],
+    [null, 409],
+    ["", 400],
+    ["123", 400],
+    ["toString", 400],
+    ["0".repeat(41), 400],
+    ["0".repeat(43), 400],
+    ["action-key#submit", 400],
+    ["0123456789AB#submit", 400],
+    ["0123456789ab#", 400],
+    ["0123456789ab#a#b", 400],
+    ["/#submit", 400],
+    ["#submit", 400],
+    ["/app/actions.ts#submit#junk", 400],
+  ] as const)("classifies %j as %i", (actionId, status) => {
+    expect(getUnrecognizedServerActionStatus(actionId)).toBe(status);
+    const response = createServerActionNotFoundResponse(status);
+    expect(response.status).toBe(status);
+    expect(response.headers.get("x-nextjs-action-not-found")).toBe("1");
+    expect(response.headers.get("content-type")).toBe("text/plain");
+  });
+
+  it("answers with Next.js' generic bodies", async () => {
+    expect(await createServerActionNotFoundResponse(400).text()).toBe(
+      "Invalid Server Action request.",
+    );
+    expect(await createServerActionNotFoundResponse(409).text()).toBe("Server Action unavailable.");
   });
 });
 
@@ -3887,7 +4645,7 @@ describe("server reference module loading", () => {
     };
     const waitUntil = vi.fn();
     const formData = new FormData();
-    formData.set("$ACTION_ID_test", "");
+    formData.set("$ACTION_ID_0123456789ab#test", "");
     const request = kind === "progressive" ? createMultipartRequest() : createFetchActionRequest();
 
     const handled = runWithRequestContext(
@@ -3927,7 +4685,7 @@ describe("server reference module loading", () => {
   it("decodes progressive action references outside the caller's request", async () => {
     const request = createMultipartRequest({ cookie: "session=first-caller" });
     const formData = new FormData();
-    formData.set("$ACTION_ID_test", "");
+    formData.set("$ACTION_ID_0123456789ab#test", "");
     const observed: Record<string, string> = {};
 
     await runAsCaller(request, () =>

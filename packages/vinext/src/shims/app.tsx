@@ -91,6 +91,11 @@ async function appGetInitialProps({ Component, ctx }: AppContext): Promise<AppIn
   return { pageProps };
 }
 
+// `next/app` is CommonJS in Next.js with `__esModule` set
+// (packages/next/dist/pages/_app.js), so a CommonJS dependency's
+// `__importDefault(require("next/app")).default` is the `App` class.
+export const __esModule = true;
+
 export default class App<P = any, CP = any, S = any> extends React.Component<P & AppProps<CP>, S> {
   static origGetInitialProps = appGetInitialProps;
   static getInitialProps = appGetInitialProps;

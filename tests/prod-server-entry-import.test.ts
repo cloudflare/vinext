@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -23,7 +24,7 @@ import {
  *
  * 2. Re-importing the same path after a rebuild (test suites rebuilding a
  *    fixture to the same output path within one process) must still load the
- *    fresh build, not Node's cached copy — the reason the `?t=` query
+ *    fresh build, not Node's cached copy — the reason the `?vinext-rebuild=` query
  *    existed in the first place.
  *
  * The URL choice is asserted via resolveServerEntryImportUrl: Node's
@@ -109,7 +110,7 @@ describe("server entry import URL resolution", () => {
     const rebuiltMtime = fs.statSync(entryPath).mtimeMs;
 
     const secondBuildUrl = resolveServerEntryImportUrl(entryPath);
-    expect(secondBuildUrl).toBe(`${firstBuildUrl}?t=${rebuiltMtime}`);
+    expect(secondBuildUrl).toBe(`${firstBuildUrl}?vinext-rebuild=${rebuiltMtime}`);
 
     // Importing again without another rebuild keeps the busted URL stable,
     // so the rebuilt module instance is reused rather than re-evaluated or
@@ -137,7 +138,7 @@ describe("server entry import URL resolution", () => {
     const bumped = new Date(Date.now() + 10_000);
     fs.utimesSync(entryPath, bumped, bumped);
 
-    expect(resolveServerEntryImportUrl(entryPath)).toContain("?t=");
+    expect(resolveServerEntryImportUrl(entryPath)).toContain("?vinext-rebuild=");
     rememberCurrentServerEntryImportMtime(entryPath);
     expect(resolveServerEntryImportUrl(entryPath)).toBe(firstBuildUrl);
   });
@@ -158,6 +159,34 @@ describe("server entry import URL resolution", () => {
     const chunk = await import(pathToFileURL(fs.realpathSync.native(chunkPath)).href);
     expect(chunk.state).toBe(entry.state);
     expect(chunk.state.ready).toBe(true);
+  });
+
+  it("refreshes the output root's build values for a rebuilt nested entry", async () => {
+    const dir = makeTmpDir();
+    const fixtureDir = path.resolve(import.meta.dirname, "fixtures/prod-server-nested-entry");
+    fs.cpSync(fixtureDir, dir, { recursive: true });
+    const serverDir = path.join(dir, "server");
+    const entryPath = path.join(serverDir, "entries", "index.js");
+    const leafPath = path.join(serverDir, "__vinext_build_values.js");
+    const buildTime = new Date("2026-01-01T00:00:00Z");
+    fs.utimesSync(leafPath, buildTime, buildTime);
+
+    expect((await importServerEntryModule(entryPath, serverDir)).readBuildId()).toBe("first");
+
+    // Rebuild to the same path: only the fixed-name leaf's contents change.
+    // The entry keeps its bytes and mtime, and the leaf keeps its mtime too.
+    fs.copyFileSync(path.join(dir, "rebuild", "__vinext_build_values.js"), leafPath);
+    fs.utimesSync(leafPath, buildTime, buildTime);
+
+    // Concurrent imports after the rebuild all wait for the refresh.
+    const builds = await Promise.all(
+      [0, 1].map(() =>
+        importServerEntryModule(entryPath, serverDir).then((entry) => entry.readBuildId()),
+      ),
+    );
+    expect(builds).toEqual(["second", "second"]);
+    // The entry is evaluated again, so its top-level reads see the new values.
+    expect((await importServerEntryModule(entryPath, serverDir)).buildId).toBe("second");
   });
 
   it("rebinds require relative to each ESM server entry", async () => {
@@ -187,5 +216,31 @@ describe("server entry import URL resolution", () => {
     ]);
     expect(first.loaded).toBe("first entry");
     expect(second.loaded).toBe("second entry");
+  });
+
+  it("requires a rebuild's own CommonJS modules", async () => {
+    const dir = makeTmpDir();
+    const builds = path.resolve(import.meta.dirname, "fixtures/prod-server-rebuild/commonjs");
+    const entryPath = path.join(dir, "entry.mjs");
+    function copyBuild(build: string, mtime: Date): void {
+      fs.cpSync(path.join(builds, build), dir, { recursive: true });
+      fs.utimesSync(entryPath, mtime, mtime);
+    }
+
+    copyBuild("build-1", new Date("2026-01-01T00:00:00Z"));
+    const first = await importServerEntryModule(entryPath);
+    expect([first.loaded, first.dependency]).toEqual(["first", "first"]);
+
+    // Rebuild to the same path: the output's own CommonJS module is loaded
+    // again, while a package below it stays the instance already loaded.
+    copyBuild("build-2", new Date("2026-01-02T00:00:00Z"));
+    const second = await importServerEntryModule(entryPath);
+    expect([second.loaded, second.dependency]).toEqual(["second", "first"]);
+
+    // Importing the rebuilt entry again keeps the instance its graph loaded:
+    // the entry and a later require() share it.
+    const again = await importServerEntryModule(entryPath);
+    expect(again).toBe(second);
+    expect(createRequire(entryPath)("./entry-relative.cjs")).toBe(second.local);
   });
 });

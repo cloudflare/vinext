@@ -16,6 +16,7 @@ import { buildCacheStateHeaders } from "./cache-headers.js";
 import { isrCacheControl, type ISRCacheEntry, type IsrWritePolicy } from "./isr-cache.js";
 import type { PagesPreviewData } from "./pages-preview.js";
 import {
+  applyPagesPrerenderRevalidateHeader,
   generatePagesETag,
   isPagesStreamingBot,
   rendersPagesNotModified,
@@ -32,13 +33,22 @@ import {
   type PagesGetInitialPropsRouter,
 } from "./pages-get-initial-props.js";
 import { buildNextDataPropsJsonResponse } from "./pages-data-route.js";
-import { NEXTJS_CACHE_HEADER, NEXTJS_DEPLOYMENT_ID_HEADER } from "./headers.js";
+import {
+  NEXTJS_CACHE_HEADER,
+  NEXTJS_DEPLOYMENT_ID_HEADER,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+} from "./headers.js";
 import { isSerializableProps } from "./pages-serializable-props.js";
 import { isBotUserAgent } from "../utils/html-limited-bots.js";
 import { isUnknownRecord } from "../utils/record.js";
 import { isDangerousScheme } from "vinext/shims/url-safety";
 import { pagesPathCacheTag } from "./pages-cache-tag.js";
 import { tracePagesData, tracePagesDocument } from "./pages-execution-tracing.js";
+import {
+  assertPagesStaticPathsUsage,
+  callPagesStaticPaths,
+  rendersPagesStaticPathsUsageCheck,
+} from "./pages-static-paths-usage.js";
 
 export type PagesRedirectResult = {
   destination: string;
@@ -187,10 +197,9 @@ export function mergePagesDataProps(
 
 export type PagesPageModule = {
   default?: unknown;
-  getStaticPaths?: (context: {
-    locales: string[];
-    defaultLocale: string;
-  }) => Promise<PagesStaticPathsResult> | PagesStaticPathsResult;
+  // Any value: a truthy export that isn't a function fails the request
+  // (`callPagesStaticPaths`), as Next.js does.
+  getStaticPaths?: unknown;
   /**
    * Pages Router data-fetching context.
    *
@@ -261,7 +270,8 @@ export type ResolvePagesPageDataOptions = {
   /** Build-time default locale, which can differ from a domain's render default. */
   staticPathsDefaultLocale?: string;
   isrCacheKey: (router: string, pathname: string) => string;
-  isrGet: (key: string) => Promise<ISRCacheEntry | null>;
+  /** `ctx.autoExport` marks the lookup of an automatically static page's prerendered HTML. */
+  isrGet: (key: string, ctx?: { autoExport?: boolean }) => Promise<ISRCacheEntry | null>;
   hasPrerenderedPages?: boolean;
   isrSet: (
     key: string,
@@ -278,6 +288,8 @@ export type ResolvePagesPageDataOptions = {
    * `.nextjs-ref/packages/next/src/server/render.tsx`.
    */
   isBuildTimePrerendering?: boolean;
+  /** Whether the page renders on the edge runtime (`isEdgeRuntimePage`). */
+  isEdgeRuntime?: boolean;
   validatePropsSerialization?: boolean;
   /**
    * When true, this dispatch was triggered by an on-demand revalidation
@@ -301,6 +313,12 @@ export type ResolvePagesPageDataOptions = {
    * fallback path. Mirrors Next.js `unstable_onlyGenerated`.
    */
   revalidateOnlyGenerated?: boolean;
+  /**
+   * This `fallback: false` page already rejected the path during this request,
+   * and routing found nothing else to answer it. Return the rejection without
+   * calling `getStaticPaths()` again.
+   */
+  knownNoFallbackRejection?: boolean;
   /**
    * Set when a cache adapter regenerates an entry it stores for this build.
    * The stored entry proves the path was admitted, so `getStaticPaths()` is
@@ -409,10 +427,19 @@ type ResolvePagesPageDataResponseResult = {
   response: Response;
   /** False when an on-demand request must be reported as a failed revalidation. */
   onDemandRevalidateSuccess?: boolean;
+  /** See {@link ResolvePagesPageDataNotFoundResult.noFallback}. */
+  noFallback?: true;
 };
 
 type ResolvePagesPageDataNotFoundResult = {
   kind: "notFound";
+  /**
+   * The path is not one of this `fallback: false` page's static paths. Next.js
+   * throws `NoFallbackError` here and routes the request to the next matching
+   * dynamic route (pages-handler.ts, router-server.ts); this 404 answers only
+   * when no other route matches.
+   */
+  noFallback?: true;
   /** Headers set by getServerSideProps before it returned notFound. */
   responseHeaders?: Record<string, string | number | boolean | string[]>;
   /** Current getStaticProps cache lifetime, when this is an SSG result. */
@@ -467,6 +494,23 @@ function buildPagesNotFoundResult(
   };
 }
 
+/**
+ * Write a Pages res header the way Node sends it: an array sends one header
+ * line per item, so `[]` sends none.
+ */
+export function setPagesResponseHeader(
+  headers: Headers,
+  name: string,
+  value: string | number | boolean | string[],
+): void {
+  headers.delete(name);
+  if (!Array.isArray(value)) {
+    headers.set(name, String(value));
+    return;
+  }
+  for (const item of value) headers.append(name, String(item));
+}
+
 export function mergePagesNotFoundSourceHeaders(
   response: Response,
   sourceHeaders: Record<string, string | number | boolean | string[]> | undefined,
@@ -476,14 +520,7 @@ export function mergePagesNotFoundSourceHeaders(
   const headers = new Headers(response.headers);
 
   for (const [name, value] of Object.entries(sourceHeaders)) {
-    const lowerName = name.toLowerCase();
-    if (lowerName === "set-cookie") {
-      headers.delete("set-cookie");
-      const cookies = Array.isArray(value) ? value : [value];
-      for (const cookie of cookies) headers.append("set-cookie", String(cookie));
-    } else {
-      headers.set(name, Array.isArray(value) ? value.join(", ") : String(value));
-    }
+    setPagesResponseHeader(headers, name, value);
   }
 
   return new Response(response.body, {
@@ -510,6 +547,7 @@ function applyPagesTerminalMissHeaders(
   for (const [name, value] of Object.entries(buildCacheStateHeaders("MISS"))) {
     response.headers.set(name, value);
   }
+  applyPagesPrerenderRevalidateHeader(response.headers, revalidateSeconds);
   return response;
 }
 
@@ -734,6 +772,16 @@ async function loadPagesAppInitialRenderProps(
 }
 
 /**
+ * Marks a plain 500 for a page that could not render, so the prerenderer can
+ * tell it apart from the custom `/500` page answering with its own status.
+ */
+export function markPagesPrerenderRenderError(headers: Headers): void {
+  if (typeof process !== "undefined" && process.env && process.env.VINEXT_PRERENDER === "1") {
+    headers.set(VINEXT_PRERENDER_RENDER_ERROR_HEADER, "1");
+  }
+}
+
+/**
  * Build the response for a `getServerSideProps` / `getStaticProps`
  * `{ redirect }` result.
  *
@@ -769,6 +817,7 @@ function buildPagesRedirectResponse(
   props: PagesRenderProps = { pageProps: {} },
   method: "getStaticProps" | "getServerSideProps" = "getStaticProps",
   responseHeaders?: Headers,
+  dataStatus?: number,
 ): Response {
   const resolved = resolvePagesRedirect(redirect, {
     method,
@@ -788,6 +837,7 @@ function buildPagesRedirectResponse(
     if (options.deploymentId) {
       headers.set(NEXTJS_DEPLOYMENT_ID_HEADER, options.deploymentId);
     }
+    markPagesPrerenderRenderError(headers);
     return new Response("Invalid redirect destination", { status: 500, headers });
   }
 
@@ -798,7 +848,10 @@ function buildPagesRedirectResponse(
     if (options.deploymentId) {
       headers.set(NEXTJS_DEPLOYMENT_ID_HEADER, options.deploymentId);
     }
-    return buildNextDataPropsJsonResponse(redirectProps, options.safeJsonStringify, { headers });
+    return buildNextDataPropsJsonResponse(redirectProps, options.safeJsonStringify, {
+      headers,
+      status: dataStatus,
+    });
   }
 
   const location = resolvePagesRedirectLocation(resolved, options.basePath);
@@ -1115,6 +1168,16 @@ function finalizeCachedPagesResponse(
 export async function resolvePagesPageData(
   options: ResolvePagesPageDataOptions,
 ): Promise<ResolvePagesPageDataResult> {
+  if (
+    rendersPagesStaticPathsUsageCheck(
+      options.pageModule,
+      options.isEdgeRuntime === true,
+      options.isBuildTimePrerendering === true,
+    )
+  ) {
+    assertPagesStaticPathsUsage(options.pageModule, options.routePattern, options.route.isDynamic);
+  }
+
   // Next.js passes `params: null` (effectively) to gSSP/gSP context for
   // non-dynamic routes — see render.tsx's `...(pageIsDynamic ? { params } : undefined)`.
   // Internal bookkeeping (route param hydration, ISR HTML, getStaticPaths
@@ -1123,6 +1186,10 @@ export async function resolvePagesPageData(
   const userFacingParams: Record<string, unknown> | null = options.route.isDynamic
     ? options.params
     : null;
+  // Next.js answers a `/500` data request with the page's HTML document:
+  // "if we are rendering the error page it's not a data request anymore".
+  // Its notFound and redirect results still use the data protocol.
+  const sendsPagePropsJson = options.isDataReq === true && options.routePattern !== "/500";
 
   // Set when `getStaticPaths: { fallback: true }` is configured and the
   // requested path is NOT in the pre-rendered list. When true, we render the
@@ -1147,10 +1214,11 @@ export async function resolvePagesPageData(
   ) {
     const cached = await options.isrGet(
       options.isrCacheKey("pages", options.isrCachePathname ?? options.routeUrl.split("?")[0]),
+      { autoExport: true },
     );
     const value = cached?.value.value;
     if (cached && !cached.isStale && !cached.isExpired && value?.kind === "PAGES") {
-      const response = options.isDataReq
+      const response = sendsPagePropsJson
         ? applyCachedPagesRepresentationHeaders(
             buildNextDataPropsJsonResponse(
               normalizePagesRenderProps(value.pageData as Record<string, unknown>),
@@ -1176,7 +1244,7 @@ export async function resolvePagesPageData(
       return finalizeCachedPagesResponse(
         response,
         options,
-        options.isDataReq ? undefined : value.html,
+        sendsPagePropsJson ? undefined : value.html,
       );
     }
   }
@@ -1213,21 +1281,30 @@ export async function resolvePagesPageData(
   }
 
   // Draft mode bypasses the fallback gate entirely, as Next.js does
-  // (`hasStaticPaths && !isDraftMode` in pages-handler.ts).
+  // (`hasStaticPaths && !isDraftMode` in pages-handler.ts, where
+  // `hasStaticPaths = Boolean(getStaticPaths)`). Any truthy export is called,
+  // so one that isn't a function fails the request, as `next build` fails.
+  // An edge page keeps its previous behaviour (only a function is called):
+  // Next.js never calls the export for one on request (next-server.ts runs it
+  // as an edge function, and build/templates/edge-ssr.ts passes only
+  // getServerSideProps to the render).
   if (
     !hasStoredEntry &&
     previewData === false &&
-    typeof options.pageModule.getStaticPaths === "function" &&
-    options.route.isDynamic
+    options.pageModule.getStaticPaths &&
+    options.route.isDynamic &&
+    (options.isEdgeRuntime !== true || typeof options.pageModule.getStaticPaths === "function")
   ) {
     const staticPathsI18n = {
       ...options.i18n,
       defaultLocale: options.staticPathsDefaultLocale ?? options.i18n.defaultLocale,
     };
-    const pathsResult = await options.pageModule.getStaticPaths({
-      locales: options.i18n.locales ?? [],
-      defaultLocale: staticPathsI18n.defaultLocale ?? "",
-    });
+    const pathsResult = options.knownNoFallbackRejection
+      ? { paths: [], fallback: false as const }
+      : await callPagesStaticPaths<PagesStaticPathsResult>(options.pageModule.getStaticPaths, {
+          locales: options.i18n.locales ?? [],
+          defaultLocale: staticPathsI18n.defaultLocale ?? "",
+        });
     const fallback = pathsResult?.fallback ?? false;
     const paths = pathsResult?.paths ?? [];
     const routeParams = getPagesRouteParams(options.routePattern);
@@ -1247,12 +1324,13 @@ export async function resolvePagesPageData(
           kind: "response",
           response: new Response("This page could not be found", { status: 404 }),
           onDemandRevalidateSuccess: false,
+          noFallback: true,
         };
       }
       // For data requests (`/_next/data/...json`), return a JSON-shaped 404
       // so the client router can `res.json()` without blowing up — matches
       // Next.js' behavior. HTML navigations still get the configured 404 page.
-      return buildPagesNotFoundResult(options);
+      return { ...buildPagesNotFoundResult(options), noFallback: true };
     }
 
     // Render the fallback shell for unlisted paths under `fallback: true`.
@@ -1398,6 +1476,9 @@ export async function resolvePagesPageData(
           renderProps,
           "getServerSideProps",
           responseHeaders,
+          // Next.js ends a data redirect on the same res getServerSideProps
+          // wrote, so a status it set there is kept.
+          res.statusCode,
         ),
       };
     }
@@ -1575,7 +1656,7 @@ export async function resolvePagesPageData(
           options,
         );
       }
-      if (options.isDataReq && cachedValue?.kind === "PAGES") {
+      if (sendsPagePropsJson && cachedValue?.kind === "PAGES") {
         const response = buildNextDataPropsJsonResponse(
           normalizePagesRenderProps(cachedValue.pageData as Record<string, unknown>),
           options.safeJsonStringify,
@@ -1604,7 +1685,7 @@ export async function resolvePagesPageData(
       cached &&
       !cached.isStale &&
       !options.scriptNonce &&
-      !options.isDataReq &&
+      !sendsPagePropsJson &&
       previewData === false
     ) {
       const hitResponse = buildPagesCacheResponse(
@@ -1614,7 +1695,7 @@ export async function resolvePagesPageData(
         undefined,
         options.expireSeconds,
         cached.value.cacheControl,
-        cachedValue.status,
+        options.statusCode ?? cachedValue.status,
         cachedValue.headers,
       );
       return finalizeCachedPagesResponse(hitResponse, options, cachedValue.html);
@@ -1630,7 +1711,7 @@ export async function resolvePagesPageData(
       (cachedValue === null ||
         cachedRedirect !== null ||
         isLegacyCachedNotFound ||
-        options.isDataReq)
+        sendsPagePropsJson)
     ) {
       scheduleStaleRegeneration();
       if (cachedValue === null)
@@ -1672,7 +1753,7 @@ export async function resolvePagesPageData(
       cached.isStale &&
       !cached.isExpired &&
       !options.scriptNonce &&
-      !options.isDataReq &&
+      !sendsPagePropsJson &&
       previewData === false
     ) {
       scheduleStaleRegeneration();
@@ -1684,7 +1765,7 @@ export async function resolvePagesPageData(
         undefined,
         options.expireSeconds,
         cached.value.cacheControl,
-        cachedValue.status,
+        options.statusCode ?? cachedValue.status,
         cachedValue.headers,
       );
       return finalizeCachedPagesResponse(staleResponse, options, cachedValue.html);
@@ -1875,7 +1956,7 @@ export async function resolvePagesPageData(
   }
 
   // The HTML render stores the entry and returns the sent response itself.
-  if (options.isDataReq) {
+  if (sendsPagePropsJson) {
     const sentResponse = await takeSentResponse();
     if (sentResponse) return sentResponse;
   }

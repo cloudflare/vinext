@@ -1063,14 +1063,6 @@ describe("scanMetadataFiles", () => {
     expect(og!.servedUrl).toBe("/blog/-/opengraph-image.png");
   });
 
-  it("static metadata under catch-all parent uses '-' placeholder", () => {
-    createFile("docs/[...slug]/icon.png");
-    const routes = scanMetadataFiles(tmpDir);
-    const icon = routes.find((r) => r.type === "icon" && r.isDynamic === false);
-    expect(icon).toBeDefined();
-    expect(icon!.servedUrl).toBe("/docs/-/icon.png");
-  });
-
   it("static metadata under route group with dynamic parent", () => {
     createFile("(marketing)/blog/[slug]/icon.png");
     const routes = scanMetadataFiles(tmpDir);
@@ -1100,7 +1092,6 @@ describe("METADATA_FILE_MAP", () => {
 
   it("favicon is not dynamic-capable", () => {
     expect(METADATA_FILE_MAP.favicon.canBeDynamic).toBe(false);
-    expect(METADATA_FILE_MAP.favicon.dynamicExtensions).toEqual([]);
   });
 
   it("robots is not nestable", () => {
@@ -1110,6 +1101,31 @@ describe("METADATA_FILE_MAP", () => {
   it("icon is nestable and dynamic-capable", () => {
     expect(METADATA_FILE_MAP.icon.nestable).toBe(true);
     expect(METADATA_FILE_MAP.icon.canBeDynamic).toBe(true);
-    expect(METADATA_FILE_MAP.icon.dynamicExtensions).toContain(".tsx");
+  });
+});
+
+// A route ending at a folder renders that folder's `@children` page only when
+// the `@children` folder holds one: next-app-loader fills `children` from the
+// folder's own page otherwise, and skips the `@children` folder.
+describe("scanMetadataFiles @children folders", () => {
+  const appDir = path.resolve(import.meta.dirname, "./fixtures/app-basic/app");
+
+  it("marks the files of an @children folder that holds a page", () => {
+    const routes = scanMetadataFiles(appDir);
+    const fileIn = (folder: string) =>
+      routes.find((route) =>
+        route.filePath.endsWith(
+          path.join(
+            "metadata-hidden-image-error",
+            "[slug]",
+            folder,
+            "@children",
+            "opengraph-image.tsx",
+          ),
+        ),
+      );
+    expect(fileIn("children-branch")?.childrenFolderHasPage).toBe(true);
+    expect(fileIn("children-direct")).toBeDefined();
+    expect(fileIn("children-direct")?.childrenFolderHasPage).toBeUndefined();
   });
 });

@@ -1,15 +1,21 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { stripVTControlCharacters } from "node:util";
+import { version as viteVersion } from "vite";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { getLockfilePath, readLockfile } from "../packages/vinext/src/server/dev-lockfile.js";
+import { supportsNativeCommandLock } from "../packages/vinext/src/utils/vite-version.js";
+import { sendSignal, spawnNode } from "./signals.js";
 
 const CLI_PATH = path.resolve(import.meta.dirname, "../packages/vinext/dist/cli.js");
 const VINEXT_ENTRY_URL = pathToFileURL(
   path.resolve(import.meta.dirname, "../packages/vinext/dist/index.js"),
 ).href;
+const HAS_NATIVE_COMMAND_LOCK = supportsNativeCommandLock(viteVersion);
 const roots: string[] = [];
 let child: ChildProcess | undefined;
 
@@ -36,7 +42,9 @@ function writeProject(root: string, configPath = "vite.config.ts"): void {
   write(
     root,
     configPath,
-    `import vinext from ${JSON.stringify(VINEXT_ENTRY_URL)};\nexport default { plugins: [vinext()] };\n`,
+    // A cache inside the root: Vite's default resolves through the symlinked
+    // node_modules to the workspace's, which parallel test files share.
+    `import vinext from ${JSON.stringify(VINEXT_ENTRY_URL)};\nexport default { cacheDir: ".vite-cache", plugins: [vinext()] };\n`,
   );
 }
 
@@ -50,8 +58,32 @@ async function waitFor<T>(read: () => T | undefined, timeoutMs = 10_000): Promis
   throw new Error("Timed out waiting for vinext proxy state");
 }
 
+function waitForDevUrl(proc: ChildProcess, root: string): Promise<string> {
+  let output = "";
+  function capture(chunk: Buffer): void {
+    output += chunk.toString();
+  }
+  proc.stdout?.on("data", capture);
+  proc.stderr?.on("data", capture);
+  return waitFor(() => {
+    if (proc.exitCode !== null || proc.signalCode !== null) {
+      throw new Error(`vinext dev exited before listening: ${output}`);
+    }
+    // Vite 8.4 owns the dev lock, so vinext no longer writes its own URL file.
+    if (HAS_NATIVE_COMMAND_LOCK) {
+      return /Local:\s+(http:\/\/\S+\/)/.exec(stripVTControlCharacters(output))?.[1];
+    }
+    const current = readLockfile(getLockfilePath(root));
+    return current && current.port > 0 ? current.appUrl : undefined;
+  });
+}
+
 afterEach(async () => {
-  if (child?.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+  if (child?.exitCode === null && child.signalCode === null) {
+    const exited = once(child, "exit");
+    child.kill("SIGTERM");
+    await exited;
+  }
   child = undefined;
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
@@ -80,6 +112,8 @@ describe("thin vinext command proxies", () => {
     expect(result.stderr).toContain(`[vinext] ${flag.split("=", 1)[0]} is no longer supported`);
     expect(result.stderr).toContain(guidance);
     expect(result.stderr).not.toContain("Unknown option");
+    // `next build` frames a failed build with this line (next-build.ts).
+    expect(result.stderr.includes("> Build error occurred")).toBe(command === "build");
   });
 
   it("does not change native Vite command errors", () => {
@@ -130,7 +164,7 @@ export const loaded = true;
         `
 import "./config-env.ts";
 import vinext from ${JSON.stringify(VINEXT_ENTRY_URL)};
-export default { plugins: [vinext()] };
+export default { cacheDir: ".vite-cache", plugins: [vinext()] };
 `,
       );
       const env = { ...process.env };
@@ -150,11 +184,8 @@ export default { plugins: [vinext()] };
           stdio: "pipe",
           env,
         });
-        const info = await waitFor(() => {
-          const current = readLockfile(getLockfilePath(root));
-          return current && current.port > 0 ? current : undefined;
-        });
-        const response = await fetch(info.appUrl);
+        const appUrl = await waitForDevUrl(child, root);
+        const response = await fetch(appUrl);
         expect(await response.text()).toContain("proxy");
       }
     },
@@ -267,6 +298,7 @@ export default { plugins: [vinext()] };
     expect(result.status).toBe(1);
     expect(result.stderr).toContain("No Vite config was found for this project");
     expect(result.stderr).toContain("Run `vinext init`");
+    expect(result.stderr).toContain("> Build error occurred");
   });
 
   it.each(["--help", "--help=true"])("delegates %s to Vite without requiring a config", (flag) => {
@@ -629,16 +661,10 @@ export default { plugins: [vinext()] };
   it("serves configured projects and forwards termination to Vite", async () => {
     const root = createRoot();
     writeProject(root);
-    child = spawn(process.execPath, [CLI_PATH, "dev", "--port", "0", "--clearScreen", "false"], {
-      cwd: root,
-      stdio: "pipe",
-    });
+    child = spawnNode([CLI_PATH, "dev", "--port", "0", "--clearScreen", "false"], { cwd: root });
 
-    const info = await waitFor(() => {
-      const current = readLockfile(getLockfilePath(root));
-      return current && current.port > 0 ? current : undefined;
-    });
-    const response = await fetch(info.appUrl);
+    const appUrl = await waitForDevUrl(child, root);
+    const response = await fetch(appUrl);
     expect(response.status).toBe(200);
     expect(await response.text()).toContain("proxy");
 
@@ -647,11 +673,12 @@ export default { plugins: [vinext()] };
         child!.once("exit", (code, signal) => resolve({ code, signal }));
       },
     );
-    child.kill("SIGTERM");
+    sendSignal(child, "SIGTERM");
     const result = await exited;
     child = undefined;
 
     expect(result.signal === "SIGTERM" || result.code === 0 || result.code === 143).toBe(true);
+    await expect(fetch(appUrl)).rejects.toThrow();
     await waitFor(() => (fs.existsSync(getLockfilePath(root)) ? undefined : true));
   }, 60_000);
 });
@@ -673,7 +700,7 @@ describe("vinext init", () => {
     expect(result.status, result.stderr).toBe(0);
     expect(fs.existsSync(path.join(root, "vite.config.ts"))).toBe(true);
     const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf-8"));
-    expect(pkg.devDependencies).toMatchObject({ vite: "latest", "@vitejs/plugin-react": "latest" });
+    expect(pkg.devDependencies).toMatchObject({ vite: "^8", "@vitejs/plugin-react": "latest" });
     expect(fs.existsSync(path.join(root, "node_modules"))).toBe(false);
   });
 });

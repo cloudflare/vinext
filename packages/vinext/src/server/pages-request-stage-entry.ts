@@ -15,18 +15,28 @@ import {
   DEFAULT_DEVICE_SIZES,
   DEFAULT_IMAGE_SIZES,
   handleConfiguredImageOptimization,
+  internalResponseStatusOnly,
   isImageOptimizationPath,
   isImageSourceBodyStatus,
+  isRouteImageSourceStatus,
+  routeResponseImageSource,
 } from "./image-optimization.js";
 import type { ImageConfig } from "./image-optimization.js";
 import {
   attachRequestCfMetadata,
-  cloneRequestWithHeaders,
   cloneRequestWithUrl,
   filterInternalHeaders,
   guardProtocolRelativeUrl,
+  haveSameHeaders,
+  canonicalizeRequestPathname,
+  canonicalizeRequestUrl,
+  stripRequestUrlFragment,
+  withRequestHeaders,
 } from "./request-pipeline.js";
 import { notFoundStaticAssetResponse } from "./http-error-responses.js";
+import { withRequestStageBypassCacheState } from "./cache-headers.js";
+import { isExternalUrl } from "../utils/external-url.js";
+import { applyMiddlewareResponseHeadersToRequest } from "../utils/middleware-request-headers.js";
 import { assetPrefixPathname, isNextStaticPath } from "../utils/asset-prefix.js";
 import { resolveClientBuildFile } from "./client-build-files.js";
 import { createStaticAssetRequest } from "./worker-utils.js";
@@ -37,6 +47,7 @@ import {
   VINEXT_CACHEABILITY_PROBE_HEADER,
   VINEXT_CACHEABILITY_PROBE_QUERY_PARAM,
   VINEXT_EXPECTED_WORKER_VERSION_HEADER,
+  VINEXT_PAGES_NO_FALLBACK_HEADER,
   VINEXT_PRERENDER_SECRET_HEADER,
   VINEXT_REVALIDATE_HOST_HEADER,
 } from "./headers.js";
@@ -55,10 +66,17 @@ import {
   validateCdnRequest,
 } from "./cache-control.js";
 import {
+  createSharedPagesPageCacheIdentity,
   PAGES_RESPONSE_STAGE_PROTOCOL_VERSION,
   type DispatchWorkerResponseStage,
+  type PagesPageResponseStageProps,
   type WorkerResponseStageProps,
 } from "./worker-stages.js";
+import {
+  adapterUsesSharedCacheIdentity,
+  pagesCacheIdentityOrigin,
+  pagesPageSharesAcrossHosts,
+} from "./shared-cache-identity.js";
 import { getPagesResponseStageCacheDisposition } from "./pages-response-stage.js";
 import type {
   VinextAssetFetcher,
@@ -70,6 +88,7 @@ import {
   createWorkerPrerenderDiscoveryContext,
   createWorkerPrerenderReadinessResponse,
   isWorkerPrerenderDiscoveryPath,
+  workerCapabilityMatches,
 } from "./worker-prerender-discovery.js";
 import {
   consumePagesResponseStagePolicyOwner,
@@ -79,7 +98,10 @@ import {
 } from "./response-stage-policy.js";
 import type { WorkerCacheabilityProbeRoute } from "./cacheability-request.js";
 import { traceFrameworkRequest } from "./request-tracing.js";
-import { CACHEABILITY_REQUEST_STATE } from "vinext/shims/cacheability-classification";
+import {
+  CACHEABILITY_REQUEST_STATE,
+  type RouteCacheabilityState,
+} from "vinext/shims/cacheability-classification";
 import { getExplicitCdnCacheAdapter } from "vinext/shims/cdn-cache-state";
 
 // @ts-expect-error -- virtual module resolved by vinext at build time
@@ -106,6 +128,24 @@ export type PagesWorkerExecutionContext = {
   cache?: unknown;
 } & VinextRequestStageContext;
 
+/** The page handler's `fallback: false` rejection, which routing resumes past. */
+function isPagesNoFallbackRejection(props: WorkerResponseStageProps, response: Response): boolean {
+  return (
+    props.kind === "pages-page" &&
+    props.renderOptions?.reportNoFallback === true &&
+    response.status === 404 &&
+    response.headers.has(VINEXT_PAGES_NO_FALLBACK_HEADER)
+  );
+}
+
+/** A copy of `ctx` without the request's cacheability probe or admission state. */
+function withoutCacheabilityState(ctx: ExecutionContextLike): ExecutionContextLike {
+  if (!Reflect.has(ctx, CACHEABILITY_REQUEST_STATE)) return ctx;
+  const copy: ExecutionContextLike = Object.assign(Object.create(Object.getPrototypeOf(ctx)), ctx);
+  Reflect.deleteProperty(copy, CACHEABILITY_REQUEST_STATE);
+  return copy;
+}
+
 type PagesStageRuntimeDispatch = (
   request: Request,
   props: WorkerResponseStageProps,
@@ -114,16 +154,20 @@ type PagesStageRuntimeDispatch = (
   ctx: ExecutionContextLike,
 ) => Promise<Response>;
 
-function haveSameHeaders(first: Headers, second: Headers): boolean {
-  const firstEntries = [...first];
-  const secondEntries = [...second];
-  return (
-    firstEntries.length === secondEntries.length &&
-    firstEntries.every(
-      ([name, value], index) =>
-        name === secondEntries[index]?.[0] && value === secondEntries[index]?.[1],
-    )
-  );
+/**
+ * Whether middleware's request-header overrides changed the request. Next.js
+ * also copies ordinary middleware response headers onto the request; like a
+ * client's own headers, those do not opt the render out of the shared stage.
+ */
+function hasRequestHeaderOverrides(
+  originalHeaders: Headers,
+  requestHeaders: Headers,
+  middlewareResponseHeaders: Headers | undefined,
+): boolean {
+  const expectedHeaders = middlewareResponseHeaders
+    ? applyMiddlewareResponseHeadersToRequest(originalHeaders, middlewareResponseHeaders)
+    : originalHeaders;
+  return !haveSameHeaders(expectedHeaders, requestHeaders);
 }
 
 function captureOuterResponsePolicyHeaders(
@@ -178,10 +222,14 @@ const configHeaders = vinextConfig?.headers ?? [];
 const imageConfig: ImageConfig | undefined = vinextConfig?.images
   ? {
       qualities: vinextConfig.images.qualities,
+      localPatterns: vinextConfig.images.localPatterns,
       dangerouslyAllowSVG: vinextConfig.images.dangerouslyAllowSVG,
       dangerouslyAllowLocalIP: vinextConfig.images.dangerouslyAllowLocalIP,
       contentDispositionType: vinextConfig.images.contentDispositionType,
       contentSecurityPolicy: vinextConfig.images.contentSecurityPolicy,
+      minimumCacheTTL: vinextConfig.images.minimumCacheTTL,
+      maximumResponseBody: vinextConfig.images.maximumResponseBody,
+      maximumRedirects: vinextConfig.images.maximumRedirects,
     }
   : undefined;
 
@@ -262,6 +310,8 @@ function handleRequest(
   defaultHostRuntime: "node" | "worker",
   assets: VinextAssetFetcher | undefined,
 ): Promise<Response> {
+  // Multi-stage Node adapters can keep a `#fragment` sent on the request line.
+  request = stripRequestUrlFragment(request);
   const url = new URL(request.url);
   const trace = async () => {
     await pagesEntry.__ensureInstrumentation?.(platformCtx);
@@ -279,7 +329,7 @@ function handleRequest(
       getStatus: (response) => response?.status,
       headers: request.headers,
       method: request.method,
-      target: url.pathname + url.search,
+      target: canonicalizeRequestPathname(url.pathname) + url.search,
     });
   };
   return platformCtx &&
@@ -363,14 +413,48 @@ async function handleRequestImpl(
       stageEnv,
       stageCtx,
     ) => {
-      responseStageDispatched = true;
-      return dispatchResponseStage(stageRequest, props, options, stageEnv, stageCtx);
+      const dispatched = dispatchResponseStage(stageRequest, props, options, stageEnv, stageCtx);
+      // A `fallback: false` rejection is internal transport: routing resumes
+      // and something else answers, which may never reach the response stage.
+      if (props.kind !== "pages-page" || !props.renderOptions?.reportNoFallback) {
+        responseStageDispatched = true;
+        return dispatched;
+      }
+      return dispatched.then((response) => {
+        if (!isPagesNoFallbackRejection(props, response)) responseStageDispatched = true;
+        return response;
+      });
     };
 
     if (!didValidateCdnRequest) {
       const cdnValidationResponse = await validateCdnRequest(request);
       if (cdnValidationResponse) return cdnValidationResponse;
     }
+    // CDN validation receives the request as sent, while middleware, config
+    // rules, and routing see `/%61dmin` as `/admin`.
+    request = canonicalizeRequestUrl(request);
+
+    // The build's own page renders carry its prerender secret, which this
+    // Worker checks before the header is stripped below. Next.js's export
+    // worker renders those pages without running middleware. The process flag
+    // alone is not authorization: next.config `env` entries and Worker vars
+    // can set it in a deployed Worker. A cacheability probe also carries the
+    // secret, and must still see middleware: the single-entry Worker turns its
+    // probe header into context state before it gets here.
+    const prerenderSecret = request.headers.get(VINEXT_PRERENDER_SECRET_HEADER);
+    const contextProbeMode = platformCtx
+      ? (Reflect.get(platformCtx, CACHEABILITY_REQUEST_STATE) as RouteCacheabilityState | undefined)
+          ?.mode
+      : undefined;
+    const isBuildPrerender =
+      prerenderSecret !== null &&
+      probeMode === null &&
+      contextProbeMode !== "probe" &&
+      contextProbeMode !== "identity" &&
+      !!pagesEntry.prerenderSecret &&
+      typeof process !== "undefined" &&
+      process.env?.VINEXT_PRERENDER === "1" &&
+      workerCapabilityMatches(prerenderSecret, pagesEntry.prerenderSecret);
 
     // Strip internal headers from inbound requests so callers cannot forge
     // framework state. Request.headers is immutable in Workers.
@@ -388,7 +472,7 @@ async function handleRequestImpl(
         filteredHeaders.set(VINEXT_EXPECTED_WORKER_VERSION_HEADER, expectedWorkerVersion);
       }
     }
-    request = cloneRequestWithHeaders(request, filteredHeaders);
+    request = withRequestHeaders(request, filteredHeaders);
 
     const url = new URL(request.url);
     let pathname = url.pathname;
@@ -487,12 +571,18 @@ async function handleRequestImpl(
     // request as a replay source for every render in that retry sequence.
     // Ordinary matched page renders keep the original streaming request.
     let speculativeRenderRequest: Request | null = null;
+    // The middleware response alone, before next.config headers are staged.
+    let middlewareResponseHeaders: Headers | undefined;
+    // Whether middleware answered the request itself, by a redirect, its own
+    // response or an external rewrite.
+    let middlewareAnswered = false;
 
     const deps: PagesPipelineDeps = {
       assetPrefix: vinextConfig?.assetPrefix,
       basePath,
       trailingSlash,
       skipTrailingSlashRedirect,
+      skipProxyUrlNormalize: vinextConfig?.skipProxyUrlNormalize ?? false,
       i18nConfig,
       configRedirects,
       configRewrites,
@@ -501,6 +591,7 @@ async function handleRequestImpl(
       isDataReq,
       isDataRequest: isDataReq,
       hasMiddleware,
+      isBuildPrerender,
       ctx,
       recordCacheability: forceCacheBypass,
       restoreLocaleRootTrailingSlash,
@@ -513,18 +604,49 @@ async function handleRequestImpl(
       matchPageRoute: typeof matchPageRoute === "function" ? matchPageRoute : null,
       runMiddleware:
         typeof runMiddleware === "function"
-          ? wrapMiddlewareWithBasePath(runMiddleware, basePath, hadBasePath)
+          ? async (middlewareInput, middlewareCtx, middlewareOptions) => {
+              const result = await wrapMiddlewareWithBasePath(runMiddleware, basePath, hadBasePath)(
+                middlewareInput,
+                middlewareCtx,
+                middlewareOptions,
+              );
+              middlewareResponseHeaders = undefined;
+              middlewareAnswered =
+                !result.continue ||
+                (result.rewriteUrl !== undefined && isExternalUrl(result.rewriteUrl));
+              if (result.responseHeaders) {
+                middlewareResponseHeaders = new Headers();
+                for (const [key, value] of result.responseHeaders) {
+                  middlewareResponseHeaders.append(key, value);
+                }
+              }
+              return result;
+            }
           : null,
       renderPage: (req, resolvedUrl, options, stagedHeaders) => {
-        if (options?.renderErrorPageOnMiss === false && req.body !== null && !req.bodyUsed) {
+        // A page that may reject the path is speculative too: the route that
+        // answers once routing resumes still needs the request body.
+        if (
+          (options?.renderErrorPageOnMiss === false || options?.reportNoFallback === true) &&
+          req.body !== null &&
+          !req.bodyUsed
+        ) {
           speculativeRenderRequest = req;
         }
         const stageRequest =
           speculativeRenderRequest === req && req.body !== null && !req.bodyUsed
             ? attachRequestCfMetadata(req.clone(), req)
             : req;
+        // A render past a rejecting `fallback: false` page is classified by the
+        // route it renders.
         const matchedPage =
-          typeof matchPageRoute === "function" ? matchPageRoute(resolvedUrl, req) : null;
+          typeof matchPageRoute === "function"
+            ? matchPageRoute(
+                resolvedUrl,
+                req,
+                options?.noFallbackRoutes?.length ? new Set(options.noFallbackRoutes) : undefined,
+              )
+            : null;
         const cache =
           forceCacheBypass || probeMode
             ? "bypass"
@@ -535,15 +657,26 @@ async function handleRequestImpl(
                     : undefined,
                 hasRequestAwareDocument: hasRequestAwareDocument === true,
                 request: req,
-                requestHeadersChanged: !haveSameHeaders(filteredHeaders, req.headers),
+                requestHeadersChanged: hasRequestHeaderOverrides(
+                  filteredHeaders,
+                  req.headers,
+                  middlewareResponseHeaders,
+                ),
                 routeDataKind: matchedPage?.route.dataKind,
                 stagedHeaders,
               });
         const isSharedStaticPage = cache === "shared" && matchedPage?.route.dataKind === "static";
+        // Next.js keys a static page's response cache entry by its path, so
+        // one entry answers every host that is not a configured i18n domain.
+        // A probe classifies the shared dispatch, so it renders as one.
+        const sharedAcrossHosts =
+          (cache === "shared" || probeMode !== null) &&
+          pagesPageSharesAcrossHosts(matchedPage?.route) &&
+          adapterUsesSharedCacheIdentity();
         const transportedPolicyHeaders = isSharedStaticPage
           ? withoutResponseStageVary(responseStagePolicyHeaders)
           : withResponseStageVary(responseStagePolicyHeaders, stagedHeaders?.get("Vary"));
-        const responseStageProps = (): WorkerResponseStageProps => ({
+        const responseStageProps = (): PagesPageResponseStageProps => ({
           buildId: pagesEntry.buildId,
           cacheability: {
             policyHeaders: transportedPolicyHeaders,
@@ -558,6 +691,7 @@ async function handleRequestImpl(
             ? { ...options, originalUrl: originalRenderUrl }
             : (options ?? null),
           resolvedUrl,
+          sharedAcrossHosts,
           // Static/ISR pages cannot observe Node's response object. Keep their
           // request-specific middleware headers outside the shared artifact so
           // one safe render can still serve every outer composition. Pages
@@ -566,14 +700,49 @@ async function handleRequestImpl(
           stagedHeaders: isSharedStaticPage ? null : [...(stagedHeaders ?? new Headers())],
         });
         const isHeadRequest = req.method.toUpperCase() === "HEAD";
+        const props = responseStageProps();
         const dispatched = trackedDispatchResponseStage(
           stageRequest,
-          responseStageProps(),
-          { cache },
+          props,
+          cache === "shared" && sharedAcrossHosts
+            ? {
+                cache,
+                cacheIdentity: createSharedPagesPageCacheIdentity(
+                  stageRequest,
+                  props,
+                  pagesCacheIdentityOrigin(stageRequest.url, i18nConfig),
+                ),
+              }
+            : { cache },
           env,
           ctx,
         );
         const responsePromise = dispatched.then((response) => {
+          // A dispatcher that answered without reading the copied body (a
+          // cache hit, say) would leave it holding the whole upload. Best
+          // effort: a tee branch's cancel settles only with the other one.
+          if (stageRequest !== req && !stageRequest.bodyUsed) {
+            void stageRequest.body?.cancel().catch(() => {});
+          }
+          // The rejection carries the rejecting page's policy, which must not
+          // shape whatever answers once routing resumes.
+          if (isPagesNoFallbackRejection(props, response)) {
+            // Resumed routing answers with something else, which a policy an
+            // earlier speculative render captured must not shape either.
+            sharedResponseHeaders = null;
+            sharedOuterPolicyHeaders = null;
+            return response;
+          }
+          // The page answered on its copy, so nothing reads the replay source
+          // unless a route-miss render may still be followed by another one.
+          if (
+            stageRequest !== req &&
+            options?.reportNoFallback === true &&
+            options.renderErrorPageOnMiss !== false &&
+            !req.bodyUsed
+          ) {
+            void req.body?.cancel().catch(() => {});
+          }
           const consumed = consumePagesResponseStagePolicyOwner(response);
           if (cache === "shared") {
             if (isSharedStaticPage && stagedHeaders) {
@@ -629,7 +798,11 @@ async function handleRequestImpl(
                     ? authorizeOnDemandRevalidate
                     : undefined,
                 request: req,
-                requestHeadersChanged: !haveSameHeaders(filteredHeaders, req.headers),
+                requestHeadersChanged: hasRequestHeaderOverrides(
+                  filteredHeaders,
+                  req.headers,
+                  middlewareResponseHeaders,
+                ),
                 stagedHeaders,
               });
         const dispatched = trackedDispatchResponseStage(
@@ -662,7 +835,18 @@ async function handleRequestImpl(
         // including when a rewrite targets it there.
         if (resolvedPathnameHasBasePath && isImageOptimizationPath(requestPathname)) {
           const imageUrl = new URL(resolvedUrl, request.url);
-          const imageRequest = cloneRequestWithUrl(request, imageUrl.href);
+          // Next.js runs the image handler after middleware, so its ETag check
+          // and format negotiation read the request headers after middleware's
+          // overrides. The handler never reads the body, which middleware may
+          // have read already for a POST, so the request is made without it.
+          const imageRequest = attachRequestCfMetadata(
+            new Request(imageUrl, {
+              method: request.method,
+              headers: filesystemRequest.headers,
+              signal: request.signal,
+            }),
+            request,
+          );
           const allowedWidths = [
             ...(vinextConfig?.images?.deviceSizes ?? DEFAULT_DEVICE_SIZES),
             ...(vinextConfig?.images?.imageSizes ?? DEFAULT_IMAGE_SIZES),
@@ -676,7 +860,8 @@ async function handleRequestImpl(
                 basePath,
                 assetPathPrefix,
                 clientBuildFiles,
-                fetchPublicFile: (sourceRequest) => resolvePublicImageSource(sourceRequest, assets),
+                fetchPipelineSource: (sourceRequest) =>
+                  resolvePipelineImageSource(sourceRequest, assets),
               }),
             allowedWidths,
             imageConfig,
@@ -697,71 +882,164 @@ async function handleRequestImpl(
 
     // Run an image source through the pipeline as a direct request without the
     // caller's headers, like Next.js' fetchInternalImage, so middleware admits
-    // it. Only a public file the pipeline selects with a 2xx outcome is served.
-    const resolvePublicImageSource = async (
+    // it. What it serves with a 2xx outcome is the source: the public file it
+    // selects, or what an API route or page sends. A status outside 200-299 is
+    // returned for the image handler to report, or follow when it redirects.
+    const resolvePipelineImageSource = async (
       sourceRequest: Request,
       sourceAssets: AssetFetcher,
     ): Promise<Response | null> => {
       const sourceUrl = new URL(sourceRequest.url);
       if (guardProtocolRelativeUrl(sourceUrl.pathname, sourceUrl.search)) return null;
+      // Canonicalized like a direct request, so the pipeline's middleware and
+      // config rules see `/%61dmin.png` as the `/admin.png` it resolves.
+      sourceUrl.pathname = canonicalizeRequestPathname(sourceUrl.pathname);
       const sourceHadBasePath = !basePath || hasBasePath(sourceUrl.pathname, basePath);
       const sourcePathname = stripBasePath(sourceUrl.pathname, basePath);
       if (isNextDataPathname(sourcePathname)) return null;
-      let sourceAsset = null as Response | null;
-      const sourceResult = await runPagesRequest(
-        attachRequestCfMetadata(
-          new Request(new URL(sourcePathname + sourceUrl.search, sourceUrl), {
-            signal: sourceRequest.signal,
-          }),
-          sourceRequest,
-        ),
-        {
-          ...deps,
-          hadBasePath: sourceHadBasePath,
-          restoreLocaleRootTrailingSlash: shouldRestoreLocaleRootTrailingSlash(
-            sourceUrl.pathname,
-            localeRootTrailingSlashConfig,
-          ),
-          isDataReq: false,
-          isDataRequest: false,
-          middlewareRequest: undefined,
-          dataNotFoundResponse: null,
-          recordCacheability: false,
-          runMiddleware:
-            typeof runMiddleware === "function"
-              ? wrapMiddlewareWithBasePath(runMiddleware, basePath, sourceHadBasePath)
-              : null,
-          renderPage: null,
-          handleApi: null,
-          serveFilesystemRoute: async (
-            candidate,
-            _stagedHeaders,
-            phase,
-            _resolvedUrl,
-            filesystemRequest,
-            candidateHasBasePath,
-          ) => {
-            if (isImageOptimizationPath(candidate)) return false;
-            const asset = await fetchWorkerFilesystemRoute(
-              filesystemRequest,
-              candidate,
-              phase,
-              (assetRequest) => Promise.resolve(sourceAssets.fetch(assetRequest)),
-              publicFiles,
-              basePath,
-              assetPathPrefix,
-              candidateHasBasePath,
-            );
-            if (asset === false) return false;
-            sourceAsset = asset;
-            // An empty response lets the pipeline apply middleware's status.
-            return new Response(null);
-          },
-        },
+      const sourceRestoreLocaleRootTrailingSlash = shouldRestoreLocaleRootTrailingSlash(
+        sourceUrl.pathname,
+        localeRootTrailingSlashConfig,
       );
-      if (sourceResult.type !== "response") return null;
+      const pipelineSourceRequest = attachRequestCfMetadata(
+        // fetchWorkerImageSource gave it the image request's method.
+        new Request(new URL(sourcePathname + sourceUrl.search, sourceUrl), {
+          method: sourceRequest.method,
+          signal: sourceRequest.signal,
+        }),
+        sourceRequest,
+      );
+      // An API route or page renders the source in the response stage as it
+      // would a direct request for it, but outside this request's shared
+      // response and its cacheability probe.
+      const sourcePolicyHeaders = resolveResponseStageCachePolicy({
+        basePathState: { basePath, hadBasePath: sourceHadBasePath },
+        configHeaders,
+        pathname: i18nConfig
+          ? normalizeDefaultLocalePathname(sourcePathname, i18nConfig, {
+              hostname: sourceUrl.hostname,
+              restoreRootTrailingSlash: sourceRestoreLocaleRootTrailingSlash,
+            })
+          : sourcePathname,
+        requestContext: requestContextFromRequest(pipelineSourceRequest),
+      });
+      // The source's API route or page must not classify itself into this
+      // image request's cacheability probe or admission, which the
+      // single-entry Worker finalizes the optimized image with.
+      const sourceCtx = withoutCacheabilityState(ctx);
+      const sourceCacheability = (
+        stageRequest: Request,
+        routeUrl: string,
+        vary?: string | null,
+      ) => ({
+        policyHeaders: withResponseStageVary(sourcePolicyHeaders, vary),
+        probeMode: null,
+        resolvedRoutePathname: new URL(routeUrl, stageRequest.url).pathname,
+      });
+      let sourceAsset = null as Response | null;
+      const sourceResult = await runPagesRequest(pipelineSourceRequest, {
+        ...deps,
+        hadBasePath: sourceHadBasePath,
+        restoreLocaleRootTrailingSlash: sourceRestoreLocaleRootTrailingSlash,
+        isDataReq: false,
+        isDataRequest: false,
+        middlewareRequest: undefined,
+        dataNotFoundResponse: null,
+        recordCacheability: false,
+        runMiddleware:
+          typeof runMiddleware === "function"
+            ? wrapMiddlewareWithBasePath(runMiddleware, basePath, sourceHadBasePath)
+            : null,
+        renderPage: async (stageRequest, resolvedUrl, options, stagedHeaders) => {
+          const props: PagesPageResponseStageProps = {
+            buildId: pagesEntry.buildId,
+            cacheability: sourceCacheability(stageRequest, resolvedUrl, stagedHeaders?.get("Vary")),
+            kind: "pages-page",
+            protocolVersion: PAGES_RESPONSE_STAGE_PROTOCOL_VERSION,
+            requestHost: new URL(stageRequest.url).host,
+            renderOptions: options ?? null,
+            resolvedUrl,
+            sharedAcrossHosts: false,
+            stagedHeaders: [...(stagedHeaders ?? new Headers())],
+          };
+          const response = await dispatchResponseStage(
+            stageRequest,
+            props,
+            { cache: "bypass" },
+            env,
+            sourceCtx,
+          );
+          // Routing resumes past a `fallback: false` rejection, as for any request.
+          return isPagesNoFallbackRejection(props, response)
+            ? response
+            : consumePagesResponseStagePolicyOwner(response).response;
+        },
+        handleApi: (stageRequest, apiUrl, _ctx, stagedHeaders) =>
+          dispatchResponseStage(
+            stageRequest,
+            {
+              apiUrl,
+              buildId: pagesEntry.buildId,
+              cacheability: sourceCacheability(stageRequest, apiUrl, stagedHeaders.get("Vary")),
+              kind: "pages-api",
+              protocolVersion: PAGES_RESPONSE_STAGE_PROTOCOL_VERSION,
+              requestHost: new URL(stageRequest.url).host,
+              stagedHeaders: [...stagedHeaders],
+            },
+            { cache: "bypass" },
+            env,
+            sourceCtx,
+          ),
+        serveFilesystemRoute: async (
+          candidate,
+          _stagedHeaders,
+          phase,
+          _resolvedUrl,
+          filesystemRequest,
+          candidateHasBasePath,
+        ) => {
+          if (isImageOptimizationPath(candidate)) return false;
+          const asset = await fetchWorkerFilesystemRoute(
+            filesystemRequest,
+            candidate,
+            phase,
+            (assetRequest) => Promise.resolve(sourceAssets.fetch(assetRequest)),
+            publicFiles,
+            basePath,
+            assetPathPrefix,
+            candidateHasBasePath,
+          );
+          if (asset === false) return false;
+          sourceAsset = asset;
+          // An empty response lets the pipeline apply middleware's status.
+          return new Response(null);
+        },
+      });
+      if (sourceResult.type !== "response") {
+        await sourceAsset?.body?.cancel().catch(() => {});
+        return null;
+      }
+      // What an API route or page sends with any 2xx is the source, and an
+      // empty one is refused as an invalid internal response, as Next.js does.
+      if (isRouteImageSourceStatus(sourceResult.response.status) && sourceAsset === null) {
+        return routeResponseImageSource(sourceResult.response);
+      }
       await sourceResult.response.body?.cancel().catch(() => {});
-      if (isImageSourceBodyStatus(sourceResult.response.status)) return sourceAsset;
+      const sourceStatus = sourceResult.response.status;
+      if (sourceStatus < 200 || sourceStatus > 299) {
+        await sourceAsset?.body?.cancel().catch(() => {});
+        // The image handler reports a status outside 200-299 as the source's,
+        // or follows a redirect's Location.
+        return internalResponseStatusOnly(
+          sourceStatus,
+          sourceResult.response.headers.get("Location"),
+        );
+      }
+      if (isImageSourceBodyStatus(sourceStatus) && sourceAsset !== null) {
+        // The pipeline staged middleware and `headers()` values on its response.
+        const { withStagedSourceHeaders } = await import("./worker-image-optimization.js");
+        return withStagedSourceHeaders(sourceAsset, sourceResult.response.headers);
+      }
       await sourceAsset?.body?.cancel().catch(() => {});
       return null;
     };
@@ -769,8 +1047,20 @@ async function handleRequestImpl(
     const result = await runPagesRequest(request, deps);
     if (result.type === "response") {
       let response = result.response;
-      if (sharedResponseHeaders && sharedOuterPolicyHeaders) {
+      // Next.js sets the plain-text 404's no-store Cache-Control after
+      // middleware's (base-server.ts), so middleware's policy stays off it.
+      if (sharedResponseHeaders && sharedOuterPolicyHeaders && !result.cacheControlFinal) {
         reconcileCdnResponseHeadersAfterOuterPolicy(response.headers, sharedOuterPolicyHeaders);
+      }
+      // Middleware or a next.config redirect or external rewrite answered in
+      // this uncached request stage, so a staged response stage and its
+      // shared cache never see this request. A fallback external rewrite
+      // answers after the response stage rendered a miss, and replaces it.
+      if (
+        !forceCacheBypass &&
+        ((middlewareAnswered && !responseStageDispatched) || result.configAnswered)
+      ) {
+        response = withRequestStageBypassCacheState(response);
       }
       if (probeMode && probeRoute && !responseStageDispatched) {
         const { finalizeRequestStageCacheabilityProbe } = await import("./cacheability-request.js");

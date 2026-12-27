@@ -18,6 +18,7 @@ import { encodeMiddlewareRequestHeaders } from "../utils/middleware-request-head
 import { validateCookieAttributeValue, validateCookieName } from "./internal/cookie-serialize.js";
 import { parseEdgeRequestCookieHeader } from "../utils/parse-cookie.js";
 import { getRequestExecutionContext } from "./request-context.js";
+import { userAgent, userAgentFromString } from "./user-agent.js";
 import {
   bindRequestContextSnapshot,
   getRequestContext,
@@ -25,6 +26,12 @@ import {
   queueAfterCallback,
   trackAfterPromise,
 } from "./unified-request-context.js";
+import {
+  bindAfterCallbackToPageRender,
+  markAfterCalledInPageRender,
+} from "./internal/request-api-phase.js";
+import { getAfterPhaseRequestApiError } from "./internal/headers-state.js";
+import { trackPromiseUse } from "./internal/track-promise-use.js";
 import { assertSafeNavigationUrl } from "./url-safety.js";
 import { hasBasePath, removeTrailingSlash, stripBasePath } from "../utils/base-path.js";
 import { trustProxy } from "../server/proxy-trust.js";
@@ -1445,17 +1452,24 @@ export function after<T>(task: Promise<T> | (() => T | Promise<T>)): void {
     if (task == null || typeof (task as PromiseLike<T>).then !== "function") {
       throw new TypeError("`after()`: Argument must be a promise or a function");
     }
+    // The promise's continuations already run in the page render that made it.
+    markAfterCalledInPageRender();
     const guarded = trackAfterPromise(
       requestContext,
       Promise.resolve(task).catch((error) => {
         console.error("[vinext] after() task failed:", error);
+        requestContext.afterContext.onTaskError?.(error);
       }),
     );
-    getRequestExecutionContext()?.waitUntil(guarded);
+    if (requestContext.afterContext.waitUntil) requestContext.afterContext.waitUntil(guarded);
+    else getRequestExecutionContext()?.waitUntil(guarded);
     return;
   }
 
-  queueAfterCallback(requestContext, bindRequestContextSnapshot(requestContext, task));
+  queueAfterCallback(
+    requestContext,
+    bindRequestContextSnapshot(requestContext, bindAfterCallbackToPageRender(task)),
+  );
 }
 
 /**
@@ -1463,15 +1477,49 @@ export function after<T>(task: Promise<T> | (() => T | Promise<T>)): void {
  * (not a static/cached response). Opts the page out of ISR caching
  * and sets Cache-Control: no-store on the response.
  */
-export async function connection(): Promise<void> {
-  const {
-    getHeadersContext,
-    markDynamicUsage,
-    markRenderRequestApiUsage,
-    suspendConnectionProbe,
-    throwIfInsideCacheScope,
-  } = await import("./headers.js");
-  if (getHeadersContext()?.forceStatic) {
+export function connection(): Promise<void> {
+  // Thrown before returning, as Next.js does.
+  const afterPhaseError = getAfterPhaseRequestApiError("connection");
+  if (afterPhaseError) throw afterPhaseError;
+  // A Cache Components prerender ends, and a fallback shell gets a dynamic
+  // boundary, once the caller reads the promise, as with canary's hanging
+  // promise, not when it only calls `connection()`.
+  const use: ConnectionUse = { read: false, onRead: null };
+  return trackPromiseUse(connectionImpl(use), () => {
+    use.read = true;
+    const onRead = use.onRead;
+    use.onRead = null;
+    onRead?.();
+  });
+}
+
+type ConnectionUse = { read: boolean; onRead: (() => void) | null };
+
+/** Runs `effect` now if the promise was read, else once it is. */
+function onConnectionRead(use: ConnectionUse, effect: () => void): void {
+  if (use.read) effect();
+  else use.onRead = effect;
+}
+
+async function connectionImpl(use: ConnectionUse): Promise<void> {
+  const [
+    {
+      getHeadersContext,
+      markDynamicUsage,
+      markRenderRequestApiUsage,
+      preparePrerenderRequestApiBailout,
+      suspendConnectionProbe,
+      throwIfInsideCacheScope,
+    },
+    { createPprFallbackShellSuspensePromiseForState, getPprFallbackShellState },
+  ] = await Promise.all([import("./headers.js"), import("./ppr-fallback-shell.js")]);
+  const headersContext = getHeadersContext();
+  if (headersContext?.staticParamsRoute !== undefined && headersContext.accessError) {
+    // A cache scope still fails to store what it computed after the error.
+    throwIfInsideCacheScope("connection()");
+    throw headersContext.accessError;
+  }
+  if (headersContext?.forceStatic) {
     return;
   }
   markRenderRequestApiUsage("connection");
@@ -1480,6 +1528,25 @@ export async function connection(): Promise<void> {
   const pendingProbe = suspendConnectionProbe();
   if (pendingProbe) {
     await pendingProbe;
+    return;
+  }
+  // Like `cookies()` and `headers()`, it suspends into a fallback shell's
+  // Suspense fallbacks, so code after it stays out of the static shell.
+  const fallbackShell = getPprFallbackShellState();
+  if (fallbackShell) {
+    await new Promise<never>((_resolve, reject) => {
+      onConnectionRead(use, () => {
+        createPprFallbackShellSuspensePromiseForState<never>(fallbackShell, "`connection()`").catch(
+          reject,
+        );
+      });
+    });
+    return;
+  }
+  const bailout = preparePrerenderRequestApiBailout("connection");
+  if (bailout) {
+    onConnectionRead(use, bailout);
+    await new Promise<never>(() => {});
   }
 }
 
@@ -1496,3 +1563,16 @@ export const URLPattern: typeof globalThis.URLPattern =
         "Install the `urlpattern-polyfill` package or upgrade to Node 20+.",
     );
   });
+
+// `next/server` is CommonJS in Next.js, so a default import receives its
+// `module.exports`: the entry's public API (packages/next/server.js).
+export default {
+  NextRequest,
+  NextResponse,
+  ImageResponse,
+  userAgentFromString,
+  userAgent,
+  URLPattern,
+  after,
+  connection,
+};

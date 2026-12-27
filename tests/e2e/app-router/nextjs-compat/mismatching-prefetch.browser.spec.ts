@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { expect, test } from "@playwright/test";
-import { waitForAppRouterHydration } from "../../helpers";
+import { linkFixtureNodeModules, waitForAppRouterHydration } from "../../helpers";
 
 type ProductionApp = {
   baseUrl: string;
@@ -17,21 +17,6 @@ async function closeServer(server: Server): Promise<void> {
   server.closeIdleConnections();
   server.closeAllConnections();
   await closed;
-}
-
-async function linkFixtureNodeModules(fixtureRoot: string): Promise<void> {
-  const sourceNodeModules = path.resolve(process.cwd(), "tests/fixtures/app-basic/node_modules");
-  const targetNodeModules = path.join(fixtureRoot, "node_modules");
-  await fs.mkdir(targetNodeModules, { recursive: true });
-
-  for (const entry of await fs.readdir(sourceNodeModules, { withFileTypes: true })) {
-    if (entry.name === ".vite" || entry.name === ".vite-temp") continue;
-    await fs.symlink(
-      path.join(sourceNodeModules, entry.name),
-      path.join(targetNodeModules, entry.name),
-      entry.isDirectory() ? "junction" : "file",
-    );
-  }
 }
 
 async function writeFixture(fixtureRoot: string): Promise<void> {

@@ -12,6 +12,7 @@ import {
   buildAppFixture,
   startFixtureServer,
   fetchHtml,
+  testCacheDir,
 } from "./helpers.js";
 import vinext from "../packages/vinext/src/index.js";
 
@@ -116,7 +117,9 @@ describe("CJS interop (dependency scan)", () => {
       expect(errors.filter((error) => error.includes("dependency scan"))).toEqual([]);
     } finally {
       await server.close();
-      await rm(cacheDir, { recursive: true, force: true });
+      // Closing cancels the optimizers' in-flight runs without waiting for
+      // Rolldown to stop writing into their deps_temp_* directories.
+      await rm(cacheDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   }, 60000);
 
@@ -150,7 +153,9 @@ describe("CJS interop (dependency scan)", () => {
       expect(optimized.default.named).toBe("linked");
     } finally {
       await server.close();
-      await rm(cacheDir, { recursive: true, force: true });
+      // Closing cancels the optimizers' in-flight runs without waiting for
+      // Rolldown to stop writing into their deps_temp_* directories.
+      await rm(cacheDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   }, 60000);
 });
@@ -179,6 +184,8 @@ describe("CJS interop (Pages Router)", () => {
   it("transforms project source that resembles a Nitro service output path", async () => {
     const nitroServer = await createServer({
       root: PAGES_FIXTURE_DIR,
+      // The describe's fixture server on the same root is still live.
+      cacheDir: testCacheDir(PAGES_FIXTURE_DIR, "nitro"),
       configFile: false,
       plugins: [vinext({ appDir: PAGES_FIXTURE_DIR })],
       environments: { nitro: { consumer: "server" } },

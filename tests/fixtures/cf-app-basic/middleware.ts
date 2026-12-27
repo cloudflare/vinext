@@ -12,6 +12,13 @@ export async function middleware(request: NextRequest) {
   if (request.nextUrl.pathname.startsWith("/members%20only/")) {
     return new NextResponse("blocked by middleware", { status: 403 });
   }
+  // Like next-intl's `localePrefix: "never"`, the prefixed path redirects
+  // away. The build still prerenders it, as `next build` does.
+  if (request.nextUrl.pathname.startsWith("/prerender-proxy-redirect/")) {
+    const url = request.nextUrl.clone();
+    url.pathname = "/about";
+    return NextResponse.redirect(url, 307);
+  }
   if (
     request.nextUrl.pathname.startsWith("/external-credentials/") &&
     request.headers.has("x-test-strip-credentials")
@@ -56,8 +63,9 @@ export async function middleware(request: NextRequest) {
     response.headers.set("x-cdn-stage-visitor", visitorId);
     return response;
   }
-  if (request.nextUrl.pathname === "/%61dmin") {
-    return NextResponse.rewrite(new URL("/admin", request.url));
+  // A pathname comparison, as in the Next.js authentication guide.
+  if (request.nextUrl.pathname === "/encoded-parity/sibling/guarded") {
+    return new NextResponse("blocked by middleware", { status: 403 });
   }
   if (request.nextUrl.pathname.startsWith("/encoded-parity/rewrite/")) {
     const target = request.nextUrl.clone();
@@ -91,6 +99,14 @@ export async function middleware(request: NextRequest) {
     request.nextUrl.pathname.startsWith("/cdn-stage-pages/")
   ) {
     response.headers.set("x-cdn-stage-visitor", visitorId);
+  }
+  // Middleware response headers cannot be added to a WebSocket upgrade (#4661).
+  if (request.nextUrl.pathname.startsWith("/api/websocket-upgrade")) {
+    response.headers.set("x-websocket-middleware", "applied");
+    // The edge API route on `?cookie` returns this same cookie.
+    if (request.nextUrl.searchParams.has("cookie")) {
+      response.headers.append("Set-Cookie", "websocket-upgrade=1; Path=/");
+    }
   }
   if (
     request.nextUrl.pathname.startsWith("/api/draft-isr/") &&

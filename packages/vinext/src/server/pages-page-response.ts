@@ -22,6 +22,7 @@ import {
 } from "./isr-decision.js";
 import { isrCacheControl, type IsrWritePolicy } from "./isr-cache.js";
 import { pagesPathCacheTag } from "./pages-cache-tag.js";
+import { applyPrerenderCacheLifeHeader } from "./prerender-cache-life-header.js";
 import { setCacheStateHeaders } from "./cache-headers.js";
 import { createNonceAttribute, escapeHtmlAttr } from "./html.js";
 import { getClientTraceMetadataHTML } from "./client-trace-metadata.js";
@@ -31,6 +32,7 @@ import {
   type RenderPageEnhancers,
   runDocumentRenderPage,
 } from "./pages-document-initial-props.js";
+import { readPagesDocumentStylesHTML, type PagesStyleRegistry } from "./pages-styled-jsx.js";
 import { fnv1a52 } from "../utils/hash.js";
 import { readStreamAsText } from "../utils/text-stream.js";
 import { callDocumentGetInitialProps } from "./document-initial-head.js";
@@ -40,14 +42,20 @@ import {
   extractDocumentAssetProps,
 } from "./pages-document-asset-props.js";
 import {
+  insertBeforeRootContainer,
   spliceDocumentHeadClose,
   spliceDocumentHeadOpen,
   spliceDocumentScripts,
   splitDocumentAtMain,
 } from "./pages-document-splice.js";
 import { isBotUserAgent } from "../utils/html-limited-bots.js";
-import { NEXTJS_CACHE_HEADER, VINEXT_REVALIDATED_CACHE_TAG_HEADER } from "./headers.js";
+import {
+  NEXTJS_CACHE_HEADER,
+  VINEXT_PRERENDER_CACHE_LIFE_HEADER,
+  VINEXT_REVALIDATED_CACHE_TAG_HEADER,
+} from "./headers.js";
 import { isPageNotModified } from "./http-conditional.js";
+import { logRequestError } from "./request-error-log.js";
 
 // ---------------------------------------------------------------------------
 // Bot / crawler detection for Pages Router edge-runtime SSR
@@ -88,6 +96,24 @@ export function rendersPagesNotModified(status: number): boolean {
     status === 304 ||
     getCdnCacheAdapter().deferNotModifiedResponse?.() !== true
   );
+}
+
+/**
+ * Hand the revalidate getStaticProps returned to build/prerender.ts, which
+ * records it in vinext-prerender.json like Next.js's `initialRevalidateSeconds`.
+ * The CDN adapter may rewrite Cache-Control, so the build cannot read it there.
+ * Only build-time renders carry this header.
+ */
+export function applyPagesPrerenderRevalidateHeader(
+  headers: Headers,
+  revalidateSeconds: number | false,
+): void {
+  if (typeof process === "undefined" || process.env?.VINEXT_PRERENDER !== "1") return;
+  // A notFound result replaces the policy of the 404 page rendered for it.
+  headers.delete(VINEXT_PRERENDER_CACHE_LIFE_HEADER);
+  if (typeof revalidateSeconds === "number") {
+    applyPrerenderCacheLifeHeader(headers, { revalidate: revalidateSeconds });
+  }
 }
 
 type PagesFontPreload = {
@@ -155,6 +181,15 @@ type RenderPagesPageResponseOptions = {
    */
   enhancePageElement?: ((opts: RenderPageEnhancers) => ReactNode) | undefined;
   DocumentComponent: ComponentType | null;
+  /**
+   * The render's styled-jsx registry (`createPagesStyleRegistry`). It
+   * collects the `<style jsx>` rules of the render, and of the `AppTree`
+   * that `getInitialProps` rendered before it, and they are written into the
+   * head, like Next.js's per-render `jsxStyleRegistry`.
+   */
+  styleRegistry?: PagesStyleRegistry | null;
+  /** Whether the page renders on the edge runtime (`isEdgeRuntimePage`). */
+  isEdgeRuntime?: boolean;
   err?: Error;
   flushPreloads?: (() => Promise<void> | void) | undefined;
   fontLinkHeader: string;
@@ -171,6 +206,8 @@ type RenderPagesPageResponseOptions = {
   setDocumentInitialHead?: ((head: ReactNode[]) => void) | undefined;
   documentReqRes?: PagesDocumentReqRes | null;
   gsspRes: PagesGsspResponse | null;
+  /** A page or custom `_app` getInitialProps render; rendered per request like gSSP. */
+  isInitialPropsRender?: boolean;
   isrCacheKey: (router: string, pathname: string) => string;
   /** Filesystem-route identity used for ISR persistence and cache tags. */
   isrCachePathname?: string;
@@ -443,7 +480,7 @@ async function reportPagesIsrCacheWriteError(
   cacheKey: string,
   routePattern: string,
 ): Promise<void> {
-  console.error(`[vinext] Pages ISR cache write failed for ${cacheKey}:`, error);
+  logRequestError(`[vinext] Pages ISR cache write failed for ${cacheKey}:`, error);
   try {
     await reportRequestError(
       error,
@@ -567,10 +604,12 @@ export async function renderPagesPageResponse(
   // `withScriptNonce` and `styles` rendering) lives in the shared helper so
   // prod and dev stay in lockstep.
   const traceDocument = options.traceDocument ?? ((callback) => callback());
+  const styleRegistry = options.styleRegistry ?? null;
   const documentResult = await traceDocument(async () => {
     const documentRenderPage = await runDocumentRenderPage({
       DocumentComponent: options.DocumentComponent,
       enhancePageElement: options.enhancePageElement,
+      styleRegistry,
       renderToReadableStream: options.renderToReadableStream,
       // Render the collected `styles` fragment with the plain stream renderer
       // rather than the full `<Document>` shell renderer — the styles tree is a
@@ -609,13 +648,31 @@ export async function renderPagesPageResponse(
     } else {
       // Start the body render before collecting its head state, then let the
       // tracing adapter keep the span alive without delaying the response.
+      const pageTree = React.createElement(
+        React.Fragment,
+        null,
+        options.createPageElement(renderProps),
+      );
       const pageElement = withScriptNonce(
-        React.createElement(React.Fragment, null, options.createPageElement(renderProps)),
+        styleRegistry?.wrap(pageTree) ?? pageTree,
         options.scriptNonce,
         options.initialStylesheetHrefs,
       );
       bodyStream = await options.renderToReadableStream(pageElement);
     }
+
+    // Without a `getInitialProps` of its own, the document's `styles` are the
+    // styled-jsx rules the whole body registered, as in Next.js.
+    const bodyStylesHTML =
+      documentRenderPage.status === "skipped" && styleRegistry
+        ? await readPagesDocumentStylesHTML(
+            styleRegistry,
+            bodyStream,
+            options.DocumentComponent,
+            options.scriptNonce,
+            options.isEdgeRuntime === true,
+          )
+        : "";
 
     if (documentRenderPage.status === "skipped") {
       await callDocumentGetInitialProps(options.DocumentComponent, options.setDocumentInitialHead);
@@ -627,6 +684,7 @@ export async function renderPagesPageResponse(
       bodyStream,
       documentRenderPage,
       responseSent: false,
+      bodyStylesHTML,
       waitForBody: documentRenderPage.status === "skipped",
     };
   });
@@ -647,11 +705,15 @@ export async function renderPagesPageResponse(
   // `styles` returned by `_document.getInitialProps()` (e.g. collected
   // styled-components / emotion <style> tags) is already rendered to a string
   // by the shared helper, ready to merge into the SSR head.
-  if (documentRenderPage.status === "rendered" && documentRenderPage.stylesHTML) {
+  const stylesHTML =
+    documentRenderPage.status === "rendered"
+      ? documentRenderPage.stylesHTML
+      : (documentResult.bodyStylesHTML ?? "");
+  if (stylesHTML) {
     if (tailHeadHTML) tailHeadHTML += "\n  ";
-    tailHeadHTML += documentRenderPage.stylesHTML;
+    tailHeadHTML += stylesHTML;
   }
-  const { prefix: shellPrefix, suffix: shellSuffix } = await buildPagesShellHtml(
+  const { prefix: documentPrefix, suffix: shellSuffix } = await buildPagesShellHtml(
     fontHeadHTML,
     nextDataScript,
     {
@@ -669,6 +731,12 @@ export async function renderPagesPageResponse(
       crossOrigin: options.crossOrigin,
     },
   );
+  // styled-jsx rules a `_document` render left unreturned go ahead of the
+  // root container, as in Next.js.
+  const shellPrefix =
+    documentRenderPage.status === "rendered"
+      ? insertBeforeRootContainer(documentPrefix, documentRenderPage.styledJsxInsertedHTML)
+      : documentPrefix;
 
   options.clearSsrContext();
 
@@ -762,6 +830,7 @@ export async function renderPagesPageResponse(
       cacheControl: buildMissIsrCacheControl(options.isrRevalidateSeconds, options.expireSeconds),
       tags: [pathTag],
     });
+    applyPagesPrerenderRevalidateHeader(responseHeaders, options.isrRevalidateSeconds);
     if (options.isOnDemandRevalidate) {
       responseHeaders.set(NEXTJS_CACHE_HEADER, "REVALIDATED");
       responseHeaders.set(VINEXT_REVALIDATED_CACHE_TAG_HEADER, encodeURIComponent(pathTag));
@@ -770,10 +839,15 @@ export async function renderPagesPageResponse(
     }
   } else if (options.isStaticPropsRoute && shouldUseNextDeployCacheControl()) {
     responseHeaders.set("Cache-Control", BROWSER_REVALIDATE_CACHE_CONTROL);
-  } else if (options.gsspRes && !userSetCacheControl) {
-    // Default for getServerSideProps responses, matching Next.js
-    // pages-handler.ts (revalidate: 0 → getCacheControlHeader). Without this,
-    // CDNs and browsers could cache per-request gssp responses.
+  } else if (
+    (options.gsspRes || options.isInitialPropsRender || options.isFallback) &&
+    !userSetCacheControl
+  ) {
+    // Default for every render that is not a getStaticProps result, and for a
+    // getStaticPaths fallback shell, matching Next.js pages-handler.ts
+    // (`!hasStaticProps || isIsrFallback` → revalidate: 0 →
+    // getCacheControlHeader). Without this, CDNs and browsers could cache
+    // per-request gSSP and getInitialProps responses.
     responseHeaders.set("Cache-Control", ISR_NEVER_CACHE_CONTROL);
   }
   if (options.fontLinkHeader) {

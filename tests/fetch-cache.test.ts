@@ -10,7 +10,7 @@
  * - Independent cache entries per URL
  */
 
-import { describe, it, expect, beforeEach, afterEach, vi } from "vite-plus/test";
+import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from "vite-plus/test";
 
 // We need to mock fetch at the module level BEFORE fetch-cache.ts captures
 // `originalFetch`. Use vi.stubGlobal to intercept at import time.
@@ -47,6 +47,7 @@ const {
   setCurrentFetchCacheMode,
   setCurrentFetchRevalidate,
   setCurrentForceDynamicFetchDefault,
+  setCurrentFetchDraftMode,
   setCurrentFetchSoftTags,
   setRefreshStaleFetchesInForeground,
   runWithFetchDedupe,
@@ -54,14 +55,37 @@ const {
   _resetPendingRefetches,
   consumeDynamicFetchObservations,
   peekDynamicFetchObservations,
+  peekUncachedFetchObservation,
+  ensureFetchPatch,
 } = await import("../packages/vinext/src/shims/fetch-cache.js");
+// The uncached-fetch observations are only recorded in cacheComponents builds,
+// decided when the patch is installed. Install it as one, after the MSW setup
+// file's `beforeAll` wraps the global fetch, then restore the flag so nothing
+// else in this file reads it.
+// tests/fetch-cache-standard-build.test.ts covers a build without it.
+beforeAll(() => {
+  const previousCacheComponents = process.env.__NEXT_CACHE_COMPONENTS;
+  process.env.__NEXT_CACHE_COMPONENTS = "true";
+  try {
+    ensureFetchPatch();
+  } finally {
+    if (previousCacheComponents === undefined) delete process.env.__NEXT_CACHE_COMPONENTS;
+    else process.env.__NEXT_CACHE_COMPONENTS = previousCacheComponents;
+  }
+});
 const { getCacheHandler, revalidatePath, revalidateTag, MemoryCacheHandler, setCacheHandler } =
   await import("../packages/vinext/src/shims/cache.js");
 const { consumeDynamicUsage, setHeadersContext } =
   await import("../packages/vinext/src/shims/headers.js");
 const { runWithExecutionContext } = await import("../packages/vinext/src/shims/request-context.js");
-const { createRequestContext, runWithRequestContext } =
-  await import("../packages/vinext/src/shims/unified-request-context.js");
+const {
+  closeAfterResponse,
+  closeAfterResponseWithBody,
+  createRequestContext,
+  getRequestContext,
+  markFullyBufferedBody,
+  runWithRequestContext,
+} = await import("../packages/vinext/src/shims/unified-request-context.js");
 const { registerFrameworkTracingIntegration } =
   await import("../packages/vinext/src/server/tracer.js");
 const { _peekRequestScopedCacheLife } =
@@ -128,6 +152,27 @@ describe("fetch cache shim", () => {
     const data2 = await res2.json();
     expect(data2.count).toBe(1); // Same count = cached
     expect(fetchMock).toHaveBeenCalledTimes(1); // Only one real fetch
+  });
+
+  // Next.js's patch-fetch skips `incrementalCache.get` when
+  // `workStore.isOnDemandRevalidate`, but still fetches and stores the fresh
+  // response:
+  // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/server/lib/patch-fetch.ts
+  it("skips the cache read but stores the fresh response during an on-demand revalidation", async () => {
+    const request = (isOnDemandRevalidate: boolean) =>
+      runWithRequestContext(createRequestContext({ isOnDemandRevalidate }), async () => {
+        const response = await fetch("https://api.example.com/on-demand", {
+          next: { revalidate: 60 },
+        });
+        return (await response.json()).count;
+      });
+
+    await expect(request(false)).resolves.toBe(1);
+    await expect(request(false)).resolves.toBe(1);
+    await expect(request(true)).resolves.toBe(2);
+    // The on-demand revalidation stored its fresh response.
+    await expect(request(false)).resolves.toBe(2);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it("cache: 'force-cache' caches indefinitely", async () => {
@@ -370,7 +415,10 @@ describe("fetch cache shim", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it("segment fetchCache force-no-store forwards no-store to the real fetch", async () => {
+  // The segment's fetchCache mode only steers the data cache. Like Next.js
+  // (server/lib/patch-fetch.ts), the real fetch gets the caller's own `cache`
+  // option, never the segment mode: workerd rejects modes like "force-cache".
+  it("segment fetchCache force-no-store sends the caller's own cache option to the real fetch", async () => {
     setCurrentFetchCacheMode("force-no-store");
 
     await fetch("https://api.example.com/segment-force-no-store-init", {
@@ -378,9 +426,22 @@ describe("fetch cache shim", () => {
     });
 
     expect(fetchMock).toHaveBeenCalledWith("https://api.example.com/segment-force-no-store-init", {
-      cache: "no-store",
+      cache: "force-cache",
     });
   });
+
+  it.each(["only-cache", "force-cache", "default-cache"] as const)(
+    "segment fetchCache %s does not add a cache option to the real fetch",
+    async (mode) => {
+      setCurrentFetchCacheMode(mode);
+
+      await fetch(`https://api.example.com/segment-${mode}-init`);
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetchMock.mock.calls[0]?.[0]).toBe(`https://api.example.com/segment-${mode}-init`);
+      expect(fetchMock.mock.calls[0]?.[1]?.cache).toBeUndefined();
+    },
+  );
 
   // Ported from Next.js: test/e2e/app-dir/app-static/app-static.test.ts
   // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/app-static/app-static.test.ts
@@ -435,9 +496,10 @@ describe("fetch cache shim", () => {
     setCurrentForceDynamicFetchDefault(true);
 
     await fetch("https://api.example.com/force-dynamic-default");
-    expect(fetchMock).toHaveBeenLastCalledWith("https://api.example.com/force-dynamic-default", {
-      cache: "no-store",
-    });
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      "https://api.example.com/force-dynamic-default",
+      undefined,
+    );
     expect(consumeDynamicUsage()).toBe(true);
 
     await fetch("https://api.example.com/force-dynamic-cache-default", {
@@ -446,7 +508,7 @@ describe("fetch cache shim", () => {
     expect(fetchMock).toHaveBeenLastCalledWith(
       "https://api.example.com/force-dynamic-cache-default",
       {
-        cache: "no-store",
+        cache: "default",
       },
     );
     expect(consumeDynamicUsage()).toBe(true);
@@ -476,9 +538,7 @@ describe("fetch cache shim", () => {
     });
     expect(fetchMock).toHaveBeenLastCalledWith(
       "https://api.example.com/force-dynamic-revalidate-false",
-      {
-        cache: "no-store",
-      },
+      undefined,
     );
     expect(consumeDynamicUsage()).toBe(true);
   });
@@ -506,9 +566,7 @@ describe("fetch cache shim", () => {
     await fetch("https://api.example.com/force-dynamic-segment-default-no-store");
     expect(fetchMock).toHaveBeenLastCalledWith(
       "https://api.example.com/force-dynamic-segment-default-no-store",
-      {
-        cache: "no-store",
-      },
+      undefined,
     );
   });
 
@@ -524,9 +582,10 @@ describe("fetch cache shim", () => {
     });
     const data1 = await res1.json();
     expect(data1.count).toBe(1);
-    expect(fetchMock).toHaveBeenLastCalledWith("https://api.example.com/force-dynamic-tags-only", {
-      cache: "no-store",
-    });
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      "https://api.example.com/force-dynamic-tags-only",
+      undefined,
+    );
     expect(getCollectedFetchTags()).toEqual([]);
     expect(consumeDynamicUsage()).toBe(true);
 
@@ -800,6 +859,110 @@ describe("fetch cache shim", () => {
     const res = await fetch("https://api.example.com/retry-after-failure");
     expect((await res.json()).url).toBe("https://api.example.com/retry-after-failure");
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("releases a request's dedupe entries once its response closes", async () => {
+    const ctx = createRequestContext();
+    await runWithRequestContext(ctx, () =>
+      runWithFetchDedupe(async () => {
+        const first = await fetch("https://api.example.com/release-on-close");
+        expect((await first.json()).count).toBe(1);
+        const deduped = await fetch("https://api.example.com/release-on-close");
+        expect((await deduped.json()).count).toBe(1);
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+
+        // The render's dedupe map lives on the nested scope runWithFetchDedupe
+        // opened, not on the request context the response closes.
+        const entries = getRequestContext().currentFetchDedupeEntries;
+        expect(entries).not.toBe(ctx.currentFetchDedupeEntries);
+        const [retained] = [...entries.values()].flat();
+        const retainedBody = retained.response!.body!;
+        await closeAfterResponse(ctx);
+
+        // The unread branch kept for future callers is cancelled and dropped.
+        expect(retained.response).toBeNull();
+        expect(entries.size).toBe(0);
+        await expect(retainedBody.getReader().read()).resolves.toEqual({
+          done: true,
+          value: undefined,
+        });
+
+        // Work that outlives the response, like after(), is not memoized.
+        const afterClose = await fetch("https://api.example.com/release-on-close");
+        expect((await afterClose.json()).count).toBe(2);
+        expect(entries.size).toBe(0);
+      }),
+    );
+  });
+
+  it("keeps no dedupe entries after a fully buffered response is returned", async () => {
+    const ctx = createRequestContext();
+    await runWithRequestContext(ctx, () =>
+      runWithFetchDedupe(async () => {
+        const first = await fetch("https://api.example.com/release-buffered");
+        expect((await first.json()).count).toBe(1);
+        const entries = getRequestContext().currentFetchDedupeEntries;
+
+        // A fully buffered body with no after() work skips close tracking, so
+        // the response never reports closing.
+        const response = markFullyBufferedBody(new Response("done"));
+        expect(closeAfterResponseWithBody(response, ctx)).toBe(response);
+        expect(ctx.afterContext.responseClosed).toBe(false);
+        expect(entries.size).toBe(0);
+
+        // A continuation still in the request's context keeps nothing either.
+        const later = await fetch("https://api.example.com/release-buffered");
+        expect((await later.json()).count).toBe(2);
+        const again = await fetch("https://api.example.com/release-buffered");
+        expect((await again.json()).count).toBe(3);
+        expect(entries.size).toBe(0);
+        expect(ctx.afterContext.fetchDedupeMaps).toBeNull();
+      }),
+    );
+  });
+
+  it("shares a fetch pending at release with the callers that joined it", async () => {
+    let resolveFirst!: (response: Response) => void;
+    fetchMock.mockImplementationOnce(
+      () => new Promise<Response>((resolve) => (resolveFirst = resolve)),
+    );
+    const ctx = createRequestContext();
+    await runWithRequestContext(ctx, () =>
+      runWithFetchDedupe(async () => {
+        const first = fetch("https://api.example.com/release-while-waiting");
+        const waiters = [
+          fetch("https://api.example.com/release-while-waiting"),
+          fetch("https://api.example.com/release-while-waiting"),
+        ];
+        // Let every call join the entry before the response closes.
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        const entries = getRequestContext().currentFetchDedupeEntries;
+        const [entry] = [...entries.values()].flat();
+        expect(entry.waiters).toBe(2);
+        await closeAfterResponse(ctx);
+        expect(entries.size).toBe(0);
+        resolveFirst(new Response("first"));
+
+        expect(await (await first).text()).toBe("first");
+        for (const waiter of waiters) expect(await (await waiter).text()).toBe("first");
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        // The last waiter took the kept branch: nothing outlives the callers.
+        expect(entry.waiters).toBe(0);
+        expect(entry.response).toBeNull();
+      }),
+    );
+  });
+
+  it("dedupes a Request input without calling its own clone()", async () => {
+    const request = new Request("https://api.example.com/request-clone-override");
+    request.clone = () => {
+      throw new Error("clone() called");
+    };
+    const [res1, res2] = await Promise.all([fetch(request), fetch(request)]);
+
+    expect((await res1.json()).count).toBe(1);
+    expect((await res2.json()).count).toBe(1);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it("does not dedupe Request inputs that differ in non-trace headers", async () => {
@@ -1209,6 +1372,8 @@ describe("fetch cache shim", () => {
       entry.revalidateAt = Date.now() - 1000; // Expired 1 second ago
     }
     startNewFetchCacheScope();
+    const get = vi.spyOn(handler, "get");
+    const set = vi.spyOn(handler, "set");
 
     // Should return stale data immediately
     const res2 = await fetch("https://api.example.com/stale-test", {
@@ -1220,6 +1385,11 @@ describe("fetch cache shim", () => {
     // Wait for background refetch
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(fetchMock).toHaveBeenCalledTimes(2); // Original + background refetch
+    // The refresh tells the handler which stale entry it replaces.
+    const staleEntry = await get.mock.results[0]?.value;
+    expect(staleEntry).toMatchObject({ cacheState: "stale" });
+    expect(set).toHaveBeenCalledOnce();
+    expect(set.mock.calls[0]?.[2]?.staleEntry).toBe(staleEntry);
   });
 
   it("refreshes stale fetch entries when foreground fetch refresh is enabled", async () => {
@@ -1234,6 +1404,8 @@ describe("fetch cache shim", () => {
       entry.revalidateAt = Date.now() - 1000;
     }
     startNewFetchCacheScope();
+    const get = vi.spyOn(handler, "get");
+    const set = vi.spyOn(handler, "set");
 
     await runWithRequestContext(createRequestContext(), async () => {
       setRefreshStaleFetchesInForeground(true);
@@ -1244,6 +1416,55 @@ describe("fetch cache shim", () => {
     });
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
+    const staleEntry = await get.mock.results[0]?.value;
+    expect(staleEntry).toMatchObject({ cacheState: "stale" });
+    expect(set).toHaveBeenCalledOnce();
+    expect(set.mock.calls[0]?.[2]?.staleEntry).toBe(staleEntry);
+  });
+
+  it("a failed foreground fetch refresh still passes the stale entry to the fallback write", async () => {
+    await fetch("https://api.example.com/foreground-stale-retry", {
+      next: { revalidate: 1 },
+    });
+
+    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+    const store = (handler as any).store as Map<string, any>;
+    for (const [, entry] of store) {
+      entry.revalidateAt = Date.now() - 1000;
+    }
+    startNewFetchCacheScope();
+    const get = vi.spyOn(handler, "get");
+    const set = vi.spyOn(handler, "set");
+    fetchMock.mockRejectedValueOnce(new Error("upstream reset"));
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    await runWithRequestContext(createRequestContext(), async () => {
+      setRefreshStaleFetchesInForeground(true);
+      const res2 = await fetch("https://api.example.com/foreground-stale-retry", {
+        next: { revalidate: 1 },
+      });
+      expect((await res2.json()).count).toBe(2);
+    });
+    consoleError.mockRestore();
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    const staleEntry = await get.mock.results[0]?.value;
+    expect(staleEntry).toMatchObject({ cacheState: "stale" });
+    expect(set).toHaveBeenCalledOnce();
+    expect(set.mock.calls[0]?.[2]?.staleEntry).toBe(staleEntry);
+  });
+
+  it("a miss passes the token its read was given to the write filling it", async () => {
+    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+    const get = vi.spyOn(handler, "get");
+    const set = vi.spyOn(handler, "set");
+
+    await fetch("https://api.example.com/miss-fill", { next: { revalidate: 60 } });
+    await vi.waitFor(() => expect(set).toHaveBeenCalledOnce());
+
+    const cacheRead = get.mock.calls[0]?.[1]?.cacheRead;
+    expect(cacheRead).toBeTypeOf("object");
+    expect(set.mock.calls[0]?.[2]?.cacheRead).toBe(cacheRead);
   });
 
   it("foreground fetch refresh treats a shorter current revalidate as stale", async () => {
@@ -1384,6 +1605,9 @@ describe("fetch cache shim", () => {
         entry.revalidateAt = Date.now() - 1000;
       }
       startNewFetchCacheScope();
+      // The populating miss registered its cache write.
+      expect(waitUntilSpy).toHaveBeenCalledTimes(1);
+      waitUntilSpy.mockClear();
 
       // Trigger stale hit — should fire background refetch via waitUntil
       const res2 = await fetch("https://api.example.com/waituntil-test", {
@@ -1418,6 +1642,9 @@ describe("fetch cache shim", () => {
           entry.revalidateAt = Date.now() - 1000;
         }
         startNewFetchCacheScope();
+        // The populating miss registered its cache write.
+        expect(waitUntilSpy).toHaveBeenCalledTimes(1);
+        waitUntilSpy.mockClear();
 
         const res2 = await fetch("https://api.example.com/unified-waituntil-test", {
           next: { revalidate: 1 },
@@ -1430,6 +1657,46 @@ describe("fetch cache shim", () => {
         expect(fetchMock).toHaveBeenCalledTimes(2);
       });
     });
+  });
+
+  // Next.js's patch-fetch queues each fetch cache write in
+  // workStore.pendingRevalidateWrites, which the route passes to ctx.waitUntil:
+  // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/build/templates/app-route.ts
+  it("keeps the request alive until a miss's cache write completes", async () => {
+    let finishWrite!: () => void;
+    const writeGate = new Promise<void>((resolve) => {
+      finishWrite = resolve;
+    });
+    let stored = false;
+    class DeferredCacheHandler extends MemoryCacheHandler {
+      override async set(
+        ...args: Parameters<InstanceType<typeof MemoryCacheHandler>["set"]>
+      ): Promise<void> {
+        await writeGate;
+        await super.set(...args);
+        stored = true;
+      }
+    }
+    setCacheHandler(new DeferredCacheHandler());
+    const waitUntilSpy = vi.fn<(p: Promise<unknown>) => void>();
+
+    await runWithExecutionContext({ waitUntil: waitUntilSpy }, async () => {
+      await runWithRequestContext(
+        createRequestContext({ isOnDemandRevalidate: true }),
+        async () => {
+          const response = await fetch("https://api.example.com/deferred-write", {
+            next: { revalidate: 60 },
+          });
+          expect((await response.json()).count).toBe(1);
+        },
+      );
+    });
+
+    expect(waitUntilSpy).toHaveBeenCalledTimes(1);
+    expect(stored).toBe(false);
+    finishWrite();
+    await waitUntilSpy.mock.calls[0]![0];
+    expect(stored).toBe(true);
   });
 
   it("deduplicates concurrent stale background refetches for the same cache key", async () => {
@@ -1834,6 +2101,69 @@ describe("fetch cache shim", () => {
     const call = fetchMock.mock.calls[0];
     const init = call[1] as RequestInit;
     expect((init as any).next).toBeUndefined();
+  });
+
+  // ── Draft mode bypass ───────────────────────────────────────────────
+  // Next.js: patch-fetch.ts calls the original fetch with `init` unchanged
+  // when workStore.isDraftMode is set.
+
+  describe("draft mode", () => {
+    // Seed a published entry, then fetch the same URL in a draft scope.
+    async function expectDraftBypass(
+      url: string,
+      runDraft: (fetchDraft: () => Promise<Response>) => Promise<void>,
+    ): Promise<void> {
+      const published = await fetch(url, { next: { revalidate: false } });
+      expect((await published.json()).count).toBe(1);
+      startNewFetchCacheScope();
+
+      await runDraft(async () => {
+        const draft = await fetch(url, { next: { revalidate: false, tags: ["draft"] } });
+        expect((await draft.json()).count).toBe(2);
+        expect(getCollectedFetchTags()).toEqual([]);
+        expect(consumeDynamicUsage()).toBe(false);
+        return draft;
+      });
+
+      startNewFetchCacheScope();
+      const after = await fetch(url, { next: { revalidate: false } });
+      expect((await after.json()).count).toBe(1);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    }
+
+    it("skips the cache in App Router draft mode", async () => {
+      await expectDraftBypass("https://api.example.com/draft", async (fetchDraft) => {
+        setHeadersContext({ cookies: new Map(), draftModeEnabled: true, headers: new Headers() });
+        try {
+          await fetchDraft();
+        } finally {
+          setHeadersContext(null);
+        }
+      });
+    });
+
+    it("skips the cache in a Pages Router preview render", async () => {
+      await expectDraftBypass("https://api.example.com/pages-preview", async (fetchDraft) => {
+        setCurrentFetchDraftMode(true);
+        await fetchDraft();
+      });
+    });
+
+    it("passes init to the real fetch unchanged", async () => {
+      setHeadersContext({ cookies: new Map(), draftModeEnabled: true, headers: new Headers() });
+      try {
+        // Inherited RequestInit members must reach the real fetch.
+        const init = Object.assign(
+          Object.create({ method: "POST", headers: { "x-draft": "1" }, body: "payload" }),
+          { next: { revalidate: false } },
+        ) as RequestInit;
+        await fetch("https://api.example.com/draft-init", init);
+
+        expect(fetchMock.mock.calls[0][1]).toBe(init);
+      } finally {
+        setHeadersContext(null);
+      }
+    });
   });
 
   // ── Tag collection during rendering ─────────────────────────────────
@@ -2670,6 +3000,239 @@ describe("fetch cache shim", () => {
       // The safety bypass is automatic, not an explicit uncached-fetch
       // decision, so the page is not marked dynamic.
       expect(consumeDynamicUsage()).toBe(false);
+      // It has no explicit cache config either, which a cacheComponents
+      // prerender leaves hanging whatever the fetch's headers
+      // (`hasNoExplicitCacheConfig` in Next.js's patch-fetch.ts).
+      expect(peekUncachedFetchObservation()).toBe(true);
+    });
+
+    it("records a tags-only fetch as uncached without changing its fetch cache entry", async () => {
+      fetchMock.mockClear();
+      const first = await fetch("https://api.example.com/tags-only-uncached", {
+        next: { tags: ["tags-only-uncached"] },
+      });
+      const second = await fetch("https://api.example.com/tags-only-uncached", {
+        next: { tags: ["tags-only-uncached"] },
+      });
+
+      // Tags aren't a cache config (`hasNoExplicitCacheConfig` in Next.js's
+      // patch-fetch.ts ignores them), so a cacheComponents prerender leaves
+      // the fetch hanging. The fetch is still cached, and is no dynamic fetch
+      // observation, as before.
+      expect(peekUncachedFetchObservation()).toBe(true);
+      expect(peekDynamicFetchObservations()).toEqual([]);
+      expect(await second.json()).toEqual(await first.json());
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(consumeDynamicUsage()).toBe(false);
+    });
+
+    it("records a fetch with no cache config as uncached until the observations are consumed", async () => {
+      await fetch("https://api.example.com/no-cache-config");
+
+      expect(peekUncachedFetchObservation()).toBe(true);
+      expect(consumeDynamicFetchObservations()).toEqual([
+        "https://api.example.com/no-cache-config",
+      ]);
+      expect(peekUncachedFetchObservation()).toBe(false);
+    });
+
+    it("records a fetch with no cache config as uncached only once its promise is consumed", async () => {
+      // With cacheComponents, Next.js returns a hanging promise for this fetch
+      // in a prerender (`makeDynamicHangingPromise` in patch-fetch.ts), so a
+      // page that never awaits it stays static.
+      const pending = fetch("https://api.example.com/no-cache-config-unawaited");
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(peekUncachedFetchObservation()).toBe(false);
+      expect(pending).toBeInstanceOf(Promise);
+
+      const response = await pending;
+      expect(response).toBeInstanceOf(Response);
+      expect(peekUncachedFetchObservation()).toBe(true);
+    });
+
+    it("records a fetch with no cache config as uncached when only a catch handler is attached", async () => {
+      const value = await fetch("https://api.example.com/no-cache-config-catch").catch(() => null);
+      expect(value).toBeInstanceOf(Response);
+      expect(peekUncachedFetchObservation()).toBe(true);
+    });
+
+    it("does not record a fetch with no cache config whose detached catch handler never runs", async () => {
+      // Attaching a handler doesn't make a render wait on Next.js's hanging
+      // promise; only consuming the chained promise does.
+      void fetch("https://api.example.com/no-cache-config-detached-catch").catch(() => {});
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(peekUncachedFetchObservation()).toBe(false);
+
+      const chained = fetch("https://api.example.com/no-cache-config-chained-catch").catch(
+        () => null,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(peekUncachedFetchObservation()).toBe(false);
+      expect(await chained).toBeInstanceOf(Response);
+      expect(peekUncachedFetchObservation()).toBe(true);
+    });
+
+    it("records a fetch with no cache config once its detached finally handler runs", async () => {
+      // Next.js's hanging promise never runs the handler in a prerender, so
+      // anything it changes would be output Next.js never stores.
+      let ran = false;
+      let settled!: () => void;
+      const done = new Promise<void>((resolve) => {
+        settled = resolve;
+      });
+      void fetch("https://api.example.com/no-cache-config-detached-finally").finally(() => {
+        ran = true;
+        settled();
+      });
+      await done;
+      expect(ran).toBe(true);
+      expect(peekUncachedFetchObservation()).toBe(true);
+    });
+
+    it("records a fetch with no cache config once its detached catch handler runs", async () => {
+      fetchMock.mockImplementationOnce(() => Promise.reject(new TypeError("network down")));
+      let settled!: () => void;
+      const done = new Promise<void>((resolve) => {
+        settled = resolve;
+      });
+      void fetch("https://api.example.com/no-cache-config-detached-catch-rejected").catch(() => {
+        settled();
+      });
+      await done;
+      expect(peekUncachedFetchObservation()).toBe(true);
+    });
+
+    it("records a fetch promise reused across requests in each request that consumes it", async () => {
+      // runWithFetchCache manages its own ALS scope.
+      cleanup?.();
+      cleanup = null;
+      try {
+        // A promise memoized in module scope by the first request.
+        let shared!: Promise<Response>;
+        const first = await runWithFetchCache(async () => {
+          shared = fetch("https://api.example.com/no-cache-config-shared");
+          await shared;
+          return peekUncachedFetchObservation();
+        });
+        const later = await Promise.all(
+          [0, 1].map(() =>
+            runWithFetchCache(async () => {
+              expect(peekUncachedFetchObservation()).toBe(false);
+              await shared;
+              return peekUncachedFetchObservation();
+            }),
+          ),
+        );
+        expect(first).toBe(true);
+        expect(later).toEqual([true, true]);
+      } finally {
+        cleanup = withFetchCache();
+      }
+    });
+
+    it("keeps the native chaining-cycle rejection for a catch handler returning its own chain", async () => {
+      fetchMock.mockImplementationOnce(() => Promise.reject(new TypeError("network down")));
+      const chained: Promise<unknown> = fetch(
+        "https://api.example.com/no-cache-config-catch-cycle",
+      ).catch(() => chained);
+      const outcome = await Promise.race([
+        chained.then(
+          () => "fulfilled",
+          (error: unknown) => error,
+        ),
+        new Promise((resolve) => setTimeout(() => resolve("pending"), 100)),
+      ]);
+      expect(outcome).toBeInstanceOf(TypeError);
+      expect((outcome as TypeError).message).toMatch(/cycle/i);
+    });
+
+    it("records a fetch whose next.revalidate Next.js rejects as uncached", async () => {
+      // Next.js's `validateRevalidate` throws "Invalid revalidate value" for
+      // these, so none of them is a cache config that lets the page be stored.
+      for (const revalidate of [-1, Number.NaN, "60", null]) {
+        await fetch("https://api.example.com/invalid-revalidate", {
+          next: { revalidate: revalidate as number },
+        });
+        expect(peekUncachedFetchObservation()).toBe(true);
+        consumeDynamicFetchObservations();
+      }
+
+      // Values it accepts still count as a cache config.
+      await fetch("https://api.example.com/valid-revalidate-false", {
+        next: { revalidate: false },
+      });
+      await fetch("https://api.example.com/valid-revalidate-60", { next: { revalidate: 60 } });
+      expect(peekUncachedFetchObservation()).toBe(false);
+    });
+
+    it("records a fetch with an invalid next.revalidate as uncached alongside another cache config", async () => {
+      // Next.js validates `next.revalidate` on its own, so it throws for these
+      // too, whatever the call's cache mode or the route's fetchCache.
+      await fetch("https://api.example.com/invalid-revalidate-force-cache", {
+        cache: "force-cache",
+        next: { revalidate: -1 },
+      });
+      expect(peekUncachedFetchObservation()).toBe(true);
+      consumeDynamicFetchObservations();
+
+      setCurrentFetchCacheMode("auto");
+      try {
+        await fetch("https://api.example.com/invalid-revalidate-route-auto", {
+          next: { revalidate: Number.NaN },
+        });
+        expect(peekUncachedFetchObservation()).toBe(true);
+      } finally {
+        setCurrentFetchCacheMode(null);
+      }
+    });
+
+    it("records an explicit cache: default fetch as uncached", async () => {
+      await fetch("https://api.example.com/default-cache-mode", { cache: "default" });
+
+      // Next.js's `hasNoExplicitCacheConfig` treats "default" as no config.
+      expect(peekUncachedFetchObservation()).toBe(true);
+    });
+
+    it("does not record a fetch with another explicit cache mode as uncached", async () => {
+      await fetch("https://api.example.com/reload-cache-mode", { cache: "reload" });
+      await fetch("https://api.example.com/reload-cache-mode-tags", {
+        cache: "reload",
+        next: { tags: ["reload-tags"] },
+      });
+      await fetch("https://api.example.com/reload-cache-mode-auth", {
+        cache: "reload",
+        headers: { Authorization: "Bearer alice" },
+      });
+
+      // Any call-level cache mode other than "default" is an explicit cache
+      // config in Next.js, so a cacheComponents prerender doesn't hang on it.
+      expect(peekUncachedFetchObservation()).toBe(false);
+    });
+
+    it("does not record fetches as uncached under an explicit fetchCache = auto", async () => {
+      setCurrentFetchCacheMode("auto");
+      try {
+        await fetch("https://api.example.com/route-auto-no-config");
+        await fetch("https://api.example.com/route-auto-tags", {
+          next: { tags: ["route-auto-tags"] },
+        });
+        await fetch("https://api.example.com/route-auto-auth", {
+          headers: { Authorization: "Bearer alice" },
+        });
+        await fetch("https://api.example.com/route-auto-empty-next", { next: {} });
+
+        // Next.js requires `pageFetchCacheMode == undefined`, so an explicit
+        // route `fetchCache = "auto"` counts as cache config.
+        expect(peekUncachedFetchObservation()).toBe(false);
+        // They stay dynamic fetch observations, as before.
+        expect(peekDynamicFetchObservations()).toEqual([
+          "https://api.example.com/route-auto-auth",
+          "https://api.example.com/route-auto-empty-next",
+          "https://api.example.com/route-auto-no-config",
+        ]);
+      } finally {
+        setCurrentFetchCacheMode(null);
+      }
     });
 
     it("explicit no-store with auth headers marks the page dynamic instead of taking the auth bypass", async () => {
@@ -4099,6 +4662,8 @@ describe("fetch cache shim", () => {
       expect(peekDynamicFetchObservations()).toContain(
         "https://api.example.com/large-body-page-output",
       );
+      // An explicit cache opt-in isn't an uncached fetch for cacheComponents.
+      expect(peekUncachedFetchObservation()).toBe(false);
     });
 
     it("oversized Request body bypasses cache without cloning the body when content-length exceeds the limit", async () => {

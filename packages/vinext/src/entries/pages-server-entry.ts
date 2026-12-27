@@ -9,12 +9,18 @@
  */
 import { readFile } from "node:fs/promises";
 import { resolveEntryPath } from "./runtime-entry-module.js";
+import { VIRTUAL_USE_CACHE_MEMORY_SIZE } from "./use-cache-memory-size-module.js";
 import { pagesRouter, apiRouter, type Route } from "../routing/pages-router.js";
 import { createValidFileMatcher } from "../routing/file-matcher.js";
 import { type ResolvedNextConfig } from "../config/next-config.js";
 import { isProxyFile } from "../server/middleware.js";
-import { findFileWithExts } from "./pages-entry-helpers.js";
+import { findRouteFileWithExts } from "./pages-entry-helpers.js";
+import { BUILD_ID_REFERENCE, PRERENDER_SECRET_REFERENCE } from "../build/build-values-module.js";
 import { hasExportedName } from "../build/report.js";
+import {
+  DEV_PAGES_FONT_OWNERS_ID,
+  PAGES_FONT_OWNER_MANIFEST_ID,
+} from "../plugins/font-owner-manifest.js";
 
 const _requestContextShimPath = resolveEntryPath("../shims/request-context.js", import.meta.url);
 const _middlewareRuntimePath = resolveEntryPath("../server/middleware-runtime.js", import.meta.url);
@@ -23,6 +29,7 @@ const _pagesI18nPath = resolveEntryPath("../server/pages-i18n.js", import.meta.u
 const _pagesDataRoutePath = resolveEntryPath("../server/pages-data-route.js", import.meta.url);
 const _pagesDefault404Path = resolveEntryPath("../server/pages-default-404.js", import.meta.url);
 const _pagesApiRoutePath = resolveEntryPath("../server/pages-api-route.js", import.meta.url);
+const _requestErrorLogPath = resolveEntryPath("../server/request-error-log.js", import.meta.url);
 const _serverGlobalsPath = resolveEntryPath("../server/server-globals.js", import.meta.url);
 const _queryUtilsPath = resolveEntryPath("../utils/query.js", import.meta.url);
 const _pagesPageHandlerPath = resolveEntryPath("../server/pages-page-handler.js", import.meta.url);
@@ -44,17 +51,49 @@ const _isolateSharedPromisePath = resolveEntryPath(
   import.meta.url,
 );
 
-async function getPagesDataKind(filePath: string): Promise<"static" | "server" | "none"> {
+type PagesRouteData = { dataKind: "static" | "server" | "none"; runsInitialProps: boolean };
+
+const GET_INITIAL_PROPS_NAME = /\bgetInitialProps\b/;
+
+/**
+ * Whether a module's source names getInitialProps. Next.js serves a page
+ * without data functions as one static file only when neither it nor a
+ * custom _app defines getInitialProps, which it checks on the loaded modules:
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/build/utils.ts
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/build/index.ts
+ * The source is all the request stage has. A getInitialProps an imported
+ * wrapper attaches is only seen once the page renders.
+ */
+async function namesGetInitialProps(filePath: string | null): Promise<boolean> {
+  if (filePath === null) return false;
+  return GET_INITIAL_PROPS_NAME.test(await readFile(filePath, "utf8"));
+}
+
+async function getPagesRouteData(
+  filePath: string,
+  appRunsInitialProps: boolean,
+): Promise<PagesRouteData> {
   const source = await readFile(filePath, "utf8");
-  if (hasExportedName(source, "getStaticProps")) return "static";
-  if (hasExportedName(source, "getServerSideProps")) return "server";
-  return "none";
+  if (hasExportedName(source, "getStaticProps")) {
+    return { dataKind: "static", runsInitialProps: false };
+  }
+  if (hasExportedName(source, "getServerSideProps")) {
+    return { dataKind: "server", runsInitialProps: false };
+  }
+  return {
+    dataKind: "none",
+    runsInitialProps: appRunsInitialProps || GET_INITIAL_PROPS_NAME.test(source),
+  };
 }
 
 type GeneratePagesServerEntryOptions = {
+  /**
+   * Read each page's font owners from the dev module graph rather than the
+   * build's Pages font manifest.
+   */
+  devFontOwners?: boolean;
   includeMiddlewareRuntime?: boolean;
   nodeOpenTelemetryLoader?: boolean;
-  prerenderSecret?: string;
 };
 
 /**
@@ -68,19 +107,24 @@ export async function generatePagesRequestEntry(
   middlewarePath: string | null,
   instrumentationPath: string | null,
   publicFiles: string[] = [],
-  prerenderSecret?: string,
 ): Promise<string> {
   const pageRoutes = await pagesRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher);
   const apiRoutes = await apiRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher);
-  const documentPath = findFileWithExts(pagesDir, "_document", fileMatcher);
+  const documentPath = findRouteFileWithExts(pagesDir, "_document", fileMatcher);
   // A custom Document can attach getInitialProps dynamically or through an
   // imported base class. Keep the request-independent stage conservative
   // instead of growing a second JavaScript analyzer for this cache optimization.
   const hasRequestAwareDocument = documentPath !== null;
+  const appRunsInitialProps = await namesGetInitialProps(
+    findRouteFileWithExts(pagesDir, "_app", fileMatcher),
+  );
   const pageRouteEntries = await Promise.all(
     pageRoutes.map(async (route: Route) => {
-      const dataKind = await getPagesDataKind(route.filePath);
-      return `  { pattern: ${JSON.stringify(route.pattern)}, patternParts: ${JSON.stringify(route.patternParts)}, isDynamic: ${route.isDynamic}, params: ${JSON.stringify(route.params)}, dataKind: ${JSON.stringify(dataKind)} }`;
+      const { dataKind, runsInitialProps } = await getPagesRouteData(
+        route.filePath,
+        appRunsInitialProps,
+      );
+      return `  { pattern: ${JSON.stringify(route.pattern)}, patternParts: ${JSON.stringify(route.patternParts)}, isDynamic: ${route.isDynamic}, params: ${JSON.stringify(route.params)}, dataKind: ${JSON.stringify(dataKind)}, runsInitialProps: ${runsInitialProps} }`;
     }),
   );
   const apiRouteEntries = apiRoutes.map(
@@ -116,10 +160,14 @@ export async function generatePagesRequestEntry(
       deviceSizes: nextConfig?.images?.deviceSizes,
       imageSizes: nextConfig?.images?.imageSizes,
       qualities: nextConfig?.images?.qualities,
+      localPatterns: nextConfig?.images?.localPatterns,
       dangerouslyAllowSVG: nextConfig?.images?.dangerouslyAllowSVG,
       dangerouslyAllowLocalIP: nextConfig?.images?.dangerouslyAllowLocalIP,
       contentDispositionType: nextConfig?.images?.contentDispositionType,
       contentSecurityPolicy: nextConfig?.images?.contentSecurityPolicy,
+      minimumCacheTTL: nextConfig?.images?.minimumCacheTTL,
+      maximumResponseBody: nextConfig?.images?.maximumResponseBody,
+      maximumRedirects: nextConfig?.images?.maximumRedirects,
     },
   });
   const instrumentationImportCode = instrumentationPath
@@ -155,6 +203,7 @@ export function __ensureInstrumentation(ctx) {
     isProxy: ${JSON.stringify(isProxyFile(middlewarePath))},
     module: middlewareModule,
     request,
+    restoreLocaleRootTrailingSlash: options?.restoreLocaleRootTrailingSlash === true,
     skipTrailingSlashRedirect: vinextConfig.skipTrailingSlashRedirect,
     trailingSlash: vinextConfig.trailingSlash,
   });
@@ -166,8 +215,10 @@ export function __ensureInstrumentation(ctx) {
 
   return `
 import ${JSON.stringify(_serverGlobalsPath)};
+// Sizes plain "use cache" memory before middleware or instrumentation evaluates.
+import ${JSON.stringify(VIRTUAL_USE_CACHE_MEMORY_SIZE)};
 import { runGeneratedMiddleware as __runGeneratedMiddleware } from ${JSON.stringify(_middlewareRuntimePath)};
-import { buildRouteTrie as _buildRouteTrie, trieMatch as _trieMatch } from ${JSON.stringify(_routeTriePath)};
+import { buildRouteTrie as _buildRouteTrie, buildRouteTrieExcluding as _buildRouteTrieExcluding, trieMatch as _trieMatch } from ${JSON.stringify(_routeTriePath)};
 import { resolvePagesI18nRequest } from ${JSON.stringify(_pagesI18nPath)};
 import { normalizePagesDataRequest as __normalizePagesDataRequest, shouldAddTrailingSlashToPagesDataPath as __shouldAddTrailingSlashToPagesDataPath } from ${JSON.stringify(_pagesDataRoutePath)};
 import { isOnDemandRevalidateRequest as __isOnDemandRevalidateRequest } from ${JSON.stringify(_revalidationRequestPath)};
@@ -178,8 +229,8 @@ ${instrumentationInitCode}
 ${middlewareImportCode}
 
 export const authorizeOnDemandRevalidate = __isOnDemandRevalidateRequest;
-export const buildId = ${JSON.stringify(nextConfig?.buildId ?? null)};
-export const prerenderSecret = ${JSON.stringify(prerenderSecret ?? null)};
+export const buildId = ${BUILD_ID_REFERENCE} ?? null;
+export const prerenderSecret = ${PRERENDER_SECRET_REFERENCE} ?? null;
 const i18nConfig = ${i18nConfigJson};
 export const hasMiddleware = ${JSON.stringify(Boolean(middlewarePath))};
 export const hasRequestAwareDocument = ${JSON.stringify(hasRequestAwareDocument)};
@@ -187,11 +238,14 @@ export const vinextConfig = ${vinextConfigJson};
 export const publicFiles = new Set(${JSON.stringify(publicFiles)});
 export const clientBuildFiles = new Set(__pagesClientAssets.clientBuildFiles ?? []);
 
+// The Worker request stage strips basePath before calling this, so the data
+// path must not lose it again: with basePath "/docs", "/docs/docs/_next/data/..."
+// is the page path "/docs/_next/data/...", not a data request.
 export function normalizeDataRequest(request) {
   return __normalizePagesDataRequest(
     request,
     buildId,
-    vinextConfig.basePath,
+    "",
     __shouldAddTrailingSlashToPagesDataPath(
       hasMiddleware,
       vinextConfig.trailingSlash,
@@ -228,8 +282,13 @@ function resolveI18nRouteUrl(url, request) {
     : url;
 }
 
-export function matchPageRoute(url, request) {
-  return matchRoute(resolveI18nRouteUrl(url, request), pageRouteTrie);
+// \`excludedPatterns\` lists \`fallback: false\` pages that already rejected the
+// path; resumed routing matches without them.
+export function matchPageRoute(url, request, excludedPatterns) {
+  return matchRoute(
+    resolveI18nRouteUrl(url, request),
+    excludedPatterns?.size ? _buildRouteTrieExcluding(pageRoutes, excludedPatterns) : pageRouteTrie,
+  );
 }
 
 export function matchApiRoute(url, request) {
@@ -250,7 +309,7 @@ export function generatePagesResponseEntry(
   fileMatcher: ReturnType<typeof createValidFileMatcher>,
   middlewarePath: string | null,
   instrumentationPath: string | null,
-  prerenderSecret?: string,
+  devFontOwners = false,
 ): Promise<string> {
   return generateServerEntry(
     pagesDir,
@@ -260,8 +319,8 @@ export function generatePagesResponseEntry(
     instrumentationPath,
     [],
     {
+      devFontOwners,
       includeMiddlewareRuntime: false,
-      prerenderSecret,
     },
   );
 }
@@ -276,7 +335,7 @@ export async function generateServerEntry(
   options: GeneratePagesServerEntryOptions = {},
 ): Promise<string> {
   const includeMiddlewareRuntime = options.includeMiddlewareRuntime !== false;
-  const prerenderSecret = options.prerenderSecret;
+  const devFontOwners = options.devFontOwners === true;
   const pageRoutes = await pagesRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher);
   const apiRoutes = await apiRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher);
 
@@ -301,10 +360,16 @@ export async function generateServerEntry(
   );
 
   // Build the route table — include filePath for SSR manifest lookup
+  const appRunsInitialProps = await namesGetInitialProps(
+    findRouteFileWithExts(pagesDir, "_app", fileMatcher),
+  );
   const pageRouteEntries = await Promise.all(
     pageRoutes.map(async (r: Route, i: number) => {
-      const dataKind = await getPagesDataKind(r.filePath);
-      return `  { pattern: ${JSON.stringify(r.pattern)}, patternParts: ${JSON.stringify(r.patternParts)}, isDynamic: ${r.isDynamic}, params: ${JSON.stringify(r.params)}, module: ${instrumentationPath ? "null" : `page_${i}`}, filePath: ${JSON.stringify(r.filePath)}, dataKind: ${JSON.stringify(dataKind)} }`;
+      const { dataKind, runsInitialProps } = await getPagesRouteData(
+        r.filePath,
+        appRunsInitialProps,
+      );
+      return `  { pattern: ${JSON.stringify(r.pattern)}, patternParts: ${JSON.stringify(r.patternParts)}, isDynamic: ${r.isDynamic}, params: ${JSON.stringify(r.params)}, module: ${instrumentationPath ? "null" : `page_${i}`}, filePath: ${JSON.stringify(r.filePath)}, dataKind: ${JSON.stringify(dataKind)}, runsInitialProps: ${runsInitialProps} }`;
     }),
   );
 
@@ -314,9 +379,9 @@ export async function generateServerEntry(
   );
 
   // Check for _app, _document, and _error.
-  const appFilePath = findFileWithExts(pagesDir, "_app", fileMatcher);
-  const docFilePath = findFileWithExts(pagesDir, "_document", fileMatcher);
-  const errorFilePath = findFileWithExts(pagesDir, "_error", fileMatcher);
+  const appFilePath = findRouteFileWithExts(pagesDir, "_app", fileMatcher);
+  const docFilePath = findRouteFileWithExts(pagesDir, "_document", fileMatcher);
+  const errorFilePath = findRouteFileWithExts(pagesDir, "_error", fileMatcher);
   // Embed the resolved _app path (or null) so the runtime can look it up
   // in the SSR manifest and include any CSS/JS chunks `_app` brings in
   // (e.g. global stylesheets imported by `_app.tsx`) alongside the page's
@@ -357,9 +422,6 @@ export async function generateServerEntry(
       })
     : "null";
 
-  // Embed the resolved build ID at build time
-  const buildIdJson = JSON.stringify(nextConfig?.buildId ?? null);
-
   // Serialize the full resolved config for the production server.
   // This embeds redirects, rewrites, headers, basePath, trailingSlash
   // so prod-server.ts can apply them without loading next.config.js at runtime.
@@ -387,10 +449,14 @@ export async function generateServerEntry(
       deviceSizes: nextConfig?.images?.deviceSizes,
       imageSizes: nextConfig?.images?.imageSizes,
       qualities: nextConfig?.images?.qualities,
+      localPatterns: nextConfig?.images?.localPatterns,
       dangerouslyAllowSVG: nextConfig?.images?.dangerouslyAllowSVG,
       dangerouslyAllowLocalIP: nextConfig?.images?.dangerouslyAllowLocalIP,
       contentDispositionType: nextConfig?.images?.contentDispositionType,
       contentSecurityPolicy: nextConfig?.images?.contentSecurityPolicy,
+      minimumCacheTTL: nextConfig?.images?.minimumCacheTTL,
+      maximumResponseBody: nextConfig?.images?.maximumResponseBody,
+      maximumRedirects: nextConfig?.images?.maximumRedirects,
     },
   });
 
@@ -475,6 +541,7 @@ export async function runMiddleware(request, ctx, options) {
     isProxy: ${JSON.stringify(isProxyFile(middlewarePath))},
     module: middlewareModule,
     request,
+    restoreLocaleRootTrailingSlash: options?.restoreLocaleRootTrailingSlash === true,
     skipTrailingSlashRedirect: vinextConfig.skipTrailingSlashRedirect,
     trailingSlash: vinextConfig.trailingSlash,
   });
@@ -492,11 +559,15 @@ export async function runMiddleware(request, ctx) {
   // (Request/Response, renderToReadableStream) so it runs on Cloudflare Workers.
   return `
 import ${JSON.stringify(_serverGlobalsPath)};
+// Sizes plain "use cache" memory before any user module evaluates.
+import ${JSON.stringify(VIRTUAL_USE_CACHE_MEMORY_SIZE)};
 import React from "react";
 import { renderToReadableStream } from "react-dom/server";
 import { resetSSRHead, getSSRHeadHTML, setDocumentInitialHead } from "next/head";
 import { flushPreloads } from "next/dynamic";
 import Router, { setSSRContext, wrapWithRouterContext, getPagesNavigationIsReadyFromSerializedState } from "next/router";
+import __DefaultPagesApp from "next/app";
+import { StyledJsxCollectorContext as __StyledJsxCollectorContext } from "vinext/shims/styled-jsx-registry";
 import "vinext/shims/cache-request-state";
 import { configureMemoryCacheHandler as __configureMemoryCacheHandler } from "vinext/shims/cache-handler";
 import { registerConfiguredCacheAdapters as __registerConfiguredCacheAdapters } from "virtual:vinext-cache-adapters";
@@ -513,13 +584,28 @@ import { safeJsonStringify } from "vinext/html";
 import { mergeRouteParamsIntoQuery, parseQueryString as parseQuery } from ${JSON.stringify(_queryUtilsPath)};
 import { getSSRFontLinks as _getSSRFontLinks, getSSRFontStyles as _getSSRFontStylesGoogle, getSSRFontPreloads as _getSSRFontPreloadsGoogle } from "next/font/google";
 import { getSSRFontStyles as _getSSRFontStylesLocal, getSSRFontPreloads as _getSSRFontPreloadsLocal } from "next/font/local";
+${
+  devFontOwners
+    ? `// The modules whose fonts a page's document carries: its own and _app's.
+// The resolved virtual id's URL form: import analysis rewrites only literals.
+function _getFontOwners(routePattern) {
+  return import(/* @vite-ignore */ ${JSON.stringify(`/@id/__x00__${DEV_PAGES_FONT_OWNERS_ID}?page=`)} + encodeURIComponent(routePattern)).then((m) => m.default);
+}`
+    : `import __vinextPagesFontOwners from ${JSON.stringify(PAGES_FONT_OWNER_MANIFEST_ID)};
+// The modules whose fonts a page's document carries: its own and _app's.
+// null carries every font.
+function _getFontOwners(routePattern) {
+  return __vinextPagesFontOwners ? (__vinextPagesFontOwners.routes[routePattern] ?? []) : null;
+}`
+}
 import { sanitizeDestination as sanitizeDestinationLocal } from ${JSON.stringify(resolveEntryPath("../config/config-matchers.js", import.meta.url))};
 import { runWithExecutionContext as _runWithExecutionContext } from ${JSON.stringify(_requestContextShimPath)};
 ${middlewareRuntimeImportCode}
-import { buildRouteTrie as _buildRouteTrie, trieMatch as _trieMatch } from ${JSON.stringify(_routeTriePath)};
+import { buildRouteTrie as _buildRouteTrie, buildRouteTrieExcluding as _buildRouteTrieExcluding, trieMatch as _trieMatch } from ${JSON.stringify(_routeTriePath)};
 import { reportRequestError as _reportRequestError } from "vinext/instrumentation";
 import { resolvePagesI18nRequest } from ${JSON.stringify(_pagesI18nPath)};
 import { handlePagesApiRoute as __handlePagesApiRoute } from ${JSON.stringify(_pagesApiRoutePath)};
+import { logRequestError as __logRequestError } from ${JSON.stringify(_requestErrorLogPath)};
 import { normalizePagesDataRequest as __normalizePagesDataRequest, shouldAddTrailingSlashToPagesDataPath as __shouldAddTrailingSlashToPagesDataPath, buildNextDataNotFoundResponse as __buildNextDataNotFoundResponse } from ${JSON.stringify(_pagesDataRoutePath)};
 import { buildDefaultPagesNotFoundResponse as __buildDefaultPagesNotFoundResponse } from ${JSON.stringify(_pagesDefault404Path)};
 import { createPagesPageHandler as __createPagesPageHandler } from ${JSON.stringify(_pagesPageHandlerPath)};
@@ -539,18 +625,21 @@ export const authorizeOnDemandRevalidate = __isOnDemandRevalidateRequest;
 // i18n config (embedded at build time)
 const i18nConfig = ${i18nConfigJson};
 
-// Build ID (embedded at build time). Exported so the production server can
-// match _next/data requests against the embedded buildId without needing
-// to load next.config.js at runtime.
-export const buildId = ${buildIdJson};
+// Build ID (read from the build's server define). Exported so the production
+// server can match _next/data requests against the embedded buildId without
+// needing to load next.config.js at runtime.
+export const buildId = ${BUILD_ID_REFERENCE} ?? null;
 // Per-build capability used by Worker entries to authorize remote path
 // discovery. It is never included in responses or exposed to user modules.
-export const prerenderSecret = ${JSON.stringify(prerenderSecret ?? null)};
+export const prerenderSecret = ${PRERENDER_SECRET_REFERENCE} ?? null;
+// The Worker request stage strips basePath before calling this, so the data
+// path must not lose it again: with basePath "/docs", "/docs/docs/_next/data/..."
+// is the page path "/docs/_next/data/...", not a data request.
 export function normalizeDataRequest(request) {
   return __normalizePagesDataRequest(
     request,
     buildId,
-    vinextConfig.basePath,
+    "",
     __shouldAddTrailingSlashToPagesDataPath(
       hasMiddleware,
       vinextConfig.trailingSlash,
@@ -584,7 +673,18 @@ ${errorImportCode}
 export const pageRoutes = [
 ${pageRouteEntries.join(",\n")}
 ];
+// The custom _app component (null without one), for the prerender's
+// static-paths endpoint, which decides whether next build prerenders a page.
+export function getPagesAppComponent() {
+  return AppComponent;
+}
+// The _error page, which the build renders as the static 404 when there is no
+// custom /404. The prerender's static-paths endpoint checks its data methods.
+export function getPagesErrorPageRoute() {
+  return _errorPageRoute;
+}
 export const publicFiles = new Set(${JSON.stringify(publicFiles)});
+export const clientBuildFiles = new Set(__pagesClientAssets.clientBuildFiles ?? []);
 const _pageRouteTrie = _buildRouteTrie(pageRoutes);
 const _errorPageRoute = {
   pattern: "/_error",
@@ -600,17 +700,23 @@ ${apiRouteEntries.join(",\n")}
 ];
 const _apiRouteTrie = _buildRouteTrie(apiRoutes);
 
-function matchRoute(url, routes) {
+function matchRoute(url, routes, excludedPatterns) {
   const pathname = url.split("?")[0];
   let normalizedUrl = pathname === "/" ? "/" : pathname.replace(/\\/$/, "");
   // Static route selection uses raw encoded identity (/%61bout must not
   // select /about). _trieMatch decodes dynamic captures exactly once.
   const urlParts = normalizedUrl.split("/").filter(Boolean);
-  const trie = routes === pageRoutes ? _pageRouteTrie : _apiRouteTrie;
+  // \`excludedPatterns\` lists \`fallback: false\` pages that already rejected
+  // the path; resumed routing matches without them.
+  const trie = excludedPatterns?.size
+    ? _buildRouteTrieExcluding(routes, excludedPatterns)
+    : routes === pageRoutes
+      ? _pageRouteTrie
+      : _apiRouteTrie;
   return _trieMatch(trie, urlParts);
 }
 
-export function matchPageRoute(url, request) {
+export function matchPageRoute(url, request, excludedPatterns) {
   const routeUrl = i18nConfig && request
     ? resolvePagesI18nRequest(
         url,
@@ -621,11 +727,11 @@ export function matchPageRoute(url, request) {
         vinextConfig.trailingSlash,
       ).url
     : url;
-  return matchRoute(routeUrl, pageRoutes);
+  return matchRoute(routeUrl, pageRoutes, excludedPatterns);
 }
 
-export function getRuntimePageDataKind(url, request) {
-  const match = matchPageRoute(url, request);
+export function getRuntimePageDataKind(url, request, excludedPatterns) {
+  const match = matchPageRoute(url, request, excludedPatterns);
   if (!match) return "none";
   return __getRuntimePagesDataKind(match.route.module, AppComponent);
 }
@@ -687,22 +793,23 @@ function __createRenderPage() {
   getSSRHeadHTML: typeof getSSRHeadHTML === "function" ? getSSRHeadHTML : undefined,
   setDocumentInitialHead: typeof setDocumentInitialHead === "function" ? setDocumentInitialHead : undefined,
   flushPreloads: typeof flushPreloads === "function" ? flushPreloads : undefined,
-  getFontLinks() {
-    try { return typeof _getSSRFontLinks === "function" ? _getSSRFontLinks() : []; } catch { return []; }
+  getFontOwners: _getFontOwners,
+  getFontLinks(owners) {
+    try { return typeof _getSSRFontLinks === "function" ? _getSSRFontLinks(owners) : []; } catch { return []; }
   },
-  getFontStyles() {
+  getFontStyles(owners) {
     try {
       const styles = [];
-      if (typeof _getSSRFontStylesGoogle === "function") styles.push(..._getSSRFontStylesGoogle());
-      if (typeof _getSSRFontStylesLocal === "function") styles.push(..._getSSRFontStylesLocal());
+      if (typeof _getSSRFontStylesGoogle === "function") styles.push(..._getSSRFontStylesGoogle(owners));
+      if (typeof _getSSRFontStylesLocal === "function") styles.push(..._getSSRFontStylesLocal(owners));
       return styles;
     } catch { return []; }
   },
-  getFontPreloads() {
+  getFontPreloads(owners) {
     try {
       const preloads = [];
-      if (typeof _getSSRFontPreloadsGoogle === "function") preloads.push(..._getSSRFontPreloadsGoogle());
-      if (typeof _getSSRFontPreloadsLocal === "function") preloads.push(..._getSSRFontPreloadsLocal());
+      if (typeof _getSSRFontPreloadsGoogle === "function") preloads.push(..._getSSRFontPreloadsGoogle(owners));
+      if (typeof _getSSRFontPreloadsLocal === "function") preloads.push(..._getSSRFontPreloadsLocal(owners));
       return preloads;
     } catch { return []; }
   },
@@ -729,7 +836,9 @@ function __createRenderPage() {
       : {};
     let FinalApp = AppComponent;
     let FinalComp = PageComponent;
-    if (opts && typeof opts.enhanceApp === "function" && FinalApp) FinalApp = opts.enhanceApp(FinalApp);
+    // Next.js always hands enhanceApp an App: the built-in next/app default
+    // when the app has no custom pages/_app.
+    if (opts && typeof opts.enhanceApp === "function") FinalApp = opts.enhanceApp(FinalApp ?? __DefaultPagesApp);
     if (opts && typeof opts.enhanceComponent === "function") FinalComp = opts.enhanceComponent(FinalComp);
     return FinalApp
       ? React.createElement(FinalApp, {
@@ -741,6 +850,7 @@ function __createRenderPage() {
   },
   AppComponent,
   DocumentComponent,
+  styledJsx: __StyledJsxCollectorContext,
   });
 }
 ${instrumentationPath ? "let _renderPage;" : "const _renderPage = __createRenderPage();"}
@@ -768,7 +878,7 @@ export async function handleApiRoute(request, url, ctx, trustedRevalidateOrigin,
     trustedRevalidateOrigin,
     url,
     reportRequestError(error, routePattern) {
-      console.error("[vinext] API error:", error);
+      __logRequestError("[vinext] API error:", error);
       return _reportRequestError(
         error,
         { path: url, method: request.method, headers: Object.fromEntries(request.headers.entries()) },

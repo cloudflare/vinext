@@ -8,8 +8,10 @@ import {
   AppElementsWire,
   normalizeAppElements,
 } from "../packages/vinext/src/server/app-elements.js";
+import { VINEXT_RSC_COMPATIBILITY_ID_HEADER } from "../packages/vinext/src/server/app-rsc-cache-busting.js";
 import {
   ACTION_REDIRECT_HEADER,
+  ACTION_REDIRECT_STATUS_HEADER,
   ACTION_REVALIDATED_HEADER,
   VINEXT_RENDERED_PATH_AND_SEARCH_HEADER,
 } from "../packages/vinext/src/server/headers.js";
@@ -27,51 +29,201 @@ afterEach(() => {
 });
 
 describe("app browser server action client", () => {
-  it("commits a raw full-tree Flight payload from an internal action redirect", async () => {
-    const wireElements = AppElementsWire.createMetadataEntries({
-      interception: null,
-      interceptionContext: null,
-      layoutIds: [AppElementsWire.encodeLayoutId("/")],
-      rootLayoutTreePath: "/",
-      routeId: AppElementsWire.encodeRouteId("/target", null),
-      slotBindings: [],
-    });
-    const elements = normalizeAppElements(wireElements);
-    const routerState: AppRouterState = {
-      activeOperation: null,
-      bfcacheIds: {},
-      elements,
-      interception: null,
-      interceptionContext: null,
-      layoutFlags: {},
-      layoutIds: [AppElementsWire.encodeLayoutId("/")],
-      navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/source", {}),
-      previousNextUrl: null,
-      renderId: 0,
-      rootLayoutTreePath: "/",
-      routeId: AppElementsWire.encodeRouteId("/source", null),
-      slotBindings: [],
-      visibleCommitVersion: 0,
-    };
+  // A "/.//" target names a "//" pathname on the app origin, so the thrown
+  // redirect digest keeps its "/." prefix rather than a protocol-relative URL.
+  it.each([
+    ["/target", "https://example.com/target", "/target"],
+    [
+      "/.//other.invalid/landing",
+      "https://example.com//other.invalid/landing",
+      "/.//other.invalid/landing",
+    ],
+  ])(
+    "commits a raw full-tree Flight payload from an internal action redirect to %s",
+    async (target, href, digestUrl) => {
+      const wireElements = AppElementsWire.createMetadataEntries({
+        interception: null,
+        interceptionContext: null,
+        layoutIds: [AppElementsWire.encodeLayoutId("/")],
+        rootLayoutTreePath: "/",
+        routeId: AppElementsWire.encodeRouteId("/target", null),
+        slotBindings: [],
+      });
+      const elements = normalizeAppElements(wireElements);
+      const routerState: AppRouterState = {
+        activeOperation: null,
+        bfcacheIds: {},
+        elements,
+        interception: null,
+        interceptionContext: null,
+        layoutIds: [AppElementsWire.encodeLayoutId("/")],
+        navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/source", {}),
+        previousNextUrl: null,
+        renderId: 0,
+        rootLayoutTreePath: "/",
+        routeId: AppElementsWire.encodeRouteId("/source", null),
+        slotBindings: [],
+        visibleCommitVersion: 0,
+      };
+      vi.stubGlobal("window", {
+        location: { href: "https://example.com/source", origin: "https://example.com" },
+      });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue(
+          new Response("flight", {
+            status: 303,
+            headers: {
+              [ACTION_REDIRECT_HEADER]: target,
+              // The target's render, rewritten from /target to /page?q=rewritten.
+              [VINEXT_RENDERED_PATH_AND_SEARCH_HEADER]: encodeURIComponent("/page?q=rewritten"),
+              "content-type": "text/x-component",
+            },
+          }),
+        ),
+      );
+      vi.mocked(createFromFetch).mockResolvedValueOnce(wireElements);
+      const renderRedirectPayload = vi.fn();
+      const performHardNavigation = vi.fn();
+
+      await expect(
+        invokeClientServerAction(
+          "action-id",
+          [],
+          createServerActionInitiationSnapshot({
+            href: "https://example.com/source",
+            navigationId: 1,
+            routerState,
+          }),
+          {
+            basePath: "",
+            clearClientNavigationCaches: vi.fn(),
+            clearDynamicClientNavigationCaches: vi.fn(),
+            clientRscCompatibilityId: null,
+            commitSameUrlNavigatePayload: vi.fn(),
+            navigationPlanner,
+            performHardNavigation,
+            renderRedirectPayload,
+            syncCurrentHistoryState: vi.fn(),
+            syncServerActionHttpFallbackHead: vi.fn(),
+          },
+        ),
+      ).rejects.toMatchObject({ digest: `NEXT_REDIRECT;push;${digestUrl};307;`, handled: true });
+
+      expect(renderRedirectPayload).toHaveBeenCalledWith(
+        normalizeAppElements(wireElements),
+        // Client pages in the target read the query it rendered with.
+        expect.objectContaining({
+          href,
+          renderedPathAndSearch: "/page?q=rewritten",
+        }),
+        expect.any(Object),
+        "none",
+      );
+      expect(performHardNavigation).not.toHaveBeenCalled();
+    },
+  );
+
+  // Next.js' server-action-reducer resolves x-action-redirect against the
+  // queue state's canonicalUrl: an action that started from a navigation's
+  // dispatched state resolves a relative target against that URL, though the
+  // address bar still shows the page being left.
+  it.each([
+    ["./subpage", "https://example.com/dest/subpage"],
+    ["../other", "https://example.com/other"],
+  ])(
+    "resolves a relative action redirect %s against the state the action ran on",
+    async (target, href) => {
+      const wireElements = AppElementsWire.createMetadataEntries({
+        interception: null,
+        interceptionContext: null,
+        layoutIds: [AppElementsWire.encodeLayoutId("/")],
+        rootLayoutTreePath: "/",
+        routeId: AppElementsWire.encodeRouteId("/dest/subpage", null),
+        slotBindings: [],
+      });
+      const elements = normalizeAppElements(wireElements);
+      const routerState: AppRouterState = {
+        activeOperation: null,
+        bfcacheIds: {},
+        elements,
+        interception: null,
+        interceptionContext: null,
+        layoutIds: [AppElementsWire.encodeLayoutId("/")],
+        navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/dest", {}),
+        previousNextUrl: null,
+        renderId: 0,
+        rootLayoutTreePath: "/",
+        routeId: AppElementsWire.encodeRouteId("/dest", null),
+        slotBindings: [],
+        visibleCommitVersion: 0,
+      };
+      vi.stubGlobal("window", {
+        location: { href: "https://example.com/source/page", origin: "https://example.com" },
+      });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue(
+          new Response("flight", {
+            status: 303,
+            headers: {
+              [ACTION_REDIRECT_HEADER]: target,
+              "content-type": "text/x-component",
+            },
+          }),
+        ),
+      );
+      vi.mocked(createFromFetch).mockResolvedValueOnce(wireElements);
+      const renderRedirectPayload = vi.fn();
+
+      await expect(
+        invokeClientServerAction(
+          "action-id",
+          [],
+          createServerActionInitiationSnapshot({
+            href: "https://example.com/dest",
+            navigationId: 1,
+            routerState,
+          }),
+          {
+            basePath: "",
+            clearClientNavigationCaches: vi.fn(),
+            clearDynamicClientNavigationCaches: vi.fn(),
+            clientRscCompatibilityId: null,
+            commitSameUrlNavigatePayload: vi.fn(),
+            navigationPlanner,
+            performHardNavigation: vi.fn(),
+            renderRedirectPayload,
+            syncCurrentHistoryState: vi.fn(),
+            syncServerActionHttpFallbackHead: vi.fn(),
+          },
+        ),
+      ).rejects.toMatchObject({ handled: true });
+
+      expect(renderRedirectPayload).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ href }),
+        expect.any(Object),
+        "none",
+      );
+    },
+  );
+
+  // The document loads the URL the redirect resolved to against the action's
+  // state, not the raw header resolved against the address bar.
+  it("hard navigates to the resolved URL of a relative redirect outside basePath", async () => {
     vi.stubGlobal("window", {
-      location: { href: "https://example.com/source", origin: "https://example.com" },
+      location: { href: "https://example.com/base/source/page", origin: "https://example.com" },
     });
     vi.stubGlobal(
       "fetch",
       vi.fn().mockResolvedValue(
-        new Response("flight", {
+        new Response(null, {
           status: 303,
-          headers: {
-            [ACTION_REDIRECT_HEADER]: "/target",
-            // The target's render, rewritten from /target to /page?q=rewritten.
-            [VINEXT_RENDERED_PATH_AND_SEARCH_HEADER]: encodeURIComponent("/page?q=rewritten"),
-            "content-type": "text/x-component",
-          },
+          headers: { [ACTION_REDIRECT_HEADER]: "../../outside", "content-type": "text/plain" },
         }),
       ),
     );
-    vi.mocked(createFromFetch).mockResolvedValueOnce(wireElements);
-    const renderRedirectPayload = vi.fn();
     const performHardNavigation = vi.fn();
 
     await expect(
@@ -79,35 +231,30 @@ describe("app browser server action client", () => {
         "action-id",
         [],
         createServerActionInitiationSnapshot({
-          href: "https://example.com/source",
+          href: "https://example.com/base/dest",
           navigationId: 1,
-          routerState,
+          routerState: createActionTestRouterState(),
         }),
         {
-          basePath: "",
+          basePath: "/base",
           clearClientNavigationCaches: vi.fn(),
+          clearDynamicClientNavigationCaches: vi.fn(),
           clientRscCompatibilityId: null,
           commitSameUrlNavigatePayload: vi.fn(),
           navigationPlanner,
           performHardNavigation,
-          renderRedirectPayload,
+          renderRedirectPayload: vi.fn(),
           syncCurrentHistoryState: vi.fn(),
           syncServerActionHttpFallbackHead: vi.fn(),
         },
       ),
-    ).rejects.toMatchObject({ handled: true });
+    ).rejects.toMatchObject({ digest: "NEXT_REDIRECT;push;/outside;307;" });
 
-    expect(renderRedirectPayload).toHaveBeenCalledWith(
-      normalizeAppElements(wireElements),
-      // Client pages in the target read the query it rendered with.
-      expect.objectContaining({
-        href: "https://example.com/target",
-        renderedPathAndSearch: "/page?q=rewritten",
-      }),
-      expect.any(Object),
+    expect(performHardNavigation).toHaveBeenCalledWith(
+      "https://example.com/outside",
+      undefined,
       "none",
     );
-    expect(performHardNavigation).not.toHaveBeenCalled();
   });
 
   it("uses action state captured before the lazy client loads", async () => {
@@ -127,7 +274,6 @@ describe("app browser server action client", () => {
       elements,
       interception: null,
       interceptionContext: null,
-      layoutFlags: {},
       layoutIds: [AppElementsWire.encodeLayoutId("/")],
       navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/original", {}),
       previousNextUrl: null,
@@ -159,17 +305,20 @@ describe("app browser server action client", () => {
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    await invokeClientServerAction("action-id", [], actionInitiation, {
-      basePath: "",
-      clearClientNavigationCaches: vi.fn(),
-      clientRscCompatibilityId: null,
-      commitSameUrlNavigatePayload: vi.fn(),
-      navigationPlanner,
-      performHardNavigation: vi.fn(),
-      renderRedirectPayload: vi.fn(),
-      syncCurrentHistoryState: vi.fn(),
-      syncServerActionHttpFallbackHead: vi.fn(),
-    });
+    await expect(
+      invokeClientServerAction("action-id", [], actionInitiation, {
+        basePath: "",
+        clearClientNavigationCaches: vi.fn(),
+        clearDynamicClientNavigationCaches: vi.fn(),
+        clientRscCompatibilityId: null,
+        commitSameUrlNavigatePayload: vi.fn(),
+        navigationPlanner,
+        performHardNavigation: vi.fn(),
+        renderRedirectPayload: vi.fn(),
+        syncCurrentHistoryState: vi.fn(),
+        syncServerActionHttpFallbackHead: vi.fn(),
+      }),
+    ).rejects.toMatchObject({ digest: "NEXT_REDIRECT;push;/target;307;" });
 
     expect(fetchMock).toHaveBeenCalledWith(
       "/original?tab=1",
@@ -179,7 +328,11 @@ describe("app browser server action client", () => {
 
   // Ported from Next.js: test/e2e/app-dir/app-basepath/index.test.ts
   // https://github.com/vercel/next.js/blob/v16.2.6/test/e2e/app-dir/app-basepath/index.test.ts
-  it("hard navigates for same-origin action redirects outside basePath", async () => {
+  it.each([
+    "https://example.com/outsideBasePath",
+    // A same-origin target is followed with its canonical pathname.
+    "/%6FutsideBasePath",
+  ])("hard navigates for same-origin action redirects outside basePath (%s)", async (target) => {
     const elements = normalizeAppElements(
       AppElementsWire.createMetadataEntries({
         interception: null,
@@ -196,7 +349,6 @@ describe("app browser server action client", () => {
       elements,
       interception: null,
       interceptionContext: null,
-      layoutFlags: {},
       layoutIds: [AppElementsWire.encodeLayoutId("/")],
       navigationSnapshot: createClientNavigationRenderSnapshot(
         "https://example.com/base/client",
@@ -226,7 +378,7 @@ describe("app browser server action client", () => {
         new Response(null, {
           status: 303,
           headers: {
-            [ACTION_REDIRECT_HEADER]: "https://example.com/outsideBasePath",
+            [ACTION_REDIRECT_HEADER]: target,
             "content-type": "text/plain",
           },
         }),
@@ -235,21 +387,29 @@ describe("app browser server action client", () => {
     const performHardNavigation = vi.fn();
     const renderRedirectPayload = vi.fn();
 
-    await invokeClientServerAction("action-id", [], actionInitiation, {
-      basePath: "/base",
-      clearClientNavigationCaches: vi.fn(),
-      clientRscCompatibilityId: null,
-      commitSameUrlNavigatePayload: vi.fn(),
-      navigationPlanner,
-      performHardNavigation,
-      renderRedirectPayload,
-      syncCurrentHistoryState: vi.fn(),
-      syncServerActionHttpFallbackHead: vi.fn(),
+    await expect(
+      invokeClientServerAction("action-id", [], actionInitiation, {
+        basePath: "/base",
+        clearClientNavigationCaches: vi.fn(),
+        clearDynamicClientNavigationCaches: vi.fn(),
+        clientRscCompatibilityId: null,
+        commitSameUrlNavigatePayload: vi.fn(),
+        navigationPlanner,
+        performHardNavigation,
+        renderRedirectPayload,
+        syncCurrentHistoryState: vi.fn(),
+        syncServerActionHttpFallbackHead: vi.fn(),
+      }),
+    ).rejects.toMatchObject({
+      digest: "NEXT_REDIRECT;push;/outsideBasePath;307;",
+      handled: true,
     });
 
+    // The document loads the target as resolved against the action's URL.
     expect(performHardNavigation).toHaveBeenCalledWith(
-      "https://example.com/outsideBasePath",
+      new URL(target, "https://example.com/base/client").href,
       undefined,
+      "none",
     );
     expect(renderRedirectPayload).not.toHaveBeenCalled();
   });
@@ -291,6 +451,7 @@ describe("app browser server action client", () => {
       invokeClientServerAction("action-id", [], actionInitiation, {
         basePath: "",
         clearClientNavigationCaches,
+        clearDynamicClientNavigationCaches: vi.fn(),
         clientRscCompatibilityId: null,
         commitSameUrlNavigatePayload,
         navigationPlanner,
@@ -333,6 +494,7 @@ describe("app browser server action client", () => {
       invokeClientServerAction("action-id", [], actionInitiation, {
         basePath: "",
         clearClientNavigationCaches: vi.fn(),
+        clearDynamicClientNavigationCaches: vi.fn(),
         clientRscCompatibilityId: null,
         commitSameUrlNavigatePayload,
         navigationPlanner,
@@ -391,6 +553,7 @@ describe("app browser server action client", () => {
     const result = invokeClientServerAction("action-id", [], actionInitiation, {
       basePath: "",
       clearClientNavigationCaches: vi.fn(),
+      clearDynamicClientNavigationCaches: vi.fn(),
       clientRscCompatibilityId: null,
       commitSameUrlNavigatePayload,
       navigationPlanner,
@@ -446,10 +609,12 @@ describe("app browser server action client", () => {
     });
     const commitSameUrlNavigatePayload = vi.fn();
     const clearClientNavigationCaches = vi.fn();
+    const clearDynamicClientNavigationCaches = vi.fn();
 
     await invokeClientServerAction("action-id", [], actionInitiation, {
       basePath: "",
       clearClientNavigationCaches,
+      clearDynamicClientNavigationCaches,
       clientRscCompatibilityId: null,
       commitSameUrlNavigatePayload,
       navigationPlanner,
@@ -459,7 +624,9 @@ describe("app browser server action client", () => {
       syncServerActionHttpFallbackHead: vi.fn(),
     });
 
-    expect(clearClientNavigationCaches).toHaveBeenCalledTimes(1);
+    // Like Next.js, `refresh()` alone keeps the static prefetches.
+    expect(clearClientNavigationCaches).not.toHaveBeenCalled();
+    expect(clearDynamicClientNavigationCaches).toHaveBeenCalledTimes(1);
     expect(commitSameUrlNavigatePayload).toHaveBeenCalledTimes(1);
     const [elementsArg, , returnValueArg, revalidationArg, renderedPathAndSearchArg] =
       commitSameUrlNavigatePayload.mock.calls[0];
@@ -514,6 +681,7 @@ describe("app browser server action client", () => {
       invokeClientServerAction("action-id", [], actionInitiation, {
         basePath: "",
         clearClientNavigationCaches,
+        clearDynamicClientNavigationCaches: vi.fn(),
         clientRscCompatibilityId: null,
         commitSameUrlNavigatePayload,
         navigationPlanner,
@@ -567,6 +735,7 @@ describe("app browser server action client", () => {
     await invokeClientServerAction("action-id", [], actionInitiation, {
       basePath: "",
       clearClientNavigationCaches,
+      clearDynamicClientNavigationCaches: vi.fn(),
       clientRscCompatibilityId: null,
       commitSameUrlNavigatePayload,
       navigationPlanner,
@@ -583,6 +752,295 @@ describe("app browser server action client", () => {
     await expect(elementsArg).resolves.toEqual(normalizeAppElements(wireElements));
     expect(returnValueArg).toBeUndefined();
     expect(revalidationArg).toBe("none");
+  });
+
+  // Issue #4836. When a response hands the page to a hard navigation, the
+  // caller still gets the action's outcome, as in Next.js 16.2.7's
+  // server-action-reducer.ts: a build ID mismatch only discards the flight
+  // data and resolves with the action result; a redirect rejects with the
+  // redirect error, external ones keeping their full URL.
+  describe("when the response hard-navigates", () => {
+    function invokeWithResponse(
+      response: Response,
+      options: { basePath?: string; clientRscCompatibilityId?: string | null } = {},
+    ) {
+      vi.stubGlobal("window", {
+        location: { href: "https://example.com/source?tab=1", origin: "https://example.com" },
+      });
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response));
+      const deps = {
+        basePath: options.basePath ?? "",
+        clearClientNavigationCaches: vi.fn(),
+        clearDynamicClientNavigationCaches: vi.fn(),
+        clientRscCompatibilityId: options.clientRscCompatibilityId ?? null,
+        commitSameUrlNavigatePayload: vi.fn(),
+        navigationPlanner,
+        onOutcomeDropped: vi.fn(),
+        onRouterStateReady: vi.fn(),
+        performHardNavigation: vi.fn(),
+        renderRedirectPayload: vi.fn(),
+        syncCurrentHistoryState: vi.fn(),
+        syncServerActionHttpFallbackHead: vi.fn(),
+      };
+      const result = invokeClientServerAction(
+        "action-id",
+        [],
+        createServerActionInitiationSnapshot({
+          href: "https://example.com/source?tab=1",
+          navigationId: 1,
+          routerState: createActionTestRouterState(),
+        }),
+        deps,
+      );
+      return { deps, result };
+    }
+
+    function skewedResponse(headers: Record<string, string> = {}, status = 200) {
+      return new Response("flight", {
+        status,
+        headers: {
+          "content-type": "text/x-component",
+          [VINEXT_RSC_COMPATIBILITY_ID_HEADER]: "newer-build",
+          ...headers,
+        },
+      });
+    }
+
+    it("resolves with the action value on a compatibility-id mismatch", async () => {
+      vi.mocked(createFromFetch).mockResolvedValueOnce({
+        root: AppElementsWire.createMetadataEntries({
+          interception: null,
+          interceptionContext: null,
+          layoutIds: [AppElementsWire.encodeLayoutId("/")],
+          rootLayoutTreePath: "/",
+          routeId: "route:/source",
+          slotBindings: [],
+        }),
+        returnValue: { ok: true, data: { ok: true } },
+      });
+      const { deps, result } = invokeWithResponse(
+        skewedResponse({ [ACTION_REVALIDATED_HEADER]: "1" }),
+        { clientRscCompatibilityId: "older-build" },
+      );
+
+      await expect(result).resolves.toEqual({ ok: true });
+      expect(deps.performHardNavigation).toHaveBeenCalledWith(
+        "https://example.com/source?tab=1",
+        undefined,
+        // A discarded action that revalidated still refreshes the page.
+        "staticAndDynamic",
+      );
+      // The newer build's tree is discarded, not committed.
+      expect(deps.commitSameUrlNavigatePayload).not.toHaveBeenCalled();
+    });
+
+    it("rejects with the action's error on a compatibility-id mismatch", async () => {
+      const thrown = new Error("save failed");
+      const rejection = Promise.reject(thrown);
+      rejection.catch(() => {});
+      vi.mocked(createFromFetch).mockResolvedValueOnce({
+        returnValue: { ok: false, data: rejection },
+      });
+      const { deps, result } = invokeWithResponse(skewedResponse({}, 500), {
+        clientRscCompatibilityId: "older-build",
+      });
+
+      await expect(result).rejects.toBe(thrown);
+      expect(deps.performHardNavigation).toHaveBeenCalledTimes(1);
+    });
+
+    // The action queue moves on once the router state is decided, as Next.js'
+    // reducer resolves apart from the caller's still-streaming thrown value.
+    it("reports the router state ready on a mismatch before the thrown value settles", async () => {
+      const thrown = new Error("save failed");
+      let settleThrown!: (value: unknown) => void;
+      const thrownValue = new Promise<unknown>((resolve) => {
+        settleThrown = resolve;
+      });
+      vi.mocked(createFromFetch).mockResolvedValueOnce({
+        returnValue: { ok: false, data: thrownValue },
+      });
+      const { deps, result } = invokeWithResponse(skewedResponse({}, 500), {
+        clientRscCompatibilityId: "older-build",
+      });
+      const rejection = expect(result).rejects.toBe(thrown);
+
+      await vi.waitFor(() => {
+        expect(deps.onRouterStateReady).toHaveBeenCalledTimes(1);
+      });
+      expect(deps.performHardNavigation).toHaveBeenCalledTimes(1);
+      settleThrown(thrown);
+      await rejection;
+    });
+
+    it("rejects with the redirect error on a mismatched action redirect", async () => {
+      const { deps, result } = invokeWithResponse(
+        skewedResponse({ [ACTION_REDIRECT_HEADER]: "/target" }, 303),
+        { clientRscCompatibilityId: "older-build" },
+      );
+
+      await expect(result).rejects.toMatchObject({
+        digest: "NEXT_REDIRECT;push;/target;307;",
+        handled: true,
+      });
+      expect(deps.performHardNavigation).toHaveBeenCalledWith(
+        "https://example.com/target",
+        "assign",
+        "none",
+      );
+      expect(createFromFetch).not.toHaveBeenCalled();
+    });
+
+    // Next.js removes basePath from internal action redirect errors.
+    it("rejects with a basePath-less redirect error on a mismatched redirect under basePath", async () => {
+      const { deps, result } = invokeWithResponse(
+        skewedResponse({ [ACTION_REDIRECT_HEADER]: "/base/target?step=2" }, 303),
+        { basePath: "/base", clientRscCompatibilityId: "older-build" },
+      );
+
+      await expect(result).rejects.toMatchObject({
+        digest: "NEXT_REDIRECT;push;/target?step=2;307;",
+      });
+      // The document still loads the browser URL, with its basePath.
+      expect(deps.performHardNavigation).toHaveBeenCalledWith(
+        "https://example.com/base/target?step=2",
+        "assign",
+        "none",
+      );
+    });
+
+    // Next.js' createRedirectErrorForAction uses getRedirectError's default
+    // 307: only the HTTP response carries permanentRedirect()'s 308.
+    it.each([
+      ["a mismatched", "text/x-component", "older-build"],
+      ["a non-RSC", "text/plain", null],
+    ])(
+      "rejects with a 307 redirect error for %s permanent redirect",
+      async (_label, contentType, clientRscCompatibilityId) => {
+        const { deps, result } = invokeWithResponse(
+          skewedResponse(
+            {
+              [ACTION_REDIRECT_HEADER]: "/target",
+              [ACTION_REDIRECT_STATUS_HEADER]: "308",
+              "content-type": contentType,
+            },
+            303,
+          ),
+          { clientRscCompatibilityId },
+        );
+
+        await expect(result).rejects.toMatchObject({
+          digest: "NEXT_REDIRECT;push;/target;307;",
+        });
+        expect(deps.performHardNavigation).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it("rejects with the full-URL redirect error on a cross-origin action redirect", async () => {
+      const { deps, result } = invokeWithResponse(
+        new Response(null, {
+          status: 303,
+          headers: {
+            [ACTION_REDIRECT_HEADER]: "https://other.example/landing",
+            "content-type": "text/plain",
+          },
+        }),
+      );
+
+      await expect(result).rejects.toMatchObject({
+        digest: "NEXT_REDIRECT;push;https://other.example/landing;307;",
+        handled: true,
+      });
+      expect(deps.performHardNavigation).toHaveBeenCalledWith(
+        "https://other.example/landing",
+        undefined,
+        "none",
+      );
+    });
+
+    // Next.js' server-action-reducer.ts sets didRevalidate before it handles
+    // an external redirect: a discarded action still asks for its refresh.
+    it("hands a cross-origin redirect's hard navigation the action's revalidation", async () => {
+      const { deps, result } = invokeWithResponse(
+        new Response(null, {
+          status: 303,
+          headers: {
+            [ACTION_REDIRECT_HEADER]: "https://other.example/landing",
+            [ACTION_REVALIDATED_HEADER]: "1",
+            "content-type": "text/plain",
+          },
+        }),
+      );
+
+      await expect(result).rejects.toMatchObject({
+        digest: "NEXT_REDIRECT;push;https://other.example/landing;307;",
+      });
+      expect(deps.performHardNavigation).toHaveBeenCalledWith(
+        "https://other.example/landing",
+        undefined,
+        "staticAndDynamic",
+      );
+    });
+
+    // Next.js' reducer sets didRevalidate whatever the redirect: a discarded
+    // action whose redirect is blocked still asks for its refresh.
+    it("reports a blocked redirect's revalidation as a dropped outcome", async () => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const { deps, result } = invokeWithResponse(
+        new Response(null, {
+          status: 303,
+          headers: {
+            [ACTION_REDIRECT_HEADER]: "javascript:alert(1)",
+            [ACTION_REVALIDATED_HEADER]: "1",
+            "content-type": "text/plain",
+          },
+        }),
+      );
+      await expect(result).resolves.toBeUndefined();
+      expect(deps.onOutcomeDropped).toHaveBeenCalledWith("staticAndDynamic");
+      expect(deps.performHardNavigation).not.toHaveBeenCalled();
+      expect(deps.renderRedirectPayload).not.toHaveBeenCalled();
+    });
+
+    it("rejects with the redirect error on a non-RSC same-origin action redirect", async () => {
+      const { deps, result } = invokeWithResponse(
+        new Response(null, {
+          status: 303,
+          headers: { [ACTION_REDIRECT_HEADER]: "/target", "content-type": "text/plain" },
+        }),
+      );
+
+      await expect(result).rejects.toMatchObject({
+        digest: "NEXT_REDIRECT;push;/target;307;",
+      });
+      expect(deps.performHardNavigation).toHaveBeenCalledWith(
+        "https://example.com/target",
+        undefined,
+        "none",
+      );
+    });
+
+    it("rejects with the redirect error on an RSC action redirect without a tree", async () => {
+      vi.mocked(createFromFetch).mockResolvedValueOnce({
+        returnValue: { ok: true, data: undefined },
+      });
+      const { deps, result } = invokeWithResponse(
+        new Response("flight", {
+          status: 303,
+          headers: { [ACTION_REDIRECT_HEADER]: "/target", "content-type": "text/x-component" },
+        }),
+      );
+
+      await expect(result).rejects.toMatchObject({
+        digest: "NEXT_REDIRECT;push;/target;307;",
+      });
+      expect(deps.performHardNavigation).toHaveBeenCalledWith(
+        "https://example.com/target",
+        undefined,
+        "none",
+      );
+      expect(deps.renderRedirectPayload).not.toHaveBeenCalled();
+    });
   });
 });
 
@@ -603,7 +1061,6 @@ function createActionTestRouterState(): AppRouterState {
     elements,
     interception: null,
     interceptionContext: null,
-    layoutFlags: {},
     layoutIds: [AppElementsWire.encodeLayoutId("/")],
     navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/source", {}),
     previousNextUrl: null,

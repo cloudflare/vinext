@@ -79,15 +79,21 @@ export default {
         "src/build/prerender-server-entry.ts",
         // Runtime helpers imported by generated virtual entries. The imports
         // are emitted as strings, so knip cannot trace them statically.
+        "src/client/canonical-location.ts",
         "src/client/react-instance-bootstrap.ts",
+        "src/client/route-announcer.ts",
         "src/server/app-middleware.ts",
         "src/server/app-page-dispatch.ts",
         "src/server/app-page-head.ts",
         "src/server/app-page-ppr-runtime.ts",
         "src/server/app-prerender-static-params.ts",
+        "src/server/app-route-handler-dispatch.ts",
         "src/server/app-route-module-loader.ts",
         "src/server/nitro-public-files.ts",
         "src/server/nitro-public-files-plugin.ts",
+        // Loaded by the Pages Router dev server through the dev module runner
+        // (`runner.import("vinext/pages-dev-react")`), so knip can't trace it.
+        "src/server/pages-dev-react.ts",
         // Client-side instrumentation bundle: loaded as a side-effect module
         // by the generated hydration entries (import "vinext/instrumentation-client"),
         // so its public surface (clientInstrumentationHooks, getClientInstrumentationHooks)
@@ -107,7 +113,9 @@ export default {
         // Imported via template string in app-rsc-entry.ts (generated code),
         // so knip cannot trace the import statically.
         "src/server/prerender-work-unit-setup.ts",
+        "src/shims/internal/dev-hmr-generation.ts",
         "src/server/app-page-element-builder.ts",
+        "src/server/app-page-request.ts",
         "src/server/app-hook-warning-suppression.ts",
         "src/server/app-post-middleware-context.ts",
         "src/server/app-route-handler-middleware-context.ts",
@@ -116,17 +124,10 @@ export default {
         "src/server/app-request-context.ts",
         "src/server/app-rsc-error-handler.ts",
         "src/server/isr-cache.ts",
-        "src/server/rsc-stream-hints.ts",
+        "src/server/rsc-render-stream.ts",
         // #726-CACHE-01/04 defines the disabled proof boundary before runtime
         // observation recording or cache reuse is wired in later slices.
         "src/server/cache-proof.ts",
-        // #726-SKIP layout-safety observation foundation. Consumed by the
-        // planner, dispatch wiring, and render in later slices.
-        "src/server/app-layout-param-observation.ts",
-        // #726-SKIP static layout reuse proof model. Consumed by render in a
-        // later slice; standalone planner + helpers here.
-        "src/server/skip-cache-proof.ts",
-        "src/server/static-layout-client-reuse-proof.ts",
       ],
       project: ["src/**/*.{ts,tsx}"],
     },

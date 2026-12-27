@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -10,9 +11,11 @@ import {
 import {
   appIsrCacheKey,
   appIsrFallbackShellKey,
+  pagesI18nCacheVariant,
   pagesIsrCacheKey,
   isrGet,
 } from "../packages/vinext/src/server/isr-cache.js";
+import { resumedRouteCachePathname } from "../packages/vinext/src/server/pregenerated-concrete-paths.js";
 import { getCdnCacheAdapter, setCdnCacheAdapter } from "../packages/vinext/src/shims/cdn-cache.js";
 import { staticAssetsAdapter } from "../packages/cloudflare/src/cache/static-assets-adapter.js";
 import createStaticAssetsCacheAdapter, {
@@ -121,6 +124,40 @@ describe("staticAssetsAdapter", () => {
     },
   );
 
+  it("packages prerender output written under build.outDir", async () => {
+    const root = createRoot();
+    write(
+      root,
+      "out/server/vinext-prerender.json",
+      JSON.stringify({
+        buildId: "build-a",
+        routes: [{ route: "/", status: "rendered", revalidate: false, router: "app" }],
+      }),
+    );
+    write(root, "out/server/prerendered-routes/index.html", "<h1>static</h1>");
+    write(root, "out/server/prerendered-routes/index.rsc", "rsc payload");
+
+    await finalizeCacheAdapterPrerenderOutput({ cdn: staticAssetsAdapter() }, root, {
+      outDir: "out",
+    });
+
+    const adapter = createStaticAssetsCacheAdapter({
+      env: {
+        ASSETS: {
+          async fetch(input: string) {
+            const file = path.join(root, "out/client", new URL(input).pathname);
+            return fs.existsSync(file)
+              ? new Response(fs.readFileSync(file))
+              : new Response(null, { status: 404 });
+          },
+        },
+      },
+    });
+    const html = await adapter.get(appIsrCacheKey("/", "html", "build-a"));
+    expect(html?.value).toMatchObject({ kind: "APP_PAGE", html: "<h1>static</h1>" });
+    expect(fs.existsSync(path.join(root, "dist"))).toBe(false);
+  });
+
   // As in Next.js, a page's special error that escaped the shell is packaged
   // with its status on both entries, and a redirect with its location.
   it.each([
@@ -216,6 +253,51 @@ describe("staticAssetsAdapter", () => {
       const shell = await adapter.get(appIsrFallbackShellKey("/en/[slug]", kind, "build-a"));
       expect(shell?.value).toMatchObject({ kind: "APP_PAGE" });
       await expect(adapter.get(appIsrCacheKey("/en/[slug]", kind, "build-a"))).resolves.toBeNull();
+    }
+  });
+
+  it("packages a page rendered past a rejecting dynamicParams = false route under its own entry", async () => {
+    const root = createRoot();
+    write(
+      root,
+      "dist/server/vinext-prerender.json",
+      JSON.stringify({
+        buildId: "build-a",
+        routes: [
+          {
+            route: "/blog/:rest+",
+            status: "rendered",
+            revalidate: 60,
+            router: "app",
+            path: "/blog/hello",
+            resumed: true,
+          },
+        ],
+      }),
+    );
+    write(root, "dist/server/prerendered-routes/blog/hello.html", "<h1>catch-all</h1>");
+    write(root, "dist/server/prerendered-routes/blog/hello.rsc", "catch-all payload");
+
+    await finalizeCacheAdapterPrerenderOutput({ cdn: staticAssetsAdapter() }, root);
+    const adapter = createStaticAssetsCacheAdapter({
+      env: {
+        ASSETS: {
+          async fetch(input: string) {
+            const file = path.join(root, "dist/client", new URL(input).pathname);
+            return fs.existsSync(file)
+              ? new Response(fs.readFileSync(file))
+              : new Response(null, { status: 404 });
+          },
+        },
+      },
+    });
+
+    // The rejecting route reads the path's own entry, which stays empty.
+    const ownPathname = resumedRouteCachePathname("/blog/hello", "/blog/:rest+");
+    for (const kind of ["html", "rsc"] as const) {
+      const entry = await adapter.get(appIsrCacheKey(ownPathname, kind, "build-a"));
+      expect(entry?.value).toMatchObject({ kind: "APP_PAGE" });
+      await expect(adapter.get(appIsrCacheKey("/blog/hello", kind, "build-a"))).resolves.toBeNull();
     }
   });
 
@@ -362,6 +444,109 @@ describe("staticAssetsAdapter", () => {
     expect(cached?.value).toEqual(expected);
     await adapter.set(key, null);
     expect(await adapter.get(key)).toEqual(cached);
+  });
+
+  it("packages localized Pages results under each i18n.domains host's key", async () => {
+    const root = createRoot();
+    const domains = ["example.com", "example.fr"];
+    const nextData = (locale: string | undefined) =>
+      JSON.stringify({ props: { pageProps: { locale }, __N_SSG: true }, gsp: true, locale });
+    const html = (locale: string | undefined) =>
+      `<html><script id="__NEXT_DATA__" type="application/json">${nextData(locale)}</script></html>`;
+    write(
+      root,
+      "dist/server/vinext-prerender.json",
+      JSON.stringify({
+        buildId: "build-a",
+        i18nDomains: domains,
+        routes: [
+          {
+            route: "/about",
+            path: "/fr/about",
+            locale: "fr",
+            status: "rendered",
+            revalidate: 60,
+            router: "pages",
+          },
+          {
+            route: "/gone",
+            path: "/fr/gone",
+            locale: "fr",
+            status: "rendered",
+            revalidate: false,
+            router: "pages",
+            notFound: true,
+            responseStatus: 404,
+          },
+          { route: "/plain", status: "rendered", revalidate: 60, router: "pages" },
+        ],
+      }),
+    );
+    write(root, "dist/server/prerendered-routes/fr/about.html", html("fr"));
+    write(root, "dist/server/prerendered-routes/fr/gone.html", "<html>gone</html>");
+    write(root, "dist/server/prerendered-routes/plain.html", html(undefined));
+    await finalizeCacheAdapterPrerenderOutput({ cdn: staticAssetsAdapter() }, root);
+    // One asset for each of the localized pages' three keys, one for /plain.
+    const index = JSON.parse(
+      fs.readFileSync(path.join(root, "dist/client/_vinext/static-cache/index.json"), "utf8"),
+    );
+    expect(Object.keys(index)).toHaveLength(7);
+    const adapter = createStaticAssetsCacheAdapter({
+      env: {
+        ASSETS: {
+          async fetch(input: string) {
+            const file = path.join(root, "dist/client", new URL(input).pathname);
+            return fs.existsSync(file)
+              ? new Response(fs.readFileSync(file))
+              : new Response(null, { status: 404 });
+          },
+        },
+      },
+    });
+
+    for (const variant of [
+      pagesI18nCacheVariant("fr"),
+      ...domains.map((domain) => pagesI18nCacheVariant("fr", domain)),
+    ]) {
+      expect(await adapter.get(pagesIsrCacheKey("/about", "build-a", variant))).toMatchObject({
+        cacheControl: { revalidate: 60 },
+        value: { kind: "PAGES", html: html("fr"), pageData: { pageProps: { locale: "fr" } } },
+      });
+      const gone = await adapter.get(pagesIsrCacheKey("/gone", "build-a", variant));
+      expect(gone).not.toBeNull();
+      expect(gone?.value).toBeNull();
+    }
+    expect(await adapter.get(pagesIsrCacheKey("/plain", "build-a"))).toMatchObject({
+      value: { kind: "PAGES", html: html(undefined) },
+    });
+    // An unlisted host has no packaged copy.
+    await expect(
+      adapter.get(pagesIsrCacheKey("/about", "build-a", pagesI18nCacheVariant("fr", "other.dev"))),
+    ).resolves.toBeNull();
+  });
+
+  it("reads the index and bodies from a host that names the adapter", async () => {
+    const key = "/cached-page";
+    const id = createHash("sha256").update(key).digest("hex");
+    const fetch = vi.fn(async (input: string) => {
+      const { pathname } = new URL(input);
+      if (pathname === "/_vinext/static-cache/index.json") {
+        return Response.json({ [id]: { kind: "html", lastModified: 1 } });
+      }
+      if (pathname === `/_vinext/static-cache/${id}.html`) return new Response("<h1>cached</h1>");
+      return new Response(null, { status: 404 });
+    });
+    const adapter = new StaticAssetsCacheAdapter({ fetch });
+
+    expect((await adapter.get(key))?.value).toMatchObject({ html: "<h1>cached</h1>" });
+    await adapter.get(key);
+
+    // The index is read once per isolate, then each served response is one read.
+    expect(fetch.mock.calls.map(([input]) => input)).toEqual([
+      "https://static-cache.vinext.invalid/_vinext/static-cache/index.json",
+      `https://static-cache.vinext.invalid/_vinext/static-cache/${id}.html`,
+      `https://static-cache.vinext.invalid/_vinext/static-cache/${id}.html`,
+    ]);
   });
 
   it("retries a cache index fetch that failed", async () => {

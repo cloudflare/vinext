@@ -55,6 +55,19 @@ const __imageSizes: number[] = (() => {
     return [32, 48, 64, 96, 128, 256, 384];
   }
 })();
+// `images.qualities`, or null when unset. Sorted ascending like Next.js's
+// image config, so a tie in findClosestQuality resolves to the lower quality.
+const __imageQualities: number[] | null = (() => {
+  try {
+    const qualities: unknown = JSON.parse(process.env.__VINEXT_IMAGE_QUALITIES ?? "null");
+    if (!Array.isArray(qualities)) return null;
+    return qualities
+      .filter((quality): quality is number => typeof quality === "number")
+      .sort((a, b) => a - b);
+  } catch {
+    return null;
+  }
+})();
 /**
  * Whether dangerouslyAllowSVG is enabled in next.config.js.
  * When false (default), .svg sources auto-skip the optimization endpoint
@@ -152,6 +165,15 @@ export function isRemoteUrl(src: string): boolean {
   return src.startsWith("http://") || src.startsWith("https://") || src.startsWith("//");
 }
 
+/**
+ * `data:` and `blob:` sources are served as-is and never lazy, matching
+ * Next.js `get-img-props.js`:
+ * `if (!src || src.startsWith('data:') || src.startsWith('blob:')) { unoptimized = true; isLazy = false; }`
+ */
+export function isDataOrBlobUrl(src: string): boolean {
+  return src.startsWith("data:") || src.startsWith("blob:");
+}
+
 export function isSvgUrl(src: string): boolean {
   try {
     return new URL(src, "http://vinext.local").pathname.toLowerCase().endsWith(".svg");
@@ -160,19 +182,37 @@ export function isSvgUrl(src: string): boolean {
   }
 }
 
-export function getFillStyle(
+/**
+ * Inline style for the rendered `<img>`, ported from Next.js
+ * `get-img-props.js` (`imgStyle`):
+ *
+ * - `fill` images get the absolute-positioned fill box. Like Next.js it sets
+ *   no `object-fit` of its own: the deprecated `objectFit` and
+ *   `objectPosition` props, the caller's `style` or a stylesheet decide it.
+ * - Every image gets `color: transparent` until it fails to load
+ *   (`showAltText`), so its alt text is not painted before then.
+ * - The caller's `style` comes last, so its own `color` still wins.
+ */
+export function getImageStyle(
+  fill: boolean | undefined,
   style?: React.CSSProperties,
   backgroundStyle?: React.CSSProperties,
+  legacy?: { objectFit?: string; objectPosition?: string },
+  showAltText?: boolean,
 ): React.CSSProperties {
-  return {
-    position: "absolute",
-    inset: 0,
-    width: "100%",
-    height: "100%",
-    objectFit: "cover",
-    ...backgroundStyle,
-    ...style,
-  };
+  const imgStyle: React.CSSProperties = {};
+  if (fill) {
+    imgStyle.position = "absolute";
+    imgStyle.inset = 0;
+    imgStyle.width = "100%";
+    imgStyle.height = "100%";
+    if (legacy?.objectFit !== undefined) {
+      imgStyle.objectFit = legacy.objectFit as React.CSSProperties["objectFit"];
+    }
+    if (legacy?.objectPosition !== undefined) imgStyle.objectPosition = legacy.objectPosition;
+  }
+  if (!showAltText) imgStyle.color = "transparent";
+  return { ...imgStyle, ...backgroundStyle, ...style };
 }
 
 /**
@@ -202,7 +242,8 @@ export function resolveImageSource(v: {
  * Configurable via `images.deviceSizes` in next.config.js.
  */
 export const RESPONSIVE_WIDTHS = [...__imageDeviceSizes].sort((left, right) => left - right);
-const ALL_IMAGE_WIDTHS = [...RESPONSIVE_WIDTHS, ...__imageSizes].sort(
+/** `images.deviceSizes` plus `images.imageSizes`, ascending (Next.js `allSizes`). */
+export const ALL_IMAGE_WIDTHS = [...RESPONSIVE_WIDTHS, ...__imageSizes].sort(
   (left, right) => left - right,
 );
 
@@ -226,11 +267,61 @@ function extractLocalDeploymentId(src: string): { src: string; deploymentId?: st
   };
 }
 
+/**
+ * Add the deployment ID to an unoptimized local source that lacks one, as
+ * `generateImgAttrs` does in Next.js packages/next/src/shared/lib/get-img-props.ts:
+ * `?dpl=<id>`, or `&dpl=<id>` after an existing query. Remote, protocol-relative
+ * and inline (data:/blob:) sources are returned unchanged.
+ */
+export function withDeploymentId(src: string): string {
+  if (!src.startsWith("/") || src.startsWith("//")) return src;
+  const deploymentId = getDeploymentId();
+  if (!deploymentId) return src;
+  const queryIndex = src.indexOf("?");
+  if (queryIndex === -1) return `${src}?dpl=${deploymentId}`;
+  const params = new URLSearchParams(src.slice(queryIndex + 1));
+  if (params.get("dpl")) return src;
+  params.append("dpl", deploymentId);
+  return `${src.slice(0, queryIndex)}?${params.toString()}`;
+}
+
 // Next.js defaults `images.path` to `${basePath}/_next/image` and appends a
 // slash when trailingSlash is enabled. The `url` source is never prefixed.
 const __imageEndpoint = `${process.env.__NEXT_ROUTER_BASEPATH ?? ""}/_next/image${
   process.env.__VINEXT_TRAILING_SLASH === "true" ? "/" : ""
 }`;
+
+/**
+ * Parse a `quality` prop like Next.js's `getInt` (shared/lib/get-img-props.ts):
+ * finite numbers and digit-only strings pass, anything else becomes NaN, which
+ * the default loader treats as 75.
+ */
+export function parseImageQuality(quality: unknown): number | undefined {
+  if (quality === undefined) return undefined;
+  if (typeof quality === "number") return Number.isFinite(quality) ? quality : NaN;
+  if (typeof quality === "string" && /^[0-9]+$/.test(quality)) return parseInt(quality, 10);
+  return NaN;
+}
+
+/**
+ * Round a `quality` prop to the closest entry of `images.qualities`, as the
+ * Next.js default loader does (shared/lib/find-closest-quality.ts), so the
+ * URL is one the optimization endpoint accepts.
+ *
+ * With no list configured the prop is used as written (75 when absent). This
+ * is deliberate: Next.js 16 defaults the list to `[75]` and would round every
+ * quality to 75, but vinext keeps the Next.js 14/15 behaviour for an unset
+ * list so migrating apps keep the qualities they ask for (see
+ * ImageConfig.qualities in server/image-optimization.ts).
+ */
+function findClosestQuality(quality: number): number {
+  const q = quality || 75;
+  if (!__imageQualities?.length) return q;
+  return __imageQualities.reduce(
+    (prev, cur) => (Math.abs(cur - q) < Math.abs(prev - q) ? cur : prev),
+    __imageQualities[0],
+  );
+}
 
 /**
  * Build a `/_next/image` optimization URL.
@@ -240,10 +331,11 @@ const __imageEndpoint = `${process.env.__NEXT_ROUTER_BASEPATH ?? ""}/_next/image
  * server handles it as a passthrough (serves the original file).
  */
 export function imageOptimizationUrl(src: string, width: number, quality: number = 75): string {
+  const q = findClosestQuality(quality);
   const source = extractLocalDeploymentId(src);
   const deploymentQuery =
     source.src.startsWith("/") && source.deploymentId ? `&dpl=${source.deploymentId}` : "";
-  return `${__imageEndpoint}?url=${encodeURIComponent(source.src)}&w=${width}&q=${quality}${deploymentQuery}`;
+  return `${__imageEndpoint}?url=${encodeURIComponent(source.src)}&w=${width}&q=${q}${deploymentQuery}`;
 }
 
 /**
@@ -266,7 +358,7 @@ function getImageWidths(width: number): number[] {
 
 export function generateImageAttributes(
   src: string,
-  width: number,
+  width: number | undefined,
   quality: number = 75,
   sizes?: string,
 ): { src: string; srcSet: string } {
@@ -288,6 +380,18 @@ export function generateImageAttributes(
             `${imageOptimizationUrl(src, candidateWidth, quality)} ${candidateWidth}w`,
         )
         .join(", "),
+    };
+  }
+
+  // Next.js getWidths(): an image with no width (`fill`) offers every
+  // images.deviceSizes entry as a `w` descriptor, and `src` is the largest.
+  if (width === undefined) {
+    return {
+      src: imageOptimizationUrl(src, RESPONSIVE_WIDTHS[RESPONSIVE_WIDTHS.length - 1], quality),
+      srcSet: RESPONSIVE_WIDTHS.map(
+        (candidateWidth) =>
+          `${imageOptimizationUrl(src, candidateWidth, quality)} ${candidateWidth}w`,
+      ).join(", "),
     };
   }
 
@@ -328,6 +432,9 @@ export function getImageProps(props: ImageProps): { props: ImgProps } {
     unoptimized: _unoptimized,
     overrideSrc,
     loading,
+    // Deprecated props: Next.js consumes them and applies them to fill images only.
+    objectFit,
+    objectPosition,
     ...rest
   } = props;
 
@@ -338,11 +445,12 @@ export function getImageProps(props: ImageProps): { props: ImgProps } {
     blurDataURL: imgBlurDataURL,
   } = resolveImageSource({ src: srcProp, width, height, blurDataURL: blurDataURLProp });
   const shouldPreload = _preload === true || priority === true;
+  const isInlineSrc = isDataOrBlobUrl(src);
 
-  if (_unoptimized === true || __globallyUnoptimized) {
+  if (_unoptimized === true || __globallyUnoptimized || isInlineSrc) {
     // As in the component path, unoptimized images never reach the server-side
     // optimizer, so remote URL validation is intentionally unnecessary.
-    const renderedSrc = overrideSrc || src;
+    const renderedSrc = overrideSrc || withDeploymentId(src);
     const sanitizedBlurURL = imgBlurDataURL ? sanitizeBlurDataURL(imgBlurDataURL) : undefined;
     const blurStyle =
       placeholder === "blur" && sanitizedBlurURL
@@ -358,13 +466,14 @@ export function getImageProps(props: ImageProps): { props: ImgProps } {
       alt,
       width: fill ? undefined : imgWidth,
       height: fill ? undefined : imgHeight,
-      loading: priority ? "eager" : shouldPreload ? loading : (loading ?? "lazy"),
+      loading: priority ? "eager" : shouldPreload || isInlineSrc ? loading : (loading ?? "lazy"),
       fetchPriority: priority ? ("high" as const) : undefined,
       decoding: "async" as const,
       className,
-      style: fill ? getFillStyle(style, blurStyle) : { ...blurStyle, ...style },
+      style: getImageStyle(fill, style, blurStyle, { objectFit, objectPosition }),
       ...rest,
-      sizes: sizes ?? (fill ? "100vw" : undefined),
+      // Next.js generateImgAttrs() returns `sizes: undefined` for inline sources.
+      sizes: isInlineSrc ? undefined : (sizes ?? (fill ? "100vw" : undefined)),
       srcSet: undefined,
     };
     return { props: Object.assign(imageProps, { "data-nimg": fill ? "fill" : "1" }) };
@@ -385,7 +494,7 @@ export function getImageProps(props: ImageProps): { props: ImgProps } {
   }
 
   // Resolve src through custom loader if provided
-  const imgQuality = typeof _quality === "string" ? Number(_quality) : (_quality ?? 75);
+  const imgQuality = parseImageQuality(_quality) ?? 75;
   const resolvedSrc = blockedInProd
     ? ""
     : loader
@@ -399,11 +508,16 @@ export function getImageProps(props: ImageProps): { props: ImgProps } {
   const skipOpt =
     (isSvg && !__dangerouslyAllowSVG) || blockedInProd || !!loader || isRemoteUrl(resolvedSrc);
   const optimizedAttributes =
-    imgWidth && !fill && !skipOpt
-      ? generateImageAttributes(resolvedSrc, imgWidth, imgQuality, sizes)
+    (fill || imgWidth) && !skipOpt
+      ? generateImageAttributes(resolvedSrc, fill ? undefined : imgWidth, imgQuality, sizes)
       : null;
+  // An SVG served as-is by the default loader is unoptimized in Next.js, so
+  // it gets the deployment ID like any other unoptimized local source, and
+  // `overrideSrc` wins over it as written.
   const optimizedSrc = skipOpt
-    ? resolvedSrc
+    ? isSvg && !__dangerouslyAllowSVG && !loader
+      ? overrideSrc || withDeploymentId(resolvedSrc)
+      : resolvedSrc
     : optimizedAttributes
       ? optimizedAttributes.src
       : imageOptimizationUrl(resolvedSrc, RESPONSIVE_WIDTHS[0], imgQuality);
@@ -434,7 +548,7 @@ export function getImageProps(props: ImageProps): { props: ImgProps } {
     srcSet,
     sizes: sizes ?? (fill ? "100vw" : undefined),
     className,
-    style: fill ? getFillStyle(style, blurStyle) : { ...blurStyle, ...style },
+    style: getImageStyle(fill, style, blurStyle, { objectFit, objectPosition }),
     ...rest,
   };
   return { props: Object.assign(imageProps, { "data-nimg": fill ? "fill" : "1" }) };

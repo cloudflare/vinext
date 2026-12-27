@@ -29,7 +29,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import vinext from "../packages/vinext/src/index.js";
 import { restoreDedupedCssAssetReferences } from "../packages/vinext/src/build/css-url-assets.js";
-import { createIsolatedFixture } from "./helpers.js";
+import { createIsolatedFixture, removeIsolatedFixture } from "./helpers.js";
 
 // Dedicated, minimal committed fixtures (not the large app-basic/pages-basic):
 // these build in ~1-2s, so the suite stays fast and these tests don't contend
@@ -236,7 +236,7 @@ describe("Pages Router CSS url() asset emission", () => {
 
   afterAll(async () => {
     if (server) await closeServer(server);
-    if (tmpDir) await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    if (tmpDir) await removeIsolatedFixture(tmpDir);
   });
 
   async function fetchPageStylesheets(route: string): Promise<string> {
@@ -365,7 +365,7 @@ describe.each(["plain", "cloudflare"] as const)(
     }, 180_000);
 
     afterAll(async () => {
-      if (tmpDir) await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      if (tmpDir) await removeIsolatedFixture(tmpDir);
     });
 
     it("emits both byte-identical page CSS module url() svgs under /_next/static/media/", async () => {
