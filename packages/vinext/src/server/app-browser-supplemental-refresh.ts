@@ -375,17 +375,21 @@ export function mergeRefreshedParallelSlot(
       // When the state names the URL each slot was kept from, a slot the
       // source tree renders but the client did not keep from its URL stays as
       // the current payload shows it, whatever its state, as above: only the
-      // promoted destination takes the carrier.
+      // promoted destination takes the carrier. So does a slot of the current
+      // render the state names as kept, which the source tree leaves.
       const rejectedSlotIds =
         keptSlots === null
           ? null
           : new Set(
-              refreshedMetadata.slotBindings
-                .map((binding) => binding.slotId)
-                .filter(
-                  (slotId) =>
-                    !refreshedSlotIds.has(slotId) && slotId !== keptPromotion?.destinationSlotId,
-                ),
+              [
+                ...refreshedMetadata.slotBindings.map((binding) => binding.slotId),
+                ...currentMetadata.slotBindings
+                  .map((binding) => binding.slotId)
+                  .filter((slotId) => keptSlots.has(slotId)),
+              ].filter(
+                (slotId) =>
+                  !refreshedSlotIds.has(slotId) && slotId !== keptPromotion?.destinationSlotId,
+              ),
             );
       // A rejected slot keeps its current binding even when the current
       // payload left its element out, as it does for a default slot already
@@ -590,56 +594,52 @@ export function mergeInterceptionSourceRefresh(
   return isInterceptionSourceRender(currentElements, sourceElements)
     ? mergeRefreshedParallelSlot(
         currentElements,
-        withoutSlotsKeptElsewhere(currentElements, sourceElements, keptSlots),
+        sourceElements,
+        keptSlotsWithSourceTree(currentElements, sourceElements, keptSlots),
       )
     : currentElements;
 }
 
-// The source page's render without the slots the state names as kept from
-// another URL, or from an intercept, so they stay as the current payload shows
-// them, as Next.js refreshes each reused segment from its own refresh URL. The
-// rest of the source tree, which an intercepted payload leaves for the client
-// to keep without binding it, still comes from the source's render.
+// The slots an intercepted state kept, with the source tree its payload left
+// for the client to keep without binding it, as kept from the source's URL.
+// The source's render fills that tree, and is promoted into an unmatched
+// children slot the state names no URL for, as before. A slot the state names
+// as kept from another URL, or from an intercept, stays as the current payload
+// shows it, as Next.js refreshes each reused segment from its own refresh URL.
 // Ref: packages/next/src/client/components/render-tree.ts
 // (accumulateRefreshUrl)
-function withoutSlotsKeptElsewhere(
+function keptSlotsWithSourceTree(
   currentElements: AppElements,
   sourceElements: AppElements,
   keptSlots: ReadonlyMap<string, KeptSlot> | null,
-): AppElements {
-  if (keptSlots === null) return sourceElements;
-  const interceptedSlotId = AppElementsWire.readMetadata(currentElements).interception?.slotId;
-  const sourceMetadata = AppElementsWire.readMetadata(sourceElements);
-  const keptElsewhere = new Set(
-    sourceMetadata.slotBindings
-      .filter(
-        (binding) =>
-          binding.slotId !== interceptedSlotId &&
-          keptSlots.has(binding.slotId) &&
-          (binding.refreshPathAndSearch === undefined ||
-            !keptFrom(keptSlots, binding.slotId, binding.refreshPathAndSearch, false)),
-      )
-      .map((binding) => binding.slotId),
-  );
-  if (keptElsewhere.size === 0) return sourceElements;
-  const isKeptElsewhere = (id: string) =>
-    [...keptElsewhere].some(
-      (slotId) => id === slotId || isNestedBfcacheSlotSegmentIdFor(id, slotId),
-    );
-  const filtered: Record<string, AppElements[keyof AppElements]> = {};
-  for (const [id, element] of Object.entries(sourceElements)) {
-    if (!isKeptElsewhere(id)) filtered[id] = element;
+): ReadonlyMap<string, KeptSlot> | null {
+  if (keptSlots === null) return null;
+  const withSourceTree = new Map(keptSlots);
+  let sourcePathAndSearch: string | undefined;
+  for (const binding of AppElementsWire.readMetadata(sourceElements).slotBindings) {
+    if (binding.state !== "active" || binding.refreshPathAndSearch === undefined) continue;
+    sourcePathAndSearch ??= binding.refreshPathAndSearch;
+    if (!withSourceTree.has(binding.slotId)) {
+      withSourceTree.set(binding.slotId, {
+        intercepted: false,
+        pathAndSearch: binding.refreshPathAndSearch,
+      });
+    }
   }
-  filtered[APP_SLOT_BINDINGS_KEY] = normalizeAppElementsSlotBindings(
-    sourceMetadata.slotBindings.filter((binding) => !keptElsewhere.has(binding.slotId)),
-    { layoutIds: sourceMetadata.layoutIds },
-  );
-  const identities = Object.fromEntries(
-    Object.entries(sourceMetadata.bfcacheSegmentIdentities).filter(([id]) => !isKeptElsewhere(id)),
-  );
-  if (Object.keys(identities).length > 0) filtered[APP_BFCACHE_SEGMENT_IDENTITIES_KEY] = identities;
-  else delete filtered[APP_BFCACHE_SEGMENT_IDENTITIES_KEY];
-  return filtered;
+  if (sourcePathAndSearch === undefined) return withSourceTree;
+  for (const binding of AppElementsWire.readMetadata(currentElements).slotBindings) {
+    if (
+      binding.state === "unmatched" &&
+      isChildrenSlotId(binding.slotId) &&
+      !withSourceTree.has(binding.slotId)
+    ) {
+      withSourceTree.set(binding.slotId, {
+        intercepted: false,
+        pathAndSearch: sourcePathAndSearch,
+      });
+    }
+  }
+  return withSourceTree;
 }
 
 /**

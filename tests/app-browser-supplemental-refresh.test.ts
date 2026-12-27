@@ -2549,6 +2549,137 @@ describe("parallel route supplemental refreshes", () => {
       expect(sourceKeptResult["slot:drawer:/members"]).toBe("source drawer");
     });
 
+    // A decoded source render names the URL it was fetched from on each of its
+    // active bindings.
+    function sourceWith(
+      extraBindings: AppElementsSlotBinding[],
+      extraElements: Record<string, string>,
+    ): AppElements {
+      return {
+        ...source,
+        ...AppElementsWire.createMetadataEntries({
+          interceptionContext: null,
+          layoutIds: ["layout:/", "layout:/members"],
+          rootLayoutTreePath: "/",
+          routeId: "route:/members/7",
+          slotBindings: [
+            ...AppElementsWire.readMetadata(source).slotBindings.map((binding) =>
+              binding.state === "active"
+                ? { ...binding, refreshPathAndSearch: "/members/7" }
+                : binding,
+            ),
+            ...extraBindings,
+          ],
+        }),
+        ...extraElements,
+      };
+    }
+
+    function interceptedWith(
+      extraBindings: AppElementsSlotBinding[],
+      extraElements: Record<string, string>,
+    ): AppElements {
+      const intercepted = createIntercepted();
+      return {
+        ...intercepted,
+        ...AppElementsWire.createMetadataEntries({
+          interception,
+          interceptionContext: "/members/7",
+          layoutIds: ["layout:/", "layout:/members"],
+          rootLayoutTreePath: "/",
+          routeId: interception.sourceRouteId,
+          slotBindings: [
+            ...AppElementsWire.readMetadata(intercepted).slotBindings,
+            ...extraBindings,
+          ],
+        }),
+        [AppElementsWire.keys.retainedElementIds]: ["page:/members/7", "slot:children:/"],
+        ...extraElements,
+      };
+    }
+
+    // A traversal's entry can name a slot as kept from another URL while the
+    // payload shows it as a default it left out, the slot being mounted
+    // already: the slot keeps its binding, and the source's render of it goes
+    // with neither its element nor its binding.
+    it("keeps a default binding the current payload shows for a slot kept elsewhere", () => {
+      const defaultDrawer = {
+        ownerLayoutId: "layout:/members",
+        slotId: "slot:drawer:/members",
+        state: "default",
+      } satisfies AppElementsSlotBinding;
+      const primary = interceptedWith([defaultDrawer], {});
+      const sourceRender = sourceWith(
+        [
+          {
+            activeRouteId: "route:/members/7",
+            ownerLayoutId: "layout:/members",
+            refreshPathAndSearch: "/members/7",
+            slotId: "slot:drawer:/members",
+            state: "active",
+          },
+        ],
+        { "slot:drawer:/members": "source drawer" },
+      );
+      const keptSlots = new Map([
+        ["slot:modal:/members", { intercepted: true, pathAndSearch: "/photos/1" }],
+        ["slot:drawer:/members", { intercepted: true, pathAndSearch: "/items/1" }],
+      ]);
+
+      const result = mergeInterceptionSourceRefresh(primary, sourceRender, keptSlots);
+
+      expect(result["slot:children:/"]).toBe("members children");
+      expect(result["page:/members/7"]).toBe("member page");
+      expect(result["slot:modal:/members"]).toBe("photo modal");
+      expect(Object.hasOwn(result, "slot:drawer:/members")).toBe(false);
+      expect(
+        AppElementsWire.readMetadata(result).slotBindings.filter(
+          (binding) => binding.slotId === "slot:drawer:/members",
+        ),
+      ).toEqual([defaultDrawer]);
+    });
+
+    // The source's root children carrier fills the source tree beneath the
+    // intercept, and is promoted into the current render's one unmatched
+    // children slot only when the client kept that slot from the source's URL,
+    // or the state names no URL for it.
+    it("promotes the source's carrier only into a slot kept from its URL", () => {
+      const unmatchedChildren = {
+        ownerLayoutId: "layout:/members",
+        slotId: "slot:children:/members",
+        state: "unmatched",
+      } satisfies AppElementsSlotBinding;
+      const primary = interceptedWith([unmatchedChildren], {
+        "slot:children:/members": AppElementsWire.unmatchedSlotValue,
+      });
+      const sourceRender = sourceWith([], {});
+      const modalKept: [string, { intercepted: boolean; pathAndSearch: string }] = [
+        "slot:modal:/members",
+        { intercepted: true, pathAndSearch: "/photos/1" },
+      ];
+      const keptAt = (pathAndSearch: string) =>
+        new Map([modalKept, ["slot:children:/members", { intercepted: false, pathAndSearch }]]);
+
+      const elsewhere = mergeInterceptionSourceRefresh(primary, sourceRender, keptAt("/other"));
+      expect(elsewhere["slot:children:/"]).toBe("members children");
+      expect(elsewhere["slot:children:/members"]).toBe(AppElementsWire.unmatchedSlotValue);
+      expect(
+        AppElementsWire.readMetadata(elsewhere).slotBindings.filter(
+          (binding) => binding.slotId === "slot:children:/members",
+        ),
+      ).toEqual([unmatchedChildren]);
+
+      const fromSource = mergeInterceptionSourceRefresh(
+        primary,
+        sourceRender,
+        keptAt("/members/7"),
+      );
+      expect(fromSource["slot:children:/members"]).toBe("members children");
+
+      const unnamed = mergeInterceptionSourceRefresh(primary, sourceRender, new Map([modalKept]));
+      expect(unnamed["slot:children:/members"]).toBe("members children");
+    });
+
     // The server renders the target whole when it doesn't intercept it from
     // the entry's source, as when the history entry names another source.
     it("leaves a payload the server rendered without the intercept as it was", () => {
