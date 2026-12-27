@@ -104,6 +104,12 @@ it("leaves a Client Component that reads the time or waits on io() out of the pr
     expect(unusedImportHtml).not.toContain('id="importer"');
     expect(unusedImportHtml).toContain('<div id="late">late label</div>');
 
+    // A time read at the top level of an asynchronously evaluating Client
+    // Component module runs as it loads, not in the render.
+    const asyncTimeHtml = readPrerenderedHtml(root, files, "async-module-time");
+    expect(asyncTimeHtml).toContain('<div id="loaded-at">loaded</div>');
+    expect(asyncTimeHtml).not.toContain('"BAILOUT_TO_CLIENT_SIDE_RENDERING"');
+
     // So is an import a Client Component's module starts as it loads.
     const cachedImportHtml = readPrerenderedHtml(root, files, "cached-import");
     expect(cachedImportHtml).toContain('<div id="cached-import">cached import content</div>');

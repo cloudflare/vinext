@@ -43,6 +43,7 @@ import * as ReactDOM from "react-dom";
 import { setOnClientReference } from "@vitejs/plugin-rsc/ssr";
 import { getOrCreateAls } from "vinext/shims/internal/als-registry";
 import { trackPendingServerLoad } from "vinext/shims/internal/track-dynamic-import";
+import { workUnitAsyncStorage } from "vinext/shims/internal/work-unit-async-storage";
 import {
   elementKey,
   payloadElementKey,
@@ -193,8 +194,14 @@ export function wrapClientReferenceRequire(
     let loading = loads.get(id);
     if (!loading) {
       const loader = asyncIds.has(id) ? getLoader(id) : undefined;
+      // Outside the render's work unit, as a preloaded module loads: a module
+      // the Flight client asks for first during a client prerender then runs
+      // its top level, such as a time read after a top-level await, as it
+      // loads, not as part of the render it would abort. Next.js evaluates
+      // such a module in its prospective client prerender, whose aborts it
+      // discards, before the final one.
       loading = tagPromiseWithRequest(
-        Promise.all([load(id), loader?.()]).then(
+        workUnitAsyncStorage.exit(() => Promise.all([load(id), loader?.()])).then(
           ([mod, exports]) =>
             new Proxy(mod as object, {
               get(target, key, receiver) {
