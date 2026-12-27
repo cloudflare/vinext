@@ -127,8 +127,8 @@ async function waitFor(check: () => Promise<boolean>, what: string) {
   assert.fail(`timed out waiting for ${what}`);
 }
 
-async function readHtml(pathname: string) {
-  const response = await miniflare.dispatchFetch(`https://app.test${pathname}`);
+async function readHtml(pathname: string, headers?: Record<string, string>) {
+  const response = await miniflare.dispatchFetch(`https://app.test${pathname}`, { headers });
   assert.equal(response.status, 200);
   const id = (await response.text()).match(/data-render-id="([^"]+)"/)?.[1];
   assert.ok(id, "missing data-render-id");
@@ -195,6 +195,29 @@ describe("Response Store page writes and tag invalidation", () => {
     await waitFor(async () => (await store("state")).completedWrites >= 2, "the page writes");
 
     await assertRegenerated(() => readHtml(pathname), await readHtml(pathname), first.id);
+  });
+
+  // A warm-up has no client waiting, so it writes the page before it answers:
+  // the inline write, not the deferred admission.
+  test("a warm-up rendered before revalidateTag() is not served fresh after it", async () => {
+    const slug = "generated-at-warmup";
+    const pathname = `/cached/${slug}`;
+
+    // The warm-up renders, and its writes wait. It answers only once they land.
+    await store("hold");
+    const warmup = readHtml(pathname, { "user-agent": "vinext-cloudflare-cdn-warm" });
+    await waitFor(async () => (await store("state")).heldWrites > 0, "the warm-up's page write");
+
+    // The data changes and the tag is revalidated. Nothing is stored yet.
+    await revalidateTag(`post:${slug}`);
+
+    // The warm-up's RSC payload and document land after the invalidation.
+    await store("release");
+    const warmed = await warmup;
+    assert.equal(warmed.status, "MISS");
+    await waitFor(async () => (await store("state")).completedWrites >= 2, "the page writes");
+
+    await assertRegenerated(() => readHtml(pathname), await readHtml(pathname), warmed.id);
   });
 
   test("a regeneration's other page part rendered before revalidateTag() is not served fresh after it", async () => {
