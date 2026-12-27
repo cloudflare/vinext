@@ -950,6 +950,34 @@ describe("plugin-rsc inline use-cache references", () => {
     expect(isUseCacheFunctionReference(reference)).toBe(true);
   });
 
+  // plugin-rsc prefixes `/* #__PURE__ */` to the registration expression. It
+  // must be a call: before an assignment Rolldown ignores the annotation and
+  // warns INVALID_ANNOTATION.
+  it.each([
+    ["inline", inlineCacheCode],
+    ["file-level", fileCacheCode],
+    [
+      "file-level default and specifier",
+      [
+        `"use cache";`,
+        `async function getData() { return 1; }`,
+        `export { getData as renamed };`,
+        `export default async function Page() { return null; }`,
+      ].join("\n"),
+    ],
+  ])("annotates only call expressions as pure for %s cache functions", async (_label, source) => {
+    const code = await transformRsc(source);
+    const annotations = [...code.matchAll(/\/\* #__PURE__ \*\/\s*(\S+)/g)].map((m) => m[1]);
+    expect(annotations.length).toBeGreaterThan(0);
+    for (const next of annotations) {
+      expect(next).toMatch(/^[$\w.]+\(/);
+    }
+    // The secure export is bound to the registered reference.
+    expect(code).toMatch(
+      /registerServerReference\([$]{2}vinext_cache_[0-9a-f]{64} = [$]{2}cacheRuntime\.registerCachedFunction\(/,
+    );
+  });
+
   // Like Next.js (use-cache-wrapper.ts `isPageSegmentFunction`), page
   // semantics come only from the `$$isPage` invocation marker. A cache function
   // defined in a page module but called directly, without the marker, is an
