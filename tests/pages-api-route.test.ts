@@ -169,6 +169,47 @@ describe("pages api route", () => {
     });
   });
 
+  it("preserves bracketed route placeholders in query values for Node and Edge dynamic API routes", async () => {
+    for (const qs of ["search=[id]", "nxtPid=123&search=[id]"]) {
+      const nodeRes = await handlePagesApiRoute({
+        match: createMatch(
+          (req, res) => {
+            res.json({ id: req.query.id, search: req.query.search });
+          },
+          { id: "123" },
+        ),
+        request: new Request(`https://example.com/api/users/123?${qs}`),
+        url: `/api/users/123?${qs}`,
+      });
+      expect(nodeRes.status).toBe(200);
+      await expect(nodeRes.json()).resolves.toEqual({
+        id: "123",
+        search: "[id]",
+      });
+
+      const edgeRes = await handlePagesApiRoute({
+        match: createMatch(
+          (request: Request) => {
+            const url = new URL(request.url);
+            return Response.json({
+              id: url.searchParams.get("id"),
+              search: url.searchParams.get("search"),
+            });
+          },
+          { id: "123" },
+          { runtime: "edge" },
+        ),
+        request: new Request(`https://example.com/api/users/123?${qs}`),
+        url: `/api/users/123?${qs}`,
+      });
+      expect(edgeRes.status).toBe(200);
+      await expect(edgeRes.json()).resolves.toEqual({
+        id: "123",
+        search: "[id]",
+      });
+    }
+  });
+
   it("returns 400 with an Invalid JSON statusText for malformed JSON bodies", async () => {
     const response = await handlePagesApiRoute({
       match: createMatch((req, res) => {

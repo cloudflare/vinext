@@ -17076,6 +17076,93 @@ describe("createAppRscHandler", () => {
     expect(response.headers.get("vary")).toBe(`User-Agent, ${VINEXT_RSC_VARY_HEADER}`);
   });
 
+  // Ported from Next.js: test/e2e/app-dir/app-routes/app-custom-routes.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/app-routes/app-custom-routes.test.ts
+  it("preserves bracketed query values for dynamic route handlers, pages, and config rewrites", async () => {
+    const apiRoute = createPageRoute({
+      isDynamic: true,
+      page: null,
+      pattern: "/basic/:tenantID/search",
+      routeHandler: { GET: () => new Response("route") },
+      routeSegments: ["basic", "[tenantID]", "search"],
+    });
+    const pageRoute = createPageRoute({
+      isDynamic: true,
+      page: { default: () => null },
+      pattern: "/pages-basic/:tenantID/search",
+      routeSegments: ["pages-basic", "[tenantID]", "search"],
+    });
+    const dispatchMatchedRouteHandler = vi.fn(async ({ params, request, searchParams }) =>
+      Response.json({
+        params,
+        searchFromParams: searchParams.get("search"),
+        searchFromRequest: new URL(request.url).searchParams.get("search"),
+      }),
+    );
+    const dispatchMatchedPage = vi.fn(async ({ params, searchParams }) =>
+      Response.json({
+        params,
+        search: searchParams.get("search"),
+      }),
+    );
+    const handler = createHandler({
+      configHeaders: [],
+      configRewrites: {
+        beforeFiles: [
+          {
+            source: "/legacy/:tenantID/search",
+            destination: "/basic/:tenantID/search",
+          },
+        ],
+        afterFiles: [],
+        fallback: [],
+      },
+      dispatchMatchedPage,
+      dispatchMatchedRouteHandler,
+      matchRoute: (pathname: string) => {
+        if (pathname === "/basic/123/search") {
+          return { params: { tenantID: "123" }, route: apiRoute };
+        }
+        if (pathname === "/pages-basic/123/search") {
+          return { params: { tenantID: "123" }, route: pageRoute };
+        }
+        return null;
+      },
+    });
+
+    for (const target of [
+      "https://example.test/docs/basic/123/search?search=[tenantID]",
+      "https://example.test/docs/basic/123/search?nxtPtenantID=123&search=[tenantID]",
+      "https://example.test/docs/legacy/123/search?search=[tenantID]",
+      "https://example.test/docs/legacy/123/search?nxtPtenantID=123&search=[tenantID]",
+    ]) {
+      const response = await handler(new Request(target), null);
+      expect(response.status).toBe(200);
+      await expect(response.json()).resolves.toEqual({
+        params: { tenantID: "123" },
+        searchFromParams: "[tenantID]",
+        searchFromRequest: "[tenantID]",
+      });
+    }
+
+    const rscHeaders = createRscRequestHeaders();
+    const rscUrl = await createRscRequestUrl(
+      "/docs/pages-basic/123/search?nxtPtenantID=123&search=[tenantID]",
+      rscHeaders,
+    );
+    for (const [target, headers] of [
+      ["https://example.test/docs/pages-basic/123/search?search=[tenantID]", undefined],
+      [`https://example.test${rscUrl}`, rscHeaders],
+    ] as const) {
+      const response = await handler(new Request(target, { headers }), null);
+      expect(response.status).toBe(200);
+      await expect(response.json()).resolves.toEqual({
+        params: { tenantID: "123" },
+        search: "[tenantID]",
+      });
+    }
+  });
+
   it("clears request context before returning the plain 404 fallback", async () => {
     const clearRequestContext = vi.fn();
     const handler = createHandler({

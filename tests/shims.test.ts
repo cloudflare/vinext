@@ -91,6 +91,30 @@ describe("dynamic route href interpolation", () => {
     expect(resolveDynamicRouteHref("/search?q=[literal]")).toBeNull();
   });
 
+  it("preserves bracketed route placeholders in query values while interpolating dynamic pathnames", async () => {
+    const { interpolateDynamicRouteHref, resolveDynamicRouteHref } =
+      await import("../packages/vinext/src/shims/internal/interpolate-as.js");
+
+    expect(
+      interpolateDynamicRouteHref(
+        "/basic/[tenantID]/search?search=[tenantID]",
+        "/basic/123/search?search=[tenantID]",
+      ),
+    ).toEqual({
+      href: "/basic/123/search?search=[tenantID]",
+      params: ["tenantID"],
+      query: { search: "[tenantID]" },
+      routePathname: "/basic/[tenantID]/search",
+    });
+
+    expect(
+      resolveDynamicRouteHref("/basic/[tenantID]/search?tenantID=123&search=[tenantID]"),
+    ).toEqual({
+      href: "/basic/[tenantID]/search?tenantID=123&search=[tenantID]",
+      as: "/basic/123/search?search=%5BtenantID%5D",
+    });
+  });
+
   it("preserves query and hash suffixes while interpolating", async () => {
     const { interpolateDynamicRouteHref } =
       await import("../packages/vinext/src/shims/internal/interpolate-as.js");
@@ -25236,6 +25260,64 @@ describe("Pages Router concurrent navigation", () => {
     } finally {
       if (previousBasePath === undefined) delete process.env.__NEXT_ROUTER_BASEPATH;
       else process.env.__NEXT_ROUTER_BASEPATH = previousBasePath;
+      if (previousWindow === undefined) delete (globalThis as any).window;
+      else (globalThis as any).window = previousWindow;
+      globalThis.fetch = originalFetch;
+      vi.resetModules();
+    }
+  });
+
+  it("preserves masked concrete routes whose query string contains bracketed placeholders", async () => {
+    const previousWindow = (globalThis as any).window;
+    const originalFetch = globalThis.fetch;
+    const { win } = createNavWindow();
+    const dynamicLoader = vi.fn(async () => ({ default: () => null }));
+    Object.assign(win.location, {
+      pathname: "/start",
+      href: "http://localhost/start",
+    });
+    Object.assign(win.__NEXT_DATA__, { page: "/start", buildId: "test-build" });
+    Object.assign(win, {
+      __VINEXT_PAGE_LOADERS__: { "/basic/[tenantID]/search": dynamicLoader },
+      __VINEXT_PAGE_PATTERNS__: ["/basic/[tenantID]/search"],
+      __VINEXT_PAGES_SSP_PATTERNS__: ["/basic/[tenantID]/search"],
+    });
+    (globalThis as any).window = win;
+    const fetch = vi.fn(
+      async (_url: RequestInfo | URL) =>
+        new Response(
+          `<!doctype html><html><body><div id="__next"></div><script id="__NEXT_DATA__" type="application/json">${JSON.stringify(
+            {
+              page: "/basic/[tenantID]/search",
+              query: { tenantID: "123", search: "[tenantID]" },
+              props: { pageProps: {} },
+              buildId: "test-build",
+            },
+          )}</script></body></html>`,
+          {
+            headers: { "content-type": "text/html" },
+          },
+        ),
+    );
+    globalThis.fetch = fetch;
+
+    try {
+      vi.resetModules();
+      const { default: Router } = await import("../packages/vinext/src/shims/router.js");
+
+      await Router.push("/basic/123/search?search=[tenantID]", "/masked-search");
+
+      expect(fetch).toHaveBeenCalledWith("/basic/123/search?search=[tenantID]", expect.any(Object));
+      expect(win.history.pushState).toHaveBeenCalledWith(
+        expect.objectContaining({
+          url: "/basic/123/search?search=[tenantID]",
+          as: "/masked-search",
+        }),
+        "",
+        "/masked-search",
+      );
+      expect(Router.query).toEqual({ tenantID: "123", search: "[tenantID]" });
+    } finally {
       if (previousWindow === undefined) delete (globalThis as any).window;
       else (globalThis as any).window = previousWindow;
       globalThis.fetch = originalFetch;

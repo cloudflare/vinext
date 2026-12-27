@@ -1427,6 +1427,28 @@ describe("Pages Router integration", () => {
     expect(html).not.toMatch(/Query ID:\s*(<!--\s*-->)?\s*evil/);
   });
 
+  it("preserves bracketed route placeholders in query values on dynamic pages in dev", async () => {
+    for (const qs of ["search=[id]", "nxtPid=42&search=[id]"]) {
+      const htmlRes = await fetch(`${baseUrl}/posts/42?${qs}`);
+      expect(htmlRes.status).toBe(200);
+      const html = await htmlRes.text();
+      expect(html).toMatch(/Post:\s*(<!--\s*-->)?\s*42/);
+      expect(html).toContain("&quot;search&quot;:&quot;[id]&quot;");
+
+      const dataRes = await fetch(`${baseUrl}/_next/data/test-build-id/posts/42.json?${qs}`);
+      expect(dataRes.status).toBe(200);
+      await expect(dataRes.json()).resolves.toMatchObject({
+        pageProps: {
+          id: "42",
+          query: expect.objectContaining({
+            id: "42",
+            search: "[id]",
+          }),
+        },
+      });
+    }
+  });
+
   it("next/compat/router: useRouter returns router object in Pages Router context", async () => {
     const res = await fetch(`${baseUrl}/compat-router-test`);
     expect(res.status).toBe(200);
@@ -10239,6 +10261,28 @@ describe("Production server middleware (Pages Router)", () => {
       await expect(data.json()).resolves.toMatchObject({
         pageProps: { id: "foo\t" },
       });
+    });
+
+    it("preserves bracketed route placeholders in query values on dynamic pages in production", async () => {
+      for (const qs of ["search=[id]", "nxtPid=42&search=[id]"]) {
+        const page = await fetch(`${prodUrl}/posts/42?${qs}`);
+        expect(page.status).toBe(200);
+        const html = await page.text();
+        expect(html).toMatch(/Post:\s*(<!--\s*-->)?\s*42/);
+        expect(html).toContain("&quot;search&quot;:&quot;[id]&quot;");
+
+        const data = await fetch(`${prodUrl}/_next/data/${BUILD_ID}/posts/42.json?${qs}`);
+        expect(data.status).toBe(200);
+        await expect(data.json()).resolves.toMatchObject({
+          pageProps: {
+            id: "42",
+            query: expect.objectContaining({
+              id: "42",
+              search: "[id]",
+            }),
+          },
+        });
+      }
     });
 
     it("returns the middleware data-miss protocol for an unknown page", async () => {
