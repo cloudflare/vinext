@@ -201,29 +201,31 @@ export function wrapClientReferenceRequire(
       // such a module in its prospective client prerender, whose aborts it
       // discards, before the final one.
       loading = tagPromiseWithRequest(
-        workUnitAsyncStorage.exit(() => Promise.all([load(id), loader?.()])).then(
-          ([mod, exports]) =>
-            new Proxy(mod as object, {
-              get(target, key, receiver) {
-                const render = renderStorage.getStore();
-                if (render) {
-                  // A streamed reference reads its exports past plugin-rsc's
-                  // module proxy, which would link its stylesheets here.
-                  if (exports !== undefined && render.streamed.has(id)) {
-                    return Reflect.get(exports as object, key);
+        workUnitAsyncStorage
+          .exit(() => Promise.all([load(id), loader?.()]))
+          .then(
+            ([mod, exports]) =>
+              new Proxy(mod as object, {
+                get(target, key, receiver) {
+                  const render = renderStorage.getStore();
+                  if (render) {
+                    // A streamed reference reads its exports past plugin-rsc's
+                    // module proxy, which would link its stylesheets here.
+                    if (exports !== undefined && render.streamed.has(id)) {
+                      return Reflect.get(exports as object, key);
+                    }
+                    linkStreamedStylesheetsBefore(render, id);
+                    // plugin-rsc links the module's assets as it's read, after this.
+                    const deps = referenceDeps.get(id);
+                    if (deps && key in target) {
+                      linkStylesheets(deps.css, render);
+                      if (hintsScripts(render)) linkScripts(deps, render);
+                    }
                   }
-                  linkStreamedStylesheetsBefore(render, id);
-                  // plugin-rsc links the module's assets as it's read, after this.
-                  const deps = referenceDeps.get(id);
-                  if (deps && key in target) {
-                    linkStylesheets(deps.css, render);
-                    if (hintsScripts(render)) linkScripts(deps, render);
-                  }
-                }
-                return Reflect.get(target, key, receiver);
-              },
-            }),
-        ),
+                  return Reflect.get(target, key, receiver);
+                },
+              }),
+          ),
       );
       loads.set(id, loading);
       const markSettled = (): void => {
