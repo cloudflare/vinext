@@ -32,7 +32,7 @@
  * before entering the request store, module scope simply sees no request.
  */
 
-import { runOutsideRequestScopes } from "./outside-request-scopes.js";
+import { runOutsideRequestScopes } from "vinext/shims/internal/als-registry";
 import { isUnknownRecord } from "../utils/record.js";
 import { shareIsolatePromise } from "./isolate-shared-promise.js";
 import {

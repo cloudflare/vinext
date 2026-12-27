@@ -14,7 +14,7 @@
  * caller in the isolate. Next.js evaluates action modules outside the request
  * store, where those calls throw.
  */
-import { runOutsideRequestScopes } from "./outside-request-scopes.js";
+import { runOutsideRequestScopes } from "vinext/shims/internal/als-registry";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
 import { shareIsolatePromise } from "./isolate-shared-promise.js";
 

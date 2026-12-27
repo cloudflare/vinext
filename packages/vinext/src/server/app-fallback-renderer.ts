@@ -29,7 +29,7 @@ import type { AppElements } from "./app-elements.js";
 import type { AppPageFallbackRouteHead, ApplyAppPageFileBasedMetadata } from "./app-page-head.js";
 import type { AppPageInterceptOptions } from "./app-page-element-builder.js";
 import { shouldServeStreamingMetadata } from "./streaming-metadata.js";
-import { runOutsideRequestScopes } from "./outside-request-scopes.js";
+import { runOutsideRequestScopes } from "vinext/shims/internal/als-registry";
 import {
   NOT_FOUND_PAGE_ROUTE,
   runInPageRenderScope,
