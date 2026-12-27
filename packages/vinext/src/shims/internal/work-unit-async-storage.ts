@@ -117,9 +117,11 @@ export type WorkUnitAsyncStorage = AsyncLocalStorage<WorkUnitStore>;
 // runner's store so a reload doesn't enrol a new one below every time. Copies
 // without `import.meta.hot` (builds, Node's native copy behind an externalized
 // handler) and other runners' copies each keep a store of their own.
-const hotData = import.meta.hot?.data as
-  | { workUnitAsyncStorage?: WorkUnitAsyncStorage }
-  | undefined;
+// The type is spelled out here so the shim type-checks without Vite's HMR
+// declarations (scripts/check-shim-types.mjs compiles shims without them).
+type WorkUnitHotData = { workUnitAsyncStorage?: WorkUnitAsyncStorage };
+const hotData = (import.meta as ImportMeta & { readonly hot?: { readonly data: WorkUnitHotData } })
+  .hot?.data;
 
 export const workUnitAsyncStorage: WorkUnitAsyncStorage = hotData
   ? (hotData.workUnitAsyncStorage ??= new AsyncLocalStorage())
