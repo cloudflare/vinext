@@ -807,17 +807,29 @@ async function renderAppPageLifecycleImpl(
       const renderFinished = new Promise<void>((resolve) => {
         finish = resolve;
       });
-      taskUnit.boundPrerenderToTask(renderFinished);
-      const stream = options.renderToReadableStream(outgoingElement, {
-        onError: rscErrorTracker.onRenderError,
-      });
+      let stream: ReadableStream<Uint8Array>;
+      try {
+        taskUnit.boundPrerenderToTask(renderFinished);
+        stream = options.renderToReadableStream(outgoingElement, {
+          onError: rscErrorTracker.onRenderError,
+        });
+      } catch (error) {
+        finish();
+        throw error;
+      }
       // Read a branch eagerly, so the render's end doesn't wait for a consumer.
       const [kept, watched] = stream.tee();
       const reader = watched.getReader();
+      // On bailout the page goes to runtime: stop reading, so no reader stays
+      // suspended and the abandoned render is not kept alive by this branch.
+      const stopWatching = () => void reader.cancel().catch(() => {});
+      if (taskUnit.renderSignal.aborted) stopWatching();
+      else taskUnit.renderSignal.addEventListener("abort", stopWatching, { once: true });
       void (async () => {
         try {
           while (!(await reader.read()).done);
         } finally {
+          taskUnit.renderSignal.removeEventListener("abort", stopWatching);
           finish();
         }
       })().catch(() => {});

@@ -68,5 +68,15 @@ describe("cacheComponents prerender bounded by a task", () => {
   it("does not prerender pages with parallel routes that resolve in a task", async () => {
     const html = await (await fetch(`${baseUrl}/cases/parallel/task`)).text();
     expect(text(html, "page-slot")).toBe("at runtime");
+    // Known gap with Next.js, which keeps these "at buildtime" in a shell with
+    // holes: vinext renders the whole page at runtime until holey shells land
+    // (#4404-#4408).
+    expect(text(html, "layout")).toBe("at runtime");
+    expect(text(html, "page-children")).toBe("at runtime");
+  });
+
+  it("keeps a page whose only wait is a use cache read static", async () => {
+    const html = await (await fetch(`${baseUrl}/cases/cached`)).text();
+    expect(text(html, "cached")).toBe("at buildtime");
   });
 });

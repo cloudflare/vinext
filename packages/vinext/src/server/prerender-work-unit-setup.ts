@@ -299,8 +299,7 @@ async function runWithPrerenderWorkUnitOwner(
   const boundPrerenderToTask = (finished: Promise<unknown>) => {
     let isFinished = false;
     const markFinished = () => void (isFinished = true);
-    void finished.then(markFinished, markFinished);
-    setTimeout(() => {
+    const timer = setTimeout(() => {
       void (async () => {
         if (isFinished) return;
         // Cache work under way finishes first, then the work it resumes gets
@@ -313,6 +312,11 @@ async function runWithPrerenderWorkUnitOwner(
         signalBailout("work that outlasts a task");
       })();
     }, 0);
+    const clear = () => {
+      markFinished();
+      clearTimeout(timer);
+    };
+    void finished.then(clear, clear);
   };
   const store = {
     type: "prerender" as const,
