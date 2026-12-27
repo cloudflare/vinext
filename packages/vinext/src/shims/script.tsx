@@ -395,8 +395,9 @@ function loadClientScript(
     // design. User-supplied data must never flow into this prop.
     el.innerHTML = stringifyInlineContent(dangerouslySetInnerHTML.__html);
     markLoaded();
-  } else if (children && typeof children === "string") {
-    el.textContent = children;
+  } else if (children) {
+    el.textContent =
+      typeof children === "string" ? children : Array.isArray(children) ? children.join("") : "";
     markLoaded();
   } else if (src) {
     const loadPromise = new Promise<Event>((resolve, reject) => {
