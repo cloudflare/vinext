@@ -387,13 +387,18 @@ export function mergeRefreshedParallelSlot(
                     !refreshedSlotIds.has(slotId) && slotId !== keptPromotion?.destinationSlotId,
                 ),
             );
+      // A rejected slot keeps its current binding even when the current
+      // payload left its element out, as it does for a default slot already
+      // mounted: the merge then leaves the element out too, so the commit
+      // keeps the slot the client shows.
       const retainedBindings = currentMetadata.slotBindings.filter((binding) => {
         const parsedSlot = AppElementsWire.parseElementKey(binding.slotId);
+        const rejected = rejectedSlotIds?.has(binding.slotId) === true;
         return (
-          (binding.state === "active" || rejectedSlotIds?.has(binding.slotId) === true) &&
+          (binding.state === "active" || rejected) &&
           parsedSlot?.kind === "slot" &&
           !refreshedSlotIds.has(binding.slotId) &&
-          Object.hasOwn(currentElements, binding.slotId)
+          (rejected || Object.hasOwn(currentElements, binding.slotId))
         );
       });
       // A route reached through a named parallel slot can describe its source
@@ -465,7 +470,11 @@ export function mergeRefreshedParallelSlot(
         }),
       };
       for (const binding of retainedBindings) {
-        merged[binding.slotId] = currentElements[binding.slotId];
+        if (Object.hasOwn(currentElements, binding.slotId)) {
+          merged[binding.slotId] = currentElements[binding.slotId];
+        } else {
+          delete merged[binding.slotId];
+        }
       }
       copySlotIdentities(
         merged,

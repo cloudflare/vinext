@@ -1689,6 +1689,41 @@ describe("parallel route supplemental refreshes", () => {
     expect(AppElementsWire.readMetadata(sideResult).slotBindings).toContainEqual(
       sideBinding("default"),
     );
+    // The current payload leaves out a default slot's element when the slot is
+    // already mounted: its binding still stands, and the source's render of
+    // that slot goes with neither its element nor its binding, so the commit
+    // keeps the slot the client shows.
+    const omittedSideResult = mergeRefreshedParallelSlot(
+      withSlot(primary, sideBinding("default")),
+      {
+        ...withSlot(sourcePage, sideBinding("active", "/nested")),
+        "slot:side:/nested": "source side",
+        ...AppElementsWire.createMetadataEntries({
+          bfcacheSegmentIdentities: { "slot:side:/nested": "source side identity" },
+          interceptionContext: null,
+          layoutIds: ["layout:/", "layout:/nested"],
+          rootLayoutTreePath: "/",
+          routeId: "route:/nested",
+          slotBindings: [
+            ...AppElementsWire.readMetadata(sourcePage).slotBindings,
+            sideBinding("active", "/nested"),
+          ],
+        }),
+      },
+      new Map([
+        ...keptSlots,
+        ["slot:side:/nested", { intercepted: false, pathAndSearch: "/other" }],
+      ]),
+    );
+    expect(omittedSideResult["slot:children:/nested"]).toBe("fresh parent tree");
+    expect(Object.hasOwn(omittedSideResult, "slot:side:/nested")).toBe(false);
+    expect(
+      AppElementsWire.readMetadata(omittedSideResult).bfcacheSegmentIdentities,
+    ).not.toHaveProperty("slot:side:/nested");
+    const omittedSideBindings = AppElementsWire.readMetadata(omittedSideResult).slotBindings.filter(
+      (binding) => binding.slotId === "slot:side:/nested",
+    );
+    expect(omittedSideBindings).toEqual([sideBinding("default")]);
     // A children slot the render fills directly is never promoted in the
     // carrier's place: the carrier fills the unmatched slot, and the other
     // slot takes its own render.
