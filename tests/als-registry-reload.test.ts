@@ -49,4 +49,19 @@ describe("dev program reloads and the ALS scope-exit registry", () => {
     const after = await measure();
     expect(after).toEqual(before);
   }, 120_000);
+
+  it("keeps the registry and the scope-exit nesting the same across dev server restarts", async () => {
+    await measure();
+    const before = await measure();
+
+    // A restart (for example after a config change) replaces the module
+    // runners, but the process and its `globalThis` registry live on.
+    for (let i = 0; i < 3; i++) {
+      await server.restart();
+      await measure();
+    }
+
+    const after = await measure();
+    expect(after).toEqual(before);
+  }, 120_000);
 });

@@ -112,20 +112,29 @@ export type WorkUnitStore =
 
 export type WorkUnitAsyncStorage = AsyncLocalStorage<WorkUnitStore>;
 
-// A dev program reload re-evaluates this module in the same Vite module
-// runner, whose `import.meta.hot.data` outlives the re-evaluation. Reuse that
-// runner's store so a reload doesn't enrol a new one below every time. Copies
-// without `import.meta.hot` (builds, Node's native copy behind an externalized
-// handler) and other runners' copies each keep a store of their own.
-// The type is spelled out here so the shim type-checks without Vite's HMR
-// declarations (scripts/check-shim-types.mjs compiles shims without them).
-type WorkUnitHotData = { workUnitAsyncStorage?: WorkUnitAsyncStorage };
-const hotData = (import.meta as ImportMeta & { readonly hot?: { readonly data: WorkUnitHotData } })
-  .hot?.data;
+// Dev program reloads and dev server restarts re-evaluate this module while
+// the scope-exit registry on `globalThis` lives on. In dev, vinext defines the
+// Vite environment the module runs in, so each environment reuses one store
+// across evaluations instead of enrolling a new one below every time. Copies
+// without the define (builds, Node's native copy behind an externalized
+// handler) keep a store of their own, as do other environments' copies.
+const _DEV_STORES_KEY = Symbol.for("vinext.workUnit.devStores");
 
-export const workUnitAsyncStorage: WorkUnitAsyncStorage = hotData
-  ? (hotData.workUnitAsyncStorage ??= new AsyncLocalStorage())
-  : new AsyncLocalStorage();
+function createWorkUnitAsyncStorage(): WorkUnitAsyncStorage {
+  const devEnvironment =
+    typeof process === "undefined" ? undefined : process.env.__VINEXT_DEV_SERVER_ENVIRONMENT;
+  if (!devEnvironment) return new AsyncLocalStorage();
+  const g = globalThis as unknown as Record<PropertyKey, unknown>;
+  const stores = (g[_DEV_STORES_KEY] ??= new Map()) as Map<string, WorkUnitAsyncStorage>;
+  let store = stores.get(devEnvironment);
+  if (!store) {
+    store = new AsyncLocalStorage();
+    stores.set(devEnvironment, store);
+  }
+  return store;
+}
+
+export const workUnitAsyncStorage: WorkUnitAsyncStorage = createWorkUnitAsyncStorage();
 
 // Stays module-local (Sentry resolves this module by specifier), so enrol it
 // for scope exit explicitly instead of creating it via `getOrCreateAls`.

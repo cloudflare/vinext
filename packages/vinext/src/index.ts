@@ -9889,6 +9889,14 @@ export const loadServerActionClient = ${
         // server-global accessor instead of baking one phase into the bundle.
         serverDefines["process.env.NEXT_PHASE"] = "globalThis.__VINEXT_NEXT_PHASE";
 
+        // The dev server environment a module is evaluated in. The work-unit
+        // shim keeps one store per environment on `globalThis`, so program
+        // reloads and dev server restarts reuse it instead of enrolling a new
+        // store in the scope-exit registry every time.
+        if (env.command === "serve") {
+          serverDefines["process.env.__VINEXT_DEV_SERVER_ENVIRONMENT"] = JSON.stringify(name);
+        }
+
         // The `"use cache"` fill timeout's inputs, in seconds, which Next.js
         // carries on its work store (`useCacheTimeout`,
         // `staticPageGenerationTimeout`). The cache runtime reads them.
