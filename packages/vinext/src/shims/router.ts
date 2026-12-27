@@ -53,6 +53,7 @@ import {
   fetchCachedPagesData,
   fetchStaticPagesData,
   getPagesStaticDataCache,
+  invalidatePagesDataCache,
 } from "./internal/pages-data-fetch-dedup.js";
 import { resolveDirectHybridClientRouteOwner } from "./internal/hybrid-client-route-owner-direct.js";
 import { installWindowNext, type PagesRouterPublicInstance } from "../client/window-next.js";
@@ -454,6 +455,11 @@ type PagesRouterRuntimeState = {
   publicRouter?: Record<string, unknown>;
   /** Registered by the Pages client entry; see `_registerPagesRouteAnnouncer`. */
   routeAnnouncer?: ComponentType<{ asPath: string }>;
+  // Dev-only navigation tracking for HMR data refreshes.
+  devActiveNavigations?: Set<number>;
+  devNextNavigationId?: number;
+  devInFlightNavigationId?: number;
+  onDevNavigationIdle?: () => void;
 };
 
 type PagesRouterRuntimeComponents = {
@@ -1646,9 +1652,49 @@ class InternalNavigationRedirect extends Error {
   }
 }
 
+function untrackDevNavigation(navId: number | undefined): void {
+  if (process.env.NODE_ENV === "production" || navId === undefined) return;
+  if (routerRuntimeState.devInFlightNavigationId === navId) {
+    routerRuntimeState.devInFlightNavigationId = undefined;
+  }
+  if (
+    routerRuntimeState.devActiveNavigations?.delete(navId) &&
+    routerRuntimeState.devActiveNavigations.size === 0
+  ) {
+    routerRuntimeState.onDevNavigationIdle?.();
+  }
+}
+
+function trackDevNavigation<T>(run: (navId: number) => Promise<T>): Promise<T> {
+  if (process.env.NODE_ENV === "production") {
+    return run(0);
+  }
+  const activeNavigations = (routerRuntimeState.devActiveNavigations ??= new Set());
+  const navId = (routerRuntimeState.devNextNavigationId =
+    (routerRuntimeState.devNextNavigationId ?? 0) + 1);
+  activeNavigations.add(navId);
+  let result: Promise<T>;
+  try {
+    result = run(navId);
+  } catch (err) {
+    untrackDevNavigation(navId);
+    throw err;
+  }
+  return result.finally(() => {
+    untrackDevNavigation(navId);
+  });
+}
+
 function cancelActiveNavigationEvent(routeProps: { shallow: boolean }): void {
   const active = routerRuntimeState.activeNavigationEvent;
   if (active === null || active.cancellationEmitted) return;
+
+  if (process.env.NODE_ENV !== "production") {
+    if (routerRuntimeState.devInFlightNavigationId !== undefined) {
+      routerRuntimeState.devActiveNavigations?.delete(routerRuntimeState.devInFlightNavigationId);
+      routerRuntimeState.devInFlightNavigationId = undefined;
+    }
+  }
 
   // Event cancellation and runtime cancellation are one operation. Hash-only
   // and shallow winners never enter navigateClient(), so relying on its normal
@@ -3412,6 +3458,32 @@ async function performNavigation(
   // app-relative form remains the route/event state so the leading slashes
   // cannot be reinterpreted as a protocol-relative host.
   redirectBrowserHref?: string,
+  _devNavId?: number,
+): Promise<boolean> {
+  if (process.env.NODE_ENV !== "production" && _devNavId === undefined) {
+    return trackDevNavigation((devNavId) =>
+      performNavigationImpl(url, as, options, mode, onStateUpdate, redirectBrowserHref, devNavId),
+    );
+  }
+  return performNavigationImpl(
+    url,
+    as,
+    options,
+    mode,
+    onStateUpdate,
+    redirectBrowserHref,
+    _devNavId,
+  );
+}
+
+async function performNavigationImpl(
+  url: Url,
+  as: Url | undefined,
+  options: TransitionOptions | undefined,
+  mode: "push" | "replace",
+  onStateUpdate?: () => void,
+  redirectBrowserHref?: string,
+  _devNavId?: number,
 ): Promise<boolean> {
   // SSR / prerender guard. Calling Router.push or Router.replace from a
   // Pages Router component during server rendering would otherwise crash
@@ -3850,6 +3922,7 @@ async function performNavigation(
   if (hasAppRouteMarker) {
     if (mode === "push") window.location.assign(redirectBrowserHref ?? full);
     else window.location.replace(redirectBrowserHref ?? full);
+    if (process.env.NODE_ENV !== "production") untrackDevNavigation(_devNavId);
     return new Promise<boolean>(() => {});
   }
   const rewrites = window.__VINEXT_CLIENT_REWRITES__;
@@ -3868,7 +3941,31 @@ async function performNavigation(
   if (["app", "document"].includes(hybridOwner ?? "")) {
     if (mode === "push") window.location.assign(redirectBrowserHref ?? full);
     else window.location.replace(redirectBrowserHref ?? full);
+    if (process.env.NODE_ENV !== "production") untrackDevNavigation(_devNavId);
     return new Promise<boolean>(() => {});
+  }
+
+  // Only same-route navigations may skip data fetching under `{ shallow: true }`;
+  // cross-route navigations ignore `shallow` and load the destination page and
+  // its data, while still forwarding `{ shallow }` on router events.
+  let canUseShallowShortcut = shallow;
+  if (
+    shallow &&
+    window.__VINEXT_ROOT__ &&
+    window.__NEXT_DATA__?.page &&
+    window.__VINEXT_PAGE_PATTERNS__?.length
+  ) {
+    const shallowTarget = resolvePagesDataNavigationTarget(
+      routeFetchUrl ?? fullRouteUrl,
+      __basePath,
+      {
+        locale: navigationLocale,
+        routePattern: navigateOptions.routePattern,
+      },
+    );
+    if (shallowTarget && shallowTarget.pattern !== window.__NEXT_DATA__.page) {
+      canUseShallowShortcut = false;
+    }
   }
 
   if (mode === "push") saveScrollPosition();
@@ -3879,9 +3976,19 @@ async function performNavigation(
         cancellationEmitted: false,
         url: browserEventUrl,
       };
-  if (eventContext) routerRuntimeState.activeNavigationEvent = eventContext;
+  if (eventContext) {
+    routerRuntimeState.activeNavigationEvent = eventContext;
+    if (process.env.NODE_ENV !== "production") {
+      routerRuntimeState.devInFlightNavigationId = _devNavId;
+    }
+  }
   if (!isQueryUpdating) {
-    routerEvents.emit("routeChangeStart", browserEventUrl, { shallow });
+    try {
+      routerEvents.emit("routeChangeStart", browserEventUrl, { shallow });
+    } catch (err) {
+      if (eventContext) clearActiveNavigationEvent(eventContext);
+      throw err;
+    }
   }
   let beforeHistoryChangeEmitted = false;
   const emitBeforeHistoryChange = () => {
@@ -3890,7 +3997,7 @@ async function performNavigation(
     routerEvents.emit("beforeHistoryChange", browserEventUrl, { shallow });
     updateHistory(mode, redirectBrowserHref ?? credentialedDisplayHref ?? full, navState);
   };
-  if (!shallow) {
+  if (!canUseShallowShortcut) {
     // A query-only navigation through a beforeFiles rewrite can reuse the
     // mounted page. Commit its visible URL before entering the asynchronous
     // loader/render path, matching Next.js's cached-route behavior and keeping
@@ -3917,6 +4024,7 @@ async function performNavigation(
         isAbsoluteOrProtocolRelativeUrl(result.redirectDestination)
           ? result.redirectDestination
           : undefined,
+        _devNavId,
       );
     }
     if (result === "cancelled") return true;
@@ -3942,7 +4050,7 @@ async function performNavigation(
   // Hash scrolling after routeChangeComplete, matching Next.js ordering:
   // x/y restoration happens during the render commit, then hash scrolling
   // happens after the completion event.
-  if (doScroll && hash && !shallow) {
+  if (doScroll && hash && !canUseShallowShortcut) {
     scrollToHashTarget(hash);
   }
   dispatchNavigateEvent();
@@ -4391,15 +4499,23 @@ function handlePagesRouterPopState(e: PopStateEvent): void {
     cancellationEmitted: false,
     url: fullEventUrl,
   };
-  routerRuntimeState.activeNavigationEvent = eventContext;
-  routerEvents.emit("routeChangeStart", fullEventUrl, { shallow: false });
   let beforeHistoryChangeEmitted = false;
   const emitBeforeHistoryChange = () => {
     if (beforeHistoryChangeEmitted) return;
     beforeHistoryChangeEmitted = true;
     routerEvents.emit("beforeHistoryChange", fullEventUrl, { shallow: false });
   };
-  void (async () => {
+  void trackDevNavigation(async (devNavId) => {
+    routerRuntimeState.activeNavigationEvent = eventContext;
+    if (process.env.NODE_ENV !== "production") {
+      routerRuntimeState.devInFlightNavigationId = devNavId;
+    }
+    try {
+      routerEvents.emit("routeChangeStart", fullEventUrl, { shallow: false });
+    } catch (err) {
+      clearActiveNavigationEvent(eventContext);
+      throw err;
+    }
     // When manual scroll restoration is enabled we drive the position from the
     // sessionStorage snapshot keyed by history key. When it is disabled we
     // still restore the per-entry scroll saved in history state on push, since
@@ -4491,6 +4607,7 @@ function handlePagesRouterPopState(e: PopStateEvent): void {
         isAbsoluteOrProtocolRelativeUrl(result.redirectDestination)
           ? result.redirectDestination
           : undefined,
+        devNavId,
       );
       return;
     }
@@ -4501,7 +4618,7 @@ function handlePagesRouterPopState(e: PopStateEvent): void {
     }
     // "cancelled": superseded by a newer navigation, so this popstate no longer wins.
     // "failed": runNavigateClient already scheduled the hard-navigation fallback.
-  })();
+  }).catch(() => {});
 }
 
 setPagesRouterPopStateHandler(handlePagesRouterPopState);
@@ -4912,6 +5029,27 @@ const _PAGES_NAVIGATION_ACCESSOR_KEY = Symbol.for(
 // without relying on React effect timing in a Node test environment.
 export { markPagesRouterReady as _markPagesRouterReady };
 export { initializePagesRouterReadyFromNextData as _initializePagesRouterReadyFromNextData };
+
+/** @internal Dev-only HMR helper to drop cached and pending Pages data requests. */
+export function _invalidatePagesDevDataCache(): void {
+  if (process.env.NODE_ENV === "production") return;
+  invalidatePagesDataCache();
+}
+
+/** @internal Dev-only HMR helper to check whether any Pages navigation is in flight. */
+export function _hasActivePagesDevNavigations(): boolean {
+  if (process.env.NODE_ENV === "production") return false;
+  return (
+    (routerRuntimeState.devActiveNavigations?.size ?? 0) > 0 ||
+    routerRuntimeState.activeNavigationEvent !== null
+  );
+}
+
+/** @internal Dev-only HMR helper invoked once all tracked navigations settle. */
+export function _setPagesDevNavigationIdleHandler(handler: (() => void) | undefined): void {
+  if (process.env.NODE_ENV === "production") return;
+  routerRuntimeState.onDevNavigationIdle = handler;
+}
 
 /**
  * Constructible named export matching `next/router`'s Router class surface.

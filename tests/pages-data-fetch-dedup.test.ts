@@ -22,12 +22,16 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vite-plus/test";
 
 let dedupedPagesDataFetch: (typeof import("../packages/vinext/src/shims/internal/pages-data-fetch-dedup.js"))["dedupedPagesDataFetch"];
+let fetchStaticPagesData: (typeof import("../packages/vinext/src/shims/internal/pages-data-fetch-dedup.js"))["fetchStaticPagesData"];
+let invalidatePagesDataCache: (typeof import("../packages/vinext/src/shims/internal/pages-data-fetch-dedup.js"))["invalidatePagesDataCache"];
 let clearPagesDataInflight: (typeof import("../packages/vinext/src/shims/internal/pages-data-fetch-dedup.js"))["clearPagesDataInflight"];
 
 beforeEach(async () => {
   vi.resetModules();
   const mod = await import("../packages/vinext/src/shims/internal/pages-data-fetch-dedup.js");
   dedupedPagesDataFetch = mod.dedupedPagesDataFetch;
+  fetchStaticPagesData = mod.fetchStaticPagesData;
+  invalidatePagesDataCache = mod.invalidatePagesDataCache;
   clearPagesDataInflight = mod.clearPagesDataInflight;
   clearPagesDataInflight();
 });
@@ -249,6 +253,72 @@ describe("dedupedPagesDataFetch", () => {
 
     const res = await dedupedPagesDataFetch(url);
     expect(res.status).toBe(200);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+
+  // Ported from Next.js:
+  // test/development/hmr-data-change-during-navigation/hmr-data-change-during-navigation.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/development/hmr-data-change-during-navigation/hmr-data-change-during-navigation.test.ts
+  it("invalidatePagesDataCache drops inflight and static entries without aborting active requests", async () => {
+    const resolvers: Array<(response: Response) => void> = [];
+    const signals: AbortSignal[] = [];
+    const fetchSpy = vi.fn((_url: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.signal) signals.push(init.signal);
+      return new Promise<Response>((resolve) => {
+        resolvers.push(resolve);
+      });
+    });
+    (globalThis as unknown as { fetch: unknown }).fetch = fetchSpy;
+
+    const url = "/_next/data/development/p.json";
+    const first = dedupedPagesDataFetch(url);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    invalidatePagesDataCache();
+    expect(signals[0]?.aborted).toBe(false);
+
+    // Re-navigating after invalidation must issue a fresh request instead of
+    // joining the pre-change pending promise.
+    const second = dedupedPagesDataFetch(url);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+    resolvers[1]!(new Response(JSON.stringify({ pageProps: { data: "p two" } })));
+    await expect(second.then((r) => r.json())).resolves.toEqual({ pageProps: { data: "p two" } });
+
+    // The pre-change request still settles cleanly for callers awaiting it.
+    resolvers[0]!(new Response(JSON.stringify({ pageProps: { data: "p one" } })));
+    await expect(first.then((r) => r.json())).resolves.toEqual({ pageProps: { data: "p one" } });
+  });
+
+  it("invalidatePagesDataCache clears cached static data and ignores stale rejections", async () => {
+    let rejectFirst!: (err: Error) => void;
+    let attempt = 0;
+    const fetchSpy = vi.fn(() => {
+      attempt += 1;
+      if (attempt === 1) {
+        return new Promise<Response>((_resolve, reject) => {
+          rejectFirst = reject;
+        });
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ pageProps: { version: attempt } }), { status: 200 }),
+      );
+    });
+    (globalThis as unknown as { fetch: unknown }).fetch = fetchSpy;
+
+    const url = "/_next/data/development/static.json";
+    const first = fetchStaticPagesData(url);
+    invalidatePagesDataCache();
+
+    const second = await fetchStaticPagesData(url);
+    await expect(second.json()).resolves.toEqual({ pageProps: { version: 2 } });
+
+    // A stale rejection from before invalidation must not evict the new entry.
+    rejectFirst(new Error("stale failure"));
+    await expect(first).rejects.toThrow("stale failure");
+
+    const third = await fetchStaticPagesData(url);
+    await expect(third.json()).resolves.toEqual({ pageProps: { version: 2 } });
     expect(fetchSpy).toHaveBeenCalledTimes(2);
   });
 });

@@ -116,12 +116,15 @@ window.__VINEXT_REACT_STRICT_MODE__ = ${JSON.stringify(options.reactStrictMode)}
 
 async function hydrate() {
   let hydrateRootOptions;
+  let readyPagesDevHmr;
   if (import.meta.env.DEV) {
     const overlay = await import("vinext/dev-error-overlay");
+    const pagesDevHmr = await import("vinext/pages-dev-hmr");
     overlay.interceptPagesDevConsoleErrors();
     overlay.installDevErrorOverlay();
     overlay.installViteHmrErrorHandler(import.meta.hot);
     overlay.reportInitialDevServerErrors();
+    readyPagesDevHmr = pagesDevHmr.installPagesDevHmr(import.meta.hot);
     hydrateRootOptions = {
       onCaughtError: overlay.devOnCaughtError,
       onUncaughtError: overlay.devOnUncaughtError,
@@ -142,7 +145,8 @@ async function hydrate() {
   window.__VINEXT_HYDRATED_AT = hydratedAt;
   window.__NEXT_HYDRATED = true;
   window.__NEXT_HYDRATED_AT = hydratedAt;
-  window.__NEXT_HYDRATED_CB?.();${hydrationQueryUpdate}
+  window.__NEXT_HYDRATED_CB?.();
+  if (import.meta.env.DEV) readyPagesDevHmr?.();${hydrationQueryUpdate}
 }
 hydrate();
 </script>`;

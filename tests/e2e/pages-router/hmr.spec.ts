@@ -1,7 +1,10 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page, type Route } from "@playwright/test";
+import { createServer, type ViteDevServer } from "vite-plus";
+import { symlinkDir } from "../../symlink-dir";
 import { waitForHydration } from "../helpers";
 
 const BASE = process.env.VINEXT_E2E_BASE_URL ?? "http://localhost:4173";
@@ -198,4 +201,489 @@ test("Pages Fast Refresh updates MDX routes without a full reload", async ({ pag
   } finally {
     await editFixture(mdxPagePath, original);
   }
+});
+
+// Ported from Next.js:
+// test/development/hmr-data-change-during-navigation/hmr-data-change-during-navigation.test.ts
+// https://github.com/vercel/next.js/blob/canary/test/development/hmr-data-change-during-navigation/hmr-data-change-during-navigation.test.ts
+test.describe("hmr-data-change-during-navigation", () => {
+  let fixtureRoot: string;
+  let server: ViteDevServer;
+  let baseUrl: string;
+  let aDataPath: string;
+  let pDataPath: string;
+
+  const INITIAL_A_DATA = `export const data = 'a one'\n`;
+  const INITIAL_P_DATA = `export const data = 'p one'\n`;
+
+  function watchServerOnlyChange(page: Page, targetPage: string): () => boolean {
+    let announced = false;
+    page.on("websocket", (ws) => {
+      ws.on("framereceived", ({ payload }) => {
+        if (typeof payload !== "string" || !payload.startsWith("{")) return;
+        try {
+          const message = JSON.parse(payload) as {
+            type?: string;
+            event?: string;
+            data?: { pages?: unknown };
+          };
+          if (
+            message.type === "custom" &&
+            message.event === "vinext:pages-server-only-changes" &&
+            Array.isArray(message.data?.pages) &&
+            message.data.pages.includes(targetPage)
+          ) {
+            announced = true;
+          }
+        } catch {
+          // Ignore non-JSON frames.
+        }
+      });
+    });
+    return () => announced;
+  }
+
+  test.beforeAll(async () => {
+    fixtureRoot = await mkdtemp(path.join(os.tmpdir(), "vinext-hmr-data-nav-"));
+    aDataPath = path.join(fixtureRoot, "lib", "a-data.ts");
+    pDataPath = path.join(fixtureRoot, "lib", "p-data.ts");
+    symlinkDir(
+      path.resolve(process.cwd(), "tests/fixtures/pages-basic/node_modules"),
+      path.join(fixtureRoot, "node_modules"),
+    );
+    await mkdir(path.join(fixtureRoot, "lib"), { recursive: true });
+    await mkdir(path.join(fixtureRoot, "pages", "api"), { recursive: true });
+    await writeFile(aDataPath, INITIAL_A_DATA);
+    await writeFile(pDataPath, INITIAL_P_DATA);
+    await writeFile(
+      path.join(fixtureRoot, "vite.config.mjs"),
+      `import { defineConfig } from "vite-plus";
+import vinext from "vinext";
+
+export default defineConfig({
+  plugins: [vinext()],
+});
+`,
+    );
+    await writeFile(
+      path.join(fixtureRoot, "next.config.mjs"),
+      `export default {
+  async rewrites() {
+    return [{ source: "/hard-204", destination: "/api/no-content" }];
+  },
+};\n`,
+    );
+    await writeFile(
+      path.join(fixtureRoot, "pages", "api", "no-content.ts"),
+      `import type { NextApiRequest, NextApiResponse } from "next";
+
+export default function handler(_req: NextApiRequest, res: NextApiResponse) {
+  res.status(204).end();
+}
+`,
+    );
+    await writeFile(
+      path.join(fixtureRoot, "pages", "b.tsx"),
+      `export function getServerSideProps() {
+  return { props: { data: "b" } };
+}
+
+export default function B({ data }: { data: string }) {
+  return <p id="b-data">{data}</p>;
+}
+`,
+    );
+    await writeFile(
+      path.join(fixtureRoot, "pages", "p.tsx"),
+      `import { data } from "../lib/p-data";
+
+export function getServerSideProps() {
+  return { props: { data } };
+}
+
+export default function P({ data }: { data: string }) {
+  return <p id="p-data">{data}</p>;
+}
+`,
+    );
+    await writeFile(
+      path.join(fixtureRoot, "pages", "index.tsx"),
+      `import Link from "next/link";
+import { useRouter } from "next/router";
+import { data } from "../lib/a-data";
+
+export function getServerSideProps() {
+  return { props: { data } };
+}
+
+export default function Home({ data }: { data: string }) {
+  const router = useRouter();
+  return (
+    <main>
+      <p id="a-data">{data}</p>
+      <Link id="to-p" href="/p">
+        go to /p
+      </Link>
+      <Link id="to-b" href="/b">
+        go to /b
+      </Link>
+      <button
+        id="cancel-via-abort"
+        onClick={() => {
+          const abort = (url: string) => {
+            if (url === "/b?aborted=1") {
+              router.events.off("routeChangeStart", abort);
+              throw new Error("Abort navigation");
+            }
+          };
+          router.events.on("routeChangeStart", abort);
+          router.push("/b?aborted=1").catch(() => {});
+        }}
+      >
+        cancel
+      </button>
+      <button
+        id="shallow"
+        onClick={() => router.replace("/?tab=1", undefined, { shallow: true })}
+      >
+        shallow
+      </button>
+      <button
+        id="to-p-shallow"
+        onClick={() => router.push("/p", undefined, { shallow: true })}
+      >
+        shallow to /p
+      </button>
+      <button id="to-api-204" onClick={() => router.push("/api/no-content")}>
+        api 204
+      </button>
+      <button id="to-hard-204" onClick={() => router.push("/hard-204")}>
+        hard 204
+      </button>
+    </main>
+  );
+}
+`,
+    );
+
+    server = await createServer({
+      root: fixtureRoot,
+      cacheDir: path.join(fixtureRoot, ".vite"),
+      logLevel: "silent",
+      server: { host: "127.0.0.1", port: 0 },
+    });
+    await server.listen();
+    const address = server.httpServer?.address();
+    if (!address || typeof address === "string") throw new Error("Expected dev server address");
+    baseUrl = `http://127.0.0.1:${address.port}`;
+  });
+
+  test.afterAll(async () => {
+    await server?.close();
+    if (fixtureRoot) await rm(fixtureRoot, { recursive: true, force: true });
+  });
+
+  test("refreshes a page's data when it changes while navigating to it", async ({
+    page,
+    request,
+  }) => {
+    // Compile /p first so its server-side data is watched for changes.
+    expect(await (await request.get(`${baseUrl}/p`)).text()).toContain("p one");
+
+    const isAnnounced = watchServerOnlyChange(page, "/p");
+    let held: (() => Promise<void>) | undefined;
+
+    await page.goto(`${baseUrl}/`);
+    await waitForHydration(page);
+
+    await page.route(/\/_next\/data\/.*\/p\.json/, async (route: Route) => {
+      if (held) return route.continue();
+      const response = await route.fetch();
+      held = () => route.fulfill({ response });
+    });
+
+    try {
+      await page.locator("#to-p").click();
+      await expect.poll(() => Boolean(held)).toBe(true);
+
+      await editFixture(pDataPath, `export const data = 'p two'\n`);
+      await expect.poll(isAnnounced).toBe(true);
+
+      await held!();
+      await expect(page.locator("#p-data")).toHaveText("p two");
+    } finally {
+      await editFixture(pDataPath, INITIAL_P_DATA);
+      await expect
+        .poll(async () => await (await request.get(`${baseUrl}/p`)).text())
+        .toContain("p one");
+    }
+  });
+
+  test("refreshes the current page's data when a change arrives during a canceled navigation", async ({
+    page,
+    request,
+  }) => {
+    expect(await (await request.get(`${baseUrl}/b`)).text()).toContain("b");
+
+    const isAnnounced = watchServerOnlyChange(page, "/");
+    let held: (() => Promise<void>) | undefined;
+
+    await page.goto(`${baseUrl}/`);
+    await waitForHydration(page);
+    await expect(page.locator("#a-data")).toHaveText("a one");
+    await page.evaluate(() => {
+      (window as Window & { __noReload?: boolean }).__noReload = true;
+    });
+
+    await page.route(/\/_next\/data\/.*\/b\.json/, async (route: Route) => {
+      const response = await route.fetch();
+      held = () => route.fulfill({ response });
+    });
+
+    try {
+      await page.locator("#to-b").click();
+      await expect.poll(() => Boolean(held)).toBe(true);
+
+      await editFixture(aDataPath, `export const data = 'a two'\n`);
+      await expect.poll(isAnnounced).toBe(true);
+
+      // Cancel the in-flight navigation to /b with a replacement navigation
+      // that aborts in routeChangeStart, leaving / displayed.
+      await page.locator("#cancel-via-abort").click();
+
+      await expect(page.locator("#a-data")).toHaveText("a two");
+      expect(
+        await page.evaluate(() => (window as Window & { __noReload?: boolean }).__noReload),
+      ).toBe(true);
+    } finally {
+      await held?.().catch(() => {});
+      await editFixture(aDataPath, INITIAL_A_DATA);
+      await expect
+        .poll(async () => await (await request.get(`${baseUrl}/`)).text())
+        .toContain("a one");
+    }
+  });
+
+  test("refreshes the current page's data after a shallow navigation cancels a pending navigation", async ({
+    page,
+    request,
+  }) => {
+    expect(await (await request.get(`${baseUrl}/`)).text()).toContain("a one");
+    expect(await (await request.get(`${baseUrl}/b`)).text()).toContain("b");
+
+    const isAnnounced = watchServerOnlyChange(page, "/");
+    let held: (() => Promise<void>) | undefined;
+
+    await page.goto(`${baseUrl}/`);
+    await waitForHydration(page);
+    await expect(page.locator("#a-data")).toHaveText("a one");
+    await page.evaluate(() => {
+      (window as Window & { __noReload?: boolean }).__noReload = true;
+    });
+
+    await page.route(/\/_next\/data\/.*\/b\.json/, async (route: Route) => {
+      const response = await route.fetch();
+      held = () => route.fulfill({ response });
+    });
+
+    try {
+      await page.locator("#to-b").click();
+      await expect.poll(() => Boolean(held)).toBe(true);
+
+      await editFixture(aDataPath, `export const data = 'a two'\n`);
+      await expect.poll(isAnnounced).toBe(true);
+
+      // A shallow navigation cancels /b and completes on / without fetching data.
+      await page.locator("#shallow").click();
+
+      await expect(page.locator("#a-data")).toHaveText("a two");
+      expect(
+        await page.evaluate(() => (window as Window & { __noReload?: boolean }).__noReload),
+      ).toBe(true);
+    } finally {
+      await held?.().catch(() => {});
+      await editFixture(aDataPath, INITIAL_A_DATA);
+      await expect
+        .poll(async () => await (await request.get(`${baseUrl}/`)).text())
+        .toContain("a one");
+    }
+  });
+
+  test("does not trigger a spurious refresh on a cross-route shallow navigation", async ({
+    page,
+    request,
+  }) => {
+    expect(await (await request.get(`${baseUrl}/p`)).text()).toContain("p one");
+
+    const isAnnounced = watchServerOnlyChange(page, "/p");
+    let pDataRequests = 0;
+    const refreshLogs: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.text().includes("Refreshing page data")) {
+        refreshLogs.push(msg.text());
+      }
+    });
+
+    await page.goto(`${baseUrl}/`);
+    await waitForHydration(page);
+
+    await page.route(/\/_next\/data\/.*\/p\.json/, async (route: Route) => {
+      pDataRequests += 1;
+      return route.continue();
+    });
+
+    try {
+      await editFixture(pDataPath, `export const data = 'p two'\n`);
+      await expect.poll(isAnnounced).toBe(true);
+
+      // Cross-route navigation with `{ shallow: true }` still fetches `/p`'s
+      // fresh data, so it should not schedule a redundant HMR refresh.
+      await page.locator("#to-p-shallow").click();
+      await expect(page.locator("#p-data")).toHaveText("p two");
+
+      // Flush macrotasks / frames so any spurious refresh would have started.
+      await page.evaluate(
+        () =>
+          new Promise<void>((resolve) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+          ),
+      );
+
+      expect(pDataRequests).toBe(1);
+      expect(refreshLogs).toEqual([]);
+    } finally {
+      await editFixture(pDataPath, INITIAL_P_DATA);
+      await expect
+        .poll(async () => await (await request.get(`${baseUrl}/p`)).text())
+        .toContain("p one");
+    }
+  });
+
+  test("still refreshes data after a hard navigation that does not unload the page", async ({
+    page,
+    request,
+  }) => {
+    expect(await (await request.get(`${baseUrl}/`)).text()).toContain("a one");
+
+    let apiStatus: number | undefined;
+    page.on("response", (res) => {
+      if (res.url().endsWith("/api/no-content")) {
+        apiStatus = res.status();
+      }
+    });
+
+    await page.goto(`${baseUrl}/`);
+    await waitForHydration(page);
+    await expect(page.locator("#a-data")).toHaveText("a one");
+    await page.evaluate(() => {
+      (window as Window & { __noReload?: boolean }).__noReload = true;
+    });
+
+    try {
+      // Navigating to an API route triggers a hard navigation whose promise
+      // never settles; a 204 response leaves the current document loaded.
+      await page.locator("#to-api-204").click();
+      await expect.poll(() => apiStatus).toBe(204);
+
+      await editFixture(aDataPath, `export const data = 'a two'\n`);
+      await expect(page.locator("#a-data")).toHaveText("a two");
+      expect(
+        await page.evaluate(() => (window as Window & { __noReload?: boolean }).__noReload),
+      ).toBe(true);
+    } finally {
+      await editFixture(aDataPath, INITIAL_A_DATA);
+      await expect
+        .poll(async () => await (await request.get(`${baseUrl}/`)).text())
+        .toContain("a one");
+    }
+  });
+
+  test("refreshes the current page's data when a change arrives during a non-unloading hard navigation", async ({
+    page,
+    request,
+  }) => {
+    expect(await (await request.get(`${baseUrl}/`)).text()).toContain("a one");
+
+    const isAnnounced = watchServerOnlyChange(page, "/");
+    let hardStatus: number | undefined;
+    let held: (() => Promise<void>) | undefined;
+    page.on("response", (res) => {
+      if (res.url().endsWith("/hard-204")) {
+        hardStatus = res.status();
+      }
+    });
+
+    await page.goto(`${baseUrl}/`);
+    await waitForHydration(page);
+    await expect(page.locator("#a-data")).toHaveText("a one");
+    await page.evaluate(() => {
+      (window as Window & { __noReload?: boolean }).__noReload = true;
+    });
+
+    await page.route(/\/hard-204$/, async (route: Route) => {
+      if (held) return route.continue();
+      const response = await route.fetch();
+      held = () => route.fulfill({ response });
+    });
+
+    try {
+      await page.locator("#to-hard-204").click();
+      await expect.poll(() => Boolean(held)).toBe(true);
+
+      await editFixture(aDataPath, `export const data = 'a two'\n`);
+      await expect.poll(isAnnounced).toBe(true);
+
+      await held!();
+      await expect.poll(() => hardStatus).toBe(204);
+      await expect(page.locator("#a-data")).toHaveText("a two");
+      expect(
+        await page.evaluate(() => (window as Window & { __noReload?: boolean }).__noReload),
+      ).toBe(true);
+    } finally {
+      await held?.().catch(() => {});
+      await editFixture(aDataPath, INITIAL_A_DATA);
+      await expect
+        .poll(async () => await (await request.get(`${baseUrl}/`)).text())
+        .toContain("a one");
+    }
+  });
+
+  test("fetches fresh data when re-navigating to a page after a server-side change", async ({
+    page,
+    request,
+  }) => {
+    expect(await (await request.get(`${baseUrl}/p`)).text()).toContain("p one");
+
+    const isAnnounced = watchServerOnlyChange(page, "/p");
+    let held: (() => Promise<void>) | undefined;
+
+    await page.goto(`${baseUrl}/`);
+    await waitForHydration(page);
+
+    await page.route(/\/_next\/data\/.*\/p\.json/, async (route: Route) => {
+      if (held) return route.continue();
+      // Hold the first pre-edit fetch while a second navigation to `/p` starts.
+      const response = await route.fetch();
+      held = () => route.fulfill({ response });
+    });
+
+    try {
+      await page.locator("#to-p").click();
+      await expect.poll(() => Boolean(held)).toBe(true);
+
+      await editFixture(pDataPath, `export const data = 'p two'\n`);
+      await expect.poll(isAnnounced).toBe(true);
+
+      // Re-navigate to `/p` while the first fetch is still in flight; it must
+      // not reuse the pre-edit promise and mark stale data as fresh.
+      await page.locator("#to-p").click();
+      await expect(page.locator("#p-data")).toHaveText("p two");
+    } finally {
+      await held?.().catch(() => {});
+      await editFixture(pDataPath, INITIAL_P_DATA);
+      await expect
+        .poll(async () => await (await request.get(`${baseUrl}/p`)).text())
+        .toContain("p one");
+    }
+  });
 });
