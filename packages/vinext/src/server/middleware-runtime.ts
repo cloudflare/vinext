@@ -397,10 +397,10 @@ function createNextRequest(
       }
     : undefined;
 
-  // On the server's own origin the URL no longer names the host the client
-  // asked for, which still decides the i18n domain locale.
-  const requestUrl = new URL(request.url);
-  const requestHost = requestUrl.origin === url.origin ? undefined : requestUrl.host;
+  // The request URL carries the trusted host the client asked for (even when
+  // `url` uses the server's own origin or `Host` still names an internal
+  // upstream), which decides the i18n domain locale.
+  const requestHost = new URL(request.url).host;
   const nextRequest =
     mwRequest instanceof NextRequest && (!mwRequest.body || mwRequest.bodyUsed)
       ? mwRequest

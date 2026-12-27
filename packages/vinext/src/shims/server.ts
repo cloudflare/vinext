@@ -202,8 +202,9 @@ function readStringField(source: object, key: string): string | undefined {
 }
 
 export class NextRequest extends Request {
-  private _nextUrl: NextURL;
+  private _nextUrl: NextURL | undefined;
   private _url: string;
+  private _normalizeUrl: boolean;
   private _cookies: RequestCookies;
 
   constructor(input: URL | RequestInfo, init?: RequestInit) {
@@ -214,7 +215,7 @@ export class NextRequest extends Request {
     // Reuse the local `validateURL` helper so the message format stays in lockstep
     // with NextResponse, and so `javascript:` / `data:` URIs are blocked too.
     const rawUrl = typeof input !== "string" && "url" in input ? input.url : String(input);
-    validateURL(rawUrl);
+    const validatedUrl = validateURL(rawUrl);
     // Strip nextConfig and requestHost before passing to super() — they're
     // vinext-internal, not valid RequestInit properties.
     const { nextConfig: _nextConfig, requestHost, ...plainInit } = init ?? {};
@@ -246,45 +247,55 @@ export class NextRequest extends Request {
     } else {
       super(input, requestInit);
     }
-    const url =
-      typeof input === "string"
-        ? new URL(input, "http://localhost")
-        : input instanceof URL
-          ? input
-          : new URL(input.url, "http://localhost");
-    const i18n = _nextConfig?.i18n
-      ? {
-          locales: [..._nextConfig.i18n.locales],
-          defaultLocale: _nextConfig.i18n.defaultLocale,
-          domains: _nextConfig.i18n.domains?.map((domain) => ({
-            ...domain,
-            locales: domain.locales ? [...domain.locales] : undefined,
-          })),
-        }
-      : undefined;
-    const urlConfig: NextURLConfig | undefined = _nextConfig
-      ? {
-          basePath: _nextConfig.basePath,
-          headers: requestHost === undefined ? undefined : { host: requestHost },
-          nextConfig: {
-            i18n,
-            trailingSlash: _nextConfig.trailingSlash,
-            skipTrailingSlashRedirect: _nextConfig.skipTrailingSlashRedirect,
-          },
-        }
-      : undefined;
-    this._nextUrl = new NextURL(url, undefined, urlConfig);
-    this._url = process.env.__NEXT_NO_MIDDLEWARE_URL_NORMALIZE
-      ? url.toString()
-      : this._nextUrl.toString();
+    this._url = validatedUrl;
+    this._normalizeUrl = !process.env.__NEXT_NO_MIDDLEWARE_URL_NORMALIZE;
+    this._nextUrl = undefined;
+    // Analyze mutable config before it can change. Only domain locale
+    // detection needs the construction-time Host header (or vinext's internal
+    // requestHost when the URL carries the server's own origin).
+    if (_nextConfig) {
+      const i18n = _nextConfig.i18n
+        ? {
+            locales: [..._nextConfig.i18n.locales],
+            defaultLocale: _nextConfig.i18n.defaultLocale,
+            domains: _nextConfig.i18n.domains?.map(({ locales: domainLocales, ...domain }) =>
+              domainLocales ? { ...domain, locales: [...domainLocales] } : { ...domain },
+            ),
+          }
+        : undefined;
+      const host = requestHost || this.headers.get("host");
+      const urlConfig: NextURLConfig = {
+        basePath: _nextConfig.basePath,
+        headers: host ? { host } : undefined,
+        nextConfig: {
+          i18n,
+          trailingSlash: _nextConfig.trailingSlash,
+          skipTrailingSlashRedirect: _nextConfig.skipTrailingSlashRedirect,
+        },
+      };
+      this._initializeNextUrl(urlConfig);
+    }
     this._cookies = new RequestCookies(this.headers);
   }
 
+  private _initializeNextUrl(urlConfig?: NextURLConfig): NextURL {
+    const nextUrl = new NextURL(this._url, undefined, urlConfig);
+    // Snapshot the normalized string before exposing the mutable NextURL to callers.
+    if (this._normalizeUrl) {
+      this._url = nextUrl.toString();
+    }
+    this._nextUrl = nextUrl;
+    return nextUrl;
+  }
+
   get nextUrl(): NextURL {
-    return this._nextUrl;
+    return this._nextUrl ?? this._initializeNextUrl();
   }
 
   get url(): string {
+    if (this._nextUrl === undefined && this._normalizeUrl) {
+      this._initializeNextUrl();
+    }
     return this._url;
   }
 
@@ -370,7 +381,7 @@ export class NextRequest extends Request {
    * Can be used in middleware to detect deployment skew between client and server.
    */
   get buildId(): string | undefined {
-    return this._nextUrl.buildId;
+    return this.nextUrl.buildId;
   }
 }
 
@@ -395,15 +406,41 @@ function validateURL(url: string | URL | { toString(): string }): string {
   }
 }
 
+// If Set-Cookie was added directly after construction, it was not part of the
+// original cookie jar. Start empty while still writing mutations to the live
+// response headers.
+function createEmptyMiddlewareResponseCookies(headers: Headers): ResponseCookies {
+  if (!headers.has("set-cookie")) {
+    return new MiddlewareResponseCookies(headers);
+  }
+
+  const view: Pick<Headers, "getSetCookie" | "append" | "delete"> = {
+    getSetCookie: () => [],
+    append: (name, value) => headers.append(name, value),
+    delete: (name) => headers.delete(name),
+  };
+  return new MiddlewareResponseCookies(view as Headers, headers);
+}
+
 export class NextResponse<_Body = unknown> extends Response {
-  private _cookies: ResponseCookies;
+  private _cookies: ResponseCookies | undefined;
+  private _initialCookies: ResponseCookies | undefined;
 
   constructor(body?: BodyInit | null, init?: ResponseInit) {
     super(body, init);
-    this._cookies = new MiddlewareResponseCookies(this.headers);
+    const headers = this.headers;
+    this._cookies = undefined;
+    // Preserve construction-time Set-Cookie parsing when present so later
+    // direct header mutations cannot alter the initial cookie jar.
+    this._initialCookies = headers.has("set-cookie")
+      ? new MiddlewareResponseCookies(headers)
+      : undefined;
   }
 
   get cookies(): ResponseCookies {
+    if (this._cookies === undefined) {
+      this._cookies = this._initialCookies ?? createEmptyMiddlewareResponseCookies(this.headers);
+    }
     return this._cookies;
   }
 
@@ -411,8 +448,20 @@ export class NextResponse<_Body = unknown> extends Response {
    * Create a JSON response.
    */
   static json<JsonBody>(body: JsonBody, init?: ResponseInit): NextResponse<JsonBody> {
-    const response = Response.json(body, init);
-    return new NextResponse(response.body, response) as NextResponse<JsonBody>;
+    if (init !== undefined) {
+      // Fetch converts the dictionary once before body serialization and
+      // preserves inherited status, statusText, and headers on Response inits.
+      const response = Response.json(body, init);
+      return new NextResponse(response.body, response) as NextResponse<JsonBody>;
+    }
+
+    const serialized = JSON.stringify(body);
+    if (serialized === undefined) {
+      throw new TypeError("Value is not JSON serializable");
+    }
+    return new NextResponse<JsonBody>(serialized, {
+      headers: { "content-type": "application/json" },
+    });
   }
 
   /**
@@ -546,10 +595,9 @@ export class NextURL {
     const i18n = config?.nextConfig?.i18n;
     if (i18n) {
       this._locales = [...i18n.locales];
-      this._domains = i18n.domains?.map((domain) => ({
-        ...domain,
-        locales: domain.locales ? [...domain.locales] : undefined,
-      }));
+      this._domains = i18n.domains?.map((domain) =>
+        domain.locales ? { ...domain, locales: [...domain.locales] } : { ...domain },
+      );
       this._configDefaultLocale = i18n.defaultLocale;
       this._analyzeI18n();
     }
@@ -826,10 +874,9 @@ export class NextURL {
 
   get domainLocale(): typeof this._domainLocale {
     if (!this._domainLocale) return undefined;
-    return {
-      ...this._domainLocale,
-      locales: this._domainLocale.locales ? [...this._domainLocale.locales] : undefined,
-    };
+    return this._domainLocale.locales
+      ? { ...this._domainLocale, locales: [...this._domainLocale.locales] }
+      : { ...this._domainLocale };
   }
 
   get locales(): string[] | undefined {
@@ -842,10 +889,9 @@ export class NextURL {
       nextConfig.i18n = {
         locales: [...this._locales],
         defaultLocale: this._configDefaultLocale!,
-        domains: this._domains?.map((domain) => ({
-          ...domain,
-          locales: domain.locales ? [...domain.locales] : undefined,
-        })),
+        domains: this._domains?.map((domain) =>
+          domain.locales ? { ...domain, locales: [...domain.locales] } : { ...domain },
+        ),
       };
     }
     if (this._manualTrailingSlash) {
@@ -1120,9 +1166,9 @@ export class ResponseCookies {
 class MiddlewareResponseCookies extends ResponseCookies {
   private _responseHeaders: Headers;
 
-  constructor(headers: Headers) {
+  constructor(headers: Headers, responseHeaders: Headers = headers) {
     super(headers);
-    this._responseHeaders = headers;
+    this._responseHeaders = responseHeaders;
   }
 
   override set(
