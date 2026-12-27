@@ -448,10 +448,14 @@ export async function createUseCacheCallablePlugin(
       needsReactServer = true;
       // plugin-rsc prefixes `/* #__PURE__ */` to this expression, so it must be
       // a call: before an assignment the annotation is invalid and Rolldown
-      // warns INVALID_ANNOTATION. registerServerReference marks its argument
-      // in place and returns it, so binding the secure export to the argument
-      // binds it to the registered reference.
-      return `$$VinextReactServer.registerServerReference(${secureName} = ${cached}, ${JSON.stringify(reference.referenceKey)}, ${JSON.stringify(secureName)})`;
+      // warns INVALID_ANNOTATION. The registration must not be that call,
+      // though: where plugin-rsc binds the result to a wrapper only the source
+      // export reads (specifier and default exports), a bundle that reaches
+      // the module only through its secure export drops the pure call and
+      // keeps just its arguments' side effects. So the pure call is `Object`,
+      // which returns a function argument as is, and the registration and the
+      // secure export's binding stay in its argument.
+      return `Object(${secureName} = $$VinextReactServer.registerServerReference(${cached}, ${JSON.stringify(reference.referenceKey)}, ${JSON.stringify(secureName)}))`;
     };
 
     const specifierValueNodes = moduleDirective ? getSpecifierExportValueNodes(ast) : undefined;

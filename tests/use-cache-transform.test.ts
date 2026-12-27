@@ -972,9 +972,10 @@ describe("plugin-rsc inline use-cache references", () => {
     for (const next of annotations) {
       expect(next).toMatch(/^[$\w.]+\(/);
     }
-    // The secure export is bound to the registered reference.
+    // The registration sits in the pure call's argument, so dropping that call
+    // keeps it, and the secure export is bound to the registered reference.
     expect(code).toMatch(
-      /registerServerReference\([$]{2}vinext_cache_[0-9a-f]{64} = [$]{2}cacheRuntime\.registerCachedFunction\(/,
+      /\/\* #__PURE__ \*\/\s*Object\([$]{2}vinext_cache_[0-9a-f]{64} = [$]{2}VinextReactServer\.registerServerReference\([$]{2}cacheRuntime\.registerCachedFunction\(/,
     );
   });
 
