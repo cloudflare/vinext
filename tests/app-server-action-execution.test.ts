@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 import {
+  applyActionRedirectBasePath,
   handleServerActionRscRequest,
   handleProgressiveServerActionRequest,
   isProgressiveServerActionRequest,
@@ -2864,6 +2865,168 @@ describe("app server action execution helpers", () => {
     expect(response?.headers.get("x-action-redirect")).toBe("/redirect-source");
     expect(response?.headers.get("x-final-target")).toBe("1");
     expect(await response?.text()).toBe("redirect-target-flight");
+  });
+
+  // Ported from Next.js:
+  // test/e2e/app-dir/server-action-redirect-header-leak/server-action-redirect-header-leak.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/server-action-redirect-header-leak/server-action-redirect-header-leak.test.ts
+  it("follows multi-hop app-local redirect chains and streams the final Flight payload", async () => {
+    const paths: string[] = [];
+    const response = await handleServerActionRscRequest(
+      createRscOptions({
+        async dispatchRedirectTargetRequest(request) {
+          const url = new URL(request.url);
+          paths.push(url.pathname);
+          if (url.pathname === "/hop-1") {
+            return new Response(null, { status: 307, headers: { location: "/hop-2" } });
+          }
+          if (url.pathname === "/hop-2") {
+            return new Response(null, { status: 302, headers: { location: "/destination" } });
+          }
+          return new Response("destination-flight", {
+            headers: { "content-type": "text/x-component" },
+          });
+        },
+        loadServerAction() {
+          return Promise.resolve(() => redirect("/hop-1"));
+        },
+      }),
+    );
+
+    expect(paths).toEqual(["/hop-1", "/hop-2", "/destination"]);
+    expect(response?.status).toBe(200);
+    expect(response?.headers.get("x-action-redirect")).toBe("/hop-1");
+    expect(response?.headers.get("content-type")).toBe("text/x-component");
+    expect(await response?.text()).toBe("destination-flight");
+  });
+
+  it.each([
+    "http://evil.example/authorize?case=chain",
+    "https://evil.example/authorize?case=chain",
+    "//evil.example/authorize?case=proto",
+    "/\\evil.example/authorize?case=backslash",
+    "\\\\evil.example/authorize?case=double-backslash",
+    "\\/evil.example/authorize?case=mixed-slash",
+    "/\t/evil.example/authorize?case=control",
+    "http://example.com/downgrade",
+    "https://example.com:8443/other-port",
+    "https://user:pass@example.com/credentialed",
+    "javascript:alert(1)",
+  ])("stops before following external or non-origin hop %j", async (externalLocation) => {
+    const dispatchedUrls: string[] = [];
+    const response = await handleServerActionRscRequest(
+      createRscOptions({
+        async dispatchRedirectTargetRequest(request) {
+          dispatchedUrls.push(request.url);
+          return new Response(null, {
+            status: 307,
+            headers: { location: externalLocation },
+          });
+        },
+        loadServerAction() {
+          return Promise.resolve(() => redirect("/api/auth/sso?organization=example"));
+        },
+        request: createFetchActionRequest({
+          authorization: "Bearer SYNTHETIC_TOKEN",
+          cookie: "session=secret",
+          "x-vercel-oidc-token": "SYNTHETIC_OIDC",
+        }),
+      }),
+    );
+
+    expect(dispatchedUrls).toHaveLength(1);
+    expect(new URL(dispatchedUrls[0]!).pathname).toBe("/api/auth/sso");
+    expect(response?.status).toBe(200);
+    expect(response?.headers.get("x-action-redirect")).toBe("/api/auth/sso?organization=example");
+    expect(response?.headers.get("content-type")).toBeNull();
+    expect(await response?.text()).toBe("");
+  });
+
+  it("stops before following a redirect hop that escapes basePath", async () => {
+    const dispatchedPaths: string[] = [];
+    const response = await handleServerActionRscRequest(
+      createRscOptions({
+        basePath: "/base",
+        async dispatchRedirectTargetRequest(request) {
+          const url = new URL(request.url);
+          dispatchedPaths.push(url.pathname);
+          return new Response(null, {
+            status: 307,
+            headers: { location: "/base/%2e%2e/outside" },
+          });
+        },
+        loadServerAction() {
+          return Promise.resolve(() => redirect("/api/auth/sso"));
+        },
+        request: new Request("https://example.com/base/account", {
+          body: "encoded-flight-body",
+          method: "POST",
+          headers: createFetchActionRequest().headers,
+        }),
+      }),
+    );
+
+    expect(dispatchedPaths).toEqual(["/base/api/auth/sso"]);
+    expect(response?.status).toBe(200);
+    expect(response?.headers.get("x-action-redirect")).toBe("/base/api/auth/sso");
+    expect(response?.headers.get("content-type")).toBeNull();
+    expect(await response?.text()).toBe("");
+  });
+
+  it.each([
+    "//evil.example/authorize",
+    "/\\evil.example/authorize",
+    "/\t/evil.example/authorize",
+    "\\\\evil.example/authorize",
+    "\\/evil.example/authorize",
+    "https://user:pass@example.com/base/account",
+  ])("treats direct %j redirect as external even with basePath configured", async (target) => {
+    expect(applyActionRedirectBasePath(target, "/base")).toBe(target);
+
+    const dispatchRedirectTargetRequest = vi.fn();
+    const response = await handleServerActionRscRequest(
+      createRscOptions({
+        basePath: "/base",
+        dispatchRedirectTargetRequest,
+        loadServerAction() {
+          return Promise.resolve(() => redirect(target));
+        },
+        request: new Request("https://example.com/base/account", {
+          body: "encoded-flight-body",
+          method: "POST",
+          headers: createFetchActionRequest().headers,
+        }),
+      }),
+    );
+
+    expect(dispatchRedirectTargetRequest).not.toHaveBeenCalled();
+    expect(response?.status).toBe(200);
+    expect(response?.headers.get("x-action-redirect")).toBe(target);
+    expect(response?.headers.get("content-type")).toBeNull();
+    expect(await response?.text()).toBe("");
+  });
+
+  it("stops redirect loops after the internal redirect hop limit", async () => {
+    let hops = 0;
+    const response = await handleServerActionRscRequest(
+      createRscOptions({
+        async dispatchRedirectTargetRequest(request) {
+          hops++;
+          const url = new URL(request.url);
+          const next = url.pathname === "/loop-a" ? "/loop-b" : "/loop-a";
+          return new Response(null, { status: 307, headers: { location: next } });
+        },
+        loadServerAction() {
+          return Promise.resolve(() => redirect("/loop-a"));
+        },
+      }),
+    );
+
+    expect(hops).toBe(21);
+    expect(response?.status).toBe(200);
+    expect(response?.headers.get("x-action-redirect")).toBe("/loop-a");
+    expect(response?.headers.get("content-type")).toBeNull();
+    expect(await response?.text()).toBe("");
   });
 
   it("keeps action protocol headers when merging target pipeline headers", async () => {
