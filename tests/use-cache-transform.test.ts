@@ -967,49 +967,58 @@ describe("plugin-rsc inline use-cache references", () => {
     ],
   ])("annotates only call expressions as pure for %s cache functions", async (_label, source) => {
     const code = await transformRsc(source);
-    const annotations = [...code.matchAll(/\/\* #__PURE__ \*\/\s*(\S+)/g)].map((m) => m[1]);
+    const annotations = [...code.matchAll(/\/\* #__PURE__ \*\/\s*([^;\n]+)/g)].map((m) => m[1]);
     expect(annotations.length).toBeGreaterThan(0);
     for (const next of annotations) {
-      expect(next).toMatch(/^[$\w.]+\(/);
+      expect(next).toMatch(/^(?:[$\w.]+|\(\(value\) => value\))\(/);
     }
     // The registration sits in the pure call's argument, so dropping that call
     // keeps it, and the secure export is bound to the registered reference.
     expect(code).toMatch(
-      /\/\* #__PURE__ \*\/\s*[$]{2}vinext_identity\([$]{2}vinext_cache_[0-9a-f]{64} = [$]{2}VinextReactServer\.registerServerReference\([$]{2}cacheRuntime\.registerCachedFunction\(/,
+      /\/\* #__PURE__ \*\/\s*\(\(value\) => value\)\([$]{2}vinext_cache_[0-9a-f]{64} = [$]{2}VinextReactServer\.registerServerReference\([$]{2}cacheRuntime\.registerCachedFunction\(/,
     );
   });
 
-  // The pure call resolves in the module's own scope. A module may declare a
-  // global's name such as `Object`, after the hoisted inline wrapper too, so
-  // the call goes to a hoisted function declaration under a generated name.
+  // The pure call resolves in the module's own scope, which may declare any
+  // name: a global's such as `Object` (after the hoisted inline wrapper too),
+  // or one vinext could pick for a helper. So the call adds no binding: its
+  // callee is an inline identity function.
   it.each([
     [
       "inline",
       [
         `export async function Page() {`,
-        `  async function get() { "use cache"; return Object.x; }`,
+        `  async function get() { "use cache"; return Object.x + $$vinext_identity; }`,
         `  return get();`,
         `}`,
         `const Object = { x: 1 };`,
+        `const $$vinext_identity = 2;`,
       ].join("\n"),
     ],
     [
       "file-level",
       [
         `"use cache";`,
-        `async function getData() { return Object.x; }`,
+        `async function getData() { return Object.x + $$vinext_identity; }`,
         `export { getData as renamed };`,
         `export async function get() { return Object.x; }`,
         `const Object = { x: 1 };`,
+        `const $$vinext_identity = 2;`,
       ].join("\n"),
     ],
   ])(
-    "does not call a module's own Object binding from %s cache function registrations",
+    "does not call or redeclare a module's own bindings from %s cache function registrations",
     async (_label, source) => {
       const code = await transformRsc(source);
+      // Redeclaring a module binding is a semantic error, not a syntax error.
+      expect(() => parseAst(code, { showSemanticErrors: true })).not.toThrow();
       expect(code).not.toMatch(/\bObject\(/);
-      expect(code).toMatch(/^function [$]{2}vinext_identity\(value\) \{ return value; \}$/m);
-      expect(code.match(/[$]{2}vinext_identity\(/g)?.length).toBeGreaterThan(1);
+      const annotated = [...code.matchAll(/\/\* #__PURE__ \*\/\s*(\S+)/g)].map((m) => m[1]);
+      const registrations = annotated.filter((next) => !next.startsWith("Object.defineProperty("));
+      expect(registrations.length).toBeGreaterThan(0);
+      for (const next of registrations) {
+        expect(next).toBe("((value)");
+      }
     },
   );
 
