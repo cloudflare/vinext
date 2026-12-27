@@ -9,7 +9,7 @@
  */
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
-import { isValidNextRef } from "@/app/lib/compat-version";
+import { isValidNextRef, PUBLIC_NEXT_REFS } from "@/app/lib/compat-version";
 import { CompatibilityDashboard } from "../../compatibility-dashboard";
 
 // Same ISR window as the public /compatibility page.
@@ -38,5 +38,8 @@ export default async function CompatibilityVersionPage({
 }) {
   const { version } = await params;
   if (!isValidNextRef(version)) notFound();
-  return <CompatibilityDashboard nextRef={version} />;
+  // A public version keeps the toggle with that version selected; any other
+  // version is shown on its own.
+  const nextRefs = PUBLIC_NEXT_REFS.includes(version) ? PUBLIC_NEXT_REFS : [version];
+  return <CompatibilityDashboard nextRefs={nextRefs} selected={version} />;
 }

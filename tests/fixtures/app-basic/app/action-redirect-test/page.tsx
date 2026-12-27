@@ -10,8 +10,10 @@ export default function ActionRedirectTest() {
       <form
         action={async (formData: FormData) => {
           "use server";
-          const type = formData.get("type") === "replace" ? RedirectType.replace : undefined;
-          permanentRedirect("/about", type);
+          if (formData.get("type") === "replace") {
+            permanentRedirect("/about", RedirectType.replace);
+          }
+          permanentRedirect("/about");
         }}
       >
         <button type="submit">Permanent redirect</button>

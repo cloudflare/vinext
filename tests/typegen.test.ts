@@ -133,7 +133,8 @@ import icon from "./icon.png";
 ${unsupportedRootValueImport}
 
 const metadata: Metadata = { title: "vinext" };
-const config: NextConfig = { reactStrictMode: true };
+// Next.js canary's experimental.useCacheTimeout, which vinext supports.
+const config: NextConfig = { reactStrictMode: true, experimental: { useCacheTimeout: 30 } };
 const route: Route = "/";
 const image: ImageProps = { src: icon, alt: "icon" };
 const link: LinkProps = { href: route };
@@ -151,6 +152,8 @@ useReportWebVitals((metric) => {
 const invalidMetadata: Metadata = { title: 42 };
 // @ts-expect-error reactStrictMode is boolean or null.
 const invalidConfig: NextConfig = { reactStrictMode: "yes" };
+// @ts-expect-error useCacheTimeout is a number of seconds.
+const invalidUseCacheTimeout: NextConfig = { experimental: { useCacheTimeout: "30" } };
 // @ts-expect-error next/image requires alt text.
 const invalidImage: ImageProps = { src: icon };
 // @ts-expect-error next/link requires an href.
