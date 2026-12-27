@@ -423,6 +423,15 @@ export function createNestedSlotLayoutProps<TModule extends AppPageModule>(input
         branchParams: pageComponent ? params : input.branchParams,
         providerId: layoutProviderId,
       });
+      // Next.js's LayoutRouter gives each layout's children a RedirectBoundary
+      // of their own, so a redirect() below keeps this layout mounted.
+      element = (
+        <RedirectBoundary
+          resetKey={`${layoutProviderId}:${resolveAppPageRouteStateKey(nestedSegments, params)}`}
+        >
+          {element}
+        </RedirectBoundary>
+      );
       element = input.renderLayout(LayoutComponent, {
         ...nestedLayoutProps?.props,
         params: input.makeThenableParams(
@@ -454,8 +463,8 @@ export function createNestedSlotLayoutProps<TModule extends AppPageModule>(input
       );
     }
     // Next.js's LayoutRouter gives every parallel route its own
-    // RedirectBoundary, so a nested slot's redirect() keeps the layouts
-    // around it mounted, as a slot's does.
+    // RedirectBoundary, so a redirect() in the nested slot keeps its owner's
+    // layouts mounted, as a slot's does.
     result.props[nestedSlot.name] = (
       <LayoutSegmentProvider providerId={providerId} segmentMap={{ children: segments }}>
         <RedirectBoundary

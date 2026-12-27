@@ -3651,6 +3651,85 @@ describe("app page route wiring helpers", () => {
     });
   });
 
+  it("puts a nested slot page's redirect boundary below the nested slot's own layouts", () => {
+    // Next.js's LayoutRouter gives each layout's parallel routes a
+    // RedirectBoundary of their own, so the nested page's redirect() keeps
+    // @outer/@inner/layout and @outer/@inner/section/layout mounted.
+    function OuterLayout(props: Record<string, unknown>) {
+      return createElement("div", null, props.children as ReactNode, props.inner as ReactNode);
+    }
+    function InnerLayout(props: Record<string, unknown>) {
+      return createElement("section", null, props.children as ReactNode);
+    }
+    function SectionLayout(props: Record<string, unknown>) {
+      return createElement("article", null, props.children as ReactNode);
+    }
+    function InnerPage() {
+      return createElement("p", null, "inner page");
+    }
+    const elements = buildAppPageElements({
+      element: createElement(PageProbe),
+      makeThenableParams(value) {
+        return Promise.resolve(value);
+      },
+      matchedParams: {},
+      route: {
+        error: null,
+        errors: [],
+        layoutTreePositions: [],
+        layouts: [],
+        loading: null,
+        notFound: null,
+        notFounds: [],
+        routeSegments: ["section", "details"],
+        slots: {
+          outer: {
+            default: null,
+            layout: { default: OuterLayout },
+            layoutIndex: -1,
+            name: "outer",
+            nestedSlots: [
+              {
+                layouts: [{ default: InnerLayout }, { default: SectionLayout }],
+                layoutTreePositions: [0, 1],
+                name: "inner",
+                ownerTreePosition: 0,
+                page: { default: InnerPage },
+                routeSegments: ["section", "details"],
+              },
+            ],
+            page: { default: SlotPage },
+            routeSegments: ["section", "details"],
+          },
+        },
+        templateTreePositions: [],
+        templates: [],
+      },
+      routePath: "/section/details",
+      rootNotFoundModule: null,
+    });
+
+    const outerSlotId = AppElementsWire.encodeSlotId("outer", "/");
+    const layout = findElement(elements[outerSlotId], (element) => element.type === OuterLayout);
+    if (!layout) throw new Error("expected @outer's layout");
+    const spine: string[] = [];
+    findElement(layout.props.inner, (element) => {
+      if (getElementTypeName(element.type) === "RedirectBoundary") spine.push("redirect");
+      else if (element.type === InnerLayout) spine.push("InnerLayout");
+      else if (element.type === SectionLayout) spine.push("SectionLayout");
+      else if (element.type === InnerPage) spine.push("InnerPage");
+      return false;
+    });
+    expect(spine).toEqual([
+      "redirect",
+      "InnerLayout",
+      "redirect",
+      "SectionLayout",
+      "redirect",
+      "InnerPage",
+    ]);
+  });
+
   it("gives each nested slot of the layout at a loading-shell prefetch's boundary that fallback", () => {
     // @outer/layout owns @inner (a page) and @aux (a default); @outer/loading
     // wraps each of the layout's parallel routes, so the shell shows it in all.
