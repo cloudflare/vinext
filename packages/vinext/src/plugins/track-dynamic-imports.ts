@@ -80,8 +80,10 @@ export function transformTrackDynamicImports(
 // CommonJS modules by extension, which Rolldown rejects ESM syntax in, so the
 // helper's import can't go into them.
 const COMMONJS_MODULE_ID_RE = /\.c[jt]s(?:[?#].*)?$/i;
-const MDX_ID_RE = /\.mdx(?:[?#].*)?$/i;
-const TRACKED_MODULE_ID_RE = /\.(?:[cm]?[jt]s|[jt]sx|mdx)(?:[?#].*)?$/i;
+// Markdown compiled by an MDX compiler, such as `.md` pages with
+// `pageExtensions: ["md"]`, arrives as `.md`.
+const MDX_ID_RE = /\.mdx?(?:[?#].*)?$/i;
+const TRACKED_MODULE_ID_RE = /\.(?:[cm]?[jt]s|[jt]sx|mdx?)(?:[?#].*)?$/i;
 
 /**
  * Applies `transformTrackDynamicImports` to SSR modules of a `cacheComponents`

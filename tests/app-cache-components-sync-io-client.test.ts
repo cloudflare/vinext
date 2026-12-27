@@ -80,6 +80,11 @@ it("leaves a Client Component that reads the time or waits on io() out of the pr
     const asyncModuleHtml = readPrerenderedHtml(root, files, "async-module");
     expect(asyncModuleHtml).toContain('<div id="async-module">async module</div>');
     expect(asyncModuleHtml).not.toContain('"BAILOUT_TO_CLIENT_SIDE_RENDERING"');
+    // Its module is loaded only as the render names it, and its script hints
+    // still carry the app's crossOrigin, not plugin-rsc's anonymous default.
+    const modulePreloads = asyncModuleHtml.match(/<link rel="modulepreload"[^>]*>/g) ?? [];
+    expect(modulePreloads.length).toBeGreaterThan(0);
+    for (const link of modulePreloads) expect(link).toContain('crossorigin="use-credentials"');
 
     // A next/dynamic() module that only the payload's last chunk renders
     // still loads into the HTML.

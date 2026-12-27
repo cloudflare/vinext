@@ -118,5 +118,9 @@ describe("createTrackDynamicImportsPlugin", () => {
     expect(handler(mdx, "/app/page.mdx")?.code).toContain(
       '__vinext_trackDynamicImport__(import("./x"))',
     );
+    // Markdown an MDX compiler compiled, as with `pageExtensions: ["md"]`.
+    expect(handler(mdx, "/app/page.md")?.code).toContain(
+      '__vinext_trackDynamicImport__(import("./x"))',
+    );
   });
 });

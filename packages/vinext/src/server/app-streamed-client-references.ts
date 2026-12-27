@@ -41,7 +41,8 @@
 import { createElement, type ReactNode } from "react";
 import * as ReactDOM from "react-dom";
 import { setOnClientReference } from "@vitejs/plugin-rsc/ssr";
-import { getOrCreateAls } from "vinext/shims/internal/als-registry";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { getOrCreateAls, runOutsideRequestScopes } from "vinext/shims/internal/als-registry";
 import { trackPendingServerLoad } from "vinext/shims/internal/track-dynamic-import";
 import { workUnitAsyncStorage } from "vinext/shims/internal/work-unit-async-storage";
 import {
@@ -184,54 +185,61 @@ export function wrapClientReferenceRequire(
   // carries the tag of the request that starts the load.
   const loads = new Map<string, Promise<unknown>>();
   const settledLoads = new Set<string>();
+  // Runs a function outside every request and render, React's included. The
+  // SSR entry wraps the loader as it starts, before any render.
+  const runOutsideRequests = runOutsideRequestScopes(() => AsyncLocalStorage.snapshot());
   const wrapped: ClientReferenceRequire = (id) => {
     // The Flight client asks for a module as it reads the row naming it.
     const render = renderStorage.getStore();
-    if (render?.streamed.has(id)) {
-      const deps = referenceDeps.get(id);
-      if (deps) linkScripts(deps, render);
-    }
+    const streamed = render?.streamed.has(id) === true;
     let loading = loads.get(id);
     if (!loading) {
       const loader = asyncIds.has(id) ? getLoader(id) : undefined;
-      // Outside the render's work unit, as a preloaded module loads: a module
-      // the Flight client asks for first during a client prerender then runs
-      // its top level, such as a time read after a top-level await, as it
-      // loads, not as part of the render it would abort. Next.js evaluates
-      // such a module in its prospective client prerender, whose aborts it
-      // discards, before the final one.
+      const start = (): Promise<[unknown, unknown]> => Promise.all([load(id), loader?.()]);
+      // A streamed module the render loads first (a client prerender doesn't
+      // preload them) loads outside every request, as a preloaded module does.
+      // Its top level, such as a time read after a top-level await, then runs
+      // as it loads, not as part of the render it would abort (Next.js
+      // evaluates such a module in its prospective client prerender and
+      // discards that pass's aborts), and plugin-rsc's own hints for its
+      // assets, which carry neither the nonce nor the configured crossOrigin,
+      // reach no render: the render's own are linked below.
       loading = tagPromiseWithRequest(
-        workUnitAsyncStorage
-          .exit(() => Promise.all([load(id), loader?.()]))
-          .then(
-            ([mod, exports]) =>
-              new Proxy(mod as object, {
-                get(target, key, receiver) {
-                  const render = renderStorage.getStore();
-                  if (render) {
-                    // A streamed reference reads its exports past plugin-rsc's
-                    // module proxy, which would link its stylesheets here.
-                    if (exports !== undefined && render.streamed.has(id)) {
-                      return Reflect.get(exports as object, key);
-                    }
-                    linkStreamedStylesheetsBefore(render, id);
-                    // plugin-rsc links the module's assets as it's read, after this.
-                    const deps = referenceDeps.get(id);
-                    if (deps && key in target) {
-                      linkStylesheets(deps.css, render);
-                      if (hintsScripts(render)) linkScripts(deps, render);
-                    }
+        (streamed ? runOutsideRequests(start) : workUnitAsyncStorage.exit(start)).then(
+          ([mod, exports]) =>
+            new Proxy(mod as object, {
+              get(target, key, receiver) {
+                const render = renderStorage.getStore();
+                if (render) {
+                  // A streamed reference reads its exports past plugin-rsc's
+                  // module proxy, which would link its stylesheets here.
+                  if (exports !== undefined && render.streamed.has(id)) {
+                    return Reflect.get(exports as object, key);
                   }
-                  return Reflect.get(target, key, receiver);
-                },
-              }),
-          ),
+                  linkStreamedStylesheetsBefore(render, id);
+                  // plugin-rsc links the module's assets as it's read, after this.
+                  const deps = referenceDeps.get(id);
+                  if (deps && key in target) {
+                    linkStylesheets(deps.css, render);
+                    if (hintsScripts(render)) linkScripts(deps, render);
+                  }
+                }
+                return Reflect.get(target, key, receiver);
+              },
+            }),
+        ),
       );
       loads.set(id, loading);
       const markSettled = (): void => {
         settledLoads.add(id);
       };
       loading.then(markSettled, markSettled);
+    }
+    // plugin-rsc registers a reference's assets as its load starts, so a cold
+    // load's are known here.
+    if (render && streamed) {
+      const deps = referenceDeps.get(id);
+      if (deps) linkScripts(deps, render);
     }
     // A Cache Components client prerender waits for the modules its payload
     // names, and only those, before it aborts what is still pending, as

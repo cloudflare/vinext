@@ -755,6 +755,7 @@ export async function handleSsr(
             // queued with the one that completed it, so the tree it renders
             // doesn't stop at a chunk of the same flush (#4770).
             const flight = trackQueuedFlightRuns(ssrStream);
+            // Settles the completion of the render attempt this decode is for.
             if (flightComplete) void flight.untilEnded().then(settleFlightComplete);
             flightRoot = flight.afterCurrentRun(
               createFromReadableStream<AppWireElements>(flight.stream, SSR_FLIGHT_OPTIONS),
@@ -877,11 +878,16 @@ export async function handleSsr(
         // When the Flight client has the whole payload, for a client
         // prerender's abort. The root renders after this, so it is set first.
         let settleFlightComplete = (): void => {};
-        const flightComplete = clientPrerender
-          ? new Promise<void>((resolve) => {
-              settleFlightComplete = resolve;
-            })
-          : null;
+        // One per render attempt: a caught shell error replays the payload
+        // into a new decode, whose end the replacement prerender waits for,
+        // not the discarded one's.
+        const createFlightComplete = (): Promise<void> | null =>
+          clientPrerender
+            ? new Promise<void>((resolve) => {
+                settleFlightComplete = resolve;
+              })
+            : null;
+        let flightComplete = createFlightComplete();
         // Calls `listener` once the render uses a dynamic API, at once if it
         // already has. Such a render is never stored, and its Flight payload
         // may never end (a "use cache" fill after cookies() is a hole the
@@ -1038,6 +1044,7 @@ export async function handleSsr(
           if (!replayedRscStream) return null;
           ssrStream = replayedRscStream;
           flightRoot = null;
+          flightComplete = createFlightComplete();
           beforeInteractiveInlineScripts.length = 0;
           clearServerInsertedHTML();
           // The document's head carries the shell signal's tags, and none for
