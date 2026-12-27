@@ -555,6 +555,21 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
           `export const later = async () => ${expected};\n`,
         );
       }
+      // The code filter lets through options it can't delimit: nested
+      // objects, divisions and template literals before the type, a
+      // parenthesised `with` value and a computed `with` key.
+      for (const call of [
+        `import("./x", { with: { metadata: {}, type: "text" } })`,
+        `import("./x", { with: { metadata: { nested: { deep: 1 } }, type: "bytes" } })`,
+        `import("./x", { with: { note: \`\${a}}\`, ratio: 1 / 2, type: "text" } })`,
+        `import("./x", { with: ({ type: "text" }) })`,
+        `import("./x", { ["with"]: { type: "text" } })`,
+        `import("./x", { "with" /* } */ : { other: {}, type: "text" } })`,
+      ]) {
+        expect(transform(`export const later = () => ${call};\n`, false), call).toBe(
+          `export const later = () => import("./x");\n`,
+        );
+      }
       // TypeScript wrappers around the options, the attributes or the type
       // are erased before Turbopack sees the call.
       for (const call of [

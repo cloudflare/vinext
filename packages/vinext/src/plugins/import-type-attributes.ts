@@ -30,16 +30,26 @@ const COMMENT = String.raw`/\*[^*]*\*+(?:[^/*][^*]*\*+)*/|//[^\n\r\u2028\u2029]*
 const TRIVIA = String.raw`(?:\s|${COMMENT})*`;
 // A whole string literal, so a `}` inside one doesn't end the clause.
 const STRING = String.raw`"(?:[^"\\\r\n]|\\[\s\S])*"|'(?:[^'\\\r\n]|\\[\s\S])*'`;
-// Cheap gate, so only modules that match are parsed: a `with { ... }` clause,
-// or a dynamic import's `with: { ... }` option,
-// holding a string literal that spells `text` or `bytes`, or holds an escape
-// (`"te\u0078t"`, `"ty\u0070e"`), after any other attributes and comments. A
-// bare `type: "text"` isn't enough: React DOM's server renderers have such
-// object literals, and parsing them costs build time. The gate errs on the
-// side of matching (it ignores which key a string belongs to): the parser,
-// which cooks escapes, decides.
+// A string literal that spells `text` or `bytes`, or holds an escape
+// (`"te\u0078t"`, `"ty\u0070e"`).
+const TYPE_VALUE = String.raw`["'](?:text|bytes|[^"'\r\n]*\\)`;
+// Cheap gate, so only modules that match are parsed. A bare `type: "text"`
+// isn't enough: React DOM's server renderers have such object literals, and
+// parsing them costs build time. The gate errs on the side of matching (it
+// ignores which key a string belongs to): the parser, which cooks escapes,
+// decides. It matches either of:
+// - A static `with { ... }` clause holding such a string after any other
+//   attributes and comments. A clause holds only string values, so it ends at
+//   its first `}` outside a string or comment.
+// - A dynamic import's `with:` option (`"with":`, `["with"]:`) whose value
+//   starts as an object, parentheses or a `<T>` assertion, followed anywhere
+//   later by such a string. The options are any expression, so nested objects
+//   (`{ with: { metadata: {}, type: "text" } }`), divisions and template
+//   literals may come first: nothing between the option and the string ends
+//   the match.
 const IMPORT_TYPE_PRESCAN = new RegExp(
-  String.raw`\bwith["']?${TRIVIA}:?${TRIVIA}\{(?:[^}"'/]|${STRING}|${COMMENT})*?["'](?:text|bytes|[^"'\r\n]*\\)`,
+  String.raw`\bwith${TRIVIA}\{(?:[^}"'/]|${STRING}|${COMMENT})*?${TYPE_VALUE}` +
+    String.raw`|\bwith["']?\]?${TRIVIA}:${TRIVIA}[({<][\s\S]*?${TYPE_VALUE}`,
 );
 // Vite and Turbopack treat a module whose file name has no extension as
 // JavaScript. A dotfile (`.route`) has none either, as for `path.extname`.
