@@ -112,7 +112,18 @@ export type WorkUnitStore =
 
 export type WorkUnitAsyncStorage = AsyncLocalStorage<WorkUnitStore>;
 
-export const workUnitAsyncStorage: WorkUnitAsyncStorage = new AsyncLocalStorage();
+// A dev program reload re-evaluates this module in the same Vite module
+// runner, whose `import.meta.hot.data` outlives the re-evaluation. Reuse that
+// runner's store so a reload doesn't enrol a new one below every time. Copies
+// without `import.meta.hot` (builds, Node's native copy behind an externalized
+// handler) and other runners' copies each keep a store of their own.
+const hotData = import.meta.hot?.data as
+  | { workUnitAsyncStorage?: WorkUnitAsyncStorage }
+  | undefined;
+
+export const workUnitAsyncStorage: WorkUnitAsyncStorage = hotData
+  ? (hotData.workUnitAsyncStorage ??= new AsyncLocalStorage())
+  : new AsyncLocalStorage();
 
 // Stays module-local (Sentry resolves this module by specifier), so enrol it
 // for scope exit explicitly instead of creating it via `getOrCreateAls`.

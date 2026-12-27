@@ -48,17 +48,6 @@ const _REGISTRY_KEY = Symbol.for("vinext.als.registry");
 const _registry = (_g[_REGISTRY_KEY] ??= new Set()) as Set<AsyncLocalStorage<unknown>>;
 
 /**
- * Module-local stores enrolled with `registerAlsForScopeExit`, held weakly.
- * Each evaluation of such a module creates a new store, and this slot outlives
- * a dev program reload, so a strong reference would keep every reload's store
- * alive. Entries whose store was collected are dropped as they are found.
- */
-const _MODULE_LOCAL_REGISTRY_KEY = Symbol.for("vinext.als.moduleLocalRegistry");
-const _moduleLocalRegistry = (_g[_MODULE_LOCAL_REGISTRY_KEY] ??= new Set()) as Set<
-  WeakRef<AsyncLocalStorage<unknown>>
->;
-
-/**
  * No-op AsyncLocalStorage used when the runtime does not provide a usable
  * `AsyncLocalStorage` constructor.
  *
@@ -116,14 +105,12 @@ export function getOrCreateAls<T>(key: string): AsyncLocalStorage<T> {
  * keeps importing nothing but `node:async_hooks` and stays safe to evaluate in
  * client bundles where that resolves to a constructor-less stub.
  *
- * The store is held weakly: a dev program reload re-evaluates the module and
- * enrols a new store, while other copies (another environment's, or Node's
- * native copy behind a package-loaded handler) may still be live and entered,
- * so none can be replaced by name. A reload's superseded store drops out once
- * it is collected.
+ * The registry keeps every store it is given, so a caller must hand over the
+ * same store when its module is re-evaluated (a dev program reload), not a new
+ * one each time.
  */
 export function registerAlsForScopeExit(als: AsyncLocalStorage<never>): void {
-  _moduleLocalRegistry.add(new WeakRef(als as unknown as AsyncLocalStorage<unknown>));
+  _registry.add(als as unknown as AsyncLocalStorage<unknown>);
 }
 
 /**
@@ -156,10 +143,5 @@ export function runOutsideRequestScopes<T>(fn: () => T): T {
     run = () => als.exit(inner);
   };
   for (const als of _registry) exitIfEntered(als);
-  for (const ref of _moduleLocalRegistry) {
-    const als = ref.deref();
-    if (als === undefined) _moduleLocalRegistry.delete(ref);
-    else exitIfEntered(als);
-  }
   return run();
 }
