@@ -975,9 +975,43 @@ describe("plugin-rsc inline use-cache references", () => {
     // The registration sits in the pure call's argument, so dropping that call
     // keeps it, and the secure export is bound to the registered reference.
     expect(code).toMatch(
-      /\/\* #__PURE__ \*\/\s*Object\([$]{2}vinext_cache_[0-9a-f]{64} = [$]{2}VinextReactServer\.registerServerReference\([$]{2}cacheRuntime\.registerCachedFunction\(/,
+      /\/\* #__PURE__ \*\/\s*[$]{2}vinext_identity\([$]{2}vinext_cache_[0-9a-f]{64} = [$]{2}VinextReactServer\.registerServerReference\([$]{2}cacheRuntime\.registerCachedFunction\(/,
     );
   });
+
+  // The pure call resolves in the module's own scope. A module may declare a
+  // global's name such as `Object`, after the hoisted inline wrapper too, so
+  // the call goes to a hoisted function declaration under a generated name.
+  it.each([
+    [
+      "inline",
+      [
+        `export async function Page() {`,
+        `  async function get() { "use cache"; return Object.x; }`,
+        `  return get();`,
+        `}`,
+        `const Object = { x: 1 };`,
+      ].join("\n"),
+    ],
+    [
+      "file-level",
+      [
+        `"use cache";`,
+        `async function getData() { return Object.x; }`,
+        `export { getData as renamed };`,
+        `export async function get() { return Object.x; }`,
+        `const Object = { x: 1 };`,
+      ].join("\n"),
+    ],
+  ])(
+    "does not call a module's own Object binding from %s cache function registrations",
+    async (_label, source) => {
+      const code = await transformRsc(source);
+      expect(code).not.toMatch(/\bObject\(/);
+      expect(code).toMatch(/^function [$]{2}vinext_identity\(value\) \{ return value; \}$/m);
+      expect(code.match(/[$]{2}vinext_identity\(/g)?.length).toBeGreaterThan(1);
+    },
+  );
 
   // Like Next.js (use-cache-wrapper.ts `isPageSegmentFunction`), page
   // semantics come only from the `$$isPage` invocation marker. A cache function

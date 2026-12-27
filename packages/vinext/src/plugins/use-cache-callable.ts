@@ -452,10 +452,13 @@ export async function createUseCacheCallablePlugin(
       // though: where plugin-rsc binds the result to a wrapper only the source
       // export reads (specifier and default exports), a bundle that reaches
       // the module only through its secure export drops the pure call and
-      // keeps just its arguments' side effects. So the pure call is `Object`,
-      // which returns a function argument as is, and the registration and the
-      // secure export's binding stay in its argument.
-      return `Object(${secureName} = $$VinextReactServer.registerServerReference(${cached}, ${JSON.stringify(reference.referenceKey)}, ${JSON.stringify(secureName)}))`;
+      // keeps just its arguments' side effects. So the pure call is an
+      // identity function, and the registration and the secure export's
+      // binding stay in its argument. It is declared below under a generated
+      // name, not a global like `Object` that the module could shadow, and as a
+      // function declaration, so the hoisted inline wrappers can't reach it in
+      // its temporal dead zone.
+      return `$$vinext_identity(${secureName} = $$VinextReactServer.registerServerReference(${cached}, ${JSON.stringify(reference.referenceKey)}, ${JSON.stringify(secureName)}))`;
     };
 
     const specifierValueNodes = moduleDirective ? getSpecifierExportValueNodes(ast) : undefined;
@@ -512,6 +515,7 @@ export async function createUseCacheCallablePlugin(
         `import * as $$cacheRuntime from ${JSON.stringify(options.cacheRuntime)};`,
         needsReactServer &&
           `import * as $$VinextReactServer from "@vitejs/plugin-rsc/react/rsc/server";`,
+        needsReactServer && `function $$vinext_identity(value) { return value; }`,
         secureExports.size > 0 && `let ${[...secureExports].join(",")};`,
       ]
         .filter(Boolean)
