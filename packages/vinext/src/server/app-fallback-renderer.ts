@@ -1,11 +1,42 @@
 import type { ReactNode } from "react";
 import type { NavigationContext } from "vinext/shims/navigation";
+import {
+  _isOnDemandRevalidate,
+  _peekRequestScopedCacheLife,
+} from "vinext/shims/cache-request-state";
+import {
+  ensureFetchPatch,
+  type FetchCacheMode,
+  getCollectedFetchTags,
+  setCurrentFetchCacheMode,
+  setCurrentFetchRevalidate,
+  setCurrentForceDynamicFetchDefault,
+  setRefreshStaleFetchesInForeground,
+} from "vinext/shims/fetch-cache";
+import {
+  getActiveDraftModeState,
+  isDraftModeRequest,
+  peekDynamicUsage,
+} from "vinext/shims/headers";
+import { isRenderDynamicLatched } from "vinext/shims/internal/headers-state";
+import { getRequestExecutionContext } from "vinext/shims/request-context";
+import { createRequestContext, runWithRequestContext } from "vinext/shims/unified-request-context";
+import { runInWorkStoreScope } from "vinext/shims/internal/work-store-scope";
 import type { AppPageParams } from "./app-page-boundary.js";
 import {
   renderAppPageErrorBoundary,
   renderAppPageHttpAccessFallback,
   type AppPageBoundaryRoute,
 } from "./app-page-boundary-render.js";
+import { buildAppPageCacheTags } from "./app-page-cache.js";
+import {
+  copyLinkHeaderProvenance,
+  getFrameworkLinkHeader,
+  markFrameworkLinkHeaders,
+} from "./app-response-header-provenance.js";
+import { VINEXT_RSC_VARY_HEADER } from "./app-rsc-cache-busting.js";
+import { resolveAppPageSegmentConfig } from "./app-segment-config.js";
+import { setCacheStateHeaders } from "./cache-headers.js";
 import { DEFAULT_GLOBAL_ERROR_MODULE } from "./default-global-error-module.js";
 import { NO_STORE_CACHE_CONTROL } from "./cache-control.js";
 import {
@@ -15,6 +46,15 @@ import {
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_STATIC_EXPORT_HEADER,
 } from "./headers.js";
+import {
+  buildAppPageCacheValue,
+  isrCacheControl,
+  resolveRouteExpireSeconds,
+  type AppPageCacheSetter,
+  type ISRCacheEntry,
+} from "./isr-cache.js";
+import { mergeMiddlewareResponseHeaders } from "./middleware-response-headers.js";
+import { applyPrerenderCacheLifeHeader } from "./prerender-cache-life-header.js";
 import {
   DEFAULT_GLOBAL_NOT_FOUND_MODULE,
   withDefaultLayout,
@@ -141,6 +181,28 @@ type AppFallbackRendererOptions<TModule extends AppPageModule = AppPageModule> =
    * @see Next.js test: test/e2e/app-dir/initial-css-order/initial-css-order.test.ts
    */
   loadGlobalNotFoundModule?: (() => Promise<TModule | null | undefined>) | null;
+  /**
+   * Optional ISR cache wiring for the standalone `app/global-not-found` entry.
+   * When present in production, a `global-not-found` with a positive/indefinite
+   * `revalidate` export reads from and revalidates the `/404` cache entry
+   * seeded by prerender.
+   */
+  isrCache?: {
+    draftModeSecret: string;
+    expireSeconds?: number;
+    isrGet: (key: string) => Promise<ISRCacheEntry | null>;
+    isrHtmlKey: () => string;
+    isrSet: AppPageCacheSetter;
+    scheduleBackgroundRegeneration: (
+      key: string,
+      renderFn: () => Promise<void>,
+      errorContext?: {
+        routerKind: "App Router";
+        routePath: string;
+        routeType: "render";
+      },
+    ) => void;
+  };
   makeThenableParams: (params: AppPageParams) => unknown;
   metadataRoutes: MetadataFileRoute[];
   /** Configured next.config `basePath`, threaded into file-based metadata href emission. */
@@ -231,6 +293,65 @@ type AppFallbackRenderer<TModule extends AppPageModule = AppPageModule> = {
 
 const EMPTY_MW_CTX: AppPageMiddlewareContext = { headers: null, status: null };
 
+type GlobalNotFoundRenderConfig = {
+  dynamicConfig?: ReturnType<typeof resolveAppPageSegmentConfig>["dynamicConfig"];
+  fetchCache?: FetchCacheMode;
+  revalidateSeconds: number | null;
+};
+
+/**
+ * Resolve only render-time segment config for `app/global-not-found`.
+ *
+ * Next.js excludes deployment-only segment exports (`runtime`,
+ * `preferredRegion`, `maxDuration`) from the synthetic global 404 entry so it
+ * stays on the Node.js runtime without function/region overrides, while
+ * render-time config such as `revalidate`, `dynamic`, and `fetchCache` remains
+ * active.
+ */
+function resolveGlobalNotFoundRenderConfig(
+  module: AppPageModule | null | undefined,
+): GlobalNotFoundRenderConfig {
+  if (!module) return { revalidateSeconds: null };
+  // Forward only render-time segment exports so deployment-only exports
+  // (`runtime`, `preferredRegion`, `maxDuration`) never enter config reduction.
+  const resolved = resolveAppPageSegmentConfig({
+    page: {
+      dynamic: module.dynamic,
+      fetchCache: module.fetchCache,
+      revalidate: module.revalidate,
+    },
+  });
+  return {
+    ...(resolved.dynamicConfig === undefined ? {} : { dynamicConfig: resolved.dynamicConfig }),
+    ...(resolved.fetchCache === undefined ? {} : { fetchCache: resolved.fetchCache }),
+    revalidateSeconds: resolved.revalidateSeconds,
+  };
+}
+
+function resolvePrerenderNotFoundCacheLife(
+  revalidateSeconds: number | null,
+): { expire?: number; revalidate?: number; stale?: number } | null {
+  const requestCacheLife = _peekRequestScopedCacheLife();
+  const segmentRevalidate =
+    typeof revalidateSeconds === "number" && Number.isFinite(revalidateSeconds)
+      ? revalidateSeconds
+      : undefined;
+  const revalidate =
+    segmentRevalidate !== undefined && requestCacheLife?.revalidate !== undefined
+      ? Math.min(segmentRevalidate, requestCacheLife.revalidate)
+      : (segmentRevalidate ?? requestCacheLife?.revalidate);
+  const expire = requestCacheLife?.expire;
+  const stale = requestCacheLife?.stale;
+  if (revalidate === undefined && expire === undefined && stale === undefined) {
+    return null;
+  }
+  return {
+    ...(revalidate === undefined ? {} : { revalidate }),
+    ...(expire === undefined ? {} : { expire }),
+    ...(stale === undefined ? {} : { stale }),
+  };
+}
+
 export function createAppFallbackRenderer<TModule extends AppPageModule>(
   options: AppFallbackRendererOptions<TModule>,
 ): AppFallbackRenderer<TModule> {
@@ -249,6 +370,7 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
     appRootSegmentLoaders,
     appNotFoundModule = null,
     hasAppRootLayout = true,
+    isrCache,
     loadGlobalNotFoundModule,
     makeThenableParams,
     metadataRoutes,
@@ -513,45 +635,279 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
         const globalNotFoundModule = await resolveGlobalNotFoundModule();
         const globalNotFoundComponent = globalNotFoundModule?.default ?? null;
         if (globalNotFoundComponent) {
-          return renderAppPageHttpAccessFallback({
-            applyFileBasedMetadata,
-            basePath,
-            trailingSlash,
-            boundaryComponent: globalNotFoundComponent,
-            boundaryModule: globalNotFoundModule ?? null,
-            buildFontLinkHeader: fontProviders.buildFontLinkHeader,
-            clearRequestContext,
-            createRscOnErrorHandler(pathname, routePath, overrides) {
-              return buildRscOnErrorHandler(request, pathname, routePath, overrides);
-            },
-            // It renders without the root layouts, so not with their fonts.
-            ...(await routeFontProviders(null, "global-not-found")),
-            getAndClearPendingCookies,
-            getNavigationContext,
-            globalErrorModule: effectiveGlobalErrorModule,
-            isEdgeRuntime: callContext?.isEdgeRuntime,
-            isRscRequest,
-            layoutModules: [],
-            loadSsrHandler: ssrLoader,
-            makeThenableParams,
-            matchedParams: opts?.matchedParams ?? {},
-            middlewareContext: middlewareContext ?? EMPTY_MW_CTX,
-            metadataRoutes,
-            request,
-            requestUrl: request.url,
-            resolveChildSegments,
-            rootForbiddenModule: null,
-            rootLayouts: [],
-            rootNotFoundModule: null,
-            rootUnauthorizedModule: null,
-            route: null,
-            renderToReadableStream: rscRenderer,
-            scriptNonce,
-            serveStreamingMetadata,
+          // Only render-time config applies to global-not-found; deployment
+          // exports (`runtime`, `preferredRegion`, `maxDuration`) are ignored
+          // so the synthetic 404 entry never becomes an Edge route.
+          const renderConfig = resolveGlobalNotFoundRenderConfig(globalNotFoundModule);
+          const isProduction = process.env.NODE_ENV === "production";
+          const isPrerender = process.env.VINEXT_PRERENDER === "1";
+          const isForceStatic = renderConfig.dynamicConfig === "force-static";
+          const isForceDynamic = renderConfig.dynamicConfig === "force-dynamic";
+          const method = request.method.toUpperCase();
+          const fontDataProviders = await routeFontProviders(null, "global-not-found");
+
+          const applyGlobalNotFoundFetchConfig = () => {
+            setCurrentFetchCacheMode(renderConfig.fetchCache ?? null);
+            setCurrentFetchRevalidate(
+              renderConfig.revalidateSeconds ?? (isPrerender || isProduction ? Infinity : null),
+            );
+            setCurrentForceDynamicFetchDefault(isForceDynamic);
+          };
+
+          const renderGlobalNotFoundDocument = (renderOpts: {
+            clearContext: () => void;
+            isCacheCandidate?: boolean;
+            middlewareCtx: AppPageMiddlewareContext;
+            nonce?: string;
+            onRenderFailure?: (error: unknown) => void;
+            req: Request;
+            rscRequest: boolean;
+          }) =>
+            renderAppPageHttpAccessFallback({
+              applyFileBasedMetadata,
+              basePath,
+              trailingSlash,
+              boundaryComponent: globalNotFoundComponent,
+              boundaryModule: globalNotFoundModule ?? null,
+              buildFontLinkHeader: fontProviders.buildFontLinkHeader,
+              clearRequestContext: renderOpts.clearContext,
+              createRscOnErrorHandler(pathname, routePath, overrides) {
+                return buildRscOnErrorHandler(renderOpts.req, pathname, routePath, overrides);
+              },
+              // It renders without the root layouts, so not with their fonts.
+              ...fontDataProviders,
+              getAndClearPendingCookies,
+              getNavigationContext,
+              globalErrorModule: effectiveGlobalErrorModule,
+              isCacheCandidate: renderOpts.isCacheCandidate,
+              // global-not-found ignores deployment-only `runtime = "edge"`.
+              isEdgeRuntime: false,
+              isRscRequest: renderOpts.rscRequest,
+              layoutModules: [],
+              loadSsrHandler: ssrLoader,
+              makeThenableParams,
+              matchedParams: opts?.matchedParams ?? {},
+              middlewareContext: renderOpts.middlewareCtx,
+              metadataRoutes,
+              request: renderOpts.req,
+              requestUrl: renderOpts.req.url,
+              resolveChildSegments,
+              rootForbiddenModule: null,
+              rootLayouts: [],
+              rootNotFoundModule: null,
+              rootUnauthorizedModule: null,
+              route: null,
+              renderToReadableStream: rscRenderer,
+              scriptNonce: renderOpts.nonce,
+              serveStreamingMetadata,
+              onRenderFailure: renderOpts.onRenderFailure,
+              skipLayoutWrapping: true,
+              statusCode,
+            });
+
+          const isDraftMode =
+            isrCache !== undefined &&
+            (getActiveDraftModeState() ?? isDraftModeRequest(request, isrCache.draftModeSecret));
+          const canUseGlobalNotFoundIsr =
+            isProduction &&
+            !isPrerender &&
+            !isRscRequest &&
+            !scriptNonce &&
+            !isDraftMode &&
+            (method === "GET" || method === "HEAD") &&
+            isrCache !== undefined &&
+            !isForceDynamic &&
+            renderConfig.revalidateSeconds !== null &&
+            renderConfig.revalidateSeconds > 0;
+
+          if (canUseGlobalNotFoundIsr && isrCache) {
+            const htmlKey = isrCache.isrHtmlKey();
+            const isOnDemandRevalidate = _isOnDemandRevalidate();
+
+            const storeGlobalNotFoundHtml = async (
+              html: string,
+              linkHeader: string | null | undefined,
+            ): Promise<void> => {
+              const usedDynamicApi =
+                !isForceStatic && (peekDynamicUsage() || isRenderDynamicLatched());
+              if (usedDynamicApi) return;
+
+              const requestCacheLife = _peekRequestScopedCacheLife();
+              let effectiveRevalidate = renderConfig.revalidateSeconds!;
+              if (requestCacheLife?.revalidate !== undefined) {
+                effectiveRevalidate = Math.min(effectiveRevalidate, requestCacheLife.revalidate);
+              }
+              if (effectiveRevalidate <= 0) return;
+
+              const effectiveExpire =
+                requestCacheLife?.expire ??
+                resolveRouteExpireSeconds(effectiveRevalidate, isrCache.expireSeconds);
+              const cacheValue = buildAppPageCacheValue(
+                html,
+                undefined,
+                404,
+                undefined,
+                linkHeader ? { link: linkHeader } : undefined,
+              );
+              const tags = buildAppPageCacheTags("/404", [
+                ...getCollectedFetchTags(),
+                "/_not-found",
+                "_N_T_/_not-found",
+              ]);
+              await isrCache.isrSet(htmlKey, cacheValue, {
+                cacheControl: isrCacheControl(
+                  effectiveRevalidate === Infinity ? false : effectiveRevalidate,
+                  { expireSeconds: effectiveExpire },
+                ),
+                tags,
+              });
+            };
+
+            const regenerateGlobalNotFound = async (): Promise<void> => {
+              const { createStaticGenerationHeadersContext } =
+                await import("./app-static-generation.js");
+              const headersContext = createStaticGenerationHeadersContext({
+                draftModeEnabled: false,
+                draftModeSecret: isrCache.draftModeSecret,
+                dynamicConfig: renderConfig.dynamicConfig,
+                routeKind: "page",
+                routePattern: "/_not-found",
+              });
+              const bgRequest = new Request(new URL("/_not-found", request.url));
+              const bgRequestContext = createRequestContext({
+                headersContext,
+                currentFetchCacheMode: renderConfig.fetchCache ?? null,
+                currentFetchRevalidate: renderConfig.revalidateSeconds,
+                currentForceDynamicFetchDefault: isForceDynamic,
+                executionContext: getRequestExecutionContext(),
+                rootParams: null,
+                unstableCacheRevalidation: "foreground",
+              });
+              await runWithRequestContext(bgRequestContext, () =>
+                runInPageRenderScope(NOT_FOUND_PAGE_ROUTE, () =>
+                  runInWorkStoreScope(async () => {
+                    ensureFetchPatch();
+                    setRefreshStaleFetchesInForeground(false);
+                    let renderFailed = false;
+                    const rendered = await renderGlobalNotFoundDocument({
+                      clearContext: () => {},
+                      isCacheCandidate: true,
+                      middlewareCtx: EMPTY_MW_CTX,
+                      onRenderFailure() {
+                        renderFailed = true;
+                      },
+                      req: bgRequest,
+                      rscRequest: false,
+                    });
+                    if (!rendered) return;
+                    if (rendered.status !== 404) {
+                      await rendered.body?.cancel();
+                      return;
+                    }
+                    const html = await rendered.text();
+                    if (!renderFailed) {
+                      await storeGlobalNotFoundHtml(html, getFrameworkLinkHeader(rendered.headers));
+                    }
+                  }),
+                ),
+              );
+            };
+
+            if (!isOnDemandRevalidate) {
+              const cached = await isrCache.isrGet(htmlKey);
+              const cachedValue = cached?.value.value;
+              if (
+                cached &&
+                !cached.isExpired &&
+                cachedValue?.kind === "APP_PAGE" &&
+                typeof cachedValue.html === "string" &&
+                cachedValue.html.length > 0
+              ) {
+                const cacheState = cached.isStale ? "STALE" : "HIT";
+                if (cached.isStale) {
+                  isrCache.scheduleBackgroundRegeneration(htmlKey, regenerateGlobalNotFound, {
+                    routerKind: "App Router",
+                    routePath: "/_not-found",
+                    routeType: "render",
+                  });
+                }
+                const headers = new Headers({
+                  "Content-Type": "text/html; charset=utf-8",
+                  Vary: VINEXT_RSC_VARY_HEADER,
+                });
+                setCacheStateHeaders(headers, cacheState);
+                mergeMiddlewareResponseHeaders(headers, middlewareContext?.headers ?? null);
+                const cachedLink =
+                  typeof cachedValue.headers?.link === "string"
+                    ? cachedValue.headers.link
+                    : Array.isArray(cachedValue.headers?.link)
+                      ? cachedValue.headers.link.join(", ")
+                      : undefined;
+                if (cachedLink) {
+                  headers.append("Link", cachedLink);
+                }
+                const response = new Response(method === "HEAD" ? null : cachedValue.html, {
+                  status: 404,
+                  headers,
+                });
+                markFrameworkLinkHeaders(response.headers, cachedLink);
+                clearRequestContext();
+                return response;
+              }
+            }
+
+            applyGlobalNotFoundFetchConfig();
+            let renderFailed = false;
+            try {
+              const rendered = await renderGlobalNotFoundDocument({
+                clearContext: () => {},
+                isCacheCandidate: true,
+                middlewareCtx: middlewareContext ?? EMPTY_MW_CTX,
+                onRenderFailure(error) {
+                  renderFailed = true;
+                  opts?.onRenderFailure?.(error);
+                },
+                req: request,
+                rscRequest: false,
+              });
+              if (!rendered) return null;
+              if (rendered.status !== 404) {
+                return rendered;
+              }
+              const html = await rendered.text();
+              if (!renderFailed) {
+                await storeGlobalNotFoundHtml(html, getFrameworkLinkHeader(rendered.headers));
+              }
+              const headers = new Headers(rendered.headers);
+              setCacheStateHeaders(headers, "MISS");
+              const response = new Response(method === "HEAD" ? null : html, {
+                status: 404,
+                headers,
+              });
+              copyLinkHeaderProvenance(rendered.headers, response.headers);
+              return response;
+            } finally {
+              clearRequestContext();
+            }
+          }
+
+          applyGlobalNotFoundFetchConfig();
+          const response = await renderGlobalNotFoundDocument({
+            clearContext: clearRequestContext,
+            isCacheCandidate: opts?.isCacheCandidate,
+            middlewareCtx: middlewareContext ?? EMPTY_MW_CTX,
+            nonce: scriptNonce,
             onRenderFailure: opts?.onRenderFailure,
-            skipLayoutWrapping: true,
-            statusCode,
+            req: request,
+            rscRequest: isRscRequest,
           });
+          if (response && isPrerender && response.status === 404) {
+            applyPrerenderCacheLifeHeader(
+              response.headers,
+              resolvePrerenderNotFoundCacheLife(renderConfig.revalidateSeconds),
+            );
+          }
+          return response;
         }
       }
 
@@ -589,7 +945,7 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
         headLayoutModules: useStandaloneNotFound ? [] : (opts?.headLayouts ?? null),
         intercept: opts?.intercept ?? null,
         isCacheCandidate: opts?.isCacheCandidate,
-        isEdgeRuntime: callContext?.isEdgeRuntime,
+        isEdgeRuntime: useGlobalNotFound ? false : callContext?.isEdgeRuntime,
         isRscRequest,
         layoutModules: useStandaloneNotFound ? [] : (opts?.layouts ?? null),
         loadSsrHandler: ssrLoader,
