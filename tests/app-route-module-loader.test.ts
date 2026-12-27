@@ -16,6 +16,7 @@ import {
   runWithExecutionContext,
 } from "../packages/vinext/src/shims/request-context.js";
 import { after } from "../packages/vinext/src/shims/server.js";
+import { workUnitAsyncStorage } from "../packages/vinext/src/shims/internal/work-unit-async-storage.js";
 
 describe("ensureAppRouteModulesLoaded", () => {
   it("returns the route synchronously when there are no lazy thunks (eager route)", () => {
@@ -558,6 +559,34 @@ describe("lazy hydration request-context isolation", () => {
     // The module attached nothing to the request's lifecycle. The only
     // waitUntil() is the one keeping the shared load itself alive.
     expect(waitUntil).toHaveBeenCalledOnce();
+  });
+
+  it("also escapes the work-unit store prerendering enters inside the request context", async () => {
+    // workUnitAsyncStorage is module-local, not a getOrCreateAls store, so it
+    // is exited separately from the globalThis registry.
+    let moduleScopeWorkUnit: unknown = "loader-not-called";
+    const route: LazyLoadableRoute = {
+      page: null,
+      __loadPage: async () => {
+        moduleScopeWorkUnit = workUnitAsyncStorage.getStore();
+        return { default: () => null };
+      },
+    };
+
+    const requestContext = createRequestContext({
+      headersContext: headersContextFromRequest(new Request("https://example.com/dashboard")),
+    });
+
+    const liveWorkUnit = await runWithRequestContext(requestContext, () =>
+      workUnitAsyncStorage.run({ type: "prerender-legacy" }, async () => {
+        const live = workUnitAsyncStorage.getStore();
+        await ensureAppRouteModulesLoaded(route);
+        return live;
+      }),
+    );
+
+    expect(liveWorkUnit).toEqual({ type: "prerender-legacy" });
+    expect(moduleScopeWorkUnit).toBeUndefined();
   });
 });
 

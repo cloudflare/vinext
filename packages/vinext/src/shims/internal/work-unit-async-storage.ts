@@ -10,7 +10,6 @@
  * io() for hanging-promise behavior during prerendering.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
-import { registerAlsForScopeExit } from "./als-registry.js";
 
 // ── WorkUnitStore discriminated union ───────────────────────────────────
 
@@ -112,11 +111,12 @@ export type WorkUnitStore =
 
 export type WorkUnitAsyncStorage = AsyncLocalStorage<WorkUnitStore>;
 
+// Stays module-local (Sentry resolves this module by specifier) instead of
+// being created via `getOrCreateAls`. It is not enrolled in the `globalThis`
+// scope-exit registry either: each evaluation of this module (every dev
+// program reload) creates a new store, so the registry would grow without
+// bound. `server/outside-request-scopes.ts` exits it directly.
 export const workUnitAsyncStorage: WorkUnitAsyncStorage = new AsyncLocalStorage();
-
-// Stays module-local (Sentry resolves this module by specifier), so enrol it
-// for scope exit explicitly instead of creating it via `getOrCreateAls`.
-registerAlsForScopeExit(workUnitAsyncStorage as unknown as AsyncLocalStorage<never>);
 
 // Legacy name (Next 13.x–14.x)
 export const requestAsyncStorage = workUnitAsyncStorage;

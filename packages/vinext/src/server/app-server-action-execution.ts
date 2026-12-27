@@ -16,7 +16,7 @@ import {
   setCurrentForceDynamicFetchDefault,
 } from "vinext/shims/fetch-cache";
 import type { ReactFormState } from "react-dom/client";
-import { runOutsideRequestScopes } from "vinext/shims/internal/als-registry";
+import { runOutsideRequestScopes } from "./outside-request-scopes.js";
 import {
   createPageRenderScope,
   NOT_FOUND_PAGE_ROUTE,
