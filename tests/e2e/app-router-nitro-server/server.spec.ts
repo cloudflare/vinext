@@ -146,4 +146,10 @@ test.describe("App Router on Nitro (node server)", () => {
       body: "Hello from public/\n",
     });
   });
+
+  test("renders a next/og ImageResponse", async ({ request }) => {
+    const response = await request.get("/api/og");
+    expect(response.status()).toBe(200);
+    expect(response.headers()["content-type"]).toContain("image/png");
+  });
 });
