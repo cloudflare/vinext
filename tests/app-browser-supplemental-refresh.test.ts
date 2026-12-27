@@ -2474,6 +2474,81 @@ describe("parallel route supplemental refreshes", () => {
       expect(AppElementsWire.readMetadata(result).interception).toEqual(interception);
     });
 
+    // The source page fills the tree beneath the intercept, but a slot the
+    // client kept from another URL, here an intercept kept from /items/1, stays
+    // as the current payload shows it: the source's own render of that slot
+    // never replaces it.
+    it("leaves a slot kept from another URL to the current payload", () => {
+      const drawerBinding = {
+        activeRouteId: "route:/items/1",
+        interceptionId: "interception:drawer",
+        interceptionSourceMatchedUrl: "/members/7",
+        ownerLayoutId: "layout:/members",
+        refreshPathAndSearch: "/items/1",
+        slotId: "slot:drawer:/members",
+        state: "active",
+      } satisfies AppElementsSlotBinding;
+      const intercepted = createIntercepted();
+      const primary: AppElements = {
+        ...intercepted,
+        ...AppElementsWire.createMetadataEntries({
+          bfcacheSegmentIdentities: { "slot:drawer:/members": "items drawer identity" },
+          interception,
+          interceptionContext: "/members/7",
+          layoutIds: ["layout:/", "layout:/members"],
+          rootLayoutTreePath: "/",
+          routeId: interception.sourceRouteId,
+          slotBindings: [...AppElementsWire.readMetadata(intercepted).slotBindings, drawerBinding],
+        }),
+        [AppElementsWire.keys.retainedElementIds]: ["page:/members/7", "slot:children:/"],
+        "slot:drawer:/members": "items drawer",
+      };
+      const sourceDrawerBinding = {
+        activeRouteId: "route:/members/7",
+        ownerLayoutId: "layout:/members",
+        refreshPathAndSearch: "/members/7",
+        slotId: "slot:drawer:/members",
+        state: "active",
+      } satisfies AppElementsSlotBinding;
+      const sourceWithDrawer: AppElements = {
+        ...source,
+        ...AppElementsWire.createMetadataEntries({
+          bfcacheSegmentIdentities: { "slot:drawer:/members": "source drawer identity" },
+          interceptionContext: null,
+          layoutIds: ["layout:/", "layout:/members"],
+          rootLayoutTreePath: "/",
+          routeId: "route:/members/7",
+          slotBindings: [...AppElementsWire.readMetadata(source).slotBindings, sourceDrawerBinding],
+        }),
+        "slot:drawer:/members": "source drawer",
+      };
+      const keptSlots = resolveKeptSlots(AppElementsWire.readMetadata(primary).slotBindings);
+
+      const result = mergeInterceptionSourceRefresh(primary, sourceWithDrawer, keptSlots);
+
+      expect(result["page:/members/7"]).toBe("member page");
+      expect(result["slot:children:/"]).toBe("members children");
+      expect(result["slot:modal:/members"]).toBe("photo modal");
+      expect(result["slot:drawer:/members"]).toBe("items drawer");
+      const resultMetadata = AppElementsWire.readMetadata(result);
+      expect(resultMetadata.bfcacheSegmentIdentities["slot:drawer:/members"]).toBe(
+        "items drawer identity",
+      );
+      expect(
+        resultMetadata.slotBindings.filter((binding) => binding.slotId === "slot:drawer:/members"),
+      ).toEqual([drawerBinding]);
+      // A slot the client kept from the source's URL takes the source's render.
+      const sourceKeptResult = mergeInterceptionSourceRefresh(
+        primary,
+        sourceWithDrawer,
+        new Map([
+          ...keptSlots,
+          ["slot:drawer:/members", { intercepted: false, pathAndSearch: "/members/7" }],
+        ]),
+      );
+      expect(sourceKeptResult["slot:drawer:/members"]).toBe("source drawer");
+    });
+
     // The server renders the target whole when it doesn't intercept it from
     // the entry's source, as when the history entry names another source.
     it("leaves a payload the server rendered without the intercept as it was", () => {

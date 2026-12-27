@@ -585,10 +585,61 @@ export function mergeInterceptionSourceRefresh(
   if (rendersWholeInterceptingRoute(currentElements)) {
     return mergeLeftMountedSlots(currentElements, sourceElements, keptSlots);
   }
-  // The source page goes beneath the intercept whole.
+  // The source page goes beneath the intercept whole, but for the slots the
+  // client kept from another URL.
   return isInterceptionSourceRender(currentElements, sourceElements)
-    ? mergeRefreshedParallelSlot(currentElements, sourceElements)
+    ? mergeRefreshedParallelSlot(
+        currentElements,
+        withoutSlotsKeptElsewhere(currentElements, sourceElements, keptSlots),
+      )
     : currentElements;
+}
+
+// The source page's render without the slots the state names as kept from
+// another URL, or from an intercept, so they stay as the current payload shows
+// them, as Next.js refreshes each reused segment from its own refresh URL. The
+// rest of the source tree, which an intercepted payload leaves for the client
+// to keep without binding it, still comes from the source's render.
+// Ref: packages/next/src/client/components/render-tree.ts
+// (accumulateRefreshUrl)
+function withoutSlotsKeptElsewhere(
+  currentElements: AppElements,
+  sourceElements: AppElements,
+  keptSlots: ReadonlyMap<string, KeptSlot> | null,
+): AppElements {
+  if (keptSlots === null) return sourceElements;
+  const interceptedSlotId = AppElementsWire.readMetadata(currentElements).interception?.slotId;
+  const sourceMetadata = AppElementsWire.readMetadata(sourceElements);
+  const keptElsewhere = new Set(
+    sourceMetadata.slotBindings
+      .filter(
+        (binding) =>
+          binding.slotId !== interceptedSlotId &&
+          keptSlots.has(binding.slotId) &&
+          (binding.refreshPathAndSearch === undefined ||
+            !keptFrom(keptSlots, binding.slotId, binding.refreshPathAndSearch, false)),
+      )
+      .map((binding) => binding.slotId),
+  );
+  if (keptElsewhere.size === 0) return sourceElements;
+  const isKeptElsewhere = (id: string) =>
+    [...keptElsewhere].some(
+      (slotId) => id === slotId || isNestedBfcacheSlotSegmentIdFor(id, slotId),
+    );
+  const filtered: Record<string, AppElements[keyof AppElements]> = {};
+  for (const [id, element] of Object.entries(sourceElements)) {
+    if (!isKeptElsewhere(id)) filtered[id] = element;
+  }
+  filtered[APP_SLOT_BINDINGS_KEY] = normalizeAppElementsSlotBindings(
+    sourceMetadata.slotBindings.filter((binding) => !keptElsewhere.has(binding.slotId)),
+    { layoutIds: sourceMetadata.layoutIds },
+  );
+  const identities = Object.fromEntries(
+    Object.entries(sourceMetadata.bfcacheSegmentIdentities).filter(([id]) => !isKeptElsewhere(id)),
+  );
+  if (Object.keys(identities).length > 0) filtered[APP_BFCACHE_SEGMENT_IDENTITIES_KEY] = identities;
+  else delete filtered[APP_BFCACHE_SEGMENT_IDENTITIES_KEY];
+  return filtered;
 }
 
 /**
