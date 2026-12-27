@@ -702,6 +702,8 @@ const CLIENT_OPTIONAL_OPTIMIZE_DEPS_INCLUDE = Object.freeze([
 const USE_CACHE_TIMEOUT_REFERENCE = "process.env.__VINEXT_USE_CACHE_TIMEOUT";
 const STATIC_PAGE_GENERATION_TIMEOUT_REFERENCE =
   "process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT";
+// Server-only define naming the dev server environment a module runs in.
+const DEV_SERVER_ENVIRONMENT_REFERENCE = "process.env.__VINEXT_DEV_SERVER_ENVIRONMENT";
 
 const ANSI_ESCAPE_RE = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g");
 const RSC_ENVIRONMENTS = new Set(["rsc", "ssr", "client"]);
@@ -4595,6 +4597,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           PRERENDER_SECRET_REFERENCE,
           USE_CACHE_TIMEOUT_REFERENCE,
           STATIC_PAGE_GENERATION_TIMEOUT_REFERENCE,
+          DEV_SERVER_ENVIRONMENT_REFERENCE,
         ]);
         for (const [key, value] of Object.entries(nextConfig.compilerDefine)) {
           if (key in defines || serverOnlyDefines.has(key) || key === "process.browser") {
@@ -9892,10 +9895,10 @@ export const loadServerActionClient = ${
         // The dev server environment a module is evaluated in. The work-unit
         // shim keeps one store per environment on `globalThis`, so program
         // reloads and dev server restarts reuse it instead of enrolling a new
-        // store in the scope-exit registry every time.
-        if (env.command === "serve") {
-          serverDefines["process.env.__VINEXT_DEV_SERVER_ENVIRONMENT"] = JSON.stringify(name);
-        }
+        // store in the scope-exit registry every time. Builds pin it to
+        // `undefined`, so no runtime value can switch a build onto that path.
+        serverDefines[DEV_SERVER_ENVIRONMENT_REFERENCE] =
+          env.command === "serve" && !env.isPreview ? JSON.stringify(name) : "undefined";
 
         // The `"use cache"` fill timeout's inputs, in seconds, which Next.js
         // carries on its work store (`useCacheTimeout`,
