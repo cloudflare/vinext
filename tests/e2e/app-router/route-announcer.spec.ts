@@ -5,39 +5,68 @@ const BASE = "http://localhost:4174";
 
 // Ported from Next.js's App Router announcer
 // (packages/next/src/client/components/app-router-announcer.tsx) and its
-// test/e2e/app-dir/app-a11y suite: a <next-route-announcer> element whose
-// shadow root holds a <div role="alert" aria-live="assertive">, which receives
-// the new document.title after each committed soft navigation, but not on
-// first load. The region holds the bare title, the innerHTML that app-a11y
-// checks.
+// test/e2e/app-dir/app-a11y/index.test.ts suite: a <next-route-announcer>
+// element whose shadow root holds a <div id="__next-route-announcer__"
+// role="alert" aria-live="assertive">, which portals each nonempty
+// announcement inside a keyed <span> after committed soft navigations and
+// stays empty on first load.
 async function readAnnouncer(page: Page) {
   return page.evaluate(() => {
     const host = document.getElementsByTagName("next-route-announcer")[0];
-    const node = host?.shadowRoot?.querySelector('[aria-live="assertive"]');
+    const node = host?.shadowRoot?.getElementById("__next-route-announcer__");
     return node
-      ? { role: node.getAttribute("role"), text: node.textContent, html: node.innerHTML }
+      ? {
+          role: node.getAttribute("role"),
+          ariaLive: node.getAttribute("aria-live"),
+          text: node.textContent,
+          html: node.innerHTML,
+          hasFont: Boolean(node.querySelector("font")),
+        }
       : null;
   });
 }
 
+async function readTranslatedMarker(page: Page) {
+  return page.evaluate(
+    () =>
+      document
+        .getElementsByTagName("next-route-announcer")[0]
+        ?.shadowRoot?.getElementById("__next-route-announcer__")
+        ?.getAttribute("data-test-translated") ?? null,
+  );
+}
+
 function announced(title: string) {
-  return { role: "alert", text: title, html: title };
+  return {
+    role: "alert",
+    ariaLive: "assertive",
+    text: title,
+    html: title ? `<span>${title}</span>` : "",
+    hasFont: false,
+  };
 }
 
 // Browser translation (Chrome Translate) swaps the announcement's text node
-// for <font> elements, as in vercel/next.js#99353. It either replaces the text
-// or moves the original text node inside them.
+// for <font> elements, as in vercel/next.js#99353 and #103053. It either
+// replaces the text or moves the original text node inside them.
 async function translateAnnouncement(page: Page, mode: "replace" | "reparent") {
-  await page.evaluate((mode) => {
+  await page.evaluate((mutationMode) => {
     const host = document.getElementsByTagName("next-route-announcer")[0];
-    const region = host.shadowRoot!.querySelector('[aria-live="assertive"]')!;
-    const text = document.createTreeWalker(region, NodeFilter.SHOW_TEXT).nextNode()!;
+    const region = host?.shadowRoot?.getElementById("__next-route-announcer__");
+    if (!region) throw new Error("Expected the route announcer");
+    const text = document.createTreeWalker(region, NodeFilter.SHOW_TEXT).nextNode();
+    if (!(text instanceof Text)) throw new Error("Expected announcement text");
     const outer = document.createElement("font");
     const inner = document.createElement("font");
     outer.appendChild(inner);
-    text.parentNode!.replaceChild(outer, text);
-    if (mode === "reparent") inner.appendChild(text);
-    else inner.textContent = "Translated announcement";
+    text.replaceWith(outer);
+    if (mutationMode === "reparent") {
+      text.data = "Translated announcement";
+      inner.appendChild(text);
+    } else {
+      inner.textContent = "Translated announcement";
+    }
+    region.dataset.testTranslated = "true";
   }, mode);
 }
 
@@ -53,7 +82,7 @@ async function loadStartPage(page: Page) {
   await waitForAppRouterHydration(page);
 
   // Screen readers already read a fresh document: nothing is announced.
-  // The region holds no markup at all, as Next.js's app-a11y test checks.
+  // The region holds no markup at all on initial load.
   await expect.poll(() => readAnnouncer(page)).toEqual(announced(""));
 
   await page.evaluate(() => {
@@ -81,17 +110,25 @@ test.describe("App Router route announcer", () => {
     await expect(page).toHaveTitle("Route Announcer Destination");
     await expect.poll(() => readAnnouncer(page)).toEqual(announced("Route Announcer Destination"));
 
-    // After either kind of translation, the next announcement must still
-    // reach the live region.
+    // After either kind of translation, the next announcement must replace
+    // the keyed <span>, remove stale <font> wrappers, and keep the live region mounted.
     await translateAnnouncement(page, "replace");
+    await expect
+      .poll(() => readAnnouncer(page))
+      .toMatchObject({ text: "Translated announcement", hasFont: true });
     await page.click("#to-start");
     await expect(page.locator("h1")).toHaveText("Route Announcer Start");
     await expect.poll(() => readAnnouncer(page)).toEqual(announced("Route Announcer Start"));
+    expect(await readTranslatedMarker(page)).toBe("true");
 
     await translateAnnouncement(page, "reparent");
+    await expect
+      .poll(() => readAnnouncer(page))
+      .toMatchObject({ text: "Translated announcement", hasFont: true });
     await page.click("#to-destination");
     await expect(page.locator("h1")).toHaveText("Route Announcer Destination");
     await expect.poll(() => readAnnouncer(page)).toEqual(announced("Route Announcer Destination"));
+    expect(await readTranslatedMarker(page)).toBe("true");
 
     await expectSoftNavigations(page, errors);
   });
@@ -137,33 +174,49 @@ test.describe("App Router route announcer", () => {
     await expectSoftNavigations(page, errors);
   });
 
-  test("announces the h1 without a title, and empties the region with neither, after translation", async ({
-    page,
-  }) => {
-    const errors = await loadStartPage(page);
+  for (const mode of ["replace", "reparent"] as const) {
+    test(`recovers heading fallback and empty announcements after translation (${mode})`, async ({
+      page,
+    }) => {
+      const errors = await loadStartPage(page);
 
-    await page.click("#to-destination");
-    await expect.poll(() => readAnnouncer(page)).toEqual(announced("Route Announcer Destination"));
+      await page.click("#to-destination");
+      await expect
+        .poll(() => readAnnouncer(page))
+        .toEqual(announced("Route Announcer Destination"));
 
-    await page.click("#to-untitled");
-    await expect(page.locator("h1")).toHaveText("Route Announcer Untitled Heading");
-    await expect(page).toHaveTitle("");
-    await expect
-      .poll(() => readAnnouncer(page))
-      .toEqual(announced("Route Announcer Untitled Heading"));
+      await translateAnnouncement(page, mode);
+      await expect
+        .poll(() => readAnnouncer(page))
+        .toMatchObject({ text: "Translated announcement", hasFont: true });
 
-    // With no title and no h1 the announcement is empty, and Next.js empties
-    // the region. After translation, React removing its own text node there
-    // throws removeChild and breaks navigation (vercel/next.js#99353).
-    await translateAnnouncement(page, "reparent");
-    await page.click("#to-no-heading");
-    await expect(page.getByText("Route Announcer No Heading")).toBeVisible();
-    await expect.poll(() => readAnnouncer(page)).toEqual(announced(""));
+      await page.click("#to-untitled");
+      await expect(page.locator("h1")).toHaveText("Route Announcer Untitled Heading");
+      await expect(page).toHaveTitle("");
+      await expect
+        .poll(() => readAnnouncer(page))
+        .toEqual(announced("Route Announcer Untitled Heading"));
+      expect(await readTranslatedMarker(page)).toBe("true");
 
-    await page.click("#to-start");
-    await expect(page.locator("h1")).toHaveText("Route Announcer Start");
-    await expect.poll(() => readAnnouncer(page)).toEqual(announced("Route Announcer Start"));
+      // With no title and no h1 the announcement is empty. Unmounting the
+      // keyed <span> after translation must remove the <font> wrappers without
+      // throwing removeChild / NotFoundError.
+      await translateAnnouncement(page, mode);
+      await expect
+        .poll(() => readAnnouncer(page))
+        .toMatchObject({ text: "Translated announcement", hasFont: true });
 
-    await expectSoftNavigations(page, errors);
-  });
+      await page.click("#to-no-heading");
+      await expect(page.getByText("Route Announcer No Heading")).toBeVisible();
+      await expect.poll(() => readAnnouncer(page)).toEqual(announced(""));
+      expect(await readTranslatedMarker(page)).toBe("true");
+
+      await page.click("#to-start");
+      await expect(page.locator("h1")).toHaveText("Route Announcer Start");
+      await expect.poll(() => readAnnouncer(page)).toEqual(announced("Route Announcer Start"));
+      expect(await readTranslatedMarker(page)).toBe("true");
+
+      await expectSoftNavigations(page, errors);
+    });
+  }
 });
