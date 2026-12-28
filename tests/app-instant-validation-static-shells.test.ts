@@ -91,6 +91,10 @@ describe("instant validation - opting out of static shells", () => {
     expect([...prerendered.keys()]).not.toContain("short-lived-cache-suspended.html");
     // Request data the page calls for but never reads doesn't cut its shell short.
     expect(output).not.toContain('Route "/unread-request-data"');
+    // generateMetadata() that reads headers() and then never settles, beside a
+    // static body, ends the prerender as dynamic instead of holding the build.
+    expect(output).not.toContain('Route "/hanging-dynamic-metadata"');
+    expect([...prerendered.keys()]).not.toContain("hanging-dynamic-metadata.html");
     // The build waits for a slow `unstable_cache` call outside <Suspense>.
     expect(output).not.toContain('Route "/unstable-cache-shell"');
     // Like Next.js's fallback recovery, a not-found boundary's HTML render
