@@ -1707,32 +1707,49 @@ describe("next/navigation shim", () => {
     expect(typeof nav.permanentRedirect).toBe("function");
   });
 
-  it("redirect() throws with correct digest", async () => {
+  // Ported from Next.js: packages/next/src/client/components/redirect.ts
+  // (getRedirectError): the digest is `NEXT_REDIRECT;<type>;<url>;<status>;`
+  // with the URL verbatim.
+  it("redirect() throws with Next.js's digest", async () => {
     const { redirect } = await import("../packages/vinext/src/shims/navigation.js");
     try {
-      redirect("/login");
+      redirect("/login?next=/a%20b");
       expect.unreachable("should have thrown");
     } catch (e: any) {
-      expect(e.digest).toContain("NEXT_REDIRECT");
-      // URL is encodeURIComponent-encoded in the digest to prevent delimiter injection
-      expect(e.digest).toContain(encodeURIComponent("/login"));
+      expect(e.message).toBe("NEXT_REDIRECT");
+      expect(e.digest).toBe("NEXT_REDIRECT;replace;/login?next=/a%20b;307;");
     }
   });
 
-  // Ported from Next.js: packages/next/src/client/components/redirect.ts
-  // In Next.js, redirect() without an explicit type uses an empty sentinel so
-  // the context (action vs render) can resolve the default at the catch site.
-  it("redirect() without explicit type uses empty sentinel (context-dependent default)", async () => {
+  // In Next.js, an omitted type is resolved when redirect() throws: push inside
+  // a Server Action, replace elsewhere.
+  it("redirect() without explicit type defaults to replace outside a Server Action", async () => {
     const { redirect } = await import("../packages/vinext/src/shims/navigation.js");
     try {
       redirect("/dashboard");
       expect.unreachable("should have thrown");
     } catch (e: any) {
-      const parts = e.digest.split(";");
-      expect(parts[0]).toBe("NEXT_REDIRECT");
-      // Empty string sentinel — the catch site determines push vs replace
-      expect(parts[1]).toBe("");
-      expect(decodeURIComponent(parts[2])).toBe("/dashboard");
+      expect(e.digest).toBe("NEXT_REDIRECT;replace;/dashboard;307;");
+    }
+  });
+
+  it("redirect() and permanentRedirect() without explicit type default to push inside a Server Action", async () => {
+    const { redirect, permanentRedirect } =
+      await import("../packages/vinext/src/shims/navigation.js");
+    const { setHeadersAccessPhase } = await import("../packages/vinext/src/shims/headers.js");
+    const previous = setHeadersAccessPhase("action");
+    try {
+      expect(() => redirect("/dashboard")).toThrow(
+        expect.objectContaining({ digest: "NEXT_REDIRECT;push;/dashboard;307;" }),
+      );
+      expect(() => permanentRedirect("/dashboard")).toThrow(
+        expect.objectContaining({ digest: "NEXT_REDIRECT;push;/dashboard;308;" }),
+      );
+      expect(() => redirect("/dashboard", "replace")).toThrow(
+        expect.objectContaining({ digest: "NEXT_REDIRECT;replace;/dashboard;307;" }),
+      );
+    } finally {
+      setHeadersAccessPhase(previous);
     }
   });
 
@@ -1742,8 +1759,7 @@ describe("next/navigation shim", () => {
       redirect("/dashboard", "push");
       expect.unreachable("should have thrown");
     } catch (e: any) {
-      const parts = e.digest.split(";");
-      expect(parts[1]).toBe("push");
+      expect(e.digest).toBe("NEXT_REDIRECT;push;/dashboard;307;");
     }
   });
 
@@ -1753,24 +1769,24 @@ describe("next/navigation shim", () => {
       redirect("/dashboard", "replace");
       expect.unreachable("should have thrown");
     } catch (e: any) {
-      const parts = e.digest.split(";");
-      expect(parts[1]).toBe("replace");
+      expect(e.digest).toBe("NEXT_REDIRECT;replace;/dashboard;307;");
     }
   });
 
-  it("redirect() encodes semicolons in URL to prevent digest injection", async () => {
+  it("redirect() keeps semicolons in the URL out of the status position", async () => {
     const { redirect } = await import("../packages/vinext/src/shims/navigation.js");
+    const { parseNextRedirectDigest } =
+      await import("../packages/vinext/src/server/next-error-digest.js");
     try {
-      redirect("http://example.com;301");
+      redirect("http://example.com;308");
       expect.unreachable("should have thrown");
     } catch (e: any) {
-      const parts = e.digest.split(";");
-      // The URL field must not leak into the status code position
-      expect(parts).toHaveLength(3); // NEXT_REDIRECT, type, encoded-url
-      expect(parts[0]).toBe("NEXT_REDIRECT");
-      // Empty sentinel — no explicit type passed
-      expect(parts[1]).toBe("");
-      expect(decodeURIComponent(parts[2])).toBe("http://example.com;301");
+      expect(e.digest).toBe("NEXT_REDIRECT;replace;http://example.com;308;307;");
+      expect(parseNextRedirectDigest(e.digest)).toEqual({
+        status: 307,
+        type: "replace",
+        url: "http://example.com;308",
+      });
     }
   });
 
@@ -1785,7 +1801,7 @@ describe("next/navigation shim", () => {
     } catch (error: any) {
       expect(parseNextRedirectDigest(error.digest)).toEqual({
         status: 307,
-        type: null,
+        type: "replace",
         url: "",
       });
     }
@@ -1797,22 +1813,18 @@ describe("next/navigation shim", () => {
       permanentRedirect("/new-page", "push");
       expect.unreachable("should have thrown");
     } catch (e: any) {
-      const parts = e.digest.split(";");
-      expect(parts[0]).toBe("NEXT_REDIRECT");
-      expect(parts[1]).toBe("push");
-      expect(decodeURIComponent(parts[2])).toBe("/new-page");
-      expect(parts[3]).toBe("308");
+      expect(e.message).toBe("NEXT_REDIRECT");
+      expect(e.digest).toBe("NEXT_REDIRECT;push;/new-page;308;");
     }
   });
 
-  it("permanentRedirect() defaults to 'replace' when no type given", async () => {
+  it("permanentRedirect() defaults to 'replace' outside a Server Action", async () => {
     const { permanentRedirect } = await import("../packages/vinext/src/shims/navigation.js");
     try {
       permanentRedirect("/new-page");
       expect.unreachable("should have thrown");
     } catch (e: any) {
-      const parts = e.digest.split(";");
-      expect(parts[1]).toBe("replace");
+      expect(e.digest).toBe("NEXT_REDIRECT;replace;/new-page;308;");
     }
   });
 
@@ -1840,6 +1852,7 @@ describe("next/navigation shim", () => {
       expect.unreachable("should have thrown");
     } catch (e: any) {
       expect(e.digest).toBe("NEXT_HTTP_ERROR_FALLBACK;404");
+      expect(e.message).toBe("NEXT_HTTP_ERROR_FALLBACK;404");
     }
   });
 
@@ -1850,6 +1863,7 @@ describe("next/navigation shim", () => {
       expect.unreachable("should have thrown");
     } catch (e: any) {
       expect(e.digest).toBe("NEXT_HTTP_ERROR_FALLBACK;403");
+      expect(e.message).toBe("NEXT_HTTP_ERROR_FALLBACK;403");
     }
   });
 
@@ -1860,6 +1874,7 @@ describe("next/navigation shim", () => {
       expect.unreachable("should have thrown");
     } catch (e: any) {
       expect(e.digest).toBe("NEXT_HTTP_ERROR_FALLBACK;401");
+      expect(e.message).toBe("NEXT_HTTP_ERROR_FALLBACK;401");
     }
   });
 

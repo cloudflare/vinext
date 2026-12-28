@@ -62,11 +62,14 @@ import {
   VINEXT_PRERENDER_NOT_FOUND_HEADER,
   VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR,
   VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR,
+  VINEXT_PRERENDER_NOT_FOUND_DYNAMIC,
+  VINEXT_PRERENDER_NOT_FOUND_FORCE_DYNAMIC,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_SPECIAL_ERROR_HEADER,
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
   VINEXT_PRERENDER_SECRET_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
+  VINEXT_PRERENDER_STATIC_EXPORT_HEADER,
 } from "../server/headers.js";
 import {
   encodePrerenderRouteParams,
@@ -2643,7 +2646,12 @@ export async function prerenderApp({
           : PRERENDER_NOT_FOUND_PATH;
       const notFoundRequest = new Request(
         `http://localhost${config.basePath ?? ""}${notFoundPath}`,
-        { headers: { [VINEXT_PRERENDER_NOT_FOUND_HEADER]: "1" } },
+        {
+          headers: {
+            [VINEXT_PRERENDER_NOT_FOUND_HEADER]: "1",
+            ...(mode === "export" ? { [VINEXT_PRERENDER_STATIC_EXPORT_HEADER]: "1" } : {}),
+          },
+        },
       );
       const notFoundRes = await runWithHeadersContext(
         headersContextFromRequest(notFoundRequest),
@@ -2675,6 +2683,30 @@ export async function prerenderApp({
           error: `RSC handler returned ${notFoundRes.status}`,
           fatal: true,
         });
+      } else if (
+        notFoundRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) ===
+          VINEXT_PRERENDER_NOT_FOUND_DYNAMIC ||
+        notFoundRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) ===
+          VINEXT_PRERENDER_NOT_FOUND_FORCE_DYNAMIC
+      ) {
+        // A dynamic /_not-found page (its segment config has `revalidate = 0`
+        // or `dynamic = "force-dynamic"`) renders at runtime, as next build
+        // leaves it: no 404.html. A static export's render of it leaves it out
+        // the same way when it bails out at `revalidate = 0`, but fails the
+        // export at a force-dynamic segment (createComponentTreeInternal).
+        await notFoundRes.body?.cancel();
+        if (
+          mode === "export" &&
+          notFoundRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) ===
+            VINEXT_PRERENDER_NOT_FOUND_FORCE_DYNAMIC
+        ) {
+          results.push({
+            route: "/404",
+            status: "error",
+            error:
+              'Page with `dynamic = "force-dynamic"` couldn\'t be exported. `output: "export"` requires all pages be renderable statically because there is no runtime server to dynamically render routes in this output format. Learn more: https://nextjs.org/docs/app/building-your-application/deploying/static-exports',
+          });
+        }
       } else if (notFoundRes.status === 404) {
         const html404 = await notFoundRes.text();
         results.push({

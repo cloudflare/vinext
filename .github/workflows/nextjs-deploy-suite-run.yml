@@ -213,6 +213,8 @@ jobs:
           VINEXT_BUILD: "0"
           NEXTJS_PREPARE: "1"
           NEXTJS_PREPARE_ONLY: "1"
+          # The shards run the prepared checkout, so patch it here.
+          NEXTJS_PREPARE_PATCH: "1"
           # The React-dependent test expectation updates follow the React
           # installed in the vinext tree under test, including backfills.
           VINEXT_DIR: ${{ inputs.backfill-date && format('{0}/historical-vinext', github.workspace) || github.workspace }}

@@ -385,3 +385,11 @@ export function getAfterPhaseRequestApiError(
 export function getHeadersAccessPhase(): HeadersAccessPhase {
   return getHeadersShimState().phase;
 }
+
+// Lets redirect() and permanentRedirect() in the client-shared
+// navigation-errors module default their type to `push` inside a Server
+// Action, as Next.js does with actionAsyncStorage, without importing this
+// module. The phase lives in this module's state, so the resolver is always
+// registered before the phase can be "action".
+_g[Symbol.for("vinext.navigationErrors.isServerActionScope")] = (): boolean =>
+  getHeadersAccessPhase() === "action";

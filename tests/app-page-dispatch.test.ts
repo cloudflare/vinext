@@ -27,6 +27,7 @@ import {
 } from "../packages/vinext/src/server/cache-proof.js";
 import {
   APP_RSC_RENDER_MODE_PREFETCH_DYNAMIC_SHELL,
+  APP_RSC_RENDER_MODE_PREFETCH_EMPTY,
   APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
 } from "../packages/vinext/src/server/app-rsc-render-mode.js";
 import { after } from "../packages/vinext/src/shims/server.js";
@@ -6307,6 +6308,59 @@ describe("app page dispatch", () => {
     expect(buildPageElement).not.toHaveBeenCalled();
     expect(isrSet).not.toHaveBeenCalled();
   });
+
+  // A route-tree or loading-shell prefetch stops short of the page, as
+  // Next.js's walkTreeWithFlightRouterState() does, so the interception's
+  // page without a default export doesn't fail it.
+  it.each([
+    ["route-tree", APP_RSC_RENDER_MODE_PREFETCH_EMPTY],
+    ["loading-shell", APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL],
+  ] as const)(
+    "renders a %s prefetch of a sibling interception whose page has no default export",
+    async (_name, renderMode) => {
+      const buildPageElement = vi.fn(async (route: TestRoute) => route.pattern);
+      const { options } = createDispatchOptions({
+        buildPageElement,
+        cleanPathname: "/shots/123",
+        findIntercept: () => ({
+          interceptBranchSegments: ["[id]"],
+          matchedParams: { id: "123" },
+          page: {},
+          slotKey: SIBLING_PAGE_INTERCEPT_SLOT_KEY,
+          sourcePageSegments: ["shots", "(.)[id]"],
+          sourceRouteIndex: 1,
+        }),
+        getSourceRoute(sourceRouteIndex) {
+          return sourceRouteIndex === 1
+            ? createRoute({
+                layouts: [{ default: () => null }],
+                layoutTreePositions: [0],
+                params: [],
+                pattern: "/shots",
+                routeSegments: ["shots"],
+              })
+            : undefined;
+        },
+        isProduction: true,
+        isRscRequest: true,
+        renderMode,
+        renderToReadableStream(element) {
+          return createStream([typeof element === "string" ? element : "unexpected-element"]);
+        },
+        route: createRoute({
+          isDynamic: true,
+          params: ["id"],
+          pattern: "/shots/[id]",
+          routeSegments: ["shots", "[id]"],
+        }),
+      });
+      const response = await dispatchAppPage(options);
+
+      expect(response.status).toBe(200);
+      await expect(response.text()).resolves.toBe("/shots");
+      expect(buildPageElement).toHaveBeenCalledOnce();
+    },
+  );
 
   it("renders an interception from its own matched route under the interception's config", async () => {
     // app/shots/[id]/page.tsx beside app/shots/@modal/(.)[id]/page.tsx, from
