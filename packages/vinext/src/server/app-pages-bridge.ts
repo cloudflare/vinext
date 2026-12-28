@@ -1,5 +1,6 @@
 import type { AppMiddlewareContext } from "./app-middleware.js";
 import type { EdgeApiExecutionRuntime } from "./edge-api-runtime.js";
+import type { NextI18nConfig } from "../config/next-config.js";
 import type { MiddlewareResponseMergeOptions } from "./middleware-response-headers.js";
 import {
   beginRouteCacheability,
@@ -9,7 +10,7 @@ import {
 import { getRequestExecutionContext } from "vinext/shims/request-context";
 import { isPages404SubresourceRequest } from "./http-error-responses.js";
 import { pagesRouteHasPriorityOverAppRoute } from "./hybrid-route-priority.js";
-import { isLocaleRedirect, markLocaleRedirect } from "./pages-i18n.js";
+import { isLocaleRedirect, markLocaleRedirect, resolvePagesLocaleRedirect } from "./pages-i18n.js";
 import type { RuntimePagesDataKind } from "./pages-route-data-kind.js";
 import { cloneRequestWithHeaders, cloneRequestWithUrl } from "./request-pipeline.js";
 import {
@@ -45,6 +46,11 @@ export type PagesEntry = {
     request: Request,
     excludedPatterns?: ReadonlySet<string>,
   ) => PagesRouteMatch | null;
+  vinextConfig?: {
+    basePath?: string;
+    i18n?: NextI18nConfig | null;
+    trailingSlash?: boolean;
+  };
   renderPage?: (
     request: Request,
     url: string,
@@ -417,11 +423,25 @@ export async function renderPagesFallback(
               : {}),
           }
         : undefined;
-    const pagesRes = await (initialResponseHeaders
-      ? renderPage(...renderArgs, renderOptions, initialResponseHeaders)
-      : renderOptions
-        ? renderPage(...renderArgs, renderOptions)
-        : renderPage(...renderArgs));
+    // Next.js answers the locale-detection redirect before any page or
+    // response cache (router-server.ts, `getLocaleRedirect`). The page handler
+    // checks it too, but `renderPage` may dispatch to a shared response stage
+    // that answers `/` from its cache without running the handler, so check it
+    // here with the same inputs the handler would see.
+    const localeRedirect = resolvePagesLocaleRedirect(
+      pagesUrl,
+      renderRequest,
+      pagesEntry.vinextConfig?.i18n,
+      pagesEntry.vinextConfig?.basePath,
+      pagesEntry.vinextConfig?.trailingSlash,
+    );
+    const pagesRes =
+      localeRedirect ??
+      (await (initialResponseHeaders
+        ? renderPage(...renderArgs, renderOptions, initialResponseHeaders)
+        : renderOptions
+          ? renderPage(...renderArgs, renderOptions)
+          : renderPage(...renderArgs)));
     if (pagesRes.status === 404 && pageMatch === null) return passOn();
     if (
       reportsNoFallback &&

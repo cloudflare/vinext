@@ -13,6 +13,7 @@ import type { AppMiddlewareContext } from "../packages/vinext/src/server/app-mid
 import { handlePagesApiRoute } from "../packages/vinext/src/server/pages-api-route.js";
 import { VINEXT_PAGES_NO_FALLBACK_HEADER } from "../packages/vinext/src/server/headers.js";
 import { pagesNoFallbackHeaderValue } from "../packages/vinext/src/server/pages-no-fallback.js";
+import { isLocaleRedirect } from "../packages/vinext/src/server/pages-i18n.js";
 import {
   DefaultCdnCacheAdapter,
   setCdnCacheAdapter,
@@ -1290,6 +1291,51 @@ describe("renderPagesFallback", () => {
     expect(renderPage.mock.calls[0][1]).toBe("/about%20us?foo=bar");
     expect(res).not.toBeNull();
     expect(await res!.text()).toBe("page-response");
+  });
+
+  // Next.js answers the locale-detection redirect on every request, before any
+  // page or response cache (router-server.ts, `getLocaleRedirect`). In a
+  // multi-stage Worker, renderPage dispatches to a shared response stage that
+  // can answer a stored `/` without running the page handler.
+  it("answers the locale-detection redirect for / without calling renderPage", async () => {
+    const renderPage = vi.fn(() => new Response("stored default-locale page"));
+    const pagesEntry: PagesEntry = {
+      matchPageRoute: () => ({ route: { isDynamic: false, pattern: "/" } }),
+      renderPage,
+      vinextConfig: {
+        basePath: "",
+        i18n: { defaultLocale: "en", locales: ["en", "fr", "es"], localeDetection: true },
+        trailingSlash: false,
+      },
+    };
+    const render = (headers: Record<string, string>) => {
+      const request = new Request("http://localhost/", { headers });
+      return renderPagesFallback(
+        {
+          isRscRequest: false,
+          middlewareContext: { headers: null, requestHeaders: null, status: null },
+          request,
+          url: new URL(request.url),
+        },
+        { ...defaultDeps, loadPagesEntry: () => pagesEntry },
+      );
+    };
+
+    for (const [headers, location] of [
+      [{ "accept-language": "fr" }, "/fr"],
+      [{ cookie: "NEXT_LOCALE=es" }, "/es"],
+      [{ "accept-language": "es-ES,es;q=0.9" }, "/es"],
+    ] as const) {
+      const res = await render(headers);
+      expect(res?.status).toBe(307);
+      expect(res?.headers.get("Location")).toBe(location);
+      expect(isLocaleRedirect(res!)).toBe(true);
+    }
+    expect(renderPage).not.toHaveBeenCalled();
+
+    const plain = await render({});
+    expect(await plain?.text()).toBe("stored default-locale page");
+    expect(renderPage).toHaveBeenCalledOnce();
   });
 
   it("filters static and dynamic Pages matches by ownership phase", async () => {

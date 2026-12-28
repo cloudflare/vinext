@@ -520,6 +520,19 @@ const projectServers = {
       timeout: 120_000,
     },
   },
+  "cloudflare-pages-i18n-response-store": {
+    testDir: "./tests/e2e/cloudflare-pages-i18n-response-store",
+    use: { baseURL: "http://localhost:4261" },
+    server: {
+      // Start from an empty self-contained Response Store on every run.
+      command:
+        "node --no-warnings ../../link-node-modules.mts ../../../../examples/response-store-demo/node_modules && npx vp -C ../../../.. run vinext#build && npx vp -C ../../../.. run @vinext/cloudflare#build && rm -rf .wrangler dist && npx vp build && npx wrangler dev --config dist/cloudflare_pages_i18n_response_store_e2e/wrangler.json --port 4261",
+      cwd: "./tests/e2e/cloudflare-pages-i18n-response-store/fixture",
+      port: 4261,
+      reuseExistingServer: false,
+      timeout: 180_000,
+    },
+  },
   "static-export-basepath": {
     testDir: "./tests/e2e/static-export-basepath",
     use: { baseURL: "http://localhost:4203/docs" },
