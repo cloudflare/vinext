@@ -1087,10 +1087,15 @@ async function tryServeStatic(
   imageSource?: ImageSourceFile,
 ): Promise<boolean> {
   if (pathname === "/") return false;
-  // A Cache-Control from middleware or config headers replaces the file's
-  // default, as Next.js's `send` only sets one when none is present. Staged
-  // names arrive lowercased, so match the default's casing for the spreads.
-  let extraHeaders = stagedHeaders && withHeaderName(stagedHeaders, "Cache-Control");
+  // Like Next.js's send, keep cache headers set by middleware or config.
+  // Staged names arrive lowercased. Match the defaults' casing so the spreads
+  // replace them and clients receive the same validators we check below.
+  let extraHeaders = stagedHeaders;
+  if (extraHeaders) {
+    for (const name of ["Cache-Control", "ETag", "Last-Modified"]) {
+      extraHeaders = withHeaderName(extraHeaders, name);
+    }
+  }
   const responseStatus = statusCode ?? 200;
   const omitBody = isNoBodyResponseStatus(responseStatus);
   // Match Next.js's `send` behavior: HEAD evaluates Range like GET, then omits
