@@ -1961,7 +1961,11 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   const fallbackShellState = options.pprRuntime?.getState() ?? null;
   if (fallbackShellState && process.env.VINEXT_PRERENDER === "1" && !options.isRscRequest) {
     // The warm-up builds its element and renders it with the request's
-    // state, unless its stream fails and it is discarded.
+    // state, unless its stream fails and it is discarded. What it does to the
+    // request's headers context, such as enabling draft mode, stays out of
+    // the copy a final render after a failed warm-up starts from.
+    const warmupHeadersContext = getHeadersContext();
+    const finalHeadersContext = warmupHeadersContext && copyHeadersContext(warmupHeadersContext);
     const warmup = await options.pprRuntime!.warm({
       buildElement: buildCurrentPageElement,
       renderToReadableStream: options.renderToReadableStream,
@@ -1979,6 +1983,9 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       discardCollectedFetchTags();
       discardFetchDedupeEntries();
       setCurrentFetchRevalidate(currentRevalidateSeconds);
+      // Setting the copy also resets the render's dynamic usage, and leaves
+      // the failed warm-up's late work with the context it changed.
+      if (finalHeadersContext) setHeadersContext(finalHeadersContext);
     }
   }
 

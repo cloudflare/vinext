@@ -4320,6 +4320,29 @@ describe("app page dispatch", () => {
       await expect(secondRenderDraftMode).resolves.toBe(false);
     });
 
+    it("starts a PPR fallback shell's final render from the request's headers context as it was before a failed warm-up", async () => {
+      let enabled: Promise<void> | undefined;
+      let finalRenderDraftMode: Promise<boolean> | undefined;
+      const result = await prerender({
+        failingRenders: () => false,
+        failingStreams: (render) => render === 1,
+        inPrerenderWorkUnit: true,
+        onRender(render) {
+          if (render === 1) {
+            enabled = draftMode().then((mode) => mode.enable());
+          } else {
+            finalRenderDraftMode = draftMode().then((mode) => mode.isEnabled);
+          }
+        },
+        pprFallbackShell: { fallbackParamNames: ["slug"], routePattern: "/posts/[slug]" },
+      });
+
+      expect(result.renders).toBe(2);
+      await expect(enabled).resolves.toBeUndefined();
+      await expect(finalRenderDraftMode).resolves.toBe(false);
+      expect(result.headers.get("set-cookie") ?? "").not.toContain("__prerender_bypass");
+    });
+
     it("fetches anew in the render after a discarded attempt instead of reusing its memoized fetch", async () => {
       // Next.js memoizes fetches with React.cache, scoped to one render pass,
       // so its final render doesn't reuse the prospective render's response.
