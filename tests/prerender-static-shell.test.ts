@@ -533,6 +533,42 @@ describe("prerender static shell validation", () => {
     }
   });
 
+  it("runs a settled metadata read's held bailout once an untracked body wait outlives staticPageGenerationTimeout", async () => {
+    const previous = process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT;
+    process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT = "0.05";
+    try {
+      const failures: Error[] = [];
+      const owner: PrerenderStaticShellOwner = {
+        render: null,
+        fail: (error) => failures.push(error),
+      };
+      const render = runWithPrerenderStaticShellOwner(owner, () =>
+        beginPrerenderStaticShellRender("/page"),
+      );
+      if (!render) throw new Error("expected a static shell render");
+      let bailouts = 0;
+      void runInPrerenderStaticShellRender(render, async () => {
+        await runOutsidePrerenderStaticShellRender(async () => {
+          deferPrerenderStaticShellRequestApiBailout(() => bailouts++);
+        });
+        // The body opens no hole, and waits on a promise the validation
+        // doesn't track, such as a database call that never settles.
+        await new Promise<never>(() => {});
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(render.pendingTasks).toBe(0);
+      expect(render.hasHole).toBe(false);
+      expect(bailouts).toBe(0);
+      await new Promise((resolve) => setTimeout(resolve, 160));
+      expect(bailouts).toBe(1);
+      expect(failures).toEqual([]);
+      disposePrerenderStaticShellOwner(owner);
+    } finally {
+      if (previous === undefined) delete process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT;
+      else process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT = previous;
+    }
+  });
+
   it("runs a metadata read's held bailout beside a viewport call that never settles", async () => {
     const previous = process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT;
     process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT = "0.2";

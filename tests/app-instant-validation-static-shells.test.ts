@@ -101,6 +101,11 @@ describe("instant validation - opting out of static shells", () => {
     expect(output).not.toContain('Route "/dynamic-metadata-pending-body"');
     expect(output).not.toContain("Failed to build /dynamic-metadata-pending-body");
     expect([...prerendered.keys()]).not.toContain("dynamic-metadata-pending-body.html");
+    // Also when the body waits on a promise the validation doesn't track,
+    // which leaves no task pending.
+    expect(output).not.toContain('Route "/dynamic-metadata-untracked-body"');
+    expect(output).not.toContain("Failed to build /dynamic-metadata-untracked-body");
+    expect([...prerendered.keys()]).not.toContain("dynamic-metadata-untracked-body.html");
     // Also beside a generateViewport() that never settles without reading
     // request data.
     expect(output).not.toContain('Route "/hanging-metadata-and-viewport"');

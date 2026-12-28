@@ -332,17 +332,19 @@ function startDeadline(render: PrerenderStaticShellRender): void {
   render.deadlineTimer = setTimeout(() => {
     render.deadlineTimer = null;
     if (!isRenderValidating(render)) return;
-    // Still making progress: keep bounding the wait.
-    if (render.pendingTasks === 0) {
-      startDeadline(render);
-      return;
-    }
     // A request data read in `generateMetadata()` or `generateViewport()`
     // ends the prerender as dynamic, as it does outside the validation, when
     // that call still holds the render up or no hole opened: the wait was
-    // only bounded for that read.
+    // only bounded for that read. This holds whatever the body waits on,
+    // tracked work or work the render can't see, such as a promise that
+    // never settles, which leaves no task pending.
     if (render.requestDataBailout && (render.requestDataWaits.size > 0 || !render.hasHole)) {
       runRequestDataBailout(render);
+      return;
+    }
+    // Still making progress: keep bounding the wait.
+    if (render.pendingTasks === 0) {
+      startDeadline(render);
       return;
     }
     render.fail(createStaticShellTimeoutError(render.route, seconds));
