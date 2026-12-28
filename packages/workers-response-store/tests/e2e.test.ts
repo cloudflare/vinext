@@ -3582,8 +3582,9 @@ test("a failed R2 purge remains queued and retryable after SQLite is tombstoned"
   assert.equal((await read("/retry-purge")).status, 404);
 });
 
-test("autonomous cleanup retains edge work when cache purge is unavailable", async () => {
+test("autonomous cleanup retains edge work when Workers Cache refuses its purge", async () => {
   await put("/alarm-purge", "old", { tags: ["alarm-purge"] });
+  await worker.fetch("https://user.test/admin/edge-purge?mode=rate");
   const stub = await metadataStub();
   const reserved = await stub.purgeMatching({ tags: ["alarm-purge"] });
   assert.equal(reserved.pendingTombstones, 1);
@@ -3614,6 +3615,32 @@ test("purge retains edge work when cache purge is unavailable", async () => {
 
   const stub = await metadataStub();
   await stub.markTombstonesEdgePurged(await stub.listPendingEdgePurges(2));
+});
+
+// Local `wrangler dev` has no `ctx.cache`, as here without an edge-purge mode: nothing can ever
+// update an edge response, so the alarm must not keep retrying the queued edge work.
+test("without ctx.cache the metadata alarm finishes queued edge work instead of retrying it", async () => {
+  await put("/no-edge-cache-purge", "v1", { tags: ["no-edge-cache"] });
+  await put("/no-edge-cache-batched", "v1", { tags: ["no-edge-cache-batched"] });
+  assert.deepEqual((await purge({ tags: ["no-edge-cache"] })).json, {
+    backingStoreUpdated: true,
+    edgePurgeAccepted: false,
+  });
+  assert.deepEqual(await batchedMutation("purge", { tags: ["no-edge-cache-batched"] }), {
+    backingStoreUpdated: true,
+    edgePurgeAccepted: true,
+  });
+  assert.equal(await metadataRowCount("pending_r2_tombstones"), 2);
+
+  const stub = await metadataStub();
+  await stub.deleteAlarmForTest();
+  await stub.runAlarmForTest();
+
+  assert.equal(await metadataRowCount("pending_r2_tombstones"), 0);
+  const alarm = await stub.getAlarmForTest();
+  assert.ok(alarm === null || alarm > Date.now() + 60_000, `alarm retries at ${alarm}`);
+  assert.equal((await read("/no-edge-cache-purge")).status, 404);
+  assert.equal((await read("/no-edge-cache-batched")).status, 404);
 });
 
 test("a broad purge only acknowledges tombstones in its snapshot", async () => {

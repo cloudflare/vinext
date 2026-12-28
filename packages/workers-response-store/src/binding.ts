@@ -853,7 +853,7 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
    * keeps serving them while it refetches. Tombstones are purged, as are stale entries the Store
    * cannot regenerate, so their next read reaches R2 and sees `BLOB-STALE`.
    */
-  async purgeR2TombstoneEdges(entries: PurgedEntry[]): Promise<PurgedEntry[]> {
+  private async purgeR2TombstoneEdges(entries: PurgedEntry[]): Promise<PurgedEntry[]> {
     const accepted = await Promise.all([
       this.updateEntryEdges(entries.filter((entry) => !entry.edgeInvalidate)),
       this.updateEntryEdges(
@@ -862,6 +862,18 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
       ),
     ]);
     return accepted.flat();
+  }
+
+  /**
+   * The metadata DO's flush of queued edge work. Without `ctx.cache`, as in local `wrangler dev`,
+   * this entrypoint can never send an edge update, so a retry would fail the same way forever:
+   * the work counts as done. A refused request is still left for the retry.
+   */
+  async flushR2TombstoneEdges(entries: PurgedEntry[]): Promise<PurgedEntry[]> {
+    if (!this.ctx.cache && this.env.WORKERS_RESPONSE_STORE_E2E_EDGE_PURGE_MODE !== "disabled") {
+      return entries;
+    }
+    return this.purgeR2TombstoneEdges(entries);
   }
 
   private async updateEntryEdges(
