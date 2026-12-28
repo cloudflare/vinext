@@ -45,6 +45,10 @@ import type { CachedAppPageValue } from "../packages/vinext/src/shims/cache.js";
 import { markAppPprDynamicFallbackShellHtml } from "../packages/vinext/src/server/app-ppr-fallback-shell.js";
 import { appPagePprRuntime } from "../packages/vinext/src/server/app-page-ppr-runtime.js";
 import {
+  getPprFallbackShellState,
+  type PprFallbackShellState,
+} from "../packages/vinext/src/shims/ppr-fallback-shell.js";
+import {
   runWithExecutionContext,
   type ExecutionContextLike,
   type PrerenderSpecialErrorMarker,
@@ -4022,10 +4026,12 @@ describe("app page dispatch", () => {
       const lateWorkStarted = new Promise<void>((resolve) => {
         startedLateWork = resolve;
       });
+      const { onRender, ...rest } = overrides;
       const result = await prerender({
         failingRenders: (render) => render === 1,
         inPrerenderWorkUnit: true,
         onRender(render) {
+          onRender?.(render);
           if (render !== 1) {
             secondRenderStarted = true;
             _setRequestScopedCacheLife({ revalidate: 60 });
@@ -4044,7 +4050,7 @@ describe("app page dispatch", () => {
         },
         rscStreamWaits: (render) =>
           render === 2 ? lateWorkStarted.then(() => lateDone).then(() => {}) : undefined,
-        ...overrides,
+        ...rest,
       });
       return { lateDone, result };
     }
@@ -4148,6 +4154,81 @@ describe("app page dispatch", () => {
         expect(tags).not.toContain("failed-warmup-late-fetch");
       } finally {
         await new Promise((resolve) => server.close(resolve));
+      }
+    });
+
+    it("doesn't keep the prerender open for a failed PPR fallback shell warm-up's cache call that chained work starts later", async () => {
+      // Next.js's prospective render tracks its cache reads on its own cache
+      // signal, which its final render doesn't wait on.
+      let release!: () => void;
+      const released = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const readHeld = registerCachedFunction(async () => {
+        await released;
+        return "held";
+      }, "test:ppr-warmup:held-late-read");
+      try {
+        const outcome = await Promise.race([
+          prerenderWithLateDiscardedWork(
+            async () => {
+              void readHeld();
+              // The read is under way once its lookup has started.
+              await new Promise((resolve) => setTimeout(resolve, 0));
+            },
+            {
+              failingRenders: () => false,
+              failingStreams: (render) => render === 1,
+              pprFallbackShell: { fallbackParamNames: ["slug"], routePattern: "/posts/[slug]" },
+            },
+          ).then(({ result }) => result),
+          new Promise<"held open">((resolve) => setTimeout(() => resolve("held open"), 500)),
+        ]);
+
+        expect(outcome).not.toBe("held open");
+        expect(outcome).toEqual(expect.objectContaining({ renders: 2, status: 200 }));
+      } finally {
+        release();
+      }
+    });
+
+    it("doesn't count a failed PPR fallback shell warm-up's later cache call as the final render's", async () => {
+      // The final render's fallback shell is aborted once its own cache calls
+      // settle, so a call the discarded warm-up starts must not hold it.
+      let release!: () => void;
+      const released = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const readHeld = registerCachedFunction(async () => {
+        await released;
+        return "held";
+      }, "test:ppr-warmup:counted-late-read");
+      let finalState: PprFallbackShellState | null = null;
+      let pendingFinalTasks: number | undefined;
+      try {
+        await Promise.race([
+          prerenderWithLateDiscardedWork(
+            async () => {
+              void readHeld();
+              await new Promise((resolve) => setTimeout(resolve, 0));
+              pendingFinalTasks = finalState?.pendingCacheTasks;
+            },
+            {
+              failingRenders: () => false,
+              failingStreams: (render) => render === 1,
+              onRender(render) {
+                if (render === 2) finalState = getPprFallbackShellState();
+              },
+              pprFallbackShell: { fallbackParamNames: ["slug"], routePattern: "/posts/[slug]" },
+            },
+          ),
+          new Promise((resolve) => setTimeout(resolve, 500)),
+        ]);
+
+        expect(finalState).toEqual(expect.objectContaining({ phase: "final" }));
+        expect(pendingFinalTasks).toBe(0);
+      } finally {
+        release();
       }
     });
 

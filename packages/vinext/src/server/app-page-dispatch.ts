@@ -31,7 +31,6 @@ import { getRequestExecutionContext } from "vinext/shims/request-context";
 import {
   closeAfterResponse,
   createRequestContext,
-  runWithDetachableRequestContext,
   runWithRequestContext,
 } from "vinext/shims/unified-request-context";
 import {
@@ -1960,15 +1959,11 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     }
     // The warm-up reads and writes the request's state, unless its stream
     // fails and it is discarded.
-    const warmup = runWithDetachableRequestContext(() =>
-      options.pprRuntime!.warm({
-        element: warmupBuildResult.element,
-        renderToReadableStream: options.renderToReadableStream,
-        state: fallbackShellState,
-      }),
-    );
-    const warmupStreamFailed = await warmup.result;
-    if (warmupStreamFailed) warmup.detach();
+    const warmupStreamFailed = await options.pprRuntime!.warm({
+      element: warmupBuildResult.element,
+      renderToReadableStream: options.renderToReadableStream,
+      state: fallbackShellState,
+    });
     discardAppPageRenderState();
     if (warmupStreamFailed) {
       // The final render runs after a failed warm-up too, so it records its
