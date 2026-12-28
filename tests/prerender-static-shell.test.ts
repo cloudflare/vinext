@@ -561,6 +561,93 @@ describe("prerender static shell validation", () => {
     });
   });
 
+  // Next.js's one timer bounds the whole page export (export/worker.ts): a
+  // validation that starts after it passed, here the HTML render's own once
+  // the Flight render was aborted, doesn't wait again.
+  it("fails an HTML render's own validation that starts after the deadline passed", async () => {
+    await withStaticPageGenerationTimeout("0.1", async () => {
+      const failures: Error[] = [];
+      const owner: PrerenderStaticShellOwner = {
+        render: null,
+        fail: (error) => failures.push(error),
+      };
+      const flight = runWithPrerenderStaticShellOwner(owner, () =>
+        beginPrerenderStaticShellRender("/page"),
+      );
+      if (!flight) throw new Error("expected a static shell render");
+      runInPrerenderStaticShellRender(flight, () => {
+        // A hole inside <Suspense>: the Flight render aborts once quiet.
+        void suspendForPrerenderStaticShell<void>("connection()")?.catch(() => {});
+      });
+      expect(await aborted(flight, 2_000)).toBe(true);
+      // The deadline passes before SSR starts the HTML render.
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(failures).toEqual([]);
+      const html = beginHtml(owner);
+      html.render(undefined, () =>
+        trackPrerenderStaticShellModuleLoad(new Promise<never>(() => {})),
+      );
+      const htmlRender = flight.htmlRenders[0];
+      if (!htmlRender) throw new Error("expected the HTML render's own validation");
+      expect(await aborted(htmlRender, 500)).toBe(true);
+      expect(failures.map((error) => error.message)).toEqual([
+        expect.stringContaining("Failed to build /page because it took more than 0.1 seconds"),
+      ]);
+      disposePrerenderStaticShellOwner(owner);
+    });
+  });
+
+  // The metadata read's bailout belongs to the request: a boundary document
+  // (`not-found.tsx`) that replaces the page's render while generateMetadata()
+  // is still pending ends the prerender as dynamic, as the page's render would.
+  it("runs a metadata read's held bailout at the deadline after a boundary document replaces the page's render", async () => {
+    await withStaticPageGenerationTimeout("0.2", async () => {
+      const failures: Error[] = [];
+      const owner: PrerenderStaticShellOwner = {
+        render: null,
+        fail: (error) => failures.push(error),
+      };
+      const page = runWithPrerenderStaticShellOwner(owner, () =>
+        beginPrerenderStaticShellRender("/page"),
+      );
+      if (!page) throw new Error("expected a static shell render");
+      let bailouts = 0;
+      runInPrerenderStaticShellRender(page, () => {
+        void runOutsidePrerenderStaticShellRender(async () => {
+          deferPrerenderStaticShellRequestApiBailout(() => bailouts++);
+          await new Promise<never>(() => {});
+        });
+      });
+      const boundary = runWithPrerenderStaticShellOwner(owner, continuePrerenderStaticShellRender);
+      if (!boundary) throw new Error("expected the boundary document's validation");
+      runInPrerenderStaticShellRender(boundary, () => {
+        // The boundary waits on tracked work that never settles.
+        void trackPrerenderStaticShellTask(() => new Promise<void>(() => {}));
+      });
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      expect(bailouts).toBe(1);
+      expect(failures).toEqual([]);
+      disposePrerenderStaticShellOwner(owner);
+    });
+  });
+
+  it("runs a metadata read's held bailout once a boundary document that replaced the page's render goes quiet", async () => {
+    const { owner, render: page } = startRender();
+    let bailouts = 0;
+    runInPrerenderStaticShellRender(page, () => {
+      void runOutsidePrerenderStaticShellRender(async () => {
+        deferPrerenderStaticShellRequestApiBailout(() => bailouts++);
+        await new Promise<never>(() => {});
+      });
+    });
+    const boundary = runWithPrerenderStaticShellOwner(owner, continuePrerenderStaticShellRender);
+    if (!boundary) throw new Error("expected the boundary document's validation");
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(bailouts).toBe(1);
+    expect(boundary.abortController.signal.aborted).toBe(false);
+    disposePrerenderStaticShellOwner(owner);
+  });
+
   // `staticPageGenerationTimeout: Infinity` leaves no deadline to wake a held
   // bailout while a generateViewport() call never settles: the read ends the
   // prerender as dynamic at once, as it does outside the validation.
@@ -577,8 +664,8 @@ describe("prerender static shell validation", () => {
         void runOutsidePrerenderStaticShellRender(() => new Promise<never>(() => {}));
       });
       expect(returned).toBe(bailout);
-      expect(render.requestDataBailout).toBeNull();
-      expect(render.requestDataWaits.size).toBe(0);
+      expect(owner.requestDataBailout ?? null).toBeNull();
+      expect(owner.requestDataWaits?.size ?? 0).toBe(0);
       disposePrerenderStaticShellOwner(owner);
     });
   });

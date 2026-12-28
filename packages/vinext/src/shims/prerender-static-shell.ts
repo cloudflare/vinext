@@ -74,16 +74,6 @@ export type PrerenderStaticShellRender = {
   readonly htmlRenders: PrerenderStaticShellRender[];
   /** Fails the owning prerender (see `PrerenderStaticShellOwner.fail`). */
   readonly fail: (error: Error) => void;
-  /**
-   * `generateMetadata()` or `generateViewport()` calls still pending after
-   * reading request data (see `deferPrerenderStaticShellRequestApiBailout`).
-   */
-  readonly requestDataWaits: Set<PrerenderStaticShellOutsideWork>;
-  /**
-   * The prerender's bailout for the first request data read in
-   * `generateMetadata()` or `generateViewport()`, which the validation holds.
-   */
-  requestDataBailout: (() => void) | null;
 };
 
 /**
@@ -91,7 +81,7 @@ export type PrerenderStaticShellRender = {
  * page's Flight render (see `runOutsidePrerenderStaticShellRender`).
  */
 type PrerenderStaticShellOutsideWork = {
-  readonly render: PrerenderStaticShellRender;
+  readonly owner: PrerenderStaticShellOwner;
   /** The tracked task the render waits on the call with. */
   readonly task: PrerenderStaticShellTask | undefined;
   /** Whether the call read request data. */
@@ -110,7 +100,30 @@ export type PrerenderStaticShellOwner = {
   deadlineStarted?: boolean;
   /** The request's one deadline, while it runs. Set by the validation. */
   deadlineTimer?: ReturnType<typeof setTimeout> | null;
+  /**
+   * The deadline's length once it passed, while it still bounds the request:
+   * a validation that starts afterwards, such as the HTML render's own, fails
+   * at once. Set by the validation.
+   */
+  deadlineExpiredSeconds?: number | null;
+  /**
+   * `generateMetadata()` or `generateViewport()` calls still pending after
+   * reading request data (see `deferPrerenderStaticShellRequestApiBailout`).
+   * Held by the request, not a render: a boundary document that replaces the
+   * page's render inherits them. Set by the validation.
+   */
+  requestDataWaits?: Set<PrerenderStaticShellOutsideWork>;
+  /**
+   * The prerender's bailout for the first request data read in
+   * `generateMetadata()` or `generateViewport()`, which the validation holds.
+   * Set by the validation.
+   */
+  requestDataBailout?: (() => void) | null;
 };
+
+function requestDataWaitCount(owner: PrerenderStaticShellOwner): number {
+  return owner.requestDataWaits?.size ?? 0;
+}
 
 const ownerAls = getOrCreateAls<PrerenderStaticShellOwner>("vinext.prerenderStaticShell.owner.als");
 const renderAls = getOrCreateAls<PrerenderStaticShellRender>(
@@ -208,6 +221,10 @@ export function beginPrerenderStaticShellRender(route: string): PrerenderStaticS
   if (owner.render) endOwnerRenders(owner);
   const render = createRender(route, owner);
   owner.render = render;
+  // It also inherits a metadata read's held bailout, which it runs once it
+  // goes quiet or at the deadline, as the page's render would have.
+  scheduleAbortCheck(render);
+  failIfPastDeadline(render);
   return render;
 }
 
@@ -224,8 +241,6 @@ function createRender(route: string, owner: PrerenderStaticShellOwner): Prerende
     pendingTasks: 0,
     abortTimer: null,
     htmlRenders: [],
-    requestDataWaits: new Set(),
-    requestDataBailout: null,
   };
 }
 
@@ -294,9 +309,18 @@ export function notePrerenderStaticShellActivity(render: PrerenderStaticShellRen
   render.activity++;
 }
 
+/**
+ * The `generateMetadata()` or `generateViewport()` calls that read request
+ * data and still hold the render up. Only the request's current Flight render
+ * holds them: the HTML render's own validation doesn't.
+ */
+function heldRequestDataWaits(render: PrerenderStaticShellRender): number {
+  return render.owner.render === render ? requestDataWaitCount(render.owner) : 0;
+}
+
 function scheduleAbortCheck(render: PrerenderStaticShellRender): void {
   if (
-    (!render.hasHole && render.requestDataWaits.size === 0) ||
+    (!render.hasHole && heldRequestDataWaits(render) === 0) ||
     render.pendingTasks > 0 ||
     render.abortTimer !== null ||
     !isRenderValidating(render)
@@ -315,8 +339,8 @@ function scheduleAbortCheck(render: PrerenderStaticShellRender): void {
     // A `generateMetadata()` or `generateViewport()` call that read request
     // data still holds the render up: its read ends the prerender as dynamic,
     // as it does outside the validation.
-    if (render.requestDataWaits.size > 0) {
-      runRequestDataBailout(render);
+    if (heldRequestDataWaits(render) > 0) {
+      runRequestDataBailout(render.owner);
       return;
     }
     if (!render.hasHole) return;
@@ -338,9 +362,10 @@ function scheduleAbortCheck(render: PrerenderStaticShellRender): void {
  * absolute: it starts once per request, is never restarted, and also bounds
  * the validations that follow the page's render (the HTML render's own, a
  * boundary document's). A render still validating when it passes fails the
- * route. vinext bounds nothing else in a prerender, so the deadline starts
- * only once the validation could hold the build. Returns whether a deadline
- * is running.
+ * route, and so does one that starts validating afterwards (see
+ * `failIfPastDeadline`). vinext bounds nothing else in a prerender, so the
+ * deadline starts only once the validation could hold the build. Returns
+ * whether a deadline is running.
  */
 function startDeadline(render: PrerenderStaticShellRender): boolean {
   const owner = render.owner;
@@ -353,40 +378,56 @@ function startDeadline(render: PrerenderStaticShellRender): boolean {
   if (!(ms >= 0 && ms <= 2_147_483_647)) return false;
   owner.deadlineTimer = setTimeout(() => {
     owner.deadlineTimer = null;
-    const current = owner.render;
-    if (!current) return;
-    const validating = [current, ...current.htmlRenders].filter(isRenderValidating);
-    if (validating.length === 0) return;
-    // A request data read in `generateMetadata()` or `generateViewport()`
-    // ends the prerender as dynamic, as it does outside the validation, when
-    // that call still holds the render up or no hole opened. This holds
-    // whatever the body waits on, tracked work or work the render can't see,
-    // such as a promise that never settles, which leaves no task pending.
-    if (
-      isRenderValidating(current) &&
-      current.requestDataBailout &&
-      (current.requestDataWaits.size > 0 || !current.hasHole)
-    ) {
-      runRequestDataBailout(current);
-      return;
-    }
-    current.fail(createStaticShellTimeoutError(current.route, seconds));
-    for (const render of validating) render.abortController.abort(new PrerenderStaticShellAbort());
+    owner.deadlineExpiredSeconds = seconds;
+    expireDeadline(owner, seconds);
   }, ms);
   return true;
 }
 
+/**
+ * Fails a validation that starts after the request's deadline passed, such as
+ * the HTML render's own once the Flight render was aborted: Next.js's timer
+ * bounds the whole page export, so nothing that follows waits again.
+ */
+function failIfPastDeadline(render: PrerenderStaticShellRender): void {
+  const seconds = render.owner.deadlineExpiredSeconds;
+  if (seconds != null) expireDeadline(render.owner, seconds);
+}
+
+function expireDeadline(owner: PrerenderStaticShellOwner, seconds: number): void {
+  const current = owner.render;
+  if (!current) return;
+  const validating = [current, ...current.htmlRenders].filter(isRenderValidating);
+  if (validating.length === 0) return;
+  // A request data read in `generateMetadata()` or `generateViewport()`
+  // ends the prerender as dynamic, as it does outside the validation, when
+  // that call still holds the render up or no hole opened. This holds
+  // whatever the body waits on, tracked work or work the render can't see,
+  // such as a promise that never settles, which leaves no task pending.
+  if (
+    isRenderValidating(current) &&
+    owner.requestDataBailout &&
+    (requestDataWaitCount(owner) > 0 || !current.hasHole)
+  ) {
+    runRequestDataBailout(owner);
+    return;
+  }
+  current.fail(createStaticShellTimeoutError(current.route, seconds));
+  for (const render of validating) render.abortController.abort(new PrerenderStaticShellAbort());
+}
+
 /** Runs the held bailout of a request data read in metadata (see `deferPrerenderStaticShellRequestApiBailout`). */
-function runRequestDataBailout(render: PrerenderStaticShellRender): void {
-  const bailout = render.requestDataBailout;
-  render.requestDataBailout = null;
-  render.requestDataWaits.clear();
+function runRequestDataBailout(owner: PrerenderStaticShellOwner): void {
+  const bailout = owner.requestDataBailout;
+  owner.requestDataBailout = null;
+  owner.requestDataWaits?.clear();
   // The prerender ends as dynamic: nothing is left to bound.
-  clearDeadline(render.owner);
+  clearDeadline(owner);
   bailout?.();
 }
 
 function clearDeadline(owner: PrerenderStaticShellOwner): void {
+  owner.deadlineExpiredSeconds = null;
   if (owner.deadlineTimer == null) return;
   clearTimeout(owner.deadlineTimer);
   owner.deadlineTimer = null;
@@ -613,6 +654,7 @@ export function beginPrerenderStaticShellHtml(): PrerenderStaticShellHtml | null
         // the Flight render was aborted: a fresh validation of its own.
         render = createRender(flight.route, flight.owner);
         flight.htmlRenders.push(render);
+        failIfPastDeadline(render);
       }
       scheduleAbortCheck(render);
       const abortSignal = render.abortController.signal;
@@ -703,8 +745,9 @@ export function runOutsidePrerenderStaticShellRender<T>(fn: () => Promise<T>): P
   // Inside a cache scope, nothing is tracked (see `trackPrerenderStaticShellTask`).
   if (isInsideAnyCacheScope()) return renderAls.exit(fn);
   return trackPrerenderStaticShellTask(() => {
+    const owner = render.owner;
     const work: PrerenderStaticShellOutsideWork = {
-      render,
+      owner,
       task: taskStackAls.getStore()?.at(-1),
       readRequestData: false,
       done: false,
@@ -713,9 +756,12 @@ export function runOutsidePrerenderStaticShellRender<T>(fn: () => Promise<T>): P
       .exit(() => outsideWorkAls.run(work, fn))
       .finally(() => {
         work.done = true;
-        if (render.requestDataWaits.delete(work)) {
-          render.activity++;
-          scheduleAbortCheck(render);
+        // The request's current render, which may have replaced the one the
+        // call started beside (a boundary document).
+        const current = owner.render;
+        if (owner.requestDataWaits?.delete(work) && current) {
+          current.activity++;
+          scheduleAbortCheck(current);
         }
       });
   });
@@ -748,15 +794,18 @@ export function deferPrerenderStaticShellRequestApiBailout(
   bailout: () => void,
 ): (() => void) | null {
   const work = outsideWorkAls.getStore();
-  if (!work || work.done || !isRenderValidating(work.render)) return null;
+  // The request's current render holds the bailout: a boundary document may
+  // have replaced the render the call started beside.
+  const owner = work?.owner;
+  const render = owner?.render;
+  if (!work || !owner || !render || work.done || !isRenderValidating(render)) return null;
   if (work.readRequestData) return null;
-  const render = work.render;
   if (!startDeadline(render)) return bailout;
   work.readRequestData = true;
-  render.requestDataBailout ??= bailout;
-  render.requestDataWaits.add(work);
-  if (work.task) work.task.settle();
-  else scheduleAbortCheck(render);
+  owner.requestDataBailout ??= bailout;
+  (owner.requestDataWaits ??= new Set()).add(work);
+  work.task?.settle();
+  scheduleAbortCheck(render);
   return null;
 }
 
