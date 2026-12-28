@@ -40,6 +40,13 @@ type PrerenderAttemptWork = {
   bailout?: { expression: string; onBailout?: (ended: boolean) => void };
   /** Its `"use cache"` reads that haven't settled yet. */
   cacheReads: Set<Promise<void>>;
+  /**
+   * Set once a discarded attempt's cache reads have settled, before the page
+   * renders again. Its `"use cache"` calls from then on neither keep the
+   * owner's prerender open nor fail it, as Next.js's prospective render
+   * tracks them on its own cache signal.
+   */
+  detached?: boolean;
 };
 
 /**
@@ -114,9 +121,16 @@ async function readAttempt(
       setTimeout(endAttempt, 0);
     },
     trackPrerenderCacheRead(settled) {
+      if (work.detached) return;
       work.cacheReads.add(settled);
       void settled.then(() => work.cacheReads.delete(settled));
       store.trackPrerenderCacheRead?.(settled);
+    },
+    trackPrerenderCacheLookup(settled) {
+      if (!work.detached) store.trackPrerenderCacheLookup?.(settled);
+    },
+    signalPrerenderError(error) {
+      if (!work.detached) store.signalPrerenderError?.(error);
     },
   };
   const read = workUnitAsyncStorage.run(attemptStore, () =>
@@ -246,6 +260,8 @@ export async function renderAppPagePrerenderWithRetry(
     printDebugThrownValueForProspectiveRender(failure.error, options.routePattern);
   }
   await waitForAttemptCacheReads(work.cacheReads);
+  // Its `"use cache"` calls from here on stay apart from the next render's.
+  work.detached = true;
   options.resetRenderState();
   return options.render();
 }

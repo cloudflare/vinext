@@ -4012,7 +4012,10 @@ describe("app page dispatch", () => {
      * chained across immediates, once the page renders again. The second
      * render ends only once that work is done.
      */
-    async function prerenderWithLateDiscardedWork(lateWork: () => Promise<unknown>) {
+    async function prerenderWithLateDiscardedWork(
+      lateWork: () => Promise<unknown>,
+      overrides: Partial<Parameters<typeof prerender>[0]> = {},
+    ) {
       let secondRenderStarted = false;
       let lateDone!: Promise<unknown>;
       let startedLateWork!: () => void;
@@ -4041,6 +4044,7 @@ describe("app page dispatch", () => {
         },
         rscStreamWaits: (render) =>
           render === 2 ? lateWorkStarted.then(() => lateDone).then(() => {}) : undefined,
+        ...overrides,
       });
       return { lateDone, result };
     }
@@ -4083,6 +4087,93 @@ describe("app page dispatch", () => {
         expect(
           JSON.parse(result.headers.get(VINEXT_PRERENDER_CACHE_LIFE_HEADER) ?? "null"),
         ).toEqual(expect.objectContaining({ revalidate: 60 }));
+      } finally {
+        await new Promise((resolve) => server.close(resolve));
+      }
+    });
+
+    it("doesn't keep the prerender open for a discarded attempt's cache read that chained work starts later", async () => {
+      // Next.js's prospective render tracks its cache reads on its own cache
+      // signal, which its final render doesn't wait on.
+      let release!: () => void;
+      const released = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const readHeld = registerCachedFunction(async () => {
+        await released;
+        return "held";
+      }, "test:prerender-attempt:held-late-read");
+      try {
+        const outcome = await Promise.race([
+          prerenderWithLateDiscardedWork(async () => {
+            void readHeld();
+            // The read is under way once its lookup has started.
+            await new Promise((resolve) => setTimeout(resolve, 0));
+          }).then(({ result }) => result),
+          new Promise<"held open">((resolve) => setTimeout(() => resolve("held open"), 500)),
+        ]);
+
+        expect(outcome).not.toBe("held open");
+        expect(outcome).toEqual(expect.objectContaining({ renders: 2, status: 200 }));
+      } finally {
+        release();
+      }
+    });
+
+    it("keeps a failed PPR fallback shell warm-up's tagged fetch that chained work makes later out of the final render", async () => {
+      const server = createServer((_request, response) => {
+        response.end("late");
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/late`;
+      try {
+        const { lateDone, result } = await prerenderWithLateDiscardedWork(
+          async () => {
+            const response = await fetch(url, {
+              next: { tags: ["failed-warmup-late-fetch"], revalidate: 5 },
+            });
+            return response.text();
+          },
+          {
+            failingRenders: () => false,
+            failingStreams: (render) => render === 1,
+            pprFallbackShell: { fallbackParamNames: ["slug"], routePattern: "/posts/[slug]" },
+          },
+        );
+
+        expect(result.renders).toBe(2);
+        await expect(lateDone).resolves.toBe("late");
+        const tags = result.headers.get("x-next-cache-tags")?.split(",") ?? [];
+        expect(tags).toContain("kept-render");
+        expect(tags).not.toContain("failed-warmup-late-fetch");
+      } finally {
+        await new Promise((resolve) => server.close(resolve));
+      }
+    });
+
+    it("fetches anew in a PPR fallback shell's final render after its warm-up stream fails", async () => {
+      let hits = 0;
+      const server = createServer((_request, response) => {
+        hits += 1;
+        response.end(String(hits));
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/count`;
+      const fetched: Array<Promise<string>> = [];
+      try {
+        const result = await prerender({
+          failingRenders: () => false,
+          failingStreams: (render) => render === 1,
+          inPrerenderWorkUnit: true,
+          onRender() {
+            fetched.push(fetch(url, { cache: "no-store" }).then((response) => response.text()));
+          },
+          pprFallbackShell: { fallbackParamNames: ["slug"], routePattern: "/posts/[slug]" },
+          rscStreamWaits: (render) => (render === 2 ? fetched[1]?.then(() => {}) : undefined),
+        });
+
+        expect(result.renders).toBe(2);
+        await expect(Promise.all(fetched)).resolves.toEqual(["1", "2"]);
       } finally {
         await new Promise((resolve) => server.close(resolve));
       }
