@@ -562,6 +562,20 @@ export function restoreDraftModeTransition(cookieHeader: string): void {
   state.draftModeCookieHeader = cookieHeader;
 }
 
+/**
+ * A copy of `ctx` that what a render does to `ctx` (enabling draft mode, its
+ * cookie writes) leaves alone. Its cookie wrappers are made afresh over the
+ * copied cookies.
+ */
+export function copyHeadersContext(ctx: HeadersContext): HeadersContext {
+  return {
+    ...ctx,
+    cookies: new Map(ctx.cookies),
+    mutableCookies: undefined,
+    readonlyCookies: undefined,
+  };
+}
+
 /** Replace request API inputs while retaining dynamic usage and pending mutations. */
 export function replaceHeadersContext(ctx: HeadersContext): void {
   _getState().headersContext = ctx;

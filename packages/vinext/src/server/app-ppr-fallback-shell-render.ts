@@ -27,10 +27,22 @@ type AppPageProspectiveRenderToReadableStream = (
 ) => ReadableStream<Uint8Array>;
 
 export type WarmPprFallbackShellCachesOptions = {
-  element: AppPageRenderableElement;
+  /**
+   * Builds the element the warm-up renders, or the response that answers the
+   * request instead. It is built in the warm-up's own scope, so the params it
+   * holds are detached with the rest of a failed warm-up.
+   */
+  buildElement: () => Promise<{
+    element: AppPageRenderableElement | null;
+    response: Response | null;
+  }>;
   renderToReadableStream: AppPageProspectiveRenderToReadableStream;
   state: PprFallbackShellState;
 };
+
+export type WarmPprFallbackShellCachesResult =
+  | { response: Response; streamFailed?: undefined }
+  | { response: null; streamFailed: boolean };
 
 /**
  * Renders the RSC payload once to fill the caches the final render reads,
@@ -41,17 +53,23 @@ export type WarmPprFallbackShellCachesOptions = {
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/app-render.tsx
  *
  * Resolves to whether the warm-up's stream failed, so that the caller can
- * also discard the fetch state the failed render left behind. A failed
- * warm-up's later work is detached from the request and the final render.
+ * also discard the fetch state the failed render left behind, or to the
+ * response its element build answered with instead. A failed warm-up's later
+ * work is detached from the request and the final render.
  */
 export async function warmPprFallbackShellCaches(
   options: WarmPprFallbackShellCachesOptions,
-): Promise<boolean> {
+): Promise<WarmPprFallbackShellCachesResult> {
   const route = options.state.routePattern;
   const isExpectedError = (error: unknown): boolean =>
     options.state.abortController.signal.aborted || isPprFallbackShellAbortError(error);
-  const renderWarmup = () =>
-    options.renderToReadableStream(options.element, {
+  const renderWarmup = async (): Promise<
+    | { response: Response; stream?: undefined }
+    | { response: null; stream: ReadableStream<Uint8Array> }
+  > => {
+    const built = await options.buildElement();
+    if (built.response) return { response: built.response };
+    const stream = options.renderToReadableStream(built.element, {
       signal: options.state.abortController.signal,
       onError(error) {
         const digest = getDigestForWellKnownError(error);
@@ -67,6 +85,8 @@ export async function warmPprFallbackShellCaches(
         return undefined;
       },
     });
+    return { response: null, stream };
+  };
   // The warm-up shares the request's state, fallback shell state and
   // prerender work unit, unless its stream fails and it is discarded.
   let detached = false;
@@ -99,7 +119,9 @@ export async function warmPprFallbackShellCaches(
     detachFallbackShellState = run.detach;
     return run.result;
   });
-  const warmupStream = warmup.result;
+  const started = await warmup.result;
+  if (started.response) return { response: started.response };
+  const warmupStream = started.stream;
   let streamFailed = false;
   const warmupDrain = readAppPageBinaryStream(warmupStream).catch((error: unknown) => {
     if (isExpectedError(error)) return;
@@ -125,5 +147,5 @@ export async function warmPprFallbackShellCaches(
     }
     preparePprFallbackShellFinalRender(options.state);
   }
-  return streamFailed;
+  return { response: null, streamFailed };
 }

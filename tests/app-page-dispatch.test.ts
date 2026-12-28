@@ -48,6 +48,7 @@ import {
   getPprFallbackShellState,
   type PprFallbackShellState,
 } from "../packages/vinext/src/shims/ppr-fallback-shell.js";
+import { makeThenableParams } from "../packages/vinext/src/shims/thenable-params.js";
 import {
   runWithExecutionContext,
   type ExecutionContextLike,
@@ -3639,6 +3640,7 @@ describe("app page dispatch", () => {
       hangingStreams?: (render: number) => boolean;
       /** Runs the dispatch in the prerender's work unit, as the prerender server does. */
       inPrerenderWorkUnit?: boolean;
+      buildPageElement?: CreateDispatchOptionsOverrides["buildPageElement"];
     }) {
       vi.stubEnv("VINEXT_PRERENDER", "1");
       const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -3678,6 +3680,7 @@ describe("app page dispatch", () => {
             return createStream(["<html>page</html>"]);
           },
         }),
+        buildPageElement: options.buildPageElement,
         pprFallbackShell: options.pprFallbackShell,
         pprRuntime: "pprRuntime" in options ? options.pprRuntime : appPagePprRuntime,
         renderToReadableStream(_element, renderOptions) {
@@ -4232,6 +4235,40 @@ describe("app page dispatch", () => {
       }
     });
 
+    it("doesn't let a failed PPR fallback shell warm-up's params, read later, mark the final render dynamic", async () => {
+      // The warm-up's params are built before it renders. A fallback param
+      // its chained work reads once the final render runs belongs to the
+      // discarded warm-up, not to the final render's fallback shell.
+      let warmupParams: { slug: string } | undefined;
+      let finalState: PprFallbackShellState | null = null;
+      let finalHasDynamicBoundary: boolean | undefined;
+      await prerenderWithLateDiscardedWork(
+        async () => {
+          try {
+            void warmupParams?.slug;
+          } catch {
+            // A fallback param suspends by throwing its hanging promise.
+          }
+          finalHasDynamicBoundary = finalState?.hasDynamicBoundary;
+        },
+        {
+          async buildPageElement() {
+            warmupParams ??= makeThenableParams({ slug: "[slug]" });
+            return React.createElement("main", null, "page");
+          },
+          failingRenders: () => false,
+          failingStreams: (render) => render === 1,
+          onRender(render) {
+            if (render === 2) finalState = getPprFallbackShellState();
+          },
+          pprFallbackShell: { fallbackParamNames: ["slug"], routePattern: "/posts/[slug]" },
+        },
+      );
+
+      expect(finalState).toEqual(expect.objectContaining({ phase: "final" }));
+      expect(finalHasDynamicBoundary).toBe(false);
+    });
+
     it("fetches anew in a PPR fallback shell's final render after its warm-up stream fails", async () => {
       let hits = 0;
       const server = createServer((_request, response) => {
@@ -4258,6 +4295,29 @@ describe("app page dispatch", () => {
       } finally {
         await new Promise((resolve) => server.close(resolve));
       }
+    });
+
+    it("starts the render after a discarded attempt from the request's headers context as it was before the attempt", async () => {
+      // Next.js's final render has its own prerender store, so draft mode a
+      // discarded prospective render enabled doesn't reach it.
+      let enabled: Promise<void> | undefined;
+      let secondRenderDraftMode: Promise<boolean> | undefined;
+      const result = await prerender({
+        failingRenders: (render) => render === 1,
+        inPrerenderWorkUnit: true,
+        onRender(render) {
+          if (render === 1) {
+            enabled = draftMode().then((mode) => mode.enable());
+          } else {
+            secondRenderDraftMode = draftMode().then((mode) => mode.isEnabled);
+          }
+        },
+        rscStreamWaits: (render) => (render === 1 ? enabled : undefined),
+      });
+
+      expect(result.renders).toBe(2);
+      await expect(enabled).resolves.toBeUndefined();
+      await expect(secondRenderDraftMode).resolves.toBe(false);
     });
 
     it("fetches anew in the render after a discarded attempt instead of reusing its memoized fetch", async () => {

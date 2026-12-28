@@ -15,6 +15,7 @@ import type { PprFallbackShellState } from "vinext/shims/ppr-fallback-shell";
 import {
   consumeDynamicUsage,
   consumeInvalidDynamicUsageError,
+  copyHeadersContext,
   getActiveDraftModeState,
   getAndClearPendingCookies,
   getDraftModeCookieHeader,
@@ -51,7 +52,10 @@ import {
 } from "vinext/shims/fetch-cache";
 import type { AppOutgoingElements } from "./app-elements.js";
 import type { AppPagePprFallbackCacheShell } from "./app-ppr-fallback-shell.js";
-import type { WarmPprFallbackShellCachesOptions } from "./app-ppr-fallback-shell-render.js";
+import type {
+  WarmPprFallbackShellCachesOptions,
+  WarmPprFallbackShellCachesResult,
+} from "./app-ppr-fallback-shell-render.js";
 import {
   resolveAppPageLayoutHttpAccessBoundary,
   resolveAppPageRootHttpAccessBoundaryTreePosition,
@@ -381,8 +385,11 @@ export type AppPagePprRuntime<TRoute extends AppPageDispatchRoute> = {
     isForceStatic: boolean,
     isForceDynamic: boolean,
   ): Promise<Response | null>;
-  /** Resolves to whether the warm-up render's stream failed. */
-  warm(options: WarmPprFallbackShellCachesOptions): Promise<boolean>;
+  /**
+   * Resolves to whether the warm-up render's stream failed, or to the
+   * response its element build answered with.
+   */
+  warm(options: WarmPprFallbackShellCachesOptions): Promise<WarmPprFallbackShellCachesResult>;
 };
 
 export type AppPagePprState = PprFallbackShellState;
@@ -1953,17 +1960,17 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
 
   const fallbackShellState = options.pprRuntime?.getState() ?? null;
   if (fallbackShellState && process.env.VINEXT_PRERENDER === "1" && !options.isRscRequest) {
-    const warmupBuildResult = await buildCurrentPageElement();
-    if (warmupBuildResult.response) {
-      return warmupBuildResult.response;
-    }
-    // The warm-up reads and writes the request's state, unless its stream
-    // fails and it is discarded.
-    const warmupStreamFailed = await options.pprRuntime!.warm({
-      element: warmupBuildResult.element,
+    // The warm-up builds its element and renders it with the request's
+    // state, unless its stream fails and it is discarded.
+    const warmup = await options.pprRuntime!.warm({
+      buildElement: buildCurrentPageElement,
       renderToReadableStream: options.renderToReadableStream,
       state: fallbackShellState,
     });
+    if (warmup.response) {
+      return warmup.response;
+    }
+    const warmupStreamFailed = warmup.streamFailed;
     discardAppPageRenderState();
     if (warmupStreamFailed) {
       // The final render runs after a failed warm-up too, so it records its
@@ -2169,7 +2176,10 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     !options.isRscRequest &&
     activeFallbackShellState === null
   ) {
-    const headersContext = getHeadersContext();
+    // What the attempt does to the request's headers context, such as
+    // enabling draft mode, stays out of the next render's copy.
+    const attemptHeadersContext = getHeadersContext();
+    const headersContext = attemptHeadersContext && copyHeadersContext(attemptHeadersContext);
     const { renderAppPagePrerenderWithRetry } = await import("./app-page-prerender-retry.js");
     return renderAppPagePrerenderWithRetry({
       render: renderResponse,
@@ -2180,9 +2190,9 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
         discardCollectedFetchTags();
         discardFetchDedupeEntries();
         setCurrentFetchRevalidate(currentRevalidateSeconds);
-        // The discarded attempt may have cleared the request's context once
-        // its document was read. Setting it again also resets the render's
-        // dynamic usage.
+        // The discarded attempt may have changed or cleared the request's
+        // context. Setting its copy from before the attempt also resets the
+        // render's dynamic usage.
         if (headersContext) setHeadersContext(headersContext);
         setRootParams(renderRootParams ?? null);
       },
