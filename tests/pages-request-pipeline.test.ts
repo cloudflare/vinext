@@ -256,6 +256,65 @@ describe("trailing slash normalization", () => {
   });
 });
 
+describe("i18n root locale detection", () => {
+  const i18nConfig = { locales: ["en", "fr"], defaultLocale: "en" };
+  const localeHintCases: Array<{ label: string; headers: Record<string, string> }> = [
+    {
+      label: "Accept-Language",
+      headers: { "accept-language": "fr-FR,fr;q=0.9,en;q=0.8" },
+    },
+    { label: "NEXT_LOCALE cookie", headers: { cookie: "NEXT_LOCALE=fr" } },
+  ];
+
+  it.each(localeHintCases)(
+    "answers the root locale redirect before middleware, config headers, and rendering ($label)",
+    async ({ headers }) => {
+      const runMiddleware = makeMiddleware({});
+      const renderPage = makeRenderPage();
+      const result = await runPagesRequest(
+        makeRequest("/", headers),
+        baseDeps({
+          i18nConfig,
+          configHeaders: [{ source: "/:path*", headers: [{ key: "x-config-header", value: "1" }] }],
+          runMiddleware,
+          renderPage,
+        }),
+      );
+
+      expect(result.type).toBe("response");
+      if (result.type !== "response") return;
+      expect(result.response.status).toBe(307);
+      expect(result.response.headers.get("location")).toBe("/fr");
+      expect(result.response.headers.get("x-config-header")).toBeNull();
+      expect(runMiddleware).not.toHaveBeenCalled();
+      expect(renderPage).not.toHaveBeenCalled();
+    },
+  );
+
+  it("still renders the default-locale root without a locale hint", async () => {
+    const renderPage = makeRenderPage();
+    const result = await runPagesRequest(makeRequest("/"), baseDeps({ i18nConfig, renderPage }));
+
+    expect(result.type).toBe("response");
+    if (result.type !== "response") return;
+    expect(result.response.status).toBe(200);
+    expect(renderPage).toHaveBeenCalledOnce();
+  });
+
+  it("does not redirect a Pages data request normalized to the root", async () => {
+    const renderPage = makeRenderPage();
+    const result = await runPagesRequest(
+      makeRequest("/", { "accept-language": "fr" }),
+      baseDeps({ i18nConfig, isDataReq: true, isDataRequest: true, renderPage }),
+    );
+
+    expect(result.type).toBe("response");
+    if (result.type !== "response") return;
+    expect(result.response.status).toBe(200);
+    expect(renderPage).toHaveBeenCalledOnce();
+  });
+});
+
 // Ported from Next.js: test/e2e/skip-trailing-slash-redirect/index.test.ts
 // https://github.com/vercel/next.js/blob/canary/test/e2e/skip-trailing-slash-redirect/index.test.ts
 describe("skipTrailingSlashRedirect", () => {

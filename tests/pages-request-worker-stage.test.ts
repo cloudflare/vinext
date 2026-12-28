@@ -980,6 +980,51 @@ describe("Pages Worker request stage", () => {
     expect(local.headers.get("X-Vinext-Cache")).toBeNull();
   });
 
+  // Issue #5577: the root locale redirect depends on request headers and the
+  // cookie, so it must answer before the shared response stage can replay a
+  // cached default-locale root page.
+  it("answers the root locale redirect before consulting the shared response stage", async () => {
+    const stored = new Map<string, string>();
+    const dispatch = vi.fn<DispatchWorkerResponseStage>(async (request) => {
+      const pathname = new URL(request.url).pathname;
+      let body = stored.get(pathname);
+      if (body === undefined) {
+        body = "default locale root";
+        stored.set(pathname, body);
+      }
+      return new Response(body, { status: 200 });
+    });
+
+    const plain = await handleRequestStage(
+      new Request("https://example.com/"),
+      undefined,
+      undefined,
+      dispatch,
+    );
+    expect(plain.status).toBe(200);
+    await expect(plain.text()).resolves.toBe("default locale root");
+    expect(dispatch).toHaveBeenCalledTimes(1);
+
+    const localeHints: Array<Record<string, string>> = [
+      { "accept-language": "fr-FR,fr;q=0.9,en;q=0.8" },
+      { cookie: "NEXT_LOCALE=fr" },
+    ];
+    for (const headers of localeHints) {
+      const redirected = await handleRequestStage(
+        new Request("https://example.com/", { headers }),
+        undefined,
+        undefined,
+        dispatch,
+      );
+      expect(redirected.status).toBe(307);
+      expect(redirected.headers.get("location")).toBe("/fr");
+      expect(redirected.headers.get("x-vinext-cache")).toBe("BYPASS");
+    }
+
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(mocks.runMiddleware).toHaveBeenCalledTimes(1);
+  });
+
   // Issue #4705: each phase's external rewrite proxies in the request stage.
   it.each(["beforeFiles", "afterFiles", "fallback"] as const)(
     "labels a next.config %s external rewrite BYPASS",

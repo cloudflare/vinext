@@ -56,6 +56,8 @@ import {
 import {
   detectPathnameLocale,
   extractLocaleFromUrl,
+  getLocaleRedirect,
+  markLocaleRedirect,
   normalizeDefaultLocalePathname,
   stripI18nLocaleForApiRoute,
 } from "./pages-i18n.js";
@@ -508,8 +510,9 @@ export type PagesPipelineResult =
   // passthrough responses (middleware short-circuits, external proxies, redirects),
   // which Node sends verbatim without injecting a Content-Type — matching the
   // pre-refactor behavior.
-  // `configAnswered`: a next.config redirect or external rewrite answered the
-  // request itself, so no page or API route ran.
+  // `configAnswered`: a next.config redirect, root locale-detection redirect,
+  // or external rewrite answered the request itself, so no page or API route
+  // ran.
   // `cacheControlFinal`: the response's Cache-Control is set after
   // middleware's, as Next.js does for its plain-text 404, so a request stage
   // must not put its own policy back over it.
@@ -618,6 +621,35 @@ export async function runPagesRequest(
         : normalizeTrailingSlash(pathname, hadBasePath ? basePath : "", trailingSlash, search);
     if (trailingSlashRedirect) {
       return { type: "response", response: trailingSlashRedirect };
+    }
+  }
+
+  // Next.js answers the root locale-detection redirect in router-server.ts
+  // before config redirects, middleware, routing, and any response cache.
+  // Running it here keeps a cached default-locale page from hiding the redirect
+  // from later requests whose headers or cookie name another locale.
+  if (i18nConfig && !isDataReq && !isDataRequest && pathname === "/") {
+    const redirectUrl = getLocaleRedirect({
+      headers: request.headers,
+      nextConfig: {
+        basePath,
+        i18n: i18nConfig,
+        trailingSlash,
+      },
+      urlParsed: {
+        hostname: url.hostname,
+        pathname,
+        search,
+      },
+    });
+    if (redirectUrl) {
+      return {
+        type: "response",
+        response: markLocaleRedirect(
+          new Response(null, { status: 307, headers: { Location: redirectUrl } }),
+        ),
+        configAnswered: true,
+      };
     }
   }
 
