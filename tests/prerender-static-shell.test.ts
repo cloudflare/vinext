@@ -533,6 +533,40 @@ describe("prerender static shell validation", () => {
     }
   });
 
+  it("runs a metadata read's held bailout beside a viewport call that never settles", async () => {
+    const previous = process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT;
+    process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT = "0.2";
+    try {
+      const failures: Error[] = [];
+      const owner: PrerenderStaticShellOwner = {
+        render: null,
+        fail: (error) => failures.push(error),
+      };
+      const render = runWithPrerenderStaticShellOwner(owner, () =>
+        beginPrerenderStaticShellRender("/page"),
+      );
+      if (!render) throw new Error("expected a static shell render");
+      let bailouts = 0;
+      runInPrerenderStaticShellRender(render, () => {
+        // As the head starts them together: generateMetadata() reads request
+        // data and hangs, generateViewport() hangs without reading any.
+        void runOutsidePrerenderStaticShellRender(async () => {
+          deferPrerenderStaticShellRequestApiBailout(() => bailouts++);
+          await new Promise<never>(() => {});
+        });
+        void runOutsidePrerenderStaticShellRender(() => new Promise<never>(() => {}));
+      });
+      expect(render.pendingTasks).toBe(1);
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      expect(bailouts).toBe(1);
+      expect(failures).toEqual([]);
+      disposePrerenderStaticShellOwner(owner);
+    } finally {
+      if (previous === undefined) delete process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT;
+      else process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT = previous;
+    }
+  });
+
   // Next.js runs an unstable_cache callback in an `unstable-cache` work unit,
   // where `getCacheSignal()` is null and none of the `prerender` cases of
   // use-cache-wrapper.ts apply: a `"use cache"` call made there neither holds
