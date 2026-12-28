@@ -3,6 +3,7 @@ import {
   type PrerenderStore,
 } from "vinext/shims/internal/work-unit-async-storage";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
+import { runWithDetachableRequestContext } from "vinext/shims/unified-request-context";
 import { copyLinkHeaderProvenance } from "./app-response-header-provenance.js";
 import { preserveFullyBufferedBodyMetadata } from "./fully-buffered-response.js";
 import { isReactLargeShellError } from "./react-large-shell-error.js";
@@ -39,8 +40,6 @@ type PrerenderAttemptWork = {
   bailout?: { expression: string; onBailout?: (ended: boolean) => void };
   /** Its `"use cache"` reads that haven't settled yet. */
   cacheReads: Set<Promise<void>>;
-  /** Set once the attempt is discarded, for its work unit to report. */
-  discarded: boolean;
 };
 
 /**
@@ -48,9 +47,9 @@ type PrerenderAttemptWork = {
  * didn't wait on, as Next.js awaits `cacheSignal.cacheReady()` before its
  * final render, so the next render finds what they fill. Like the owner's
  * wait, a read started by work a settled one resumes still counts. Each fill
- * settles by its timeout at the latest. A read the attempt starts later, such
- * as by work React chains across immediates, can't reach the next render:
- * the attempt's work unit reports it discarded.
+ * settles by its timeout at the latest. What the attempt does later, such as
+ * by work React chains across immediates, can't reach the next render: its
+ * request context is detached by then.
  */
 async function waitForAttemptCacheReads(reads: Set<Promise<void>>): Promise<void> {
   for (;;) {
@@ -119,7 +118,6 @@ async function readAttempt(
       void settled.then(() => work.cacheReads.delete(settled));
       store.trackPrerenderCacheRead?.(settled);
     },
-    isPrerenderAttemptDiscarded: () => work.discarded,
   };
   const read = workUnitAsyncStorage.run(attemptStore, () =>
     readResponse(render, () => controller.abort()),
@@ -187,13 +185,17 @@ export async function renderAppPagePrerenderWithRetry(
   };
   const workUnit = workUnitAsyncStorage.getStore();
   const store = workUnit?.type === "prerender" ? workUnit : undefined;
-  const work: PrerenderAttemptWork = { cacheReads: new Set(), discarded: false };
+  const work: PrerenderAttemptWork = { cacheReads: new Set() };
   const restoreMarker = deferPrerenderSpecialErrorMarker(attempt);
   let result: PrerenderAttemptResult;
+  // The attempt reads and writes the request's state until it is discarded.
+  let detachAttempt = () => {};
   try {
-    result = await runWithPrerenderAttemptErrors(attempt, () =>
-      readAttempt(store, options.render, work),
+    const attemptRun = runWithDetachableRequestContext(() =>
+      runWithPrerenderAttemptErrors(attempt, () => readAttempt(store, options.render, work)),
     );
+    detachAttempt = attemptRun.detach;
+    result = await attemptRun.result;
   } finally {
     restoreMarker();
   }
@@ -220,10 +222,11 @@ export async function renderAppPagePrerenderWithRetry(
     return rebuildResponse(read);
   }
 
-  // Like Next.js's prospective render, which records its cache metadata on
-  // its own prerender store, a `"use cache"` call of the attempt that settles
-  // from here on leaves the request's tags, cache life and dynamic usage alone.
-  work.discarded = true;
+  // Next.js renders its prospective and final renders with separate
+  // prerender stores. What the discarded attempt's work still does from here
+  // on, such as a late `fetch()`, request API read or `"use cache"` call,
+  // leaves the request's state, which the next render starts from, alone.
+  detachAttempt();
   const printsDiscardedErrors = isBuildDebugLoggingEnabled();
   for (const entry of attempt.deferredLogs) {
     entry.release?.();

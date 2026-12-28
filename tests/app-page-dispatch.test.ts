@@ -4007,6 +4007,87 @@ describe("app page dispatch", () => {
       );
     });
 
+    /**
+     * Prerenders a page whose discarded first attempt runs `lateWork` from work
+     * chained across immediates, once the page renders again. The second
+     * render ends only once that work is done.
+     */
+    async function prerenderWithLateDiscardedWork(lateWork: () => Promise<unknown>) {
+      let secondRenderStarted = false;
+      let lateDone!: Promise<unknown>;
+      let startedLateWork!: () => void;
+      const lateWorkStarted = new Promise<void>((resolve) => {
+        startedLateWork = resolve;
+      });
+      const result = await prerender({
+        failingRenders: (render) => render === 1,
+        inPrerenderWorkUnit: true,
+        onRender(render) {
+          if (render !== 1) {
+            secondRenderStarted = true;
+            _setRequestScopedCacheLife({ revalidate: 60 });
+            addCollectedRequestTags(["kept-render"]);
+            return;
+          }
+          const step = () => {
+            if (!secondRenderStarted) {
+              setImmediate(step);
+              return;
+            }
+            lateDone = lateWork();
+            startedLateWork();
+          };
+          setImmediate(step);
+        },
+        rscStreamWaits: (render) =>
+          render === 2 ? lateWorkStarted.then(() => lateDone).then(() => {}) : undefined,
+      });
+      return { lateDone, result };
+    }
+
+    it("keeps a discarded attempt's request API read that chained work makes later out of the next render", async () => {
+      // Next.js's final render has its own prerender store, so a read in the
+      // prospective render can't make it dynamic.
+      const { result } = await prerenderWithLateDiscardedWork(async () => {
+        void headers().then(() => {});
+        // Past the read's own bookkeeping.
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+
+      expect(result.renders).toBe(2);
+      expect(result.status).toBe(200);
+      expect(result.body).toBe("<html>page</html>");
+      expect(result.headers.get("cache-control")).not.toBe("no-store, must-revalidate");
+    });
+
+    it("keeps a discarded attempt's tagged fetch that chained work makes later out of the next render", async () => {
+      const server = createServer((_request, response) => {
+        response.end("late");
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/late`;
+      try {
+        const { lateDone, result } = await prerenderWithLateDiscardedWork(async () => {
+          const response = await fetch(url, {
+            next: { tags: ["discarded-late-fetch"], revalidate: 5 },
+          });
+          return response.text();
+        });
+
+        expect(result.renders).toBe(2);
+        expect(result.status).toBe(200);
+        await expect(lateDone).resolves.toBe("late");
+        const tags = result.headers.get("x-next-cache-tags")?.split(",") ?? [];
+        expect(tags).toContain("kept-render");
+        expect(tags).not.toContain("discarded-late-fetch");
+        expect(
+          JSON.parse(result.headers.get(VINEXT_PRERENDER_CACHE_LIFE_HEADER) ?? "null"),
+        ).toEqual(expect.objectContaining({ revalidate: 60 }));
+      } finally {
+        await new Promise((resolve) => server.close(resolve));
+      }
+    });
+
     it("logs and reports an error a kept attempt reports after a request API read ended it", async () => {
       // A single render logs a slow sibling's error whenever it arrives.
       vi.stubEnv("VINEXT_PRERENDER", "1");

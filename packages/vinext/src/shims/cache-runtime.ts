@@ -133,7 +133,7 @@ const MIN_PREFETCHABLE_STALE = 30;
  */
 function excludeUnprefetchableEntry<T>(stale: number | undefined, value: T): T | Promise<T> {
   if (!isUnprefetchableInRender(stale)) return value;
-  markUseCacheDynamicUsage();
+  markDynamicUsage();
   return suspendInPprFallbackShell<T>('dynamic "use cache"') ?? value;
 }
 
@@ -193,7 +193,7 @@ async function excludeUnprefetchableRejection<R>(
     });
   } catch (error) {
     if (rejectedLife && isUnprefetchableInRender(rejectedLife.stale)) {
-      markUseCacheDynamicUsage();
+      markDynamicUsage();
       const suspended = suspendInPprFallbackShell<R>('dynamic "use cache"');
       if (suspended) return suspended;
     }
@@ -878,25 +878,9 @@ function resolveCacheLife(ctx: CacheContext): CacheLifeConfig {
 function propagateCacheLife(parentCtx: CacheContext | undefined, life: CacheLifeConfig): void {
   if (parentCtx) {
     parentCtx.nestedLifeConfigs.push(life);
-  } else if (!isInDiscardedPrerenderAttempt()) {
+  } else {
     _setRequestScopedCacheLife(life);
   }
-}
-
-/**
- * Whether the call belongs to a discarded first attempt of a page prerender
- * that renders again. Next.js's prospective render records its cache metadata
- * on its own prerender store, so what such a call settles with, even after the
- * page renders again, never reaches the request.
- */
-function isInDiscardedPrerenderAttempt(): boolean {
-  const workUnit = workUnitAsyncStorage.getStore();
-  return workUnit?.type === "prerender" && workUnit.isPrerenderAttemptDiscarded?.() === true;
-}
-
-/** Marks the render dynamic for a `"use cache"` entry it leaves out. */
-function markUseCacheDynamicUsage(): void {
-  if (!isInDiscardedPrerenderAttempt()) markDynamicUsage();
 }
 
 // ---------------------------------------------------------------------------
@@ -1808,7 +1792,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
               recordRequestScopedCacheControl(cacheControl);
             }
             if (rejected && excludesShortStale && isUnprefetchableInRender(cacheControl.stale)) {
-              markUseCacheDynamicUsage();
+              markDynamicUsage();
               const suspended = suspendInPprFallbackShell<TResult>('dynamic "use cache"');
               if (suspended) return suspended;
             }
@@ -2426,7 +2410,7 @@ function propagateCacheTagsToRequest(tags: readonly string[] | undefined): void 
     }
     return;
   }
-  if (!isInDiscardedPrerenderAttempt()) addCollectedRequestTags(tags);
+  addCollectedRequestTags(tags);
 }
 
 // ---------------------------------------------------------------------------

@@ -467,6 +467,55 @@ export function runWithUnifiedStateMutation<T>(
 }
 
 /**
+ * Run `fn` in a request context that reads and writes the current one until
+ * `detach()` is called. From then on, the work `fn` started still runs, but
+ * reads and writes a copy taken then, with its own request tags, fetch URLs,
+ * request API usage, dynamic usage latch, cookies and head content, so
+ * nothing it does reaches the request any more. Without a request context,
+ * `detach()` does nothing.
+ *
+ * For a page prerender's first attempt, which may be discarded and rendered
+ * again: Next.js renders its prospective and final renders with separate
+ * prerender stores (`prerenderToStream` in app-render.tsx).
+ *
+ * @internal
+ */
+export function runWithDetachableRequestContext<T>(fn: () => T): {
+  result: T;
+  detach: () => void;
+} {
+  const parentCtx = _als.getStore();
+  if (!parentCtx) return { result: fn(), detach() {} };
+  ensureRenderDynamicLatch(parentCtx);
+  let target: UnifiedRequestContext = parentCtx;
+  const ctx = new Proxy(parentCtx, {
+    get: (_parent, key) => Reflect.get(target, key),
+    set: (_parent, key, value) => Reflect.set(target, key, value),
+    has: (_parent, key) => Reflect.has(target, key),
+    deleteProperty: (_parent, key) => Reflect.deleteProperty(target, key),
+    defineProperty: (_parent, key, descriptor) => Reflect.defineProperty(target, key, descriptor),
+    ownKeys: () => Reflect.ownKeys(target),
+    getOwnPropertyDescriptor: (_parent, key) => Reflect.getOwnPropertyDescriptor(target, key),
+  });
+  const detach = () => {
+    if (target !== parentCtx) return;
+    target = {
+      ...parentCtx,
+      currentRequestTags: [...parentCtx.currentRequestTags],
+      dynamicFetchUrls: new Set(parentCtx.dynamicFetchUrls),
+      uncachedFetchUrls: new Set(parentCtx.uncachedFetchUrls),
+      renderRequestApiUsage: new Set(parentCtx.renderRequestApiUsage),
+      renderDynamicLatch: { dynamic: parentCtx.dynamicUsageDetected, listeners: new Set() },
+      pendingSetCookies: [...parentCtx.pendingSetCookies],
+      serverInsertedHTMLCallbacks: [...parentCtx.serverInsertedHTMLCallbacks],
+      ssrHeadChildren: [...parentCtx.ssrHeadChildren],
+      documentInitialHead: [...parentCtx.documentInitialHead],
+    };
+  };
+  return { result: _als.run(ctx, fn), detach };
+}
+
+/**
  * Bind `fn` to the current request context, so it reads this request's state
  * even when it's called from another async context, such as a response
  * stream's pull.
