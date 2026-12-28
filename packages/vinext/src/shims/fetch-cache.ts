@@ -1101,6 +1101,17 @@ export function discardCollectedFetchTags(): void {
 }
 
 /**
+ * Start the current render pass's fetch memoization afresh, as for a render
+ * that is discarded and rendered again: like Next.js's `React.cache`, it is
+ * scoped to one render pass. The discarded pass's entries are still released
+ * with the request's.
+ */
+export function discardFetchDedupeEntries(): void {
+  const state = _getState();
+  if (state.isFetchDedupeActive) state.currentFetchDedupeEntries = new Map();
+}
+
+/**
  * Get tags collected during the current render pass.
  * Useful for associating page-level cache entries with all the
  * fetch tags used during rendering.

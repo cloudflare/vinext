@@ -4088,6 +4088,35 @@ describe("app page dispatch", () => {
       }
     });
 
+    it("fetches anew in the render after a discarded attempt instead of reusing its memoized fetch", async () => {
+      // Next.js memoizes fetches with React.cache, scoped to one render pass,
+      // so its final render doesn't reuse the prospective render's response.
+      let hits = 0;
+      const server = createServer((_request, response) => {
+        hits += 1;
+        response.end(String(hits));
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/count`;
+      const fetched: Array<Promise<string>> = [];
+      try {
+        const result = await prerender({
+          failingRenders: (render) => render === 1,
+          inPrerenderWorkUnit: true,
+          onRender() {
+            fetched.push(fetch(url, { cache: "no-store" }).then((response) => response.text()));
+          },
+          rscStreamWaits: (render) => fetched[render - 1]?.then(() => {}),
+        });
+
+        expect(result.renders).toBe(2);
+        expect(result.status).toBe(200);
+        await expect(Promise.all(fetched)).resolves.toEqual(["1", "2"]);
+      } finally {
+        await new Promise((resolve) => server.close(resolve));
+      }
+    });
+
     it("logs and reports an error a kept attempt reports after a request API read ended it", async () => {
       // A single render logs a slow sibling's error whenever it arrives.
       vi.stubEnv("VINEXT_PRERENDER", "1");
