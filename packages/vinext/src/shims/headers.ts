@@ -395,10 +395,10 @@ export function preparePrerenderRequestApiBailout(
   // Next.js still reports beside dynamic metadata (`dynamic-metadata-error-route`
   // in test/e2e/app-dir/cache-components-errors). The validation holds the
   // bailout of a `generateMetadata()` or `generateViewport()` read, and runs
-  // it if that call still holds the render up once the render goes quiet.
+  // it if that call still holds the render up once the render goes quiet, or
+  // hands it back when no `staticPageGenerationTimeout` deadline could wake it.
   if (isPrerenderStaticShellValidating()) {
-    deferPrerenderStaticShellRequestApiBailout(bailout);
-    return null;
+    return deferPrerenderStaticShellRequestApiBailout(bailout);
   }
   return bailout;
 }

@@ -14,6 +14,7 @@ import {
   deferPrerenderStaticShellRequestApiBailout,
   disposePrerenderStaticShellOwner,
   isInPrerenderStaticShellRender,
+  notePrerenderStaticShellActivity,
   runInPrerenderStaticShellRender,
   runOutsidePrerenderStaticShellRender,
   runWithPrerenderStaticShellOwner,
@@ -51,6 +52,20 @@ function aborted(render: PrerenderStaticShellRender, timeoutMs: number): Promise
       resolve(true);
     });
   });
+}
+
+async function withStaticPageGenerationTimeout(
+  seconds: string,
+  fn: () => Promise<void>,
+): Promise<void> {
+  const previous = process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT;
+  process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT = seconds;
+  try {
+    await fn();
+  } finally {
+    if (previous === undefined) delete process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT;
+    else process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT = previous;
+  }
 }
 
 describe("prerender static shell validation", () => {
@@ -481,6 +496,93 @@ describe("prerender static shell validation", () => {
     }
   });
 
+  // Next.js races the whole page export against one timer (export/worker.ts):
+  // output that never stops doesn't keep restarting the deadline.
+  it("fails the route at an absolute deadline while a render beside a hole keeps streaming", async () => {
+    await withStaticPageGenerationTimeout("0.2", async () => {
+      const failures: Error[] = [];
+      const owner: PrerenderStaticShellOwner = {
+        render: null,
+        fail: (error) => failures.push(error),
+      };
+      const render = runWithPrerenderStaticShellOwner(owner, () =>
+        beginPrerenderStaticShellRender("/page"),
+      );
+      if (!render) throw new Error("expected a static shell render");
+      runInPrerenderStaticShellRender(render, () => {
+        void suspendForPrerenderStaticShell<void>("connection()")?.catch(() => {});
+      });
+      // Flight output more often than the quiet window, with no task pending.
+      const stream = setInterval(() => notePrerenderStaticShellActivity(render), 10);
+      try {
+        expect(await aborted(render, 120)).toBe(false);
+        expect(render.pendingTasks).toBe(0);
+        expect(await aborted(render, 1_000)).toBe(true);
+        expect(failures.map((error) => error.message)).toEqual([
+          expect.stringContaining("Failed to build /page because it took more than 0.2 seconds"),
+        ]);
+      } finally {
+        clearInterval(stream);
+        disposePrerenderStaticShellOwner(owner);
+      }
+    });
+  });
+
+  it("bounds the HTML render's own validation by the deadline the page's render started", async () => {
+    await withStaticPageGenerationTimeout("0.3", async () => {
+      const failures: Error[] = [];
+      const owner: PrerenderStaticShellOwner = {
+        render: null,
+        fail: (error) => failures.push(error),
+      };
+      const flight = runWithPrerenderStaticShellOwner(owner, () =>
+        beginPrerenderStaticShellRender("/page"),
+      );
+      if (!flight) throw new Error("expected a static shell render");
+      runInPrerenderStaticShellRender(flight, () => {
+        // A hole inside <Suspense>: the Flight render aborts once quiet.
+        void suspendForPrerenderStaticShell<void>("connection()")?.catch(() => {});
+      });
+      expect(await aborted(flight, 2_000)).toBe(true);
+      expect(failures).toEqual([]);
+      // The HTML render then validates on its own, and waits on a client
+      // module load that never settles.
+      const html = beginHtml(owner);
+      html.render(undefined, () =>
+        trackPrerenderStaticShellModuleLoad(new Promise<never>(() => {})),
+      );
+      const htmlRender = flight.htmlRenders[0];
+      if (!htmlRender) throw new Error("expected the HTML render's own validation");
+      expect(await aborted(htmlRender, 1_000)).toBe(true);
+      expect(failures.map((error) => error.message)).toEqual([
+        expect.stringContaining("Failed to build /page because it took more than 0.3 seconds"),
+      ]);
+      disposePrerenderStaticShellOwner(owner);
+    });
+  });
+
+  // `staticPageGenerationTimeout: Infinity` leaves no deadline to wake a held
+  // bailout while a generateViewport() call never settles: the read ends the
+  // prerender as dynamic at once, as it does outside the validation.
+  it("hands a metadata read's bailout back when no deadline can run", async () => {
+    await withStaticPageGenerationTimeout("Infinity", async () => {
+      const { owner, render } = startRender();
+      const bailout = () => {};
+      let returned: unknown;
+      runInPrerenderStaticShellRender(render, () => {
+        void runOutsidePrerenderStaticShellRender(async () => {
+          returned = deferPrerenderStaticShellRequestApiBailout(bailout);
+          await new Promise<never>(() => {});
+        });
+        void runOutsidePrerenderStaticShellRender(() => new Promise<never>(() => {}));
+      });
+      expect(returned).toBe(bailout);
+      expect(render.requestDataBailout).toBeNull();
+      expect(render.requestDataWaits.size).toBe(0);
+      disposePrerenderStaticShellOwner(owner);
+    });
+  });
+
   // vinext's prerender ends as dynamic at a `headers()` read outside the
   // validation. In generateMetadata(), the validation holds that bailout, but
   // never waits on it for good.
@@ -489,7 +591,7 @@ describe("prerender static shell validation", () => {
     let bailouts = 0;
     runInPrerenderStaticShellRender(render, () => {
       void runOutsidePrerenderStaticShellRender(async () => {
-        expect(deferPrerenderStaticShellRequestApiBailout(() => bailouts++)).toBe(true);
+        expect(deferPrerenderStaticShellRequestApiBailout(() => bailouts++)).toBeNull();
         await new Promise<never>(() => {});
       });
     });
