@@ -79,6 +79,11 @@ export type PrerenderStaticShellRender = {
    * reading request data (see `deferPrerenderStaticShellRequestApiBailout`).
    */
   readonly requestDataWaits: Set<PrerenderStaticShellOutsideWork>;
+  /**
+   * The prerender's bailout for the first request data read in
+   * `generateMetadata()` or `generateViewport()`, which the validation holds.
+   */
+  requestDataBailout: (() => void) | null;
 };
 
 /**
@@ -89,8 +94,8 @@ type PrerenderStaticShellOutsideWork = {
   readonly render: PrerenderStaticShellRender;
   /** The tracked task the render waits on the call with. */
   readonly task: PrerenderStaticShellTask | undefined;
-  /** The prerender's request data bailout, once the call read request data. */
-  bailout: (() => void) | null;
+  /** Whether the call read request data. */
+  readRequestData: boolean;
   done: boolean;
 };
 
@@ -207,6 +212,7 @@ function createRender(route: string, fail: (error: Error) => void): PrerenderSta
     abortTimer: null,
     htmlRenders: [],
     requestDataWaits: new Set(),
+    requestDataBailout: null,
   };
 }
 
@@ -293,17 +299,16 @@ function scheduleAbortCheck(render: PrerenderStaticShellRender): void {
       scheduleAbortCheck(render);
       return;
     }
-    clearDeadline(render);
     // A `generateMetadata()` or `generateViewport()` call that read request
     // data still holds the render up: its read ends the prerender as dynamic,
     // as it does outside the validation.
-    const [waiting] = render.requestDataWaits;
-    if (waiting?.bailout) {
-      render.requestDataWaits.clear();
-      waiting.bailout();
+    if (render.requestDataWaits.size > 0) {
+      clearDeadline(render);
+      runRequestDataBailout(render);
       return;
     }
     if (!render.hasHole) return;
+    clearDeadline(render);
     // Like Next.js's prerender, which stops at its abort signal, the render
     // ends here in one step: React marks every waiting task aborted at once.
     render.abortController.abort(new PrerenderStaticShellAbort());
@@ -332,9 +337,25 @@ function startDeadline(render: PrerenderStaticShellRender): void {
       startDeadline(render);
       return;
     }
+    // A request data read in `generateMetadata()` or `generateViewport()`
+    // ends the prerender as dynamic, as it does outside the validation, when
+    // that call still holds the render up or no hole opened: the wait was
+    // only bounded for that read.
+    if (render.requestDataBailout && (render.requestDataWaits.size > 0 || !render.hasHole)) {
+      runRequestDataBailout(render);
+      return;
+    }
     render.fail(createStaticShellTimeoutError(render.route, seconds));
     render.abortController.abort(new PrerenderStaticShellAbort());
   }, ms);
+}
+
+/** Runs the held bailout of a request data read in metadata (see `deferPrerenderStaticShellRequestApiBailout`). */
+function runRequestDataBailout(render: PrerenderStaticShellRender): void {
+  const bailout = render.requestDataBailout;
+  render.requestDataBailout = null;
+  render.requestDataWaits.clear();
+  bailout?.();
 }
 
 function clearDeadline(render: PrerenderStaticShellRender): void {
@@ -657,7 +678,7 @@ export function runOutsidePrerenderStaticShellRender<T>(fn: () => Promise<T>): P
     const work: PrerenderStaticShellOutsideWork = {
       render,
       task: taskStackAls.getStore()?.at(-1),
-      bailout: null,
+      readRequestData: false,
       done: false,
     };
     return renderAls
@@ -681,17 +702,23 @@ export function runOutsidePrerenderStaticShellRender<T>(fn: () => Promise<T>): P
  * the render's abort off. If it is still pending once the render goes quiet,
  * such as one that waits on work that never settles beside a fully static
  * body, the bailout runs then, and the route is dynamic, as it is outside the
- * validation. Returns whether the bailout is held; the caller reads the
- * request either way.
+ * validation. The read also bounds the render by `staticPageGenerationTimeout`
+ * (see `startDeadline`): a body that opens no hole but waits on tracked work
+ * that never settles ends the prerender as dynamic then, instead of holding
+ * the build. Returns whether the bailout is held; the caller reads the request
+ * either way.
  */
 export function deferPrerenderStaticShellRequestApiBailout(bailout: () => void): boolean {
   const work = outsideWorkAls.getStore();
   if (!work || work.done || !isRenderValidating(work.render)) return false;
-  if (work.bailout) return true;
-  work.bailout = bailout;
-  work.render.requestDataWaits.add(work);
+  if (work.readRequestData) return true;
+  work.readRequestData = true;
+  const render = work.render;
+  render.requestDataBailout ??= bailout;
+  render.requestDataWaits.add(work);
+  startDeadline(render);
   if (work.task) work.task.settle();
-  else scheduleAbortCheck(work.render);
+  else scheduleAbortCheck(render);
   return true;
 }
 

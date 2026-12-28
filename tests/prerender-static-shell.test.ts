@@ -11,9 +11,11 @@ import {
   beginPrerenderStaticShellHtml,
   beginPrerenderStaticShellRender,
   continuePrerenderStaticShellRender,
+  deferPrerenderStaticShellRequestApiBailout,
   disposePrerenderStaticShellOwner,
   isInPrerenderStaticShellRender,
   runInPrerenderStaticShellRender,
+  runOutsidePrerenderStaticShellRender,
   runWithPrerenderStaticShellOwner,
   suspendForPrerenderStaticShell,
   suspendForPrerenderStaticShellOnCallerRead,
@@ -472,6 +474,58 @@ describe("prerender static shell validation", () => {
       expect(failures.map((error) => error.message)).toEqual([
         expect.stringContaining("Failed to build /page because it took more than 0.2 seconds"),
       ]);
+      disposePrerenderStaticShellOwner(owner);
+    } finally {
+      if (previous === undefined) delete process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT;
+      else process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT = previous;
+    }
+  });
+
+  // vinext's prerender ends as dynamic at a `headers()` read outside the
+  // validation. In generateMetadata(), the validation holds that bailout, but
+  // never waits on it for good.
+  it("runs a metadata read's held bailout once that call holds up a quiet render", async () => {
+    const { owner, render } = startRender();
+    let bailouts = 0;
+    runInPrerenderStaticShellRender(render, () => {
+      void runOutsidePrerenderStaticShellRender(async () => {
+        expect(deferPrerenderStaticShellRequestApiBailout(() => bailouts++)).toBe(true);
+        await new Promise<never>(() => {});
+      });
+    });
+    expect(render.pendingTasks).toBe(0);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(bailouts).toBe(1);
+    expect(render.abortController.signal.aborted).toBe(false);
+    disposePrerenderStaticShellOwner(owner);
+  });
+
+  it("runs a settled metadata read's held bailout once tracked work outlives staticPageGenerationTimeout", async () => {
+    const previous = process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT;
+    process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT = "0.2";
+    try {
+      const failures: Error[] = [];
+      const owner: PrerenderStaticShellOwner = {
+        render: null,
+        fail: (error) => failures.push(error),
+      };
+      const render = runWithPrerenderStaticShellOwner(owner, () =>
+        beginPrerenderStaticShellRender("/page"),
+      );
+      if (!render) throw new Error("expected a static shell render");
+      let bailouts = 0;
+      await runInPrerenderStaticShellRender(render, async () => {
+        await runOutsidePrerenderStaticShellRender(async () => {
+          deferPrerenderStaticShellRequestApiBailout(() => bailouts++);
+        });
+        // The body opens no hole, but waits on a call that never settles.
+        void trackPrerenderStaticShellTask(() => new Promise<void>(() => {}));
+      });
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      expect(bailouts).toBe(0);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(bailouts).toBe(1);
+      expect(failures).toEqual([]);
       disposePrerenderStaticShellOwner(owner);
     } finally {
       if (previous === undefined) delete process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT;

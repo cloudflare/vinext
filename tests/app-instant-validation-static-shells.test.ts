@@ -95,6 +95,12 @@ describe("instant validation - opting out of static shells", () => {
     // static body, ends the prerender as dynamic instead of holding the build.
     expect(output).not.toContain('Route "/hanging-dynamic-metadata"');
     expect([...prerendered.keys()]).not.toContain("hanging-dynamic-metadata.html");
+    // Also when the metadata settled, but the body, with no hole, waits on
+    // tracked work that never settles: the read ends the prerender once
+    // `staticPageGenerationTimeout` passes.
+    expect(output).not.toContain('Route "/dynamic-metadata-pending-body"');
+    expect(output).not.toContain("Failed to build /dynamic-metadata-pending-body");
+    expect([...prerendered.keys()]).not.toContain("dynamic-metadata-pending-body.html");
     // The build waits for a slow `unstable_cache` call outside <Suspense>.
     expect(output).not.toContain('Route "/unstable-cache-shell"');
     // Like Next.js's fallback recovery, a not-found boundary's HTML render
