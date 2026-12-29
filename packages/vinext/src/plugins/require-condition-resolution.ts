@@ -37,6 +37,8 @@ const CONDITIONAL_REQUIRE_SCRIPT_ID_RE = /\.vinext-require\.(?:js|jsx|ts|tsx)$/i
 const REAL_REQUIRE_TARGET_RE = /\.(?:[cm]?js|json)$/i;
 type LiteralRequire = {
   argument: ESTree.Node;
+  /** The whole call expression. */
+  call: ESTree.Node;
   specifier: string;
 };
 
@@ -91,6 +93,23 @@ function nodeResolutionErrorCode(message: string): string | undefined {
   if (PACKAGE_PATH_NOT_EXPORTED_RE.test(message)) return "ERR_PACKAGE_PATH_NOT_EXPORTED";
   return undefined;
 }
+
+/**
+ * Statements that create the error Node's `require` throws for a resolution
+ * failure Vite reported, as `error`.
+ */
+function resolutionErrorStatements(message: string, code: string | undefined): string {
+  // Node throws ERR_PACKAGE_IMPORT_NOT_DEFINED as a TypeError, and
+  // ERR_PACKAGE_PATH_NOT_EXPORTED as a plain Error.
+  const errorClass = code === "ERR_PACKAGE_IMPORT_NOT_DEFINED" ? "TypeError" : "Error";
+  const setCode = code ? ` error.code = ${JSON.stringify(code)};` : "";
+  return `const error = new ${errorClass}(${JSON.stringify(message)});${setCode}`;
+}
+
+// A path vite-plugin-commonjs can't carry: it decodes a `require()`
+// literal and writes the value back between double quotes unescaped, so a
+// quote, a backslash or a line break would make its output invalid.
+const UNQUOTABLE_PATH_RE = /["\\\n\r\u2028\u2029]/;
 
 function syntheticModuleType(id: string): SyntheticModuleType {
   const extension = path.extname(stripViteModuleQuery(id)).toLowerCase();
@@ -211,7 +230,7 @@ export function collectLiteralRequires(code: string, id: string): LiteralRequire
         specifier !== null &&
         isPackageSpecifier(specifier)
       ) {
-        requires.push({ argument, specifier });
+        requires.push({ argument, call: node, specifier });
         return;
       }
     }
@@ -264,9 +283,10 @@ export function createRequireConditionResolutionPlugin(
   // Modules whose `require()` calls a converter turns into imports of
   // ordinary module ids, which then load the target the way they load any
   // other dependency file: a `require` points at the real file of its
-  // `require` target (see `REAL_REQUIRE_TARGET_RE`). A `require` that doesn't
-  // resolve under the `require` conditions, or whose target is another kind
-  // of file, keeps its specifier.
+  // `require` target (see `REAL_REQUIRE_TARGET_RE`), and one that doesn't
+  // resolve under the `require` conditions throws Node's error in its place.
+  // A target of another kind of file, or with a path vite-plugin-commonjs
+  // can't quote (`UNQUOTABLE_PATH_RE`), keeps its specifier.
   rewritesToRealTarget: (id: string, code: string, environment: Environment) => boolean = () =>
     false,
 ): Plugin {
@@ -295,13 +315,8 @@ export function createRequireConditionResolutionPlugin(
     async load(id) {
       const failure = failedRequires.get(id);
       if (failure) {
-        const code = failure.code ? `error.code = ${JSON.stringify(failure.code)};\n` : "";
-        // Node throws ERR_PACKAGE_IMPORT_NOT_DEFINED as a TypeError, and
-        // ERR_PACKAGE_PATH_NOT_EXPORTED as a plain Error.
-        const errorClass =
-          failure.code === "ERR_PACKAGE_IMPORT_NOT_DEFINED" ? "TypeError" : "Error";
         return {
-          code: `const error = new ${errorClass}(${JSON.stringify(failure.message)});\n${code}throw error;\n`,
+          code: `${resolutionErrorStatements(failure.message, failure.code)}\nthrow error;\n`,
           moduleType: "js",
         };
       }
@@ -352,7 +367,7 @@ export function createRequireConditionResolutionPlugin(
         let changed = false;
         // Synthetic script modules intentionally pass through this transform
         // again so nested package require() calls retain their own conditions.
-        for (const { argument, specifier } of requires) {
+        for (const { argument, call, specifier } of requires) {
           // Where errors are deferred, an import branch that doesn't resolve
           // is absent: an exports map with only a `require` condition throws
           // on the import side. A require-side error stays an error where the
@@ -369,9 +384,18 @@ export function createRequireConditionResolutionPlugin(
               ? resolveImport(this.environment, specifier, id).catch(() => undefined)
               : resolveImport(this.environment, specifier, id),
           ]);
-          // The converter may hoist the import out of a `try` or a function,
-          // where a module that throws would fail its importer as a whole.
-          if (toRealTarget && "error" in requireResult) continue;
+          // The converter may hoist an import out of a `try` or a function,
+          // where a module that throws would fail its importer as a whole, so
+          // the call itself throws Node's error where it runs, and imports
+          // nothing.
+          if (toRealTarget && "error" in requireResult) {
+            const { error } = requireResult;
+            const message = error instanceof Error ? error.message : String(error);
+            const statements = resolutionErrorStatements(message, nodeResolutionErrorCode(message));
+            output.overwrite(call.start, call.end, `(() => { ${statements} throw error; })()`);
+            changed = true;
+            continue;
+          }
           if ("error" in requireResult) {
             const { error } = requireResult;
             const failureKey = `${cleanId}\0${specifier}`;
@@ -400,7 +424,9 @@ export function createRequireConditionResolutionPlugin(
             : importResolution;
           if (requirePath === importPath) continue;
           if (toRealTarget) {
-            if (!REAL_REQUIRE_TARGET_RE.test(requirePath)) continue;
+            if (!REAL_REQUIRE_TARGET_RE.test(requirePath) || UNQUOTABLE_PATH_RE.test(requirePath)) {
+              continue;
+            }
             output.overwrite(argument.start, argument.end, JSON.stringify(requirePath));
             changed = true;
             continue;

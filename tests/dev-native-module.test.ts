@@ -38,7 +38,25 @@ for (const router of ["pages-router", "app-router"] as const) {
     let baseUrl: string;
 
     beforeAll(async () => {
-      ({ server, baseUrl } = await startFixtureServer(path.join(FIXTURE_DIR, router)));
+      ({ server, baseUrl } = await startFixtureServer(path.join(FIXTURE_DIR, router), {
+        prependPlugins: [
+          {
+            // These packages require `import-only-package`, which has no
+            // `require` condition. The client dependency optimizer would fail
+            // to bundle them, as in tests/pages-cjs-dependency.test.ts; only
+            // the server is under test here.
+            name: "test:exclude-import-only-requirers",
+            configEnvironment(name) {
+              if (name !== "client") return;
+              return {
+                optimizeDeps: {
+                  exclude: ["cjs-guarded-import-only-package", "cjs-require-import-only-package"],
+                },
+              };
+            },
+          },
+        ],
+      }));
     }, 60_000);
 
     afterAll(async () => {
@@ -77,6 +95,25 @@ for (const router of ["pages-router", "app-router"] as const) {
         const html = await res.text();
         expect(res.status).toBe(200);
         expect(readProps(html)).toEqual({ target: "require", optionalDependency: "missing" });
+      });
+
+      // App Router counterparts of tests/pages-cjs-dependency.test.ts's
+      // import-only tests: plugin-rsc would import the `import` branch.
+      it("fails a dependency's require of a package with only an import condition, as Node does", async () => {
+        const res = await fetch(`${baseUrl}/import-only`);
+        expect(res.status).toBe(500);
+        expect(await res.text()).not.toContain('<p id="import-only">');
+      });
+
+      it("lets a try around a dependency's require of an import-only package catch Node's error", async () => {
+        const res = await fetch(`${baseUrl}/guarded-import-only`);
+        const html = await res.text();
+        expect(res.status).toBe(200);
+        expect(readProps(html)).toEqual({
+          value: "fallback",
+          code: "ERR_PACKAGE_PATH_NOT_EXPORTED",
+          lazy: "lazy-fallback",
+        });
       });
     }
 

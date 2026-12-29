@@ -4,6 +4,8 @@
   "type": "module",
   "dependencies": {
     "bindings": "1.0.0",
+    "cjs-guarded-import-only-package": "1.0.0",
+    "cjs-require-import-only-package": "1.0.0",
     "dual-exports-module-scope-wrapper": "1.0.0",
     "dual-exports-wrapper": "1.0.0",
     "native-addon": "1.0.0",

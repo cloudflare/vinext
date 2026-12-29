@@ -292,14 +292,11 @@ describe("vinext:require-condition-resolution", () => {
       library: "/app/node_modules/library/index.cjs",
       data: "/app/node_modules/data/data.json",
       extensionless: "/app/node_modules/extensionless/main",
+      quoted: '/app/"quoted"/node_modules/quoted/index.cjs',
     };
-    const resolve = vi.fn(async (specifier: string, _importer: string, isRequire: boolean) => {
-      if (specifier === "import-only") {
-        if (isRequire) throw new Error(`Missing "." specifier in "${specifier}" package`);
-        return "/app/node_modules/import-only/index.js";
-      }
-      return isRequire ? targets[specifier] : `/app/node_modules/${specifier}/index.mjs`;
-    });
+    const resolve = vi.fn(async (specifier: string, _importer: string, isRequire: boolean) =>
+      isRequire ? targets[specifier] : `/app/node_modules/${specifier}/index.mjs`,
+    );
     const plugin = createPlugin(
       resolve,
       () => true,
@@ -311,18 +308,71 @@ describe("vinext:require-condition-resolution", () => {
       `const library = require("library");`,
       `const data = require("data");`,
       `const extensionless = require("extensionless");`,
-      `try { require("import-only"); } catch {}`,
+      `const quoted = require("quoted");`,
     ].join("\n");
 
     const result = await getTransform(plugin)(code, "/app/node_modules/dependency/index.js");
     expect(result?.code).toContain('require("/app/node_modules/library/index.cjs")');
     expect(result?.code).toContain('require("/app/node_modules/data/data.json")');
-    // A target Vite wouldn't load as Node does, and a require that fails
-    // under the `require` conditions, keep the import resolution, as before.
+    // A target Vite wouldn't load as Node does keeps the import resolution,
+    // as before, and so does one vite-plugin-commonjs couldn't quote: it
+    // writes the literal's value back between double quotes unescaped.
     expect(result?.code).toContain('require("extensionless")');
-    expect(result?.code).toContain('require("import-only")');
+    expect(result?.code).toContain('require("quoted")');
     expect(result?.code).not.toContain("vinext-require");
   });
+
+  // The converters there hoist a require() inside a function to the module's
+  // top, so a module that throws can't stand in for it: the call throws
+  // Node's error where it runs, and imports nothing.
+  it.each([
+    {
+      message: 'Missing "." specifier in "import-only" package',
+      code: "ERR_PACKAGE_PATH_NOT_EXPORTED",
+      errorClass: Error,
+    },
+    {
+      message: 'No known conditions for "#internal" specifier in "dependency" package',
+      code: "ERR_PACKAGE_IMPORT_NOT_DEFINED",
+      errorClass: TypeError,
+    },
+  ])(
+    "throws Node's $code where a failing require runs, in modules the caller names",
+    async ({ message, code, errorClass }) => {
+      const resolve = vi.fn(async (specifier: string, _importer: string, isRequire: boolean) => {
+        if (isRequire) throw new Error(message);
+        return `/app/node_modules/${specifier}/index.js`;
+      });
+      const plugin = createPlugin(
+        resolve,
+        () => true,
+        () => true,
+        undefined,
+        () => true,
+      );
+      const source = [
+        `function load() {`,
+        `  try { return require("import-only"); } catch (error) { return error; }`,
+        `}`,
+        `module.exports = load;`,
+      ].join("\n");
+
+      const result = await getTransform(plugin)(source, "/app/node_modules/dependency/index.js");
+      const transformed = String(result?.code ?? "");
+      expect(transformed).not.toMatch(/require\(/);
+      expect(transformed).not.toContain("vinext-require-error");
+
+      const module = { exports: undefined as unknown };
+      const requireFake = vi.fn();
+      new Function("module", "require", transformed)(module, requireFake);
+      // Nothing throws until the call runs.
+      expect(typeof module.exports).toBe("function");
+      const error = (module.exports as () => unknown)();
+      expect(error).toBeInstanceOf(errorClass);
+      expect(error).toMatchObject({ message, code });
+      expect(requireFake).not.toHaveBeenCalled();
+    },
+  );
 
   it("leaves packages with the same import and require entry untouched", async () => {
     const resolve = vi.fn(async () => "/app/node_modules/library/index.js");
