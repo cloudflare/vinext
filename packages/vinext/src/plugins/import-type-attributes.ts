@@ -124,8 +124,10 @@ export function createImportTypeAttributesPlugin(
     transform: {
       filter: { id: [SCRIPT_MODULE_ID_RE, EXTENSIONLESS_MODULE_ID_RE], code: IMPORT_TYPE_PRESCAN },
       handler(code, id) {
+        // An extensionless module parses as `.js` does, JSX included, as
+        // Turbopack parses `EcmascriptExtensionless` with `jsx: true`.
         const lang =
-          scriptParserLanguage(id) ?? (EXTENSIONLESS_MODULE_ID_RE.test(id) ? "js" : null);
+          scriptParserLanguage(id) ?? (EXTENSIONLESS_MODULE_ID_RE.test(id) ? "jsx" : null);
         if (!lang) return null;
         let program: ESTree.Program;
         try {

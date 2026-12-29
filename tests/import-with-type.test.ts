@@ -480,6 +480,14 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
       }
     });
 
+    // Turbopack parses an extensionless module with JSX on, as a `.js` one.
+    it("rewrites imports in an extensionless module that holds JSX", () => {
+      const code = `import t from "./data.txt" with { type: "text" };\nexport const View = () => <p>{t}</p>;\n`;
+      expect(transform(code, false, "/app/extensionless")).toBe(
+        `import t from "./data.txt?vinext-import-type=text";\nexport const View = () => <p>{t}</p>;\n`,
+      );
+    });
+
     // SWC, which Turbopack parses with, reads a legacy `assert` clause into the
     // same attributes as `with`.
     it("rewrites imports and re-exports with a legacy assert clause", () => {
