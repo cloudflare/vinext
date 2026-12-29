@@ -466,14 +466,21 @@ export function runWithUnifiedStateMutation<T>(
   return _als.run(childCtx, fn);
 }
 
+/** @internal */
+export type DetachRequestContextOptions = {
+  /** Hides the request from the detached work, which stays in this draft mode. */
+  hideRequest?: { draftModeEnabled: boolean };
+};
+
 /**
  * Run `fn` in a request context that reads and writes the current one until
  * `detach()` is called. From then on, the work `fn` started still runs, but
  * reads and writes a copy taken then, with its own request tags, fetch URLs,
  * request API usage, dynamic usage latch, cookies and head content, so
  * nothing it does reaches the request any more. With `hideRequest`, its
- * `headers()` and `cookies()` reject from then on. Without a request context,
- * `detach()` does nothing.
+ * `headers()` and `cookies()` reject from then on, while it stays in the
+ * draft mode given, so its cache calls keep their draft-mode bypass. Without
+ * a request context, `detach()` does nothing.
  *
  * For a page prerender's first attempt, which may be discarded and rendered
  * again: Next.js renders its prospective and final renders with separate
@@ -483,7 +490,7 @@ export function runWithUnifiedStateMutation<T>(
  */
 export function runWithDetachableRequestContext<T>(fn: () => T): {
   result: T;
-  detach: (options?: { hideRequest?: boolean }) => void;
+  detach: (options?: DetachRequestContextOptions) => void;
 } {
   const parentCtx = _als.getStore();
   if (!parentCtx) return { result: fn(), detach() {} };
@@ -498,19 +505,23 @@ export function runWithDetachableRequestContext<T>(fn: () => T): {
     ownKeys: () => Reflect.ownKeys(target),
     getOwnPropertyDescriptor: (_parent, key) => Reflect.getOwnPropertyDescriptor(target, key),
   });
-  const detach = (options?: { hideRequest?: boolean }) => {
+  const detach = (options?: DetachRequestContextOptions) => {
     if (target !== parentCtx) return;
+    const hideRequest = options?.hideRequest;
     target = {
       ...parentCtx,
       // A discarded attempt outside a prerender work unit would read the live
       // request, whose values the next render could then use without reading
-      // them itself. Its `headers()` and `cookies()` reject instead.
-      ...(options?.hideRequest === true && parentCtx.headersContext
+      // them itself. Its `headers()` and `cookies()` reject instead. It keeps
+      // the request's draft mode, so its `"use cache"` and `unstable_cache`
+      // calls still bypass the shared cache.
+      ...(hideRequest && parentCtx.headersContext
         ? {
             headersContext: {
               headers: new Headers(),
               cookies: new Map(),
               accessError: new Error("The request is not available to a discarded render."),
+              draftModeEnabled: hideRequest.draftModeEnabled,
             },
           }
         : {}),

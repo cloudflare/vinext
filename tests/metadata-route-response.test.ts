@@ -26,6 +26,8 @@ import {
   runWithRequestContext,
 } from "../packages/vinext/src/shims/unified-request-context.js";
 import { registerCachedFunction } from "../packages/vinext/src/shims/cache-runtime.js";
+import { unstable_cache } from "../packages/vinext/src/shims/cache.js";
+import { getDataCacheHandler } from "../packages/vinext/src/shims/cache-handler.js";
 import { getRootParam } from "../packages/vinext/src/shims/root-params.js";
 import { createWorkerCacheabilityAdmissionContext } from "../packages/vinext/src/server/cacheability-request.js";
 import {
@@ -2278,7 +2280,7 @@ describe("metadata route prospective errors under Cache Components", () => {
 
   async function revalidateOnDemand(
     route: MetadataRuntimeRoute,
-    options: { cacheComponents?: boolean; request?: Request } = {},
+    options: { cacheComponents?: boolean; draftModeSecret?: string; request?: Request } = {},
   ) {
     const isrSet = vi.fn(async (_key: string, _value: unknown, _policy: unknown) => {});
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -2287,7 +2289,12 @@ describe("metadata route prospective errors under Cache Components", () => {
         createRequestContext({
           isOnDemandRevalidate: true,
           ...(options.request
-            ? { headersContext: headersContextFromRequest(options.request) }
+            ? {
+                headersContext: {
+                  ...headersContextFromRequest(options.request),
+                  draftModeSecret: options.draftModeSecret,
+                },
+              }
             : {}),
         }),
         () =>
@@ -2385,6 +2392,36 @@ describe("metadata route prospective errors under Cache Components", () => {
     expect(state.calls).toBe(2);
     expect(await result.response?.text()).toContain("/call-2");
     expect(await lateRead).toBe("rejected");
+  });
+
+  it("keeps a discarded draft-mode call's queued cache work out of the data cache", async () => {
+    // The discarded call's queued work can no longer read the request, but it
+    // is still draft mode, so an unstable_cache call there must not store
+    // preview data in the shared cache.
+    const dataCacheSet = vi.spyOn(getDataCacheHandler(), "set");
+    let lateCall: Promise<string> | undefined;
+    const { route, state } = robotsThrowingFirstCall((call) => {
+      if (call !== 1) return;
+      setTimeout(() => {
+        lateCall = unstable_cache(async () => "preview", ["discarded-draft-mode-call"])();
+      }, 0);
+    });
+    try {
+      const result = await revalidateOnDemand(route, {
+        cacheComponents: true,
+        draftModeSecret: "secret",
+        request: new Request("https://example.test/robots.txt", {
+          headers: { cookie: "__prerender_bypass=secret" },
+        }),
+      });
+
+      expect(state.calls).toBe(2);
+      expect(await result.response?.text()).toContain("/call-2");
+      expect(await lateCall).toBe("preview");
+      expect(dataCacheSet).not.toHaveBeenCalled();
+    } finally {
+      dataCacheSet.mockRestore();
+    }
   });
 
   it("calls an on-demand revalidation's route once without Cache Components", async () => {

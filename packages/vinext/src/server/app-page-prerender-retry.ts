@@ -2,9 +2,16 @@ import {
   workUnitAsyncStorage,
   type PrerenderStore,
 } from "vinext/shims/internal/work-unit-async-storage";
-import { isRenderDynamicLatched, onRenderDynamicLatched } from "vinext/shims/headers";
+import {
+  getActiveDraftModeState,
+  isRenderDynamicLatched,
+  onRenderDynamicLatched,
+} from "vinext/shims/headers";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
-import { runWithDetachableRequestContext } from "vinext/shims/unified-request-context";
+import {
+  runWithDetachableRequestContext,
+  type DetachRequestContextOptions,
+} from "vinext/shims/unified-request-context";
 import { copyLinkHeaderProvenance } from "./app-response-header-provenance.js";
 import { preserveFullyBufferedBodyMetadata } from "./fully-buffered-response.js";
 import { isReactLargeShellError } from "./react-large-shell-error.js";
@@ -283,6 +290,18 @@ function discardAttempt(
 }
 
 /**
+ * Outside a prerender work unit, a discarded attempt's later work can no
+ * longer read the live request, but stays in its draft mode, so its cache
+ * calls still skip the shared cache.
+ */
+function discardedAttemptDetachOptions(
+  store: PrerenderStore | undefined,
+): DetachRequestContextOptions | undefined {
+  if (store) return undefined;
+  return { hideRequest: { draftModeEnabled: getActiveDraftModeState() === true } };
+}
+
+/**
  * Prerenders a Cache Components page, rendering it again when its first RSC
  * render reports an error. Next.js prerenders such a page after a prospective
  * render whose errors it ignores, so an error only the first render throws
@@ -303,7 +322,7 @@ export async function renderAppPagePrerenderWithRetry(
   const stopWatchingLiveReads = keepAttemptOnLiveRequestRead(attempt, store);
   let result: PrerenderAttemptResult;
   // The attempt reads and writes the request's state until it is discarded.
-  let detachAttempt: (options?: { hideRequest?: boolean }) => void = () => {};
+  let detachAttempt: (options?: DetachRequestContextOptions) => void = () => {};
   try {
     const attemptRun = runWithDetachableRequestContext(() =>
       runWithPrerenderAttemptErrors(attempt, () => readAttempt(store, options.render, work)),
@@ -346,7 +365,7 @@ export async function renderAppPagePrerenderWithRetry(
   // next render (React's render takes no signal), with its read held back
   // from the owner, as Next.js ignores its prospective render's dynamic usage.
   // Outside a prerender work unit, it can no longer read the live request.
-  detachAttempt({ hideRequest: store === undefined });
+  detachAttempt(discardedAttemptDetachOptions(store));
   discardAttempt(attempt, options.routePattern, failure);
   await waitForAttemptCacheReads(work.cacheReads);
   // Its `"use cache"` calls from here on stay apart from the next render's.
@@ -407,7 +426,7 @@ export async function renderWithPrerenderRetry<T>(options: {
     return result.value;
   }
 
-  attemptRun.detach({ hideRequest: store === undefined });
+  attemptRun.detach(discardedAttemptDetachOptions(store));
   discardAttempt(attempt, options.routePattern, "error" in result ? result : undefined);
   await waitForAttemptCacheReads(work.cacheReads);
   work.detached = true;
