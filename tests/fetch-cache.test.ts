@@ -5491,7 +5491,7 @@ describe("fetch cache shim", () => {
       // Consumed after the render, such as by a later request through module scope.
       disposePrerenderStaticShellOwner(owner);
       await expect(pending).rejects.toThrow(
-        "Route /page used fetch() during prerendering but the render was aborted.",
+        'During prerendering, fetch() rejects when the prerender is complete. Typically these errors are handled by React but if you move fetch() to a different context by using `setTimeout`, `after`, or similar functions you may observe this error and you should handle it in that context. This occurred at route "/page".',
       );
       await new Promise((resolve) => setTimeout(resolve, 0));
       expect(fetchMock).not.toHaveBeenCalled();
@@ -5506,7 +5506,7 @@ describe("fetch cache shim", () => {
       );
       disposePrerenderStaticShellOwner(owner);
       await expect(derived).rejects.toThrow(
-        "Route /page used fetch() during prerendering but the render was aborted.",
+        'During prerendering, fetch() rejects when the prerender is complete. Typically these errors are handled by React but if you move fetch() to a different context by using `setTimeout`, `after`, or similar functions you may observe this error and you should handle it in that context. This occurred at route "/page".',
       );
       expect(fetchMock).not.toHaveBeenCalled();
     });
@@ -5532,7 +5532,7 @@ describe("fetch cache shim", () => {
         await expect(
           runInPrerenderStaticShellRender(second.render, () => source.then(() => "fulfilled")),
         ).rejects.toThrow(
-          "Route /page used fetch() during prerendering but the render was aborted.",
+          'During prerendering, fetch() rejects when the prerender is complete. Typically these errors are handled by React but if you move fetch() to a different context by using `setTimeout`, `after`, or similar functions you may observe this error and you should handle it in that context. This occurred at route "/page".',
         );
       } finally {
         disposePrerenderStaticShellOwner(second.owner);
@@ -5572,7 +5572,7 @@ describe("fetch cache shim", () => {
         disposePrerenderStaticShellOwner(first.owner);
         await expect(fromCaught).resolves.toBe("fallback");
         await expect(fromSource).rejects.toThrow(
-          "Route /page used fetch() during prerendering but the render was aborted.",
+          'During prerendering, fetch() rejects when the prerender is complete. Typically these errors are handled by React but if you move fetch() to a different context by using `setTimeout`, `after`, or similar functions you may observe this error and you should handle it in that context. This occurred at route "/page".',
         );
         expect(second.render.hasHole).toBe(false);
       } finally {
@@ -5617,7 +5617,7 @@ describe("fetch cache shim", () => {
       );
       disposePrerenderStaticShellOwner(owner);
       await expect(pending).rejects.toThrow(
-        "Route /page used fetch() during prerendering but the render was aborted.",
+        'During prerendering, fetch() rejects when the prerender is complete. Typically these errors are handled by React but if you move fetch() to a different context by using `setTimeout`, `after`, or similar functions you may observe this error and you should handle it in that context. This occurred at route "/page".',
       );
       expect(fetchMock).not.toHaveBeenCalled();
     });

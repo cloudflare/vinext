@@ -125,7 +125,7 @@ describe("prerender static shell validation", () => {
 
     disposePrerenderStaticShellOwner(owner);
     await expect(kept).rejects.toThrow(
-      "Route /page used connection() during prerendering but the render was aborted.",
+      'During prerendering, connection() rejects when the prerender is complete. Typically these errors are handled by React but if you move connection() to a different context by using `setTimeout`, `after`, or similar functions you may observe this error and you should handle it in that context. This occurred at route "/page".',
     );
     expect(settled).toEqual(["rejected"]);
   });
