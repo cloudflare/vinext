@@ -27,12 +27,14 @@ import {
   createParallelRouteHeadBranch,
   createSlotMetadataSources,
   createViewportHeadKind,
+  filterSegmentFiles,
   finalizeAppPageMetadata,
   getParallelRouteModules,
   getSlotPageSegments,
   isPresent,
   placeAppPageSegmentFiles,
   resolveSegmentFileParams,
+  resolveSlotFileStartDepth,
   startAppPageHeadItem,
   startAppPageHeadRoute,
   startBranchImageFiles,
@@ -723,32 +725,42 @@ function prepareParallelAppPageHeadInner<TModule extends AppPageHeadModule>(
       mergedAt(sharedCount),
     );
     const layoutCount = slot.segments.filter((segment) => !segment.page).length;
+    // The folders of the slot's branch: those above its fork on the route's
+    // path and its own. The `children` side's below the fork aren't on it,
+    // and neither is an unmatched slot's own folder.
+    const sharedDirectory = routeSegments.slice(0, forkDepth);
     // An unmatched slot's default.tsx is Next.js's `__DEFAULT__` leaf, right
     // below the fork, without the slot's layouts. Next.js counts it as the
     // branch's page (getLayoutOrPageModule), but passes it no searchParams and
-    // no files of its own: the slot's folder isn't on its branch.
-    const defaultSegment: AppPageHeadSegment<AppPageHeadModule> | null =
-      !parallelRoute.pageModule && parallelRoute.defaultModule
-        ? {
-            module: parallelRoute.defaultModule,
-            moduleRoute: createAppMetadataModuleRoute(
-              [...(parallelRoute.moduleRoutePrefixSegments ?? []), "__DEFAULT__"],
-              "page",
-            ),
-            page: false,
-            params: parallelRoute.params ?? options.params,
-          }
-        : null;
+    // no files of its own: the slot's folder isn't on its branch. Its params
+    // are those walkMetadataTree accumulated down to the fork, and the folders
+    // below the fork's last layout merge their files into its `parent` first,
+    // as each is a layer of the walk above it.
+    let defaultSegment: AppPageHeadSegment<AppPageHeadModule> | null = null;
+    if (!parallelRoute.pageModule && parallelRoute.defaultModule) {
+      const before = placeAppPageSegmentFiles(
+        [{ beforeDirectory: sharedDirectory, directory: sharedDirectory }],
+        resolveSlotFileStartDepth(slotSegments, mergedAt(sharedCount)),
+        new Set(),
+      ).files[0]?.before;
+      const files = filterSegmentFiles(before && { before }, socialFiles);
+      defaultSegment = {
+        module: parallelRoute.defaultModule,
+        moduleRoute: createAppMetadataModuleRoute(
+          [...(parallelRoute.moduleRoutePrefixSegments ?? []), "__DEFAULT__"],
+          "page",
+        ),
+        page: false,
+        params: resolveAppPageSegmentParams(routeSegments, forkDepth, options.params),
+        ...(files ? { files } : {}),
+      };
+    }
     const skip = continues
       ? Math.min(continues.sharedCount, layoutCount, continues.slot.layoutCount)
       : 0;
     // A slot's files fill their URLs with its own params, as in `parent`.
     const slotParams = slot.segments.at(-1)?.params;
     const sharedPositions = layoutInputs.slice(0, sharedCount).map((input) => input.treePosition);
-    // The folders of the slot's branch: those above its fork on the route's
-    // path and its own. The `children` side's below the fork aren't on it,
-    // and neither is an unmatched slot's own folder.
-    const sharedDirectory = routeSegments.slice(0, forkDepth);
     const slotMetadataSources = (results: readonly (Metadata | null)[]) => [
       ...createMetadataSources(
         results.slice(0, sharedCount),
@@ -837,22 +849,24 @@ function prepareParallelAppPageHeadInner<TModule extends AppPageHeadModule>(
       metadataKindFor,
       ownSegments,
       sharedMetadata,
+      // The folders below the shared layouts down to the fork are a default's
+      // own, before it; otherwise they come last.
       (segmentIndex) =>
-        skip + segmentIndex < slot.segments.length
-          ? startFiles(
-              slotOutputOptions,
-              slotFileSources,
-              slotFiles[sharedCount + skip + segmentIndex],
-            )
-          : null,
+        startFiles(
+          slotOutputOptions,
+          slotFileSources,
+          slotFiles[
+            skip + segmentIndex < slot.segments.length
+              ? sharedCount + skip + segmentIndex
+              : slotDirectories.length
+          ],
+        ),
       defaultStashed,
     );
     const slotViewport = walkAppPageHeadBranch(viewportKindFor, ownSegments, sharedViewport);
-    const slotTrailingFiles = startFiles(
-      slotOutputOptions,
-      slotFileSources,
-      slotFiles[slotDirectories.length],
-    );
+    const slotTrailingFiles = defaultSegment
+      ? null
+      : startFiles(slotOutputOptions, slotFileSources, slotFiles[slotDirectories.length]);
     const sharedSlot = continues?.slot;
     const prefix = <T>(fromRoute: readonly T[], fromSlot: readonly T[] | undefined) => [
       ...fromRoute.slice(0, sharedCount),

@@ -1067,7 +1067,13 @@ export async function renderAppPageHttpAccessFallback<TModule extends AppPageMod
                 })
               : null;
           const routeParallelBranches = (() => {
-            if (wholeRouteHead) return [wholeRouteHead.interceptInput];
+            // With parallelRouteMetadata, the whole intercepting route's other
+            // slots, which render their default.tsx, are branches too.
+            if (wholeRouteHead) {
+              return process.env.__NEXT_PARALLEL_ROUTE_METADATA
+                ? resolveInterceptParallelBranches(interceptSlotKey ?? "")
+                : [wholeRouteHead.interceptInput];
+            }
             const sourceParallelBranches = resolveActiveParallelRouteHeadInputs({
               layoutTreePositions: route.layoutTreePositions,
               params: options.matchedParams,

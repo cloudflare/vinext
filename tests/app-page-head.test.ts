@@ -3643,20 +3643,22 @@ describe("experimental.parallelRouteMetadata branch selection", () => {
 // layer (prepareMetadataAccumulatorForChild).
 // https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata-parallel.ts
 describe("experimental.parallelRouteMetadata default.tsx leaves", () => {
+  // app/feed/@slot, unmatched at /feed/[id].
   const unmatchedSlot = (defaultModule: Record<string, unknown>) => ({
     defaultModule,
     layoutModules: [{ metadata: { title: "slot layout title" } }],
     layoutTreePositions: [0],
     moduleRoutePrefixSegments: ["feed"],
     params: { id: "7" },
-    routeSegments: ["feed"],
+    routeSegments: ["feed", "[id]"],
     slotSegments: ["feed", "@slot"],
   });
 
   it("heads the route with a slot's default.tsx that defines metadata", async () => {
     const generateMetadata = vi.fn(
       async (props: { params: Promise<Record<string, string>>; searchParams?: unknown }) => ({
-        description: `default for ${(await props.params).id}`,
+        // Only the params down to its fork, `app/feed`: none.
+        description: `default params ${JSON.stringify(await props.params)}`,
         title: "default title",
       }),
     );
@@ -3689,14 +3691,17 @@ describe("experimental.parallelRouteMetadata default.tsx leaves", () => {
       pageModule: {},
       parallelRoutes: [unmatchedSlot({ generateMetadata })],
       params: { id: "7" },
-      routePath: "/feed",
-      routeSegments: ["feed"],
+      routePath: "/feed/[id]",
+      routeSegments: ["feed", "[id]"],
       searchParams: new URLSearchParams("q=1"),
     });
 
     expect(prepared.selectedParallelRouteIndex).toBe(0);
     const metadata = await prepared.metadata;
-    expect(metadata).toMatchObject({ description: "default for 7", title: "default title | root" });
+    expect(metadata).toMatchObject({
+      description: "default params {}",
+      title: "default title | root",
+    });
     expect(metadata?.openGraph).toBeUndefined();
     expect(generateMetadata).toHaveBeenCalledTimes(1);
     expect(generateMetadata.mock.calls[0][0].searchParams).toBeUndefined();
@@ -3711,8 +3716,8 @@ describe("experimental.parallelRouteMetadata default.tsx leaves", () => {
       pageModule: {},
       parallelRoutes: [unmatchedSlot({ default: () => null })],
       params: { id: "7" },
-      routePath: "/feed",
-      routeSegments: ["feed"],
+      routePath: "/feed/[id]",
+      routeSegments: ["feed", "[id]"],
     });
 
     expect(prepared.selectedParallelRouteIndex).toBe(-1);
@@ -3732,14 +3737,100 @@ describe("experimental.parallelRouteMetadata default.tsx leaves", () => {
         }),
       ],
       params: { id: "7" },
-      routePath: "/feed",
-      routeSegments: ["feed"],
+      routePath: "/feed/[id]",
+      routeSegments: ["feed", "[id]"],
     });
 
     expect(prepared.selectedParallelRouteIndex).toBe(-1);
     await expect(prepared.metadata).resolves.toMatchObject({ title: "page title" });
     await expect(prepared.routeErrors).resolves.toBeNull();
     await expect(prepared.slotErrors?.[0]).rejects.toThrow("default viewport error");
+  });
+
+  // The fork's folder, `app/feed`, has no layout: it's still a layer of the
+  // walk above `__DEFAULT__`, whose static files resolve, and merge, first.
+  it("starts and merges the files of the folders down to its fork before it", async () => {
+    const calls: string[] = [];
+    const prepared = prepareParallelAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      layoutModules: [{}],
+      layoutTreePositions: [0],
+      metadataRoutes: [
+        {
+          type: "opengraph-image",
+          isDynamic: true,
+          filePath: "/tmp/app/feed/opengraph-image.tsx",
+          routePrefix: "/feed",
+          routeSegments: ["feed"],
+          servedUrl: "/feed/opengraph-image",
+          contentType: "image/png",
+          module: {
+            generateImageMetadata: () => {
+              calls.push("feed file");
+              throw new Error("feed file error");
+            },
+          },
+        },
+      ],
+      pageModule: {},
+      parallelRoutes: [
+        unmatchedSlot({
+          generateMetadata: () => {
+            calls.push("default");
+            throw new Error("default metadata error");
+          },
+        }),
+      ],
+      params: { id: "7" },
+      routePath: "/feed/[id]",
+      routeSegments: ["feed", "[id]"],
+    });
+
+    expect(calls).toEqual(["feed file", "default"]);
+    await expect(prepared.slotErrors?.[0]).rejects.toThrow("feed file error");
+  });
+
+  it("gives its generateMetadata() a parent with its fork folder's images", async () => {
+    // The head counts a default's generateMetadata() only with the flag.
+    vi.stubEnv("__NEXT_PARALLEL_ROUTE_METADATA", "true");
+    let parentImages: unknown;
+    const prepared = prepareParallelAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      layoutModules: [{}],
+      layoutTreePositions: [0],
+      metadataRoutes: [
+        {
+          type: "opengraph-image",
+          isDynamic: true,
+          filePath: "/tmp/app/feed/opengraph-image.tsx",
+          routePrefix: "/feed",
+          routeSegments: ["feed"],
+          servedUrl: "/feed/opengraph-image",
+          contentType: "image/png",
+          module: { generateImageMetadata: () => [{ id: "feed" }] },
+        },
+      ],
+      pageModule: {},
+      parallelRoutes: [
+        unmatchedSlot({
+          generateMetadata: async (
+            _props: unknown,
+            parent: Promise<{ openGraph?: { images?: unknown } }>,
+          ) => {
+            parentImages = (await parent).openGraph?.images;
+            return { title: "default title" };
+          },
+        }),
+      ],
+      params: { id: "7" },
+      routePath: "/feed/[id]",
+      routeSegments: ["feed", "[id]"],
+    });
+
+    vi.unstubAllEnvs();
+    expect(prepared.selectedParallelRouteIndex).toBe(0);
+    await prepared.metadata;
+    expect(JSON.stringify(parentImages)).toContain("/feed/opengraph-image/feed");
   });
 });
 

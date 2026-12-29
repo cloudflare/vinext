@@ -831,6 +831,14 @@ export async function buildPageElements<
     searchParamsObserver: metadataSearchParamsObserver,
     trailingSlash: options.trailingSlash,
   };
+  // With parallelRouteMetadata, a whole intercepting route's other slots,
+  // which render their default.tsx (toWholeInterceptingRouteRender), are
+  // branches of its head too. A partial render leaves them to the client.
+  const retainedBranchInputs = !retainedSourceHead
+    ? null
+    : process.env.__NEXT_PARALLEL_ROUTE_METADATA && rendersWholeInterceptingRoute
+      ? activeParallelRouteHeadInputs
+      : [retainedSourceHead.interceptInput];
   // The intercepting page's own errors still reach its outlet in the slot.
   const headOptions = retainedSourceHead
     ? {
@@ -847,19 +855,22 @@ export async function buildPageElements<
         hiddenParallelRoutes: null,
         layoutModules: retainedSourceHead.layoutModules,
         layoutTreePositions: retainedSourceHead.layoutTreePositions,
-        outletParallelRouteIndex: 0,
+        outletParallelRouteIndex: Math.max(
+          retainedBranchInputs?.indexOf(retainedSourceHead.interceptInput) ?? 0,
+          0,
+        ),
         // The whole intercepting route's children are the owner's default,
         // whose metadata Next.js resolves as that tree's page.
         pageModule: rendersWholeInterceptingRoute ? (effectivePageModule ?? null) : null,
-        parallelRoutes: [retainedSourceHead.interceptInput.head],
+        parallelRoutes: (retainedBranchInputs ?? []).map((input) => input.head),
       }
     : sourceHeadOptions;
   // With parallelRouteMetadata, the branch of each of the head's
   // `parallelRoutes`, by index: a sibling intercept's first, then the slots'.
   const headBranchInputs = !process.env.__NEXT_PARALLEL_ROUTE_METADATA
     ? []
-    : retainedSourceHead
-      ? [retainedSourceHead.interceptInput]
+    : retainedBranchInputs
+      ? retainedBranchInputs
       : [
           ...(primaryParallelRouteHeadInput ? [primaryParallelRouteHeadInput] : []),
           ...headParallelRouteInputs,

@@ -1435,7 +1435,7 @@ function isSocialImageFile(file: MetadataFileRoute): boolean {
 }
 
 /** Only the placed ranges that hold an opengraph-image or twitter-image file. */
-function filterSegmentFiles(
+export function filterSegmentFiles(
   files: AppPageSegmentFiles | undefined,
   socialFiles: readonly MetadataFileRoute[],
 ): AppPageSegmentFiles | undefined {
