@@ -51,6 +51,7 @@ test("answers an unknown action on a rewritten page with action-not-found", asyn
     headers: actionHeaders,
     data: "[]",
   });
-  expect(response.status()).toBe(404);
+  // The id has no `#<export>`, so it can't be a Server Action id: 400.
+  expect(response.status()).toBe(400);
   expect(response.headers()["x-nextjs-action-not-found"]).toBe("1");
 });

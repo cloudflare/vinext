@@ -110,7 +110,11 @@ function isPackageSpecifier(specifier: string): boolean {
   );
 }
 
-function collectLiteralRequires(code: string, id: string): LiteralRequire[] {
+/**
+ * The literal package `require()` calls of an unbound (CommonJS) `require` in
+ * `code`, skipping one a local binding shadows.
+ */
+export function collectLiteralRequires(code: string, id: string): LiteralRequire[] {
   const lang = scriptParserLanguage(id) ?? "jsx";
   let ast: ESTree.Program;
   try {

@@ -4,7 +4,12 @@ import path from "node:path";
 import { createBuilder } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { buildCloudflareAppFixture, createIsolatedFixture, testCacheDir } from "./helpers.js";
+import {
+  buildCloudflareAppFixture,
+  createIsolatedFixture,
+  testCacheDir,
+  removeIsolatedFixtureSync,
+} from "./helpers.js";
 
 const CF_FIXTURE = path.resolve(import.meta.dirname, "./fixtures/cf-app-basic");
 const NODE_FIXTURE = path.resolve(import.meta.dirname, "./fixtures/app-layout-error");
@@ -53,7 +58,7 @@ describe("client assets module with ssr nested in the rsc output (#4761)", () =>
     }, 180_000);
 
     afterAll(() => {
-      if (root) fs.rmSync(root, { recursive: true, force: true });
+      if (root) removeIsolatedFixtureSync(root);
     });
 
     it("ships the module once in the Worker output", () => {
@@ -77,7 +82,7 @@ describe("client assets module with ssr nested in the rsc output (#4761)", () =>
     }, 180_000);
 
     afterAll(() => {
-      if (root) fs.rmSync(root, { recursive: true, force: true });
+      if (root) removeIsolatedFixtureSync(root);
     });
 
     it("ships the module once in the server output", () => {
@@ -115,7 +120,7 @@ describe("client assets module with ssr nested in the rsc output (#4761)", () =>
     }, 180_000);
 
     afterAll(() => {
-      if (root) fs.rmSync(root, { recursive: true, force: true });
+      if (root) removeIsolatedFixtureSync(root);
       if (outRoot) fs.rmSync(outRoot, { recursive: true, force: true });
     });
 

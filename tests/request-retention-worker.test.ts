@@ -21,13 +21,17 @@
  * Node's AsyncLocalStorage keeps its values in GC-managed memory, so the cycle
  * is only observable on the real Workers runtime.
  */
-import fs from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { createBuilder } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, startWorkerdWorker, type WorkerdWorker } from "./helpers.js";
+import {
+  createIsolatedFixture,
+  startWorkerdWorker,
+  type WorkerdWorker,
+  removeIsolatedFixture,
+} from "./helpers.js";
 
 const CF_APP_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/cf-app-basic");
 const CLOUDFLARE_NODE_MODULES = path.join(CF_APP_FIXTURE_DIR, "node_modules");
@@ -170,7 +174,7 @@ describe("request contexts on the Cloudflare Workers runtime (#4940)", () => {
 
   afterAll(async () => {
     await worker?.teardown();
-    if (root) await fs.rm(root, { recursive: true, force: true });
+    if (root) await removeIsolatedFixture(root);
   });
 
   function retained(): Promise<Retained> {

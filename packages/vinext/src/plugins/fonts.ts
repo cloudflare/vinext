@@ -56,6 +56,25 @@ import { findFontFilesInCss } from "../build/google-fonts/find-font-files-in-css
 import { CONTENT_TYPES } from "../server/static-file-cache.js";
 import { ASSET_PREFIX_URL_DIR } from "../utils/asset-prefix.js";
 import { fontOwnerKey } from "../build/font-owner-manifest.js";
+import { getGoogleFontCss } from "vinext/shims/font-google-base";
+import { getLocalFontCss } from "vinext/shims/font-local";
+import { escapeCSSString } from "vinext/shims/font-utils";
+import { fnv1a64 } from "../utils/hash.js";
+import { escapeRegExp } from "../utils/regex.js";
+import {
+  canUseFontCssModule,
+  fontCssOwnerFile,
+  unusedBindingName,
+  relativeFontCssUrl,
+  setFontCss,
+  type FontCssStore,
+} from "./font-css.js";
+
+/**
+ * Where the App Router RSC transforms record the CSS modules of server font
+ * calls (see `plugins/font-css.ts`).
+ */
+export type FontCssOptions = { store: FontCssStore };
 
 /**
  * Thrown when Google Fonts returns a non-2xx response. Distinct from a raw
@@ -586,11 +605,25 @@ async function downloadGoogleFont(
  *   files from transform (they contain `next/font/google` references that must
  *   not be rewritten).
  */
-export function createGoogleFontsPlugin(fontGoogleShimPath: string, shimsDir: string): Plugin {
+export function createGoogleFontsPlugin(
+  fontGoogleShimPath: string,
+  shimsDir: string,
+  fontCss?: FontCssOptions,
+  // Where the client build serves the cached files under `_vinext_fonts/`:
+  // set by the client build, or given to an auxiliary build (the hybrid
+  // Pages server build) that has no client build of its own.
+  servedFonts: { dir: string | null } = { dir: null },
+): Plugin {
   // Vite does not bind `this` to the plugin object when calling hooks, so
   // plugin state must be held in closure variables rather than as properties.
   const fontCache = new Map<string, string>(); // url -> local @font-face CSS
   let cacheDir = "";
+  // The cached files, relative to `cacheDir`, that the inline rules of calls
+  // left with the runtime name under `_vinext_fonts/`. `writeBundle` copies
+  // only these: a CSS module call's files are Vite assets of their own.
+  const servedFontFiles = new Set<string>();
+  // Those copied to `servedFonts.dir` so far.
+  const copiedFontFiles = new Set<string>();
 
   return {
     name: "vinext:google-fonts",
@@ -683,6 +716,13 @@ export function createGoogleFontsPlugin(fontGoogleShimPath: string, shimsDir: st
 
         const s = new MagicString(code);
         let proxyImportCounter = 0;
+        // An App Router server module's self-hosted calls become a CSS module
+        // of the module (see `plugins/font-css.ts`), in the calls' source order.
+        const ownerFile = fontCssOwnerFile(id);
+        const cssModuleCalls =
+          fontCss !== undefined && canUseFontCssModule(this.environment?.name, program);
+        const moduleCss: string[] = [];
+        const preloadImports: string[] = [];
         const fontLocals = new Map<string, string>();
         const proxyObjectLocals = new Set<string>();
 
@@ -863,11 +903,72 @@ export function createGoogleFontsPlugin(fontGoogleShimPath: string, shimsDir: st
           const validatedFontStyle =
             validated.styles.length === 1 ? validated.styles[0] : undefined;
 
+          // A call of a server module with an owner key ships its CSS as a
+          // CSS module, linked like any stylesheet of the route. In it the
+          // font files are named relative to the cache, so Vite emits them
+          // as assets, and the preloads import the same files, so they name
+          // the URLs the CSS loads.
+          const ownerKey = typeof options._vinextOwner === "string" ? options._vinextOwner : null;
+          const cssModule = cssModuleCalls && ownerKey !== null;
+          const servedRoot = _rewriteCachedFontCssToServedUrls(
+            CACHED_FONT_DIR_TOKEN,
+            transformAssetsDir,
+          );
+          const servedFontUrl = new RegExp(
+            String.raw`url\((['"]?)${escapeRegExp(servedRoot)}/([^'")]*)\1\)`,
+            "g",
+          );
+          if (!cssModule) {
+            for (const [, , file] of servedCSS.matchAll(servedFontUrl)) servedFontFiles.add(file!);
+          }
+          let preloadUrlsSource = JSON.stringify(preloadUrls);
+          if (cssModule) {
+            const preloadLocals = preloadUrls.map((url) => {
+              if (!url.startsWith(`${servedRoot}/`)) return JSON.stringify(url);
+              const local = unusedBindingName(
+                code,
+                `__vinext_google_font_preload_${preloadImports.length}`,
+              );
+              const file = path.join(cacheDir, url.slice(servedRoot.length + 1));
+              preloadImports.push(`import ${local} from ${JSON.stringify(file)};`);
+              return local;
+            });
+            preloadUrlsSource = `[${preloadLocals.join(", ")}]`;
+            const css = getGoogleFontCss(family, {
+              ...options,
+              _vinext: {
+                font: {
+                  selfHostedCSS: servedCSS,
+                  adjustedFallbackCSS,
+                  ...(Number.isFinite(validatedFontWeight)
+                    ? { fontWeight: validatedFontWeight }
+                    : {}),
+                  ...(validatedFontStyle
+                    ? { fontStyle: validatedFontStyle as "normal" | "italic" }
+                    : {}),
+                },
+              },
+            });
+            // Google's CSS names each file by an unquoted `url()`. The
+            // relative path to the cache can hold spaces or parentheses (an
+            // owner outside the root, another Windows drive), so it is quoted,
+            // as the local loader quotes its files.
+            const cacheUrl = relativeFontCssUrl(ownerFile, cacheDir);
+            moduleCss.push(
+              css.replace(
+                servedFontUrl,
+                (_, _quote: string, file: string) =>
+                  `url('${escapeCSSString(`${cacheUrl}/${file}`)}')`,
+              ),
+            );
+          }
+
           // Inject the internal transform-to-runtime payload into the options object.
           const internalFontProperties = [
             `selfHostedCSS: ${JSON.stringify(servedCSS)}`,
-            `preloadUrls: ${JSON.stringify(preloadUrls)}`,
+            `preloadUrls: ${preloadUrlsSource}`,
           ];
+          if (cssModule) internalFontProperties.push("cssModule: true");
           if (adjustedFallbackCSS) {
             internalFontProperties.push(
               `adjustedFallbackCSS: ${JSON.stringify(adjustedFallbackCSS)}`,
@@ -935,6 +1036,11 @@ export function createGoogleFontsPlugin(fontGoogleShimPath: string, shimsDir: st
           await injectSelfHostedCss(call.options, call.family);
         }
 
+        if (fontCss && cssModuleCalls) {
+          setFontCss(fontCss.store, ownerFile, "google", moduleCss);
+          if (preloadImports.length > 0) s.append(["", ...preloadImports, ""].join("\n"));
+        }
+
         if (!s.hasChanged()) return null;
         return magicStringTransformResult(s);
       },
@@ -951,8 +1057,11 @@ export function createGoogleFontsPlugin(fontGoogleShimPath: string, shimsDir: st
       sequential: true,
       order: "post" as const,
       handler(outputOptions: { dir?: string }) {
-        // Only copy on the client build — the server/SSR environments
-        // don't serve static assets.
+        // Copy into the client build's output — the server/SSR
+        // environments don't serve static assets. An environment built after
+        // the client (the SSR build, or the hybrid Pages server build, which
+        // is given the client's directory) copies the files its own
+        // transforms named there too.
         //
         // Optional chaining on `this.environment` matches the convention
         // used by the other build-time plugins in `src/index.ts` (the
@@ -964,37 +1073,31 @@ export function createGoogleFontsPlugin(fontGoogleShimPath: string, shimsDir: st
         // environment (e.g. a thin unit test harness that invokes the
         // hook directly). Concretely: under normal Vite builds this
         // always resolves, the early-return is never taken.
-        if (this.environment?.name !== "client") return;
-        if (!cacheDir || !fs.existsSync(cacheDir)) return;
-        const outDir = outputOptions.dir;
-        if (!outDir) return;
+        if (this.environment?.name === "client") {
+          const outDir = outputOptions.dir;
+          if (!outDir) return;
+          // Read the resolved `build.assetsDir` from the same environment
+          // that the transform-time rewrite read it from, so the embedded
+          // URL prefix and the physical copy location cannot diverge even
+          // if a user customizes `build.assetsDir`.
+          const assetsDir = this.environment.config?.build?.assetsDir ?? DEFAULT_ASSETS_DIR;
+          servedFonts.dir = path.join(outDir, assetsDir, VINEXT_FONT_URL_NAMESPACE);
+          copiedFontFiles.clear();
+        }
+        const targetRoot = servedFonts.dir;
+        if (!targetRoot || !cacheDir) return;
 
-        // Read the resolved `build.assetsDir` from the same environment
-        // that the transform-time rewrite read it from, so the embedded
-        // URL prefix and the physical copy location cannot diverge even
-        // if a user customizes `build.assetsDir`.
-        const assetsDir = this.environment.config?.build?.assetsDir ?? DEFAULT_ASSETS_DIR;
-        const targetRoot = path.join(outDir, assetsDir, VINEXT_FONT_URL_NAMESPACE);
-
-        // Recursive copy of every cached font file. Skip the companion
-        // stylesheet artifact — that is only read by the build plugin
-        // itself, never served at runtime.
-        const stack: string[] = [cacheDir];
-        while (stack.length > 0) {
-          const dir = stack.pop();
-          if (!dir) continue;
-          for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-            const src = path.join(dir, entry.name);
-            if (entry.isDirectory()) {
-              stack.push(src);
-              continue;
-            }
-            if (!/\.(woff2?|ttf|otf|eot)$/i.test(entry.name)) continue;
-            const relative = path.relative(cacheDir, src);
-            const dest = path.join(targetRoot, relative);
-            fs.mkdirSync(path.dirname(dest), { recursive: true });
-            fs.copyFileSync(src, dest);
-          }
+        // Copy the cached font files the runtime's inline rules name. The
+        // files of CSS module calls ship as Vite assets under `media/`, so
+        // copying the whole cache would ship each of them twice.
+        for (const relative of servedFontFiles) {
+          if (copiedFontFiles.has(relative)) continue;
+          copiedFontFiles.add(relative);
+          const src = path.join(cacheDir, relative);
+          if (!src.startsWith(`${cacheDir}/`) || !fs.existsSync(src)) continue;
+          const dest = path.join(targetRoot, relative);
+          fs.mkdirSync(path.dirname(dest), { recursive: true });
+          fs.copyFileSync(src, dest);
         }
       },
     },
@@ -1019,7 +1122,7 @@ export function createGoogleFontsPlugin(fontGoogleShimPath: string, shimsDir: st
  *   mirrors `createGoogleFontsPlugin`, which takes `shimsDir` for the same
  *   reason.
  */
-export function createLocalFontsPlugin(shimsDir: string): Plugin {
+export function createLocalFontsPlugin(shimsDir: string, fontCss?: FontCssOptions): Plugin {
   return {
     name: "vinext:local-fonts",
     enforce: "pre",
@@ -1108,6 +1211,14 @@ export function createLocalFontsPlugin(shimsDir: string): Plugin {
         const s = new MagicString(code);
         let fontImportCounter = 0;
         const imports: string[] = [];
+        // An App Router server module's owned calls become a CSS module of
+        // the module (see `plugins/font-css.ts`), in the calls' source order,
+        // as the runtime registered them.
+        const ownerFile = fontCssOwnerFile(id);
+        const cssModuleCalls =
+          fontCss !== undefined && canUseFontCssModule(this.environment?.name, program);
+        const moduleCss: string[] = [];
+        const moduleKey = toSlash(path.relative(this.environment?.config?.root ?? "", ownerFile));
 
         for (const { options, bindingName } of calls) {
           // Promote each font file path in the options' `src`/`path`
@@ -1138,12 +1249,39 @@ export function createLocalFontsPlugin(shimsDir: string): Plugin {
               getAstName(property.key) === "_vinext",
           );
           if (hasPayload) continue;
+          const internalFontProperties = [`family: ${JSON.stringify(bindingName)}`];
+          // A statically read call gets a class identity from its source, in
+          // every environment, so a module that both server and client
+          // components import exports the same classes in each graph. The
+          // runtime's identity hashes the files' URLs, which a CSS module
+          // names as written. A server module's call with an owner key ships
+          // its CSS as that CSS module, with the font files named relative to
+          // the module, for Vite to resolve.
+          const staticOptions = extractStaticValue(options) as Record<string, unknown> | undefined;
+          if (staticOptions) {
+            const { _vinextOwner: ownerKey, ...fontOptions } = staticOptions;
+            const fontId = fnv1a64(JSON.stringify([moduleKey, bindingName, fontOptions]));
+            internalFontProperties.push(`id: ${JSON.stringify(fontId)}`);
+            if (cssModuleCalls && typeof ownerKey === "string") {
+              moduleCss.push(
+                getLocalFontCss({
+                  ...(fontOptions as Parameters<typeof getLocalFontCss>[0]),
+                  _vinext: { font: { family: bindingName, id: fontId } },
+                }),
+              );
+              internalFontProperties.push("cssModule: true");
+            }
+          }
           appendObjectProperty(
             s,
             code,
             options,
-            `_vinext: { font: { family: ${JSON.stringify(bindingName)} } }`,
+            `_vinext: { font: { ${internalFontProperties.join(", ")} } }`,
           );
+        }
+
+        if (fontCss && cssModuleCalls) {
+          setFontCss(fontCss.store, ownerFile, "local", moduleCss);
         }
 
         if (!s.hasChanged()) return null;

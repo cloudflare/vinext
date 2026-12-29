@@ -19,6 +19,13 @@ export default function RouterAutoscrollLayout({ children }: { children: ReactNo
           Non-focusable target
         </Link>
         <Link
+          href="/nextjs-compat/router-autoscroll/focus-target"
+          id="to-interactive-segment"
+          style={{ marginLeft: 12 }}
+        >
+          Interactive segment
+        </Link>
+        <Link
           href="/nextjs-compat/router-autoscroll/scrollable-segment"
           id="to-scrollable-segment"
           style={{ marginLeft: 12 }}

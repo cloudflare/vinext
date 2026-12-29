@@ -10,7 +10,6 @@ import {
   ACTION_REDIRECT_STATUS_HEADER,
   ACTION_REDIRECT_TYPE_HEADER,
 } from "../packages/vinext/src/server/headers.js";
-import { createServerActionNotFoundResponse } from "../packages/vinext/src/server/server-action-not-found.js";
 import {
   MIDDLEWARE_OVERRIDE_HEADERS,
   MIDDLEWARE_REQUEST_HEADER_PREFIX,
@@ -328,33 +327,60 @@ describe("server action forwarding", () => {
       }),
     );
 
-    expect(unknown?.status).toBe(404);
+    expect(unknown?.status).toBe(400);
+    expect(await unknown?.text()).toBe("Invalid Server Action request.");
     expect(await forwarded?.text()).toBe("{}");
     expect(clearRequestContext).toHaveBeenCalledTimes(2);
     expect(warning).toHaveBeenCalledTimes(1);
     warning.mockRestore();
   });
 
-  it("preserves marked action-not-found responses from the owner", async () => {
-    const response = await forwardServerActionIfNeeded(
-      options({
-        async dispatch() {
-          return createServerActionNotFoundResponse();
-        },
-        middlewareContext: {
-          headers: new Headers({ "set-cookie": "source=1", "x-source": "kept" }),
-          requestHeaders: null,
-          status: 418,
-        },
-      }),
-    );
+  // Like Next.js' createForwardedActionResponse(), the status of a marked
+  // action-not-found response comes from the requested id, not the owner.
+  it.each([
+    {
+      idType: "malformed",
+      actionId: "action-key#submit",
+      status: 400,
+      body: "Invalid Server Action request.",
+    },
+    {
+      idType: "well-formed",
+      actionId: "0123456789ab#submit",
+      status: 409,
+      body: "Server Action unavailable.",
+    },
+  ])(
+    "preserves marked action-not-found responses from the owner for a $idType id",
+    async ({ actionId, status, body }) => {
+      const response = await forwardServerActionIfNeeded(
+        options({
+          actionId,
+          actionOwners: { [actionId]: ["/teams/:team/actions"] },
+          async dispatch() {
+            // An owner that marks the response with another content type
+            // still yields Next.js' plain-text response.
+            return new Response("{}", {
+              status: 404,
+              headers: { "x-nextjs-action-not-found": "1", "content-type": "application/json" },
+            });
+          },
+          middlewareContext: {
+            headers: new Headers({ "set-cookie": "source=1", "x-source": "kept" }),
+            requestHeaders: null,
+            status: 418,
+          },
+        }),
+      );
 
-    expect(response?.status).toBe(404);
-    expect(response?.headers.get("x-nextjs-action-not-found")).toBe("1");
-    expect(response?.headers.get("x-source")).toBe("kept");
-    expect(response?.headers.getSetCookie()).toEqual(["source=1"]);
-    expect(await response?.text()).toBe("Server action not found.");
-  });
+      expect(response?.status).toBe(status);
+      expect(response?.headers.get("x-nextjs-action-not-found")).toBe("1");
+      expect(response?.headers.get("content-type")).toBe("text/plain");
+      expect(response?.headers.get("x-source")).toBe("kept");
+      expect(response?.headers.getSetCookie()).toEqual(["source=1"]);
+      expect(await response?.text()).toBe(body);
+    },
+  );
 
   it("preserves marked action redirects from the owner", async () => {
     const response = await forwardServerActionIfNeeded(
@@ -415,7 +441,7 @@ describe("server action forwarding", () => {
       const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
       const response = await forwardServerActionIfNeeded(options({ actionId }));
 
-      expect(response?.status).toBe(404);
+      expect(response?.status).toBe(400);
       warning.mockRestore();
     },
   );

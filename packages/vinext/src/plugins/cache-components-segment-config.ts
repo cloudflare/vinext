@@ -1,3 +1,4 @@
+import path from "pathslash";
 import { escapeRegExp } from "../utils/regex.js";
 import { getAstName, parseProgram, scriptParserLanguage } from "./ast-utils.js";
 
@@ -140,10 +141,52 @@ function findIncompatibleSegmentConfigExports(
   return [...found];
 }
 
-function throwIfIncompatible(ast: Program, mode: SegmentConfigCheckMode): void {
+/**
+ * The path a route segment config error names its module by. Like both Next.js
+ * bundlers, that is the `./`-prefixed path relative to the project directory
+ * (`./app/blog/route.ts`). A vinext `appDir` option may point outside the root,
+ * where Next.js has no equivalent: there the relative path would climb out of
+ * the root (`../routes/app/page.tsx`), or, on Windows across drives, not be
+ * relative at all (`D:/routes/app/page.tsx`), so the module's canonical
+ * absolute path is named instead.
+ */
+export function segmentConfigErrorModulePath(
+  canonicalRoot: string,
+  canonicalModulePath: string,
+): string {
+  const relative = path.relative(canonicalRoot, canonicalModulePath);
+  if (path.isAbsolute(relative) || relative === ".." || relative.startsWith("../")) {
+    return canonicalModulePath;
+  }
+  return `./${relative}`;
+}
+
+/**
+ * Where a route segment config error names its module: `filePath` is the path
+ * from `segmentConfigErrorModulePath`, and `build` is whether the check runs in
+ * a build, rather than in dev.
+ */
+export type SegmentConfigErrorLocation = { filePath: string; build: boolean };
+
+/**
+ * Throws the messages for every rejected export. Both Next.js bundlers name the
+ * module by `location.filePath` (`./app/blog/route.ts`), but in different places.
+ * In dev, Next.js puts the path in the error's source location and keeps the
+ * message to the incompatibility text, so the path goes on the error's `id`,
+ * which Vite keeps for its overlay's file field. In a build, Rolldown replaces
+ * that `id` with the absolute module id in its `[plugin …] <id>` header, so the
+ * path leads the message, which is the only place the build log shows it.
+ */
+function throwIfIncompatible(
+  ast: Program,
+  mode: SegmentConfigCheckMode,
+  location: SegmentConfigErrorLocation,
+): void {
   const exports = findIncompatibleSegmentConfigExports(ast, mode);
   if (exports.length === 0) return;
-  throw new Error(exports.map((name) => SEGMENT_CONFIG_RULES[mode].get(name)!(name)).join("\n"));
+  const messages = exports.map((name) => SEGMENT_CONFIG_RULES[mode].get(name)!(name));
+  if (location.build) throw new Error([location.filePath, ...messages].join("\n"));
+  throw Object.assign(new Error(messages.join("\n")), { id: location.filePath });
 }
 
 /** Whether the entry is a script module, checked on its source. */
@@ -161,11 +204,12 @@ export function validateCacheComponentsSourceEntry(
   source: string,
   id: string,
   mode: SegmentConfigCheckMode,
+  location: SegmentConfigErrorLocation,
 ): void {
   const lang = scriptParserLanguage(id);
   if (!lang || !SEGMENT_CONFIG_MODE_CANDIDATE_RE[mode].test(source)) return;
   const ast = parse(source, { lang });
-  if (ast) throwIfIncompatible(ast, mode);
+  if (ast) throwIfIncompatible(ast, mode, location);
 }
 
 /**
@@ -175,8 +219,9 @@ export function validateCacheComponentsSourceEntry(
 export function validateCacheComponentsCompiledEntry(
   source: string,
   mode: SegmentConfigCheckMode,
+  location: SegmentConfigErrorLocation,
 ): void {
   if (!SEGMENT_CONFIG_MODE_CANDIDATE_RE[mode].test(source)) return;
   const ast = parse(source, { lang: "jsx" });
-  if (ast) throwIfIncompatible(ast, mode);
+  if (ast) throwIfIncompatible(ast, mode, location);
 }

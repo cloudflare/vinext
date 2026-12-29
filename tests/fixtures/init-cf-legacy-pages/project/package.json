@@ -1,0 +1,9 @@
+{
+  "name": "init-cf-legacy-pages",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  }
+}

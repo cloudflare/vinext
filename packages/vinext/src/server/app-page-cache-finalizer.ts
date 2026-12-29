@@ -9,6 +9,7 @@ import {
 } from "./cache-control.js";
 import { setCacheStateHeaders } from "./cache-headers.js";
 import { NEXTJS_CACHE_HEADER, VINEXT_CACHE_HEADER } from "./headers.js";
+import { CACHEABILITY_RENDER_ERROR_REASON } from "./cacheability-manifest.js";
 import {
   createEmptyAppPageRenderObservationState,
   type AppPageRenderObservationState,
@@ -58,6 +59,12 @@ type BuildAppPageCacheRenderObservation = (input: {
 
 type FinalizeAppPageCacheabilityEvaluationOptions = {
   capturedDynamicUsageBeforeContextCleanup?: () => boolean;
+  /**
+   * Whether the render reported an error that fails it (see the RSC error
+   * tracker's `getCapturedRenderError`). Read once the render is complete.
+   * As in Next.js, such a render is never stored, and any previous entry stays.
+   */
+  hasCapturedRenderError?: () => boolean;
   consumeDynamicUsage: () => boolean;
   consumeRenderObservationState?: () => AppPageRenderObservationState;
   getPageTags: () => string[];
@@ -93,6 +100,8 @@ type FinalizeAppPageHtmlCacheResponseOptions = {
   createRscRenderObservation: BuildAppPageCacheRenderObservation;
   getPageTags: () => string[];
   getRequestCacheLife?: () => AppPageRequestCacheLife | null;
+  /** See FinalizeAppPageCacheabilityEvaluationOptions. */
+  hasCapturedRenderError?: () => boolean;
   isrDebug?: AppPageDebugLogger;
   isrHtmlKey: (pathname: string) => string;
   isrRscKey: AppPageRscCacheKeyBuilder;
@@ -130,6 +139,8 @@ type ScheduleAppPageRscCacheWriteOptions = {
   dynamicUsedDuringBuild: boolean;
   getPageTags: () => string[];
   getRequestCacheLife?: () => AppPageRequestCacheLife | null;
+  /** See FinalizeAppPageCacheabilityEvaluationOptions. */
+  hasCapturedRenderError?: () => boolean;
   isrDebug?: AppPageDebugLogger;
   isrHtmlKey?: (pathname: string) => string;
   isrRscKey: AppPageRscCacheKeyBuilder;
@@ -320,10 +331,19 @@ function finalizeEvaluatedAppPageResponse(
     completed = true;
 
     let ineligible: RouteCacheabilityOutcome | undefined;
-    if (
+    const usedDynamicApi =
       options.capturedDynamicUsageBeforeContextCleanup?.() === true ||
-      options.consumeDynamicUsage()
-    ) {
+      options.consumeDynamicUsage();
+    if (options.hasCapturedRenderError?.() === true) {
+      // A failed render classifies nothing, as a route 5xx doesn't, so a probe
+      // fails rather than recording the route as dynamic. Next.js fails the
+      // build there (app-render.tsx rethrows a build-time render error).
+      ineligible = {
+        cacheable: false,
+        classificationFailure: true,
+        reason: CACHEABILITY_RENDER_ERROR_REASON,
+      };
+    } else if (usedDynamicApi) {
       ineligible = {
         cacheable: false,
         dynamicUsage: true,
@@ -440,6 +460,13 @@ export function finalizeAppPageHtmlCacheResponse(
         options.consumeDynamicUsage()
       ) {
         options.isrDebug?.("HTML cache write skipped (dynamic usage during render)", htmlKey);
+        return;
+      }
+
+      // The document and the Flight payload are both complete, so the render
+      // has reported every error by now.
+      if (options.hasCapturedRenderError?.() === true) {
+        options.isrDebug?.("HTML cache write skipped (render error)", htmlKey);
         return;
       }
 
@@ -595,6 +622,12 @@ export function scheduleAppPageRscCacheWrite(
 
       if (options.consumeDynamicUsage()) {
         options.isrDebug?.("RSC cache write skipped (dynamic usage during render)", rscKey);
+        return;
+      }
+
+      // The payload is complete, so the render has reported every error.
+      if (options.hasCapturedRenderError?.() === true) {
+        options.isrDebug?.("RSC cache write skipped (render error)", rscKey);
         return;
       }
 

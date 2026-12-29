@@ -5,12 +5,11 @@
  * cache HIT, even when its middleware made uncached fetches. A page that
  * reads a request API or makes an uncached fetch itself is still never stored.
  */
-import fs from "node:fs";
 import path from "node:path";
 import { createBuilder } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture } from "./helpers.js";
+import { createIsolatedFixture, removeIsolatedFixtureSync } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/app-cache-components-static");
 
@@ -40,7 +39,7 @@ describe("cacheComponents static page without cacheLife", () => {
 
   afterAll(() => {
     server?.close();
-    if (root) fs.rmSync(root, { recursive: true, force: true });
+    if (root) removeIsolatedFixtureSync(root);
   });
 
   async function twice(pathname: string, init?: RequestInit) {
@@ -112,6 +111,20 @@ describe("cacheComponents static page without cacheLife", () => {
       expect(response.headers.get("cache-control") ?? "").not.toContain("s-maxage");
       expect(body).toContain('"initialCacheKind":"dynamic"');
       await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+  });
+
+  it("classes a page dynamic when its short-stale 'use cache' entry resolves after the shell", async () => {
+    // The cold call resolves only after the shell, with its Suspense fallback,
+    // has streamed, so the entry makes the render dynamic late. The done
+    // script must still say so, as on the warm render, which resolves at once.
+    for (let i = 0; i < 2; i++) {
+      const response = await fetch(`${baseUrl}/short-stale-cache-slow`);
+      const body = await response.text();
+      expect(body).toContain("short-stale slow value");
+      expect(response.headers.get("x-vinext-cache")).not.toBe("HIT");
+      expect(response.headers.get("cache-control") ?? "").not.toContain("s-maxage");
+      expect(body).toContain('"initialCacheKind":"dynamic"');
     }
   });
 

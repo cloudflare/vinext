@@ -1,4 +1,4 @@
-import { VINEXT_ROUTE_MISS_HEADER, VINEXT_SPECIAL_ERROR_STATUS_HEADER } from "./headers.js";
+import { VINEXT_INTERNAL_RESPONSE_MARKERS } from "./headers.js";
 
 const ADDITIVE_RESPONSE_HEADER_NAMES = new Set(["set-cookie", "vary"]);
 
@@ -48,12 +48,7 @@ export function mergeMiddlewareResponseHeaders(
   for (const [key, value] of middlewareHeaders) {
     const lowerName = key.toLowerCase();
     // vinext's own markers, which middleware can't forge.
-    if (
-      lowerName === VINEXT_SPECIAL_ERROR_STATUS_HEADER ||
-      lowerName === VINEXT_ROUTE_MISS_HEADER
-    ) {
-      continue;
-    }
+    if (VINEXT_INTERNAL_RESPONSE_MARKERS.has(lowerName)) continue;
     // Next.js only stages truthy middleware response-header values. Keep an
     // empty Link from erasing config or renderer-owned Link values.
     if (lowerName === "link" && !value) {
@@ -169,8 +164,12 @@ export function withExternalRewriteResponseHeaders(
 ): Response {
   // The proxied body owns its framing.
   staged.delete("content-length");
+  // vinext's own markers, which neither the staged headers nor the upstream
+  // can forge on a proxied response.
+  for (const name of VINEXT_INTERNAL_RESPONSE_MARKERS) staged.delete(name);
   for (const name of new Set(upstream.headers.keys())) {
-    if (name !== "set-cookie") staged.set(name, upstream.headers.get(name) ?? "");
+    if (name === "set-cookie" || VINEXT_INTERNAL_RESPONSE_MARKERS.has(name)) continue;
+    staged.set(name, upstream.headers.get(name) ?? "");
   }
   const upstreamCookies = upstream.headers.getSetCookie();
   if (upstreamCookies.length > 0) {

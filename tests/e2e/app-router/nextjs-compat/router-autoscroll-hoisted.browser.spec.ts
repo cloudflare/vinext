@@ -123,7 +123,10 @@ async function startHoistedScrollFixture(): Promise<{
 
 test.setTimeout(60_000);
 
-test("does not scroll to top when React hoists the route's first DOM node", async ({ page }) => {
+// Ported from Next.js:
+// test/e2e/app-dir/router-autoscroll/router-autoscroll.test.ts
+// ("should scroll to top even if React hoists children")
+test("scrolls to top even if React hoists the route's first child", async ({ page }) => {
   const app = await startHoistedScrollFixture();
 
   try {
@@ -135,7 +138,7 @@ test("does not scroll to top when React hoists the route's first DOM node", asyn
 
     await page.locator("#to-hoisted").evaluate((element: HTMLElement) => element.click());
     await expect(page.locator("#hoisted-page")).toBeVisible();
-    await expect.poll(() => page.evaluate(() => window.scrollY)).not.toBe(0);
+    await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(0);
   } finally {
     try {
       await stopChildProductionServer(app.server);

@@ -18,7 +18,7 @@
 import { describe, it, expect, beforeAll, afterAll } from "vite-plus/test";
 import path from "node:path";
 import type { Server } from "node:http";
-import { buildCloudflareAppFixture } from "../helpers.js";
+import { buildCloudflareAppFixture, removeIsolatedFixture } from "../helpers.js";
 import { startProdServer } from "../../packages/vinext/src/server/prod-server.js";
 
 const CF_FIXTURE = path.resolve(import.meta.dirname, "../fixtures/cf-app-basic");
@@ -26,9 +26,10 @@ const CF_FIXTURE = path.resolve(import.meta.dirname, "../fixtures/cf-app-basic")
 describe("Next.js compat: hybrid app/ + pages/api/*", () => {
   let server: Server;
   let baseUrl: string;
+  let root: string | undefined;
 
   beforeAll(async () => {
-    const { root } = await buildCloudflareAppFixture(CF_FIXTURE);
+    ({ root } = await buildCloudflareAppFixture(CF_FIXTURE));
     const outDir = path.join(root, "dist");
     const handle = await startProdServer({ port: 0, host: "127.0.0.1", outDir });
     server = handle.server;
@@ -36,7 +37,8 @@ describe("Next.js compat: hybrid app/ + pages/api/*", () => {
   }, 180_000);
 
   afterAll(async () => {
-    await new Promise<void>((resolve) => server?.close(() => resolve()));
+    await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()));
+    if (root) await removeIsolatedFixture(root);
   });
 
   it("executes pages/api/* route and returns JSON in a hybrid app", async () => {

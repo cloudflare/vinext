@@ -11,7 +11,12 @@ import path from "node:path";
 import { createBuilder } from "vite";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, fetchHtml, startFixtureServer } from "./helpers.js";
+import {
+  createIsolatedFixture,
+  fetchHtml,
+  startFixtureServer,
+  removeIsolatedFixture,
+} from "./helpers.js";
 
 const FIXTURE = path.resolve(import.meta.dirname, "fixtures/sass-tsconfig-paths");
 const tempDirs: string[] = [];
@@ -43,7 +48,7 @@ async function readCssOutput(root: string): Promise<string> {
 }
 
 afterEach(async () => {
-  await Promise.all(tempDirs.splice(0).map((dir) => fs.rm(dir, { recursive: true, force: true })));
+  await Promise.all(tempDirs.splice(0).map(removeIsolatedFixture));
 });
 
 describe("Sass tsconfig path aliases", () => {

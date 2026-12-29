@@ -3,7 +3,7 @@ import path from "node:path";
 import { createBuilder } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture } from "./helpers.js";
+import { createIsolatedFixture, removeIsolatedFixtureSync } from "./helpers.js";
 
 const FIXTURE_SOURCE_DIR = path.resolve(
   import.meta.dirname,
@@ -23,9 +23,11 @@ describe("App Router production SSR streamed client references with inline CSS",
       "vinext-route-client-preloads-inline-css-",
     );
     fs.writeFileSync(path.join(fixtureDir, "package.json"), '{"private":true,"type":"module"}');
+    // The deployment ID puts `?dpl=` on stylesheet links, as in Next.js, and
+    // the inline CSS manifest still finds them.
     fs.writeFileSync(
       path.join(fixtureDir, "next.config.mjs"),
-      "export default { experimental: { inlineCss: true } };\n",
+      'export default { deploymentId: "dpl_inline", experimental: { inlineCss: true } };\n',
     );
     const builder = await createBuilder({
       root: fixtureDir,
@@ -48,7 +50,7 @@ describe("App Router production SSR streamed client references with inline CSS",
 
   afterAll(() => {
     server?.close();
-    fs.rmSync(fixtureDir, { recursive: true, force: true });
+    removeIsolatedFixtureSync(fixtureDir);
   });
 
   it("inlines a streamed reference's stylesheet the shell links last", async () => {
@@ -80,11 +82,13 @@ describe("App Router production SSR streamed client references with inline CSS",
     const panelHref = html
       .slice(head.length)
       .match(
-        /<style media="not all" data-precedence="vite-rsc\/client-reference" data-href="([^"]+\.css)">[^<]*--loading-css-async-layout-panel/,
+        /<style media="not all" data-precedence="vite-rsc\/client-reference" data-href="([^"]+\.css\?dpl=dpl_inline)">[^<]*--loading-css-async-layout-panel/,
       )?.[1];
     expect(panelHref).toBeDefined();
     // Neither linked nor fetched for the reveal.
-    expect(html).not.toMatch(new RegExp(`<link\\b[^>]*\\bhref="${panelHref}"`));
+    expect(html).not.toMatch(
+      new RegExp(`<link\\b[^>]*\\bhref="${panelHref!.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`),
+    );
     expect(html).toMatch(/\$RR\("[^"]*","[^"]*",\[\]\)/);
   });
 
@@ -105,7 +109,7 @@ describe("App Router production SSR streamed client references with inline CSS",
     expect(reveal).toBeDefined();
     expect(JSON.parse(reveal!)).toEqual([
       [
-        expect.stringMatching(/\.css$/),
+        expect.stringMatching(/\.css\?dpl=dpl_inline$/),
         "vite-rsc/client-reference",
         "crossorigin",
         "",

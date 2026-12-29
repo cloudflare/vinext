@@ -143,6 +143,7 @@ const projectServers = {
       "app-router-prod/settled-prefetch-suspense.spec.ts",
       "app-router-prod/prefetch-queue-viewport.spec.ts",
       "app-router-prod/prefetched-shell-async-metadata.spec.ts",
+      "app-router-prod/metadata-streaming-head-prefetch.spec.ts",
       "app-router-prod/soft-nav-rsc-cache.spec.ts",
       "app-router-prod/rsc-miss-document.spec.ts",
       "app-router-prod/every-param-cache.spec.ts",
@@ -154,6 +155,7 @@ const projectServers = {
       "app-router/external-rewrite-host-capture.spec.ts",
       "app-router/tsconfig-exact-path.spec.ts",
       "app-router/nextjs-compat/segment-cache-dynamic-params.spec.ts",
+      "app-router/nextjs-compat/client-reference-side-effects.spec.ts",
     ],
     use: { baseURL: "http://localhost:4198" },
     server: {

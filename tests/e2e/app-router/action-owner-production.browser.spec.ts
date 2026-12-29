@@ -684,7 +684,7 @@ test.describe("production server action ownership", () => {
       });
       return response.status;
     });
-    expect(status).toBe(404);
+    expect(status).toBe(409);
   });
 
   test("lets multipart POSTs fall through to App Route handlers", async ({ page }) => {

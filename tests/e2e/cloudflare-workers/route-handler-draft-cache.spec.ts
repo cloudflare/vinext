@@ -222,8 +222,9 @@ test.describe("Cloudflare route-handler draft-mode cache isolation", () => {
         expect(routed.headers()["location"]).toBe("/api/browser-cache");
       } else {
         expect(await routed.json()).toEqual({ visitor: "pro" });
-        // The matched cookie condition already prevents shared admission.
-        expect(routed.headers()["cache-control"]).toContain("no-store");
+        // The rewritten handler keeps its own Cache-Control, as in Next.js.
+        // Its response stage dispatch still bypasses the shared cache.
+        expect(routed.headers()["cache-control"]).toBe("public, max-age=300, s-maxage=600");
       }
     });
   }

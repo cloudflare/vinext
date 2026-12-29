@@ -194,6 +194,10 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
     // Deprecated props: Next.js consumes them and applies them to fill images only.
     objectFit,
     objectPosition,
+    // Deprecated next/legacy/image controls: Next.js consumes them
+    // (get-img-props.ts), so they never reach the <img>.
+    lazyBoundary: _lazyBoundary,
+    lazyRoot: _lazyRoot,
     legacySvg,
     legacyAttributes,
     ...rest
@@ -248,6 +252,10 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
     height: imgHeight,
     blurDataURL: imgBlurDataURL,
   } = resolveImageSource({ src: srcProp, width, height, blurDataURL });
+  // A caller's `srcSet` never reaches the <img>, as in Next.js
+  // (get-img-props.ts deletes `rest.srcSet`): its candidates could make the
+  // browser load a URL other than `src`.
+  delete (rest as { srcSet?: string }).srcSet;
   const shouldPreload = preload === true || priority === true;
   const priorityFetchPriority = priority ? "high" : undefined;
   // data: and blob: sources are served as-is and never lazy by default (Next.js parity).
@@ -505,6 +513,10 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
       });
       return (
         <UnpicImage
+          // Forward unconsumed props (`id`, `title`, `data-*`, `aria-*`, ...)
+          // first, as Next.js does in get-img-props.ts, so the explicit props
+          // below still win.
+          {...rest}
           src={src}
           alt={alt}
           width={imgWidth}
@@ -512,7 +524,9 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
           layout="constrained"
           // Same translation as above — never pass `priority` to the DOM.
           loading={imageLoading}
-          fetchPriority={priorityFetchPriority}
+          // A caller's `fetchPriority` wins, as it does in the other branches
+          // (where `rest` is spread after it) and in Next.js.
+          fetchPriority={rest.fetchPriority ?? priorityFetchPriority}
           sizes={sizes}
           className={className}
           data-nimg="1"

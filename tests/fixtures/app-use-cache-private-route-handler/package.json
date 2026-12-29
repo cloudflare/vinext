@@ -1,0 +1,5 @@
+{
+  "name": "app-use-cache-private-route-handler-fixture",
+  "private": true,
+  "type": "module"
+}

@@ -15,6 +15,12 @@ import {
 import { APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL } from "./app-rsc-render-mode.js";
 
 export const CACHEABILITY_MANIFEST_MODULE = "__vinext_cacheability_manifest.js";
+/**
+ * The probe failure reason of an App page whose render reported an error after
+ * its shell streamed with a 200, which Next.js's build answers as it does a
+ * render that fails before the shell.
+ */
+export const CACHEABILITY_RENDER_ERROR_REASON = "render reported an error";
 /** Request-stage projection of the manifest: the App page routes that can admit a query-free entry. */
 export const CACHEABILITY_REQUEST_PROJECTION_MODULE = "__vinext_cacheability_request_projection.js";
 

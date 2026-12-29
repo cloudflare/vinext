@@ -24,6 +24,7 @@ import {
   requestNodeServerWithHost,
   startFixtureServer,
   testCacheDir,
+  removeIsolatedFixture,
 } from "./helpers.js";
 import { withEnvVar } from "./env-test-helpers.js";
 import { createValidFileMatcher } from "../packages/vinext/src/routing/file-matcher.js";
@@ -1464,8 +1465,7 @@ describe("i18n domain routing (Pages Router)", () => {
     } catch {
       /* ignore */
     }
-    const fsp = await import("node:fs/promises");
-    await fsp.rm(domainTmpDir, { recursive: true, force: true }).catch(() => {});
+    await removeIsolatedFixture(domainTmpDir);
   }, 15000);
 
   it("redirects the root path to the preferred locale domain", async () => {
@@ -1589,6 +1589,18 @@ describe("i18n domain routing (Pages Router)", () => {
     expect(JSON.parse(res.body)).toEqual({ pageProps: { id: "first" }, __N_SSP: true });
   });
 
+  it("drops the trailing slash from a locale root's matched path in dev", async () => {
+    // Next.js's RouteModule.prepare() applies removeTrailingSlash, so the
+    // locale root matches `/fr`, as in the production pipeline.
+    const res = await requestNodeServerWithHost(
+      domainPort,
+      "/_next/data/test-build-id/fr.json",
+      "example.com",
+    );
+
+    expect(res.headers["x-nextjs-matched-path"]).toBe("/fr");
+  });
+
   it("preserves the locale-prefixed matched path for data misses in dev", async () => {
     // Ported from Next.js: test/e2e/middleware-general/test/index.test.ts
     // https://github.com/vercel/next.js/blob/v16.2.6/test/e2e/middleware-general/test/index.test.ts
@@ -1675,8 +1687,7 @@ describe("i18n domain routing with basePath (Pages Router)", () => {
     } catch {
       /* ignore */
     }
-    const fsp = await import("node:fs/promises");
-    await fsp.rm(domainTmpDir, { recursive: true, force: true }).catch(() => {});
+    await removeIsolatedFixture(domainTmpDir);
   }, 15000);
 
   it("preserves basePath and trailingSlash in root locale redirects", async () => {
@@ -4700,14 +4711,13 @@ describe("instrumentation.ts support", () => {
       }
     } finally {
       await server?.close();
-      await fs.rm(tmpDir, { recursive: true });
+      await removeIsolatedFixture(tmpDir);
     }
   }, 30_000);
 
   // Ported from Next.js: packages/next/src/server/route-modules/pages/pages-handler.ts
   // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/route-modules/pages/pages-handler.ts
   it("awaits Pages dev render error reporting before completing the response", async () => {
-    const fs = await import("node:fs/promises");
     const tmpDir = await createIsolatedFixture(PAGES_FIXTURE_DIR, "vinext-pages-error-report-");
     let server: ViteDevServer | undefined;
     let baseUrl: string | undefined;
@@ -4744,7 +4754,7 @@ describe("instrumentation.ts support", () => {
         await fetch(`${baseUrl}/api/instrumentation-test`, { method: "PATCH" }).catch(() => {});
       }
       await server?.close();
-      await fs.rm(tmpDir, { recursive: true });
+      await removeIsolatedFixture(tmpDir);
     }
   }, 30_000);
 });

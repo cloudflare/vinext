@@ -1,9 +1,8 @@
-import fs from "node:fs/promises";
 import path from "node:path";
 import { createBuilder } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, startFixtureServer } from "./helpers.js";
+import { createIsolatedFixture, startFixtureServer, removeIsolatedFixture } from "./helpers.js";
 
 // basePath "/docs" with pages/docs/[slug].jsx, guarded by the matcher
 // "/docs/:path*". Its URL /docs/docs/internal/ still starts with the basePath
@@ -66,7 +65,7 @@ describe.each(["development", "production"] as const)(
 
     afterAll(async () => {
       await close?.();
-      await fs.rm(fixtureRoot, { recursive: true, force: true });
+      await removeIsolatedFixture(fixtureRoot);
     });
 
     it("runs middleware for the page with the basePath stripped once", async () => {
@@ -129,6 +128,18 @@ describe.each(["development", "production"] as const)(
         );
         expect(await res.text()).toBe(method === "GET" ? "Not Found" : "");
       }
+    });
+
+    // Next.js base-server.ts: a /404 render answers a non-HTML
+    // `Sec-Fetch-Dest` with the plain-text 404, under the basePath too.
+    it("returns a plain-text 404 for subresource requests to the getStaticProps /404 page", async () => {
+      const res = await fetch(`${baseUrl}/docs/404/`, {
+        headers: { "sec-fetch-dest": "image" },
+        redirect: "manual",
+      });
+      expect(res.status).toBe(404);
+      expect(res.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+      expect(await res.text()).toBe("Not Found");
     });
 
     it("runs middleware for the page's data request", async () => {

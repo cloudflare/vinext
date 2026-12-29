@@ -1,11 +1,10 @@
 import path from "node:path";
-import fsp from "node:fs/promises";
 import type http from "node:http";
 import { build } from "vite-plus";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
 import { startProdServer } from "../packages/vinext/src/server/prod-server.js";
-import { createIsolatedFixture } from "./helpers.js";
+import { createIsolatedFixture, removeIsolatedFixture } from "./helpers.js";
 
 describe("Pages Router Production server self-hosted next/font/google", () => {
   // Pages Router twin of `app-router-font-google-prod.test.ts`. The Pages
@@ -123,7 +122,7 @@ describe("Pages Router Production server self-hosted next/font/google", () => {
       await new Promise<void>((resolve) => server!.close(() => resolve()));
     }
     if (tmpDir) {
-      await fsp.rm(tmpDir, { recursive: true, force: true });
+      await removeIsolatedFixture(tmpDir);
     }
   }, 15000);
 
