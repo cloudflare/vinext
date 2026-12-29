@@ -29,6 +29,12 @@ import { stripViteModuleQuery } from "../utils/path.js";
 // (`require?.(x)`): the forms vinext:commonjs-module-runner converts.
 const LITERAL_REQUIRE_RE = /\brequire\b[\s)]*(?:\?\.\s*)?\(/;
 const CONDITIONAL_REQUIRE_SCRIPT_ID_RE = /\.vinext-require\.(?:js|jsx|ts|tsx)$/i;
+// The `require` targets a module that `rewritesToRealTarget` names loads by
+// their real path: the files Vite loads in the format Node gives them from
+// their extension and package scope, as for any other dependency file. A
+// target without an extension (`"require": "./main"`), or one Vite would
+// compile (`.jsx`, `.ts`), keeps the import resolution.
+const REAL_REQUIRE_TARGET_RE = /\.(?:[cm]?js|json)$/i;
 type LiteralRequire = {
   argument: ESTree.Node;
   specifier: string;
@@ -255,6 +261,14 @@ export function createRequireConditionResolutionPlugin(
   // fails the transform.
   defersResolutionErrors: (id: string, environment: Environment) => boolean = () => false,
   onRewrite?: RequireConditionRewriteListener,
+  // Modules whose `require()` calls a converter turns into imports of
+  // ordinary module ids, which then load the target the way they load any
+  // other dependency file: a `require` points at the real file of its
+  // `require` target (see `REAL_REQUIRE_TARGET_RE`). A `require` that doesn't
+  // resolve under the `require` conditions, or whose target is another kind
+  // of file, keeps its specifier.
+  rewritesToRealTarget: (id: string, code: string, environment: Environment) => boolean = () =>
+    false,
 ): Plugin {
   // A `require()` that Node would reject (an exports map without a `require`
   // condition) points at a module that throws the resolution error when it is
@@ -331,7 +345,9 @@ export function createRequireConditionResolutionPlugin(
         const requires = collectLiteralRequires(code, id);
         if (requires.length === 0 || !resolveImport || !resolveRequire) return null;
 
-        const defersErrors = defersResolutionErrors(cleanId, this.environment);
+        const toRealTarget = rewritesToRealTarget(cleanId, code, this.environment);
+        const defersErrors = !toRealTarget && defersResolutionErrors(cleanId, this.environment);
+        const toleratesErrors = toRealTarget || defersErrors;
         const output = new MagicString(code);
         let changed = false;
         // Synthetic script modules intentionally pass through this transform
@@ -343,16 +359,19 @@ export function createRequireConditionResolutionPlugin(
           // `require()` runs, as Node's `require` throws, rather than falling
           // back to the import branch.
           const [requireResult, importResolution] = await Promise.all([
-            defersErrors
+            toleratesErrors
               ? resolveRequire(this.environment, specifier, id).then(
                   (resolved) => ({ resolved }),
                   (error: unknown) => ({ error }),
                 )
               : resolveRequire(this.environment, specifier, id).then((resolved) => ({ resolved })),
-            defersErrors
+            toleratesErrors
               ? resolveImport(this.environment, specifier, id).catch(() => undefined)
               : resolveImport(this.environment, specifier, id),
           ]);
+          // The converter may hoist the import out of a `try` or a function,
+          // where a module that throws would fail its importer as a whole.
+          if (toRealTarget && "error" in requireResult) continue;
           if ("error" in requireResult) {
             const { error } = requireResult;
             const failureKey = `${cleanId}\0${specifier}`;
@@ -380,6 +399,12 @@ export function createRequireConditionResolutionPlugin(
             ? stripViteModuleQuery(importResolution)
             : importResolution;
           if (requirePath === importPath) continue;
+          if (toRealTarget) {
+            if (!REAL_REQUIRE_TARGET_RE.test(requirePath)) continue;
+            output.overwrite(argument.start, argument.end, JSON.stringify(requirePath));
+            changed = true;
+            continue;
+          }
 
           const moduleType = syntheticModuleType(requirePath);
           const virtualId = `${requirePath}.vinext-require.${moduleType}`;

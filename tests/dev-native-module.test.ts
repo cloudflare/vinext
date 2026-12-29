@@ -59,6 +59,27 @@ for (const router of ["pages-router", "app-router"] as const) {
       });
     });
 
+    // A CommonJS dependency's require() selects the exports map's `require`
+    // target, as Node's `require` and Next.js's bundlers do. In App Router dev,
+    // plugin-rsc turns the require() into an import, which would select the
+    // `import` target.
+    it("renders a page whose addon is required through its exports map's require target", async () => {
+      const res = await fetch(`${baseUrl}/dual-exports`);
+      const html = await res.text();
+      expect(html).not.toContain("bindings:");
+      expect(res.status).toBe(200);
+      expect(readProps(html)).toEqual({ loadedFromPackage: true });
+    });
+
+    if (router === "app-router") {
+      it("selects a \"type\": \"module\" package's .cjs require target for a dependency's require()", async () => {
+        const res = await fetch(`${baseUrl}/dual-exports-module-scope`);
+        const html = await res.text();
+        expect(res.status).toBe(200);
+        expect(readProps(html)).toEqual({ target: "require", optionalDependency: "missing" });
+      });
+    }
+
     if (router === "pages-router") {
       it("renders a page whose addon is found by its declared loader dependency", async () => {
         const res = await fetch(`${baseUrl}/declared-loader`);
@@ -78,14 +99,6 @@ for (const router of ["pages-router", "app-router"] as const) {
 
       it("renders a page whose addon's package.json starts with a byte order mark", async () => {
         const res = await fetch(`${baseUrl}/bom-manifest`);
-        const html = await res.text();
-        expect(html).not.toContain("bindings:");
-        expect(res.status).toBe(200);
-        expect(readProps(html)).toEqual({ loadedFromPackage: true });
-      });
-
-      it("renders a page whose addon is required through its exports map's require target", async () => {
-        const res = await fetch(`${baseUrl}/dual-exports`);
         const html = await res.text();
         expect(html).not.toContain("bindings:");
         expect(res.status).toBe(200);
