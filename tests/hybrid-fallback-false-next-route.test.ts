@@ -332,7 +332,10 @@ describe("hybrid Pages fallback: false miss during warm-path discovery", () => {
     expect(manifest?.rscPaths ?? []).not.toContain("/only-closed/unlisted");
   }, 120_000);
 
-  it("leaves a path the next Pages route lists to runtime instead of packaging it", async () => {
+  // `next build` prerenders each path a page's getStaticPaths lists by that
+  // page, without routing (build/utils.ts `buildPagesStaticPaths`), so the
+  // path is stored under the page that listed it, as in a Pages-only app.
+  it("stores a path the next Pages route lists under that route, as next build does", async () => {
     const { runPrerender } = await import("../packages/vinext/src/build/run-prerender.js");
     const result = await runPrerender({ root, concurrency: 1 });
     const byPath = (urlPath: string) =>
@@ -341,7 +344,11 @@ describe("hybrid Pages fallback: false miss during warm-path discovery", () => {
     expect(byPath("/pages-closed/listed")).toMatchObject({ status: "rendered" });
     // `/pages-closed/rest-listed` reaches `pages-closed/[...rest]` only past
     // `pages-closed/[id]`, which rejects it.
-    expect(byPath("/pages-closed/rest-listed")).toBeUndefined();
+    expect(byPath("/pages-closed/rest-listed")).toMatchObject({
+      route: "/pages-closed/:rest+",
+      status: "rendered",
+      responseStatus: 200,
+    });
     expect(result?.routes.filter((route) => route.status === "error")).toEqual([]);
   }, 180_000);
 });

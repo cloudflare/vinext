@@ -319,7 +319,14 @@ describe("Pages fallback: false miss during build prerender", () => {
     }
   });
 
-  it("leaves a path the next route lists to runtime instead of packaging it", async () => {
+  // `next build` prerenders each path a page's getStaticPaths lists by that
+  // page, without routing (build/utils.ts `isPageStatic` →
+  // `buildPagesStaticPaths`, then the export worker renders it with its page),
+  // so `/isr/rest-listed` is stored as an SSG page of `isr/[...rest]` even
+  // though `isr/[slug]` (`fallback: false`) matches it first at runtime.
+  // Probed on Next 16 with webpack and Turbopack: both emit
+  // `.next/server/pages/isr/rest-listed.html` with srcRoute `/isr/[...rest]`.
+  it("stores a path the next route lists under that route, as next build does", async () => {
     const outDir = await fs.mkdtemp(path.join(os.tmpdir(), "vinext-pages-fallback-false-out-"));
     try {
       const { prerenderPages } = await import("../packages/vinext/src/build/prerender.js");
@@ -341,18 +348,42 @@ describe("Pages fallback: false miss during build prerender", () => {
       expect(byPath("/isr/slug-listed")).toMatchObject({ status: "rendered" });
       expect(byPath("/get-static-paths/p1")).toMatchObject({ status: "rendered" });
       // `/isr/rest-listed` reaches `isr/[...rest]` only past `isr/[slug]`,
-      // as do its redirect and `notFound` paths.
-      expect(byPath("/isr/rest-listed")).toBeUndefined();
-      expect(byPath("/isr/rest-redirect")).toBeUndefined();
-      expect(byPath("/isr/rest-not-found")).toBeUndefined();
+      // as do its redirect and `notFound` paths, which are stored like any
+      // other listed path's getStaticProps redirect or `notFound`.
+      expect(byPath("/isr/rest-listed")).toMatchObject({
+        route: "/isr/:rest+",
+        status: "rendered",
+        responseStatus: 200,
+        revalidate: 60,
+      });
+      expect(byPath("/isr/rest-redirect")).toMatchObject({
+        route: "/isr/:rest+",
+        status: "rendered",
+        responseStatus: 307,
+        headers: { location: "/isr/rest-listed" },
+      });
+      expect(byPath("/isr/rest-not-found")).toMatchObject({
+        route: "/isr/:rest+",
+        status: "rendered",
+        notFound: true,
+      });
+      // Past two `fallback: false` pages, the second of which lists it.
+      expect(byPath("/chain/rest-listed")).toMatchObject({
+        route: "/chain/:rest+",
+        status: "rendered",
+        responseStatus: 200,
+      });
       // Error results carry no path, so check none was recorded.
       expect(result.routes.filter((route) => route.status === "error")).toEqual([]);
-      expect(result.routes).toContainEqual({
-        route: "/isr/:rest+",
-        status: "skipped",
-        reason: "dynamic",
-      });
-      await expect(fs.access(path.join(outDir, "isr/rest-listed.html"))).rejects.toThrow();
+      expect(result.routes).not.toContainEqual(
+        expect.objectContaining({ route: "/isr/:rest+", status: "skipped" }),
+      );
+      await expect(fs.readFile(path.join(outDir, "isr/rest-listed.html"), "utf8")).resolves.toMatch(
+        /isr rest: (<!-- -->)?\[(<!-- -->)?rest-listed(<!-- -->)?\]/,
+      );
+      await expect(
+        fs.readFile(path.join(outDir, "chain/rest-listed.html"), "utf8"),
+      ).resolves.toMatch(/chain rest: (<!-- -->)?\[(<!-- -->)?rest-listed(<!-- -->)?\]/);
     } finally {
       await fs.rm(outDir, { recursive: true, force: true });
     }
