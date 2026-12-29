@@ -2688,3 +2688,55 @@ describe("app page boundary render helpers", () => {
     ).rejects.toMatchObject({ digest: "NEXT_NOT_FOUND" });
   });
 });
+
+// With experimental.parallelRouteMetadata, Next.js's metadata-parallel.tsx
+// recovers a selected branch's notFound() through resolveMetadataForBranch,
+// along that branch's key path only.
+describe("experimental.parallelRouteMetadata route head", () => {
+  it("recovers a selected slot's notFound() through that slot's branch", async () => {
+    vi.stubEnv("__NEXT_PARALLEL_ROUTE_METADATA", "true");
+    try {
+      const common = createCommonOptions();
+      const response = await renderAppPageHttpAccessFallback<TestModule>({
+        ...common,
+        matchedParams: {},
+        route: {
+          layoutTreePositions: [0, 1],
+          layouts: [rootLayoutModule, { default: RootLayout }],
+          notFound: { default: NotFoundBoundary, metadata: { title: "feed not found title" } },
+          notFoundTreePosition: 1,
+          // `children` defines no head data, so the slot heads the route.
+          page: { default: () => null },
+          pattern: "/feed",
+          routeSegments: ["feed"],
+          slots: {
+            side: {
+              layoutIndex: 1,
+              name: "side",
+              notFound: { default: NotFoundBoundary, metadata: { title: "side not found title" } },
+              notFoundTreePosition: 0,
+              page: {
+                default: () => null,
+                generateMetadata() {
+                  throw Object.assign(new Error("NEXT_NOT_FOUND"), {
+                    digest: "NEXT_HTTP_ERROR_FALLBACK;404",
+                  });
+                },
+              },
+              routeSegments: [],
+            },
+          },
+        },
+        routeHead: UNPREPARED_ROUTE_HEAD,
+        statusCode: 404,
+      });
+
+      expect(response?.status).toBe(404);
+      const html = await response?.text();
+      expect(html).toContain("<title>side not found title</title>");
+      expect(html).not.toContain("feed not found title");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});

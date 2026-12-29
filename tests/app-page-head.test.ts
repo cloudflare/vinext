@@ -3848,6 +3848,57 @@ describe("experimental.parallelRouteMetadata convention head", () => {
   });
 });
 
+// Next.js's hasStaticMetadataFiles counts the root folder's favicon.ico among
+// its icons (build/webpack/loaders/metadata/discover.ts), so a convention in
+// that folder defines head data through it alone.
+describe("experimental.parallelRouteMetadata favicon", () => {
+  it("counts a root favicon as the root convention's head definition", () => {
+    type Module = Record<string, unknown>;
+    const slot = {
+      head: {
+        layoutModules: [{ metadata: { description: "slot layout" } }],
+        layoutTreePositions: [0],
+        pageModule: {},
+        params: {},
+        routeSegments: [],
+        slotPageSegments: [],
+        slotSegments: ["@slot"],
+        slotTreePositions: [0, 0],
+      },
+      ownerTreePosition: 0,
+    };
+    const favicon = {
+      type: "favicon",
+      isDynamic: false,
+      filePath: "/tmp/app/favicon.ico",
+      routePrefix: "",
+      routeSegments: [],
+      servedUrl: "/favicon.ico",
+      contentType: "image/x-icon",
+    };
+    const select = (metadataRoutes: (typeof favicon)[]) =>
+      selectHttpAccessFallbackHeadBranch<Module>(
+        {
+          // app/not-found.tsx, without metadata of its own.
+          boundaryModule: {},
+          boundaryParams: {},
+          boundaryRouteSegments: [],
+          errorConvention: "not-found",
+          layoutModules: [{}, {}],
+          layoutTreePositions: [0, 1],
+          parallelBranches: [slot],
+          params: {},
+          routeSegments: ["foo"],
+        },
+        { metadataRoutes, resolveConventionAtOrAbove: () => null },
+      );
+
+    // Without the favicon, only the slot defines head data below the fork.
+    expect(select([]).parallelBranches).toEqual([slot]);
+    expect(select([favicon]).parallelBranches).toEqual([]);
+  });
+});
+
 // Next.js renders an intercepted render's tree as any other: each of its
 // branches resolves on its own and throws its errors from its own
 // MetadataOutlet (create-component-tree.tsx, resolve-metadata-parallel.ts).

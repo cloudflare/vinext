@@ -50,10 +50,15 @@ import {
 import type { MetadataFileRoute } from "./metadata-routes.js";
 import { compareFolderNames } from "../utils/compare.js";
 
-/** The metadata file types whose presence in a folder makes its segment define head data. */
+/**
+ * The metadata file types whose presence in a folder makes its segment define
+ * head data, as Next.js's hasStaticMetadataFiles reads them: the root folder's
+ * favicon.ico counts as one of its icons (metadata/discover.ts).
+ */
 const HEAD_DEFINING_FILE_TYPES: ReadonlySet<string> = new Set([
   "icon",
   "apple-icon",
+  "favicon",
   "opengraph-image",
   "twitter-image",
   "manifest",

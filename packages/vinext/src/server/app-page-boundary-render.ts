@@ -1163,9 +1163,10 @@ export async function renderAppPageHttpAccessFallback<TModule extends AppPageMod
               ? undefined
               : selectedParallelRouteIndex === -1
                 ? null
-                : ([routePrimaryParallelBranch, ...routeParallelBranches][
-                    selectedParallelRouteIndex
-                  ] ?? null);
+                : ([
+                    ...(routePrimaryParallelBranch ? [routePrimaryParallelBranch] : []),
+                    ...routeParallelBranches,
+                  ][selectedParallelRouteIndex] ?? null);
           const recoveredHead = recoverAppPageRouteHead(preparedRouteHead, {
             applyFileBasedMetadata: options.applyFileBasedMetadata,
             basePath: options.basePath ?? "",
