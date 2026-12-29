@@ -3,7 +3,7 @@ import type { Rollup } from "vite";
 import { stripViteModuleQuery } from "../utils/path.js";
 import { createAppRouteGraphInterceptionId } from "../routing/app-route-ids.js";
 import { actionOwnerRouteEntryIds } from "./action-owner-manifest.js";
-import type { AppRoute } from "../routing/app-route-graph.js";
+import { collectNestedParallelSlotFiles, type AppRoute } from "../routing/app-route-graph.js";
 
 type FontOwnerRoute = Parameters<typeof actionOwnerRouteEntryIds>[0] &
   Partial<Pick<AppRoute, "layoutTreePositions" | "templateTreePositions">>;
@@ -59,7 +59,7 @@ export function fontOwnerKey(root: string, id: string): string {
  * The files come in the order the route renders them, which is the order their
  * fonts' CSS is linked in: its layouts and templates from the root down, each
  * layout around the template of its segment, then its page, then each slot's
- * layouts and page.
+ * layouts and page (or default), then its nested slots' files.
  */
 export function fontRouteFiles(route: FontOwnerRoute): string[] {
   const wrappers = [
@@ -80,8 +80,19 @@ export function fontRouteFiles(route: FontOwnerRoute): string[] {
       route.pagePath,
       ...route.parallelSlots.flatMap((slot) =>
         slot.pagePath
-          ? [slot.layoutPath, ...(slot.configLayoutPaths ?? []), slot.pagePath]
-          : [slot.defaultPath],
+          ? [
+              slot.layoutPath,
+              ...(slot.configLayoutPaths ?? []),
+              slot.pagePath,
+              ...collectNestedParallelSlotFiles(slot.nestedSlots),
+            ]
+          : slot.nestedSlots?.length
+            ? [
+                slot.layoutPath,
+                slot.defaultPath,
+                ...collectNestedParallelSlotFiles(slot.nestedSlots),
+              ]
+            : [slot.defaultPath],
       ),
     ],
     actionOwnerRouteEntryIds({
@@ -89,8 +100,10 @@ export function fontRouteFiles(route: FontOwnerRoute): string[] {
       parallelSlots: route.parallelSlots.map((slot) => ({
         ...slot,
         defaultPath: slot.pagePath ? null : slot.defaultPath,
-        // The renderer wraps only a slot's page in its layout, not its default.
-        layoutPath: slot.pagePath ? slot.layoutPath : null,
+        // The renderer wraps a slot's page in its layout, and its default only
+        // when one of that layout's own slots matches (see
+        // findNestedParallelSlots, which leaves `nestedSlots` empty otherwise).
+        layoutPath: slot.pagePath || slot.nestedSlots?.length ? slot.layoutPath : null,
         interceptingRoutes: [],
       })),
       siblingIntercepts: [],

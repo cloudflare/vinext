@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import path from "pathslash";
 import { parseSync, type Rollup } from "vite";
-import type { AppRoute } from "../routing/app-route-graph.js";
+import { collectNestedParallelSlotFiles, type AppRoute } from "../routing/app-route-graph.js";
 import {
   ROUTE_PAGE_ELEMENT_KEY,
   slotSegmentElementKey,
@@ -109,24 +109,56 @@ function renderedRouteFiles(route: ClientReferencePreloadRoute): Map<string, str
         slot.name,
         ownerIndex >= 0 ? layoutPath(ownerIndex) : "/",
       );
-      if (!slot.pagePath) return [[slot.defaultPath, slotId]];
+      if (!slot.pagePath) {
+        // A default renders inside the slot's layout, with that layout's own
+        // slots, when one of them matches (see findNestedParallelSlots).
+        return [
+          [slot.defaultPath, slotId],
+          ...(slot.nestedSlots?.length
+            ? [
+                [slot.layoutPath, slotId] as [string | null | undefined, string],
+                ...collectNestedParallelSlotFiles(slot.nestedSlots).map(
+                  (file): [string, string] => [file, slotId],
+                ),
+              ]
+            : []),
+        ];
+      }
       // The slot's layouts and page render inside its element, as Next.js's
       // segments, each with its CSS beside it. Below its outermost layout,
       // which renders with the element, each renders beside a marker of its
       // own.
       const configLayoutPaths = slot.configLayoutPaths ?? [];
       const hasLayouts = !!slot.layoutPath || configLayoutPaths.length > 0;
+      const configLayoutEntries = configLayoutPaths.map((file, index): [string, string] => {
+        const treePosition = slot.configLayoutTreePositions?.[index];
+        return [
+          file,
+          treePosition === undefined || (!slot.layoutPath && index === 0)
+            ? slotId
+            : slotSegmentElementKey(slotId, treePosition),
+        ];
+      });
+      // Each nested slot renders inside the layout that owns it, so its
+      // files, and those of its own nested slots, are reached with that
+      // layout's marker: the slot's element for its root layout.
+      const ownerElementIds = new Map<number, string>([[0, slotId]]);
+      configLayoutPaths.forEach((_, index) => {
+        const treePosition = slot.configLayoutTreePositions?.[index];
+        if (treePosition !== undefined) {
+          ownerElementIds.set(treePosition, configLayoutEntries[index][1]);
+        }
+      });
       return [
         [slot.pagePath, hasLayouts ? slotSegmentElementKey(slotId, "page") : slotId],
         [slot.layoutPath, slotId],
-        ...configLayoutPaths.map((file, index): [string, string] => {
-          const treePosition = slot.configLayoutTreePositions?.[index];
-          return [
+        ...configLayoutEntries,
+        ...(slot.nestedSlots ?? []).flatMap((nestedSlot) => {
+          const ownerElementId = ownerElementIds.get(nestedSlot.ownerTreePosition) ?? slotId;
+          return collectNestedParallelSlotFiles([nestedSlot]).map((file): [string, string] => [
             file,
-            treePosition === undefined || (!slot.layoutPath && index === 0)
-              ? slotId
-              : slotSegmentElementKey(slotId, treePosition),
-          ];
+            ownerElementId,
+          ]);
         }),
       ];
     }),

@@ -2,6 +2,8 @@ import type { FetchCacheMode } from "vinext/shims/fetch-cache";
 import {
   collectAppPageStaticGenerationRuntimes,
   collectAppPageStaticParamsWalkSegments,
+  collectNestedSlotLeafModules,
+  type NestedSlotSegmentModules,
   isAppPageStaticEligible,
   isEdgeRuntime,
   lastDynamicSegmentHasGenerateStaticParams,
@@ -27,8 +29,10 @@ type AppPageInterceptSegmentConfigSlot = {
   layout?: SegmentModule | null;
   layoutIndex?: number;
   name?: string;
+  nestedSlots?: readonly NestedSlotSegmentModules[] | null;
   ownerTreePosition?: number | null;
   page?: SegmentModule | null;
+  pageTreePosition?: number | null;
   routeSegments?: readonly string[] | null;
 };
 
@@ -168,10 +172,15 @@ export function resolveAppPageInterceptSegmentConfig(
         configLayouts: slotPage ? slot.configLayouts : null,
         configLayoutTreePositions: slotPage ? slot.configLayoutTreePositions : null,
         isDefault: !slotPage,
-        layout: slotPage ? slot.layout : null,
+        layout:
+          slotPage || (!rendersWholeInterceptingRoute && slot.nestedSlots?.length)
+            ? slot.layout
+            : null,
         name: slot.name,
+        nestedSlots: rendersWholeInterceptingRoute ? null : slot.nestedSlots,
         ownerTreePosition: slot.ownerTreePosition,
         page: slotPage ?? slot.default,
+        pageTreePosition: slotPage ? slot.pageTreePosition : null,
         routeSegments: slot.routeSegments,
       },
     ];
@@ -186,8 +195,10 @@ export function resolveAppPageInterceptSegmentConfig(
       isDefault: true,
       layout: null,
       name: "children",
+      nestedSlots: null,
       ownerTreePosition: ownerPosition,
       page: (interceptOpts.interceptOwnerDefault as SegmentModule | null | undefined) ?? null,
+      pageTreePosition: null,
       routeSegments: [],
     });
   }
@@ -299,7 +310,10 @@ export function resolveAppPageInterceptSegmentConfig(
     layouts: configLayouts,
     page,
     parallelBranches: retainedBranches,
-    parallelPages: retainedBranches.map((branch) => branch.page),
+    parallelPages: retainedBranches.flatMap((branch) => [
+      branch.page,
+      ...collectNestedSlotLeafModules(branch.nestedSlots),
+    ]),
   });
   // Next.js classifies the interception from that same tree.
   const defaultBranches = otherSlots.map((slot) => ({

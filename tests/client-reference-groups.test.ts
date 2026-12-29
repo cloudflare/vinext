@@ -491,6 +491,80 @@ describe("collectClientReferencePreloadPlan", () => {
     ]);
   });
 
+  it("reaches a nested slot's files with the marker of the layout that owns it", () => {
+    const files = {
+      layout: "/app/layout.tsx",
+      page: "/app/dash/page.tsx",
+      teamLayout: "/app/dash/@team/layout.tsx",
+      teamInnerLayout: "/app/dash/@team/inner/layout.tsx",
+      teamPage: "/app/dash/@team/inner/page.tsx",
+      // Owned by @team's root layout, which renders with the slot's element.
+      asidePage: "/app/dash/@team/@aside/inner/page.tsx",
+      // Owned by @team/inner/layout, which renders beside a marker of its own.
+      infoLayout: "/app/dash/@team/inner/@info/layout.tsx",
+      infoPage: "/app/dash/@team/inner/@info/page.tsx",
+    };
+    const nestedSlot = (
+      name: string,
+      ownerTreePosition: number,
+      pagePath: string,
+      layoutPaths: string[] = [],
+    ) => ({
+      name,
+      ownerTreePosition,
+      pagePath,
+      defaultPath: null,
+      layoutPaths,
+      layoutTreePositions: layoutPaths.map(() => 0),
+      routeSegments: [],
+      pageTreePosition: 0,
+      patternParts: null,
+      ownerUrlParts: null,
+      nestedSlots: [],
+    });
+    const plan = collectClientReferencePreloadPlan({
+      clientReferenceIds: new Set(Object.keys(files).map((name) => `/${name}-ref.tsx`)),
+      entryIds: ["\0entry"],
+      getModuleInfo: moduleInfo(
+        Object.fromEntries(
+          Object.entries(files).map(([name, file]) => [file, [`/${name}-ref.tsx`]]),
+        ),
+      ),
+      routes: [
+        {
+          ...route("/dash", files.page, [files.layout]),
+          routeSegments: ["dash"],
+          layoutTreePositions: [0],
+          parallelSlots: [
+            {
+              name: "team",
+              layoutIndex: 0,
+              pagePath: files.teamPage,
+              defaultPath: null,
+              layoutPath: files.teamLayout,
+              configLayoutPaths: [files.teamInnerLayout],
+              configLayoutTreePositions: [1],
+              loadingPath: null,
+              errorPath: null,
+              interceptingRoutes: [],
+              nestedSlots: [
+                nestedSlot("aside", 0, files.asidePage),
+                nestedSlot("info", 1, files.infoPage, [files.infoLayout]),
+              ],
+            },
+          ],
+        } as never,
+      ],
+    });
+
+    const rendered = plan.rendered.get("/dash")!.flatMap((file) => plan.files[file]!);
+    const elements = plan.renderedElements.get("/dash")!;
+    const elementOf = (name: keyof typeof files) => elements[rendered.indexOf(`/${name}-ref.tsx`)];
+    expect(elementOf("asidePage")).toBe("slot:team:/");
+    expect(elementOf("infoLayout")).toBe("slot-segment:1:slot:team:/");
+    expect(elementOf("infoPage")).toBe("slot-segment:1:slot:team:/");
+  });
+
   it("lists what each rendered file reaches through static imports alone", () => {
     const plan = collectClientReferencePreloadPlan({
       alwaysRoots: ["/app/global-error.tsx"],

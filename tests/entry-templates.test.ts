@@ -663,6 +663,7 @@ describe("App Router generated manifest construction", () => {
               "export function generateStaticParams() { return []; }\nexport default function Layout({ children }) { return children; }",
             ),
             name: "modal",
+            ownerDir: path.join(appDir, "@modal"),
             ownerTreePosition: 0,
             pagePath: writeSource("@modal/[lang]/[slug]/page.tsx", page),
             routeSegments: ["[lang]", "[slug]"],
@@ -3090,12 +3091,16 @@ describe("App Router entry templates", () => {
     // Ported from Next.js: test/e2e/app-dir/segment-cache/staleness/segment-cache-per-page-dynamic-stale-time.test.ts
     const code = generateRscEntry("/tmp/test/app", minimalAppRoutes, null, [], null, "", false);
 
-    expect(code).toContain(
-      "parallelSegments: Object.values(route.slots ?? {}).flatMap((slot) => [",
-    );
-    expect(code).toContain(
-      "parallelPages: Object.values(route.slots ?? {}).map((slot) => slot.page ?? slot.default)",
-    );
+    // Every resolver of the route's config reads the same branches, tree
+    // positions included, so a slot's subtree reduces in one depth order.
+    expect(code).not.toContain("__resolveRouteParallelSegmentBranches");
+    expect(
+      code.match(/parallelBranches: __resolveRouteSegmentConfigBranches\(route\),/g),
+    ).toHaveLength(4);
+    expect(code).toContain("pageTreePosition: slot.page ? slot.pageTreePosition : null");
+    expect(code).toContain("nestedSlots: slot.nestedSlots,");
+    expect(code).toContain("parallelPages: Object.values(route.slots ?? {}).flatMap((slot) => [");
+    expect(code).toContain("...__collectNestedSlotLeafModules(slot.nestedSlots),");
     expect(code).toContain("parallelBranches: Object.values(route.slots ?? {}).map((slot) => ({");
     expect(code).toContain("paramNames: slot.slotParamNames");
     expect(code).toContain("patternParts: slot.slotPatternParts");
@@ -3105,7 +3110,6 @@ describe("App Router entry templates", () => {
     expect(code).toContain("routeSegments: slot.routeSegments");
     expect(code).toContain("routePatternParts: route.patternParts");
     expect(code).toContain("slot.page ?? slot.default");
-    expect(code).toContain("...(slot.configLayouts ?? [])");
     expect(code).toContain("interceptLayoutSegments:");
     expect(code).toContain("interceptBranchSegments:");
     expect(code).toContain("dynamicStaleTimeSeconds: __segmentConfig.dynamicStaleTimeSeconds");
