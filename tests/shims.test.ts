@@ -7937,7 +7937,7 @@ describe("next/cache shim", () => {
       const request = <T>(fn: () => Promise<T>) =>
         runWithRequestContext(
           createRequestContext({
-            unstableCacheRevalidation: "background",
+            cacheRevalidationMode: "background",
             executionContext: { waitUntil: (p) => void waitUntil.push(p) },
           }),
           fn,
@@ -8879,7 +8879,7 @@ describe("next/cache shim", () => {
     // pending revalidate and return the stale response immediately.
     // Source: https://github.com/vercel/next.js/blob/canary/packages/next/src/server/web/spec-extension/unstable-cache.ts
     const requestContext = createRequestContext({
-      unstableCacheRevalidation: "background",
+      cacheRevalidationMode: "background",
       executionContext: {
         waitUntil(promise) {
           waitUntilPromises.push(promise);
@@ -8969,7 +8969,7 @@ describe("next/cache shim", () => {
       { revalidate: 1 },
     );
     const requestContext = createRequestContext({
-      unstableCacheRevalidation: "background",
+      cacheRevalidationMode: "background",
       executionContext: {
         waitUntil(promise) {
           waitUntilPromises.push(promise);
@@ -9041,7 +9041,7 @@ describe("next/cache shim", () => {
     // regenerating a static/ISR page so the regenerated page stores fresh data.
     // Source test: https://github.com/vercel/next.js/blob/canary/test/production/app-dir/unstable-cache-foreground-revalidate/unstable-cache-foreground-revalidate.test.ts
     const requestContext = createRequestContext({
-      unstableCacheRevalidation: "foreground",
+      cacheRevalidationMode: "foreground",
     });
 
     try {
@@ -9118,7 +9118,7 @@ describe("next/cache shim", () => {
       try {
         if (appRouter) {
           const values = await runWithRequestContext(
-            createRequestContext({ unstableCacheRevalidation: "background" }),
+            createRequestContext({ cacheRevalidationMode: "background" }),
             () => runInWorkStoreScope(() => Promise.all([readOuter("a"), readOuter("b")])),
           );
           expect(values).toEqual(["a:stale-value", "b:stale-value"]);
@@ -9197,7 +9197,7 @@ describe("next/cache shim", () => {
     try {
       const values = await runWithRequestContext(
         createRequestContext({
-          unstableCacheRevalidation: "background",
+          cacheRevalidationMode: "background",
           executionContext: { waitUntil: (promise) => waitUntil.push(promise) },
         }),
         () =>
@@ -9417,7 +9417,7 @@ describe('"use cache" runtime', () => {
       const request = () =>
         runWithRequestContext(
           createRequestContext({
-            unstableCacheRevalidation: "background",
+            cacheRevalidationMode: "background",
             executionContext: { waitUntil: (promise) => waitUntil.push(promise) },
           }),
           async () => {
@@ -9451,7 +9451,7 @@ describe('"use cache" runtime', () => {
     ["a prerender", "background", "1"],
   ] as const)(
     "regenerates a stale cached value first in %s",
-    async (_name, unstableCacheRevalidation, prerender) => {
+    async (_name, cacheRevalidationMode, prerender) => {
       const { registerCachedFunction } =
         await import("../packages/vinext/src/shims/cache-runtime.js");
       const { cacheLife, setCacheHandler, MemoryCacheHandler } =
@@ -9466,11 +9466,9 @@ describe('"use cache" runtime', () => {
         const cached = registerCachedFunction(async () => {
           cacheLife({ revalidate: 1, expire: 60 });
           return ++callCount;
-        }, `test:stale-foreground-${unstableCacheRevalidation}`);
+        }, `test:stale-foreground-${cacheRevalidationMode}`);
         const request = () =>
-          runWithRequestContext(createRequestContext({ unstableCacheRevalidation }), () =>
-            cached(),
-          );
+          runWithRequestContext(createRequestContext({ cacheRevalidationMode }), () => cached());
 
         await expect(request()).resolves.toBe(1);
         vi.advanceTimersByTime(1_500);
@@ -9518,7 +9516,7 @@ describe('"use cache" runtime', () => {
       const request = () =>
         runWithRequestContext(
           createRequestContext({
-            unstableCacheRevalidation: "background",
+            cacheRevalidationMode: "background",
             executionContext: { waitUntil: (promise) => waitUntil.push(promise) },
           }),
           () => outer(),
@@ -9917,7 +9915,7 @@ describe('"use cache" runtime', () => {
     ["foreground", "expired"],
   ] as const)(
     "a use cache %s regeneration passes the %s entry it replaces",
-    async (unstableCacheRevalidation, cacheState) => {
+    async (cacheRevalidationMode, cacheState) => {
       const { registerCachedFunction } =
         await import("../packages/vinext/src/shims/cache-runtime.js");
       const { setCacheHandler, MemoryCacheHandler } =
@@ -9933,7 +9931,7 @@ describe('"use cache" runtime', () => {
             callCount++;
             return { data: callCount };
           },
-          `test:stale-entry-${unstableCacheRevalidation}-${cacheState}`,
+          `test:stale-entry-${cacheRevalidationMode}-${cacheState}`,
           // Plain "use cache" misses past its revalidate time.
           "remote",
         );
@@ -9949,11 +9947,11 @@ describe('"use cache" runtime', () => {
         const result = await runWithRequestContext(
           createRequestContext({
             executionContext: { waitUntil: (promise) => regenerations.push(promise) },
-            unstableCacheRevalidation,
+            cacheRevalidationMode,
           }),
           () => cached(),
         );
-        expect(result).toEqual({ data: unstableCacheRevalidation === "background" ? 1 : 2 });
+        expect(result).toEqual({ data: cacheRevalidationMode === "background" ? 1 : 2 });
         await Promise.all(regenerations);
 
         const staleEntry = await get.mock.results[0]?.value;
@@ -10023,7 +10021,7 @@ describe('"use cache" runtime', () => {
         runWithRequestContext(
           createRequestContext({
             executionContext: { waitUntil: (promise) => regenerations.push(promise) },
-            unstableCacheRevalidation: "background",
+            cacheRevalidationMode: "background",
           }),
           run,
         ),
@@ -10071,7 +10069,7 @@ describe('"use cache" runtime', () => {
       get.mockClear();
       set.mockClear();
       await runWithRequestContext(
-        createRequestContext({ unstableCacheRevalidation: "background" }),
+        createRequestContext({ cacheRevalidationMode: "background" }),
         run,
       );
       expect(get.mock.calls.map(([key]) => key)).toEqual([coarseKey, specificKey]);

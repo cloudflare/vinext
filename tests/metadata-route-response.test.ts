@@ -1,3 +1,5 @@
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import {
   headers,
   draftMode,
@@ -18,6 +20,10 @@ import {
   setCdnCacheAdapter,
 } from "../packages/vinext/src/shims/cdn-cache.js";
 import { addCollectedRequestTags } from "../packages/vinext/src/shims/fetch-cache.js";
+import {
+  getDataCacheHandler,
+  setDataCacheHandler,
+} from "../packages/vinext/src/shims/cache-handler.js";
 import { _setRequestScopedCacheLife } from "../packages/vinext/src/shims/cache-request-state.js";
 import {
   createRequestContext,
@@ -1576,6 +1582,97 @@ describe("handleMetadataRouteRequest", () => {
     );
     expect(writes[0].value.headers["x-vinext-metadata-route-cache"]).toBe("1");
     expect(new TextDecoder().decode(writes[0].value.body)).toContain("/regenerated");
+  });
+
+  // Next.js regenerates a metadata route as an App route handler, under a
+  // prerender store, so patch-fetch waits for fresh data when a stale fetch
+  // entry is read and the regenerated entry stores the fresh response.
+  it("refetches a stale fetch entry in the foreground during metadata route regeneration", async () => {
+    let hits = 0;
+    const server = createServer((_request, response) => {
+      hits += 1;
+      response.end(`/fresh-${hits}`);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/data`;
+    const previousHandler = getDataCacheHandler();
+    setDataCacheHandler({
+      async get(_key, ctx) {
+        if (ctx?.kind !== "FETCH") return null;
+        return {
+          lastModified: Date.now() - 120_000,
+          cacheState: "stale",
+          value: {
+            kind: "FETCH",
+            data: { headers: {}, body: Buffer.from("/stale-data").toString("base64"), url },
+            revalidate: 60,
+          },
+        };
+      },
+      async set() {},
+      async revalidateTag() {},
+    });
+    let regenerate: (() => Promise<void>) | undefined;
+    const writes: Array<{ body: ArrayBuffer }> = [];
+
+    try {
+      await handleMetadataRouteRequest({
+        cleanPathname: "/robots.txt",
+        isrRouteKey: (pathname) => `metadata:${pathname}`,
+        async isrGet() {
+          return {
+            isStale: true,
+            value: {
+              lastModified: 1,
+              cacheControl: { revalidate: 60 },
+              value: {
+                kind: "APP_ROUTE",
+                body: new TextEncoder().encode("User-Agent: *\nAllow: /stale\n").buffer,
+                headers: {
+                  "content-type": "text/plain",
+                  "x-vinext-metadata-route-cache": "1",
+                },
+                status: 200,
+              },
+            },
+          };
+        },
+        async isrSet(_key, value) {
+          writes.push(value as { body: ArrayBuffer });
+        },
+        makeThenableParams,
+        metadataRoutes: [
+          {
+            type: "robots",
+            isDynamic: true,
+            filePath: "/tmp/app/robots.ts",
+            routePrefix: "",
+            routeSegments: ["robots"],
+            servedUrl: "/robots.txt",
+            contentType: "text/plain",
+            module: {
+              revalidate: 60,
+              async default() {
+                const upstream = await fetch(url, { next: { revalidate: 60 } });
+                return { rules: { userAgent: "*", allow: await upstream.text() } };
+              },
+            },
+          },
+        ],
+        scheduleBackgroundRegeneration(_key, renderFn) {
+          regenerate = renderFn;
+        },
+      });
+
+      expect(regenerate).toBeTypeOf("function");
+      await regenerate?.();
+
+      expect(writes).toHaveLength(1);
+      expect(new TextDecoder().decode(writes[0].body)).toContain("/fresh-1");
+    } finally {
+      setDataCacheHandler(previousHandler);
+      await new Promise((resolve) => server.close(resolve));
+    }
   });
 
   it.each([

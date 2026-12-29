@@ -20,6 +20,17 @@ export type FetchDedupeEntry = {
   waiters: number;
 };
 
+/** A fetch response read into memory, so each caller that shares it gets its own copy. */
+export type BufferedFetchResponse = {
+  /** `null` for a response without a body, such as a HEAD response. */
+  body: ArrayBuffer | null;
+  headers: [string, string][];
+  status: number;
+  statusText: string;
+  /** The origin's URL, for the cache write. Readers' copies don't carry it. */
+  url: string;
+};
+
 // ---------------------------------------------------------------------------
 // AsyncLocalStorage for request-scoped fetch cache state.
 // Uses Symbol.for() on globalThis so the storage is shared across Vite's
@@ -42,8 +53,14 @@ export type FetchCacheState = {
    * a cacheComponents prerender leaves hanging in Next.js.
    */
   uncachedFetchUrls: Set<string>;
-  refreshStaleFetchesInForeground: boolean;
   isFetchDedupeActive: boolean;
+  /**
+   * In-flight foreground refreshes of stale fetch entries, by cache key, like
+   * Next.js's `workStore.pendingRevalidates`: concurrent reads of the same
+   * stale entry in one request share one origin request and one cache write.
+   * Each request has its own; work outside any request gets a throwaway one.
+   */
+  pendingForegroundFetchRefreshes: Map<string, Promise<BufferedFetchResponse>>;
   currentFetchDedupeEntries: Map<string, FetchDedupeEntry[]>;
   nextFetchId: number;
 };
@@ -70,8 +87,8 @@ function createFetchCacheState(): FetchCacheState {
     isDraftMode: false,
     dynamicFetchUrls: new Set<string>(),
     uncachedFetchUrls: new Set<string>(),
-    refreshStaleFetchesInForeground: false,
     isFetchDedupeActive: false,
+    pendingForegroundFetchRefreshes: new Map(),
     currentFetchDedupeEntries: new Map(),
     nextFetchId: 1,
   };
