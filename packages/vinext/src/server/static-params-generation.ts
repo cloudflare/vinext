@@ -95,6 +95,9 @@ export function runStaticParamsGeneration<T>(
     // on-demand revalidation.
     ctx.isFetchDedupeActive = true;
     ctx.currentFetchDedupeEntries = new Map();
+    // A stale entry the generator refreshes is its own, with its tags: it
+    // never joins a refresh of the request's.
+    ctx.pendingForegroundFetchRefreshes = new Map();
     ctx.nextFetchId = 1;
     ctx.isOnDemandRevalidate = false;
     // `cacheForRequest()` and "use cache: private" values belong to the

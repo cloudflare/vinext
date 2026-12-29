@@ -4,6 +4,7 @@ import { runStaticParamsGeneration } from "../packages/vinext/src/server/static-
 import { getCurrentFetchSoftTags } from "../packages/vinext/src/shims/fetch-cache-state.js";
 import {
   createRequestContext,
+  getRequestContext,
   runWithRequestContext,
 } from "../packages/vinext/src/shims/unified-request-context.js";
 
@@ -33,5 +34,27 @@ describe("runStaticParamsGeneration implicit tags", () => {
     const tags = await softTags("page");
     expect(tags).toEqual(buildAppStaticParamsTags(["[lang]"], "page"));
     expect(tags).not.toEqual(buildAppStaticParamsTags(["[lang]"], "route"));
+  });
+});
+
+// Next.js's generator work store has its own `pendingRevalidates`: a stale
+// fetch entry the generator refreshes is never shared with a refresh the
+// request started, which would write the request's tags instead.
+describe("runStaticParamsGeneration foreground fetch refreshes", () => {
+  it("gives the generator a refresh map of its own", async () => {
+    const requestContext = createRequestContext();
+    const requestRefreshes = requestContext.pendingForegroundFetchRefreshes;
+    const generatorRefreshes = await runWithRequestContext(requestContext, () =>
+      runStaticParamsGeneration(
+        {},
+        "/:lang",
+        ["[lang]"],
+        async () => getRequestContext().pendingForegroundFetchRefreshes,
+        "/:lang",
+        "page",
+      ),
+    );
+    expect(generatorRefreshes).toBeInstanceOf(Map);
+    expect(generatorRefreshes).not.toBe(requestRefreshes);
   });
 });
