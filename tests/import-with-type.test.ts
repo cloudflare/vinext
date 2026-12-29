@@ -466,6 +466,9 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
       for (const statement of [
         `import t from "data:text/plain,hi" with { type: "text" };`,
         `export { default } from "data:text/plain,hi" with { type: "text" };`,
+        `export const later = () => import("data:text/javascript,export default 1", { with: { type: "text" } });`,
+        `export const later = () => import(("data:text/plain,hi"), { with: { type: "bytes" } });`,
+        'export const later = () => import(`DATA:text/plain,hi`, { with: { type: "text" } });',
       ]) {
         expect(transform(`${statement}\n`, true), statement).toBeNull();
       }

@@ -169,6 +169,9 @@ export function createImportTypeAttributesPlugin(
         // reject the import, so that options argument is dropped.
         const visit = (node: ESTree.Node): boolean | void => {
           if (node.type !== "ImportExpression" || !node.options) return;
+          // A literal `data:` source keeps its options, as without this plugin.
+          const source = literalString(node.source);
+          if (source !== null && DATA_URI_RE.test(source)) return;
           const type = dynamicAttributeType(node.options);
           if (type !== "text" && type !== "bytes") return;
           output ??= new MagicString(code);
@@ -302,6 +305,17 @@ function lastPropertyValue(object: ESTree.Node, key: string): ESTree.Node | null
     if (property.computed && property.key.type !== "Literal") return null;
     if (getAstName(property.key) !== key) continue;
     return property.kind === "init" && !property.method ? property.value : null;
+  }
+  return null;
+}
+
+// The value of a string literal, or of a template literal without
+// substitutions, seen through TypeScript wrappers and parentheses.
+function literalString(node: ESTree.Node): string | null {
+  const literal = unwrapTypeScript(node);
+  if (literal.type === "Literal") return typeof literal.value === "string" ? literal.value : null;
+  if (literal.type === "TemplateLiteral" && literal.expressions.length === 0) {
+    return literal.quasis[0]?.value.cooked ?? null;
   }
   return null;
 }
