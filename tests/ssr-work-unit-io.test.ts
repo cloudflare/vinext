@@ -130,7 +130,12 @@ describe("the work unit the SSR of Client Components runs under", () => {
     const logged = prerenderErrors.join("\n");
     expect(logged).toContain('Error occurred prerendering page "/client-stages-prerender"');
     expect(logged).toContain("Invariant: `navigation` must not be used within a Client Component.");
-    const html = readPrerendered(root, "client-stages-prerender");
-    expect(html).not.toContain("client stages content");
+    // A render whose Client Component failed during SSR isn't stored, so the
+    // content below navigation() never reaches the static output.
+    const route = prerenderResult?.routes.find(
+      (entry) => entry.route === "/client-stages-prerender",
+    );
+    expect(route?.status).not.toBe("rendered");
+    expect(readPrerendered(root, "client-stages-prerender")).toBeNull();
   });
 });
