@@ -6439,6 +6439,51 @@ describe("app page route wiring helpers", () => {
     }
   });
 
+  it("keys a template entry's ancestor loading boundary by the route group directly below it", () => {
+    function ParentLoading() {
+      return createElement("p", null, "Loading group");
+    }
+    function GroupTemplate(props: Record<string, unknown>): ReactNode {
+      return createElement("div", null, readChildren(props.children));
+    }
+
+    // app/parent/loading.tsx above app/parent/(shell)/template.tsx: the template
+    // is the outermost entry below the loading, so it carries the boundary.
+    const buildElements = (page: string) =>
+      buildAppPageElements({
+        element: createElement(PageProbe),
+        makeThenableParams(params) {
+          return Promise.resolve(params);
+        },
+        matchedParams: {},
+        route: {
+          error: null,
+          errors: [],
+          layoutTreePositions: [],
+          layouts: [],
+          loading: null,
+          loadings: [{ default: ParentLoading }],
+          loadingTreePositions: [1],
+          notFound: null,
+          notFounds: [],
+          routeSegments: ["parent", "(shell)", page],
+          slots: {},
+          templateTreePositions: [2],
+          templates: [{ default: GroupTemplate }],
+        },
+        routePath: `/parent/${page}`,
+        rootNotFoundModule: null,
+      });
+
+    for (const page of ["a", "b"]) {
+      const templateBoundary = findSuspenseWithFallback(
+        buildElements(page)["template:/parent/(shell)"],
+        "ParentLoading",
+      );
+      expect(templateBoundary?.key).toBe("(shell)");
+    }
+  });
+
   it("keys a slot's branch loading boundary by the route group directly below it", () => {
     function SlotRootLoading() {
       return createElement("p", null, "Slot root loading");
