@@ -225,7 +225,7 @@ Pages that vinext prerenders at build time, with the `prerender` option, the Sta
 
 ## Route handler compression
 
-On Workers, a route handler's `Content-Encoding` header is kept, unlike on the [Node server](/docs/deploying/other-platforms#route-handler-compression). workerd compresses the response body to match it, as Cloudflare's [`Response` reference](https://developers.cloudflare.com/workers/runtime-apis/response/) describes. To serve a compressed response, return the body uncompressed and set `Content-Encoding` to the encoding you want. A body that the handler has already compressed gets compressed again.
+On Workers, a route handler's `Content-Encoding` header is kept, unlike on the [Node server](/docs/deploying/other-platforms#route-handler-compression). With the default automatic encoding, workerd compresses the response body to match it, as Cloudflare's [`Response` reference](https://developers.cloudflare.com/workers/runtime-apis/response/) describes. To serve a compressed response, return the body uncompressed and set `Content-Encoding` to the encoding you want. A response returned from `fetch()` unchanged passes through still encoded, but a body the handler compressed itself is compressed again under automatic encoding.
 
 ## Middleware and static files
 
