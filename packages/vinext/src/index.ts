@@ -241,9 +241,10 @@ import { sealForwardedMiddlewareContext } from "./server/forwarded-middleware-co
 import { installDevStackSourcemapMiddleware } from "./server/dev-stack-sourcemap.js";
 import { attachNodeStaticFileHost, type NodeStaticFileHost } from "./server/static-file-signal.js";
 import {
-  attachNodeImageSourceHost,
+  createNodeImageSignalHost,
   serveNodeHostImageOptimization,
 } from "./server/image-source-host.js";
+import { attachNodeImageSignalHost } from "./server/node-image-signal-host.js";
 import {
   createNodeImageSourceHost,
   guardStaticFileMiddleware,
@@ -8422,9 +8423,11 @@ export const loadServerActionClient = ${
           // its source dispatched through this server as Next.js dispatches it
           // through its router.
           if (hasAppDir && !hasCloudflarePlugin && !hasNitroPlugin) {
-            const imageSourceHost = createNodeImageSourceHost(server.middlewares);
+            const imageSignalHost = createNodeImageSignalHost(
+              createNodeImageSourceHost(server.middlewares),
+            );
             server.middlewares.use((req, _res, next) => {
-              attachNodeImageSourceHost(req, imageSourceHost);
+              attachNodeImageSignalHost(req, imageSignalHost);
               next();
             });
           }
@@ -10827,7 +10830,9 @@ export const loadServerActionClient = ${
             { cache: true },
           );
           // Its image endpoint response is replaced with the image, as in dev.
-          const imageSourceHost = createNodeImageSourceHost(server.middlewares);
+          const imageSignalHost = createNodeImageSignalHost(
+            createNodeImageSourceHost(server.middlewares),
+          );
           return () => {
             // As in dev, an image source dispatched with a method other than
             // GET or HEAD that Vite's client build middleware answers is a 405.
@@ -10841,7 +10846,7 @@ export const loadServerActionClient = ${
             }
             server.middlewares.use((req, _res, next) => {
               attachNodeStaticFileHost(req, staticFileHost);
-              attachNodeImageSourceHost(req, imageSourceHost);
+              attachNodeImageSignalHost(req, imageSignalHost);
               next();
             });
           };

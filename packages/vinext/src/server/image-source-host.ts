@@ -21,12 +21,10 @@ import {
   markImageStaticSource,
   readImageOptimizationSignal,
   routeResponseImageSource,
-  type ImageConfig,
 } from "./image-optimization.js";
+import type { NodeImageSignalHost, NodeImageSignalOptions } from "./node-image-signal-host.js";
 import { withImageSignalHeaders } from "./worker-image-optimization.js";
 import { assetPrefixPathname, isNextStaticPath } from "../utils/asset-prefix.js";
-
-const NODE_IMAGE_SOURCE_HOST = Symbol.for("vinext.node-image-source-host");
 
 /**
  * Dispatch a request for a local image source through the server's own
@@ -42,15 +40,6 @@ export type NodeImageSourceHost = (
   signal: AbortSignal,
   maximumResponseBody: number,
 ) => Promise<Response | null>;
-
-/**
- * Let the App Router entry's image endpoint response to this Node request be
- * replaced with the image. Vite's dev and preview servers attach one, since
- * @vitejs/plugin-rsc writes the entry's response as is.
- */
-export function attachNodeImageSourceHost(req: IncomingMessage, host: NodeImageSourceHost): void {
-  Object.defineProperty(req, NODE_IMAGE_SOURCE_HOST, { configurable: true, value: host });
-}
 
 const STATIC_FILE_SOURCE = Symbol.for("vinext.node-static-file-source");
 
@@ -75,14 +64,7 @@ function cancelResponseBody(response: Response): void {
   });
 }
 
-export type NodeHostImageOptions = {
-  allowedWidths: number[];
-  imageConfig: ImageConfig | undefined;
-  /** The dev server's endpoint, with Next.js' dev rules. */
-  isDev: boolean;
-  basePath: string;
-  /** next.config `assetPrefix`, under whose path the build output is served. */
-  assetPrefix?: string;
+export type NodeHostImageOptions = NodeImageSignalOptions & {
   /**
    * Fetch a source: `sourceUrl` is its path and query, `method` the method to
    * run it with, and `maximumResponseBody` the most of its body to hold.
@@ -172,45 +154,31 @@ export function serveNodeHostImageOptimization(
 }
 
 /**
- * srvx, which serves @vitejs/plugin-rsc's dev and preview handlers, exposes
- * the Node request it wraps.
+ * Create the host through which Vite's dev and preview servers replace the App
+ * Router entry's image endpoint response with the image, its sources fetched
+ * through `sourceHost`.
  */
-type SrvxNodeRequest = Request & {
-  runtime?: { node?: { req?: IncomingMessage } };
-};
+export function createNodeImageSignalHost(sourceHost: NodeImageSourceHost): NodeImageSignalHost {
+  return async (request, response, req, options) => {
+    const signal = readImageOptimizationSignal(response);
+    if (signal === null) return response;
+    cancelResponseBody(response);
 
-export type NodeImageSignalOptions = Omit<NodeHostImageOptions, "fetchSource">;
-
-/**
- * Replace the App Router's image endpoint response with the image, through
- * the source host attached to the srvx request it answers. Any other response,
- * or a request with no host, is returned unchanged.
- */
-export async function serveImageSignalOnNodeHost(
-  request: Request,
-  response: Response,
-  options: NodeImageSignalOptions,
-): Promise<Response> {
-  const signal = readImageOptimizationSignal(response);
-  if (signal === null) return response;
-  const req = (request as SrvxNodeRequest).runtime?.node?.req;
-  const host: unknown = req ? Reflect.get(req, NODE_IMAGE_SOURCE_HOST) : undefined;
-  if (typeof host !== "function" || !req) return response;
-  cancelResponseBody(response);
-
-  const imageUrl = new URL(request.url);
-  imageUrl.search = signal.search;
-  // The image endpoint never reads the request's body, and format negotiation
-  // and the ETag check read the request headers after middleware's overrides.
-  const imageRequest = new Request(imageUrl, {
-    method: request.method,
-    headers: signal.requestHeaders ?? request.headers,
-    signal: request.signal,
-  });
-  const image = await serveNodeHostImageOptimization(imageRequest, {
-    ...options,
-    fetchSource: (sourceUrl, method, abortSignal, maximumResponseBody) =>
-      (host as NodeImageSourceHost)(req, sourceUrl, method, abortSignal, maximumResponseBody),
-  });
-  return withImageSignalHeaders(image, signal);
+    const imageUrl = new URL(request.url);
+    imageUrl.search = signal.search;
+    // The image endpoint never reads the request's body, and format
+    // negotiation and the ETag check read the request headers after
+    // middleware's overrides.
+    const imageRequest = new Request(imageUrl, {
+      method: request.method,
+      headers: signal.requestHeaders ?? request.headers,
+      signal: request.signal,
+    });
+    const image = await serveNodeHostImageOptimization(imageRequest, {
+      ...options,
+      fetchSource: (sourceUrl, method, abortSignal, maximumResponseBody) =>
+        sourceHost(req, sourceUrl, method, abortSignal, maximumResponseBody),
+    });
+    return withImageSignalHeaders(image, signal);
+  };
 }

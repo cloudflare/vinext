@@ -13,6 +13,10 @@ import {
   DEFAULT_IMAGE_SIZES,
   readImageOptimizationSignal,
 } from "./image-optimization.js";
+import {
+  serveImageSignalOnNodeHost,
+  type NodeImageSignalOptions,
+} from "./node-image-signal-host.js";
 import { resolveSrvxMiddlewareOrigin } from "./srvx-middleware-origin.js";
 import { serveStaticFileSignalOnNodeHost } from "./static-file-signal.js";
 import { createWorkerRevalidationContext } from "./worker-revalidation-context.js";
@@ -54,23 +58,23 @@ export function createAppRscHandler<TRoute extends AppRscHandlerRoute>(
     return runWithExecutionContext(executionContext, () =>
       appRscRequestHandler(request, ctx, ...rest),
     )
-      .then((response) => serveImageSignal(request, response))
+      .then((response) =>
+        readImageOptimizationSignal(response) === null
+          ? response
+          : serveImageSignalOnNodeHost(request, response, imageSignalOptions),
+      )
       .then((response) => serveStaticFileSignalOnNodeHost(request, response));
   };
-  const serveImageSignal = async (request: Request, response: Response): Promise<Response> => {
-    if (readImageOptimizationSignal(response) === null) return response;
-    const { serveImageSignalOnNodeHost } = await import("./image-source-host.js");
-    return serveImageSignalOnNodeHost(request, response, {
-      allowedWidths: [
-        ...(options.imageConfig?.deviceSizes ?? DEFAULT_DEVICE_SIZES),
-        ...(options.imageConfig?.imageSizes ?? DEFAULT_IMAGE_SIZES),
-      ],
-      imageConfig: options.imageConfig,
-      isDev: options.isDev,
-      basePath: options.basePath,
-      assetPrefix: options.assetPrefix,
-    });
-  };
+  const imageSignalOptions = (): NodeImageSignalOptions => ({
+    allowedWidths: [
+      ...(options.imageConfig?.deviceSizes ?? DEFAULT_DEVICE_SIZES),
+      ...(options.imageConfig?.imageSizes ?? DEFAULT_IMAGE_SIZES),
+    ],
+    imageConfig: options.imageConfig,
+    isDev: options.isDev,
+    basePath: options.basePath,
+    assetPrefix: options.assetPrefix,
+  });
   return Object.assign(appRscHandler, {
     handleResponseStage(
       request: Request,

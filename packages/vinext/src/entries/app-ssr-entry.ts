@@ -28,8 +28,15 @@ ${
     ? `
 import ssrEntry from ${JSON.stringify(entryPath)};
 import { withNitroPublicFiles } from ${JSON.stringify(nitroPublicFilesEntry)};
-// The image endpoint reads the RSC entry's image config.
-export default withNitroPublicFiles(ssrEntry, () => import.meta.viteRsc.loadModule("rsc", "index"));
+// The image endpoint reads the RSC entry's image config, and registers the
+// configured image optimizer.
+export default withNitroPublicFiles(ssrEntry, async () => {
+  const [config, { registerConfiguredImageOptimizer }] = await Promise.all([
+    import.meta.viteRsc.loadModule("rsc", "index"),
+    import("virtual:vinext-image-adapters"),
+  ]);
+  return { config, registerConfiguredImageOptimizer };
+});
 `
     : `export { default } from ${JSON.stringify(entryPath)};`
 }
