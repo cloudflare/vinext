@@ -109,10 +109,14 @@ it("leaves a Client Component that reads the time or waits on io() out of the pr
     expect(unusedImportHtml).not.toContain('id="importer"');
     expect(unusedImportHtml).toContain('<div id="late">late label</div>');
     // Nor is one whose module evaluates synchronously loaded, so the import
-    // its module would start isn't waited for, but its stylesheet is linked.
+    // its module would start doesn't keep the prerender from ending what
+    // waits on io(), but its stylesheet is linked.
     const unusedSyncHtml = readPrerenderedHtml(root, files, "unused-sync-import");
+    expect(unusedSyncHtml).toContain("</body></html>");
     expect(unusedSyncHtml).toContain('<div id="page">static page</div>');
     expect(unusedSyncHtml).not.toContain('id="starter"');
+    expect(unusedSyncHtml).toContain('<span id="io-loading">Loading...</span>');
+    expect(unusedSyncHtml).toContain('"BAILOUT_TO_CLIENT_SIDE_RENDERING"');
     expect(unusedSyncHtml).toMatch(/<link rel="stylesheet" href="[^"]+\.css"/);
 
     // A time read at the top level of an asynchronously evaluating Client
