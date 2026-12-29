@@ -10,7 +10,6 @@ import { throwIfInsideCacheScope } from "vinext/shims/internal/headers-state";
 import { cloneRequestWithHeaders, cloneRequestWithUrl } from "./request-pipeline.js";
 import { buildRequestHeadersFromMiddlewareResponse } from "../utils/middleware-request-headers.js";
 import { addBasePathToPathname } from "../utils/base-path.js";
-import { loopbackRequestHost } from "../utils/localhost-url.js";
 import { BUILT_IN_REQUEST_PROPERTIES } from "./app-route-request-built-ins.js";
 
 const BUILT_IN_REQUEST_PROPERTY_MAP = new Map(
@@ -438,10 +437,12 @@ export function createTrackedAppRouteRequest(
         if (isHostDerivedNextUrlProperty(prop)) {
           // Next.js allows these reads and stores its localhost:3000 build
           // values, so answer from the same static URL instead of the
-          // visitor's host.
+          // visitor's host. It is built without the requested host, which
+          // would otherwise still pick the visitor's i18n domain.
           if (staticNextUrl === null) {
-            staticNextUrl = target.clone();
-            staticNextUrl.href = cleanStaticUrl(target.href);
+            staticNextUrl = new NextRequest(cleanStaticUrl(target.href), {
+              nextConfig: nextConfig ?? undefined,
+            }).nextUrl;
           }
           return Reflect.get(staticNextUrl, prop, staticNextUrl);
         }
@@ -493,7 +494,7 @@ export function createTrackedAppRouteRequest(
           ? requestWithOverrides
           : new NextRequest(requestWithOverrides, {
               nextConfig: nextConfig ?? undefined,
-              requestHost: loopbackRequestHost(requestWithOverrides.url),
+              requestHost: new URL(requestWithOverrides.url).host,
               signal,
             });
     if (options.signal) retainWhileSignalLives(options.signal, nextRequest);

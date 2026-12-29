@@ -34,7 +34,6 @@ import { hasCdnResponsePolicy } from "./cache-control.js";
 import { tracePagesApiHandler } from "./pages-execution-tracing.js";
 import { isWebSocketUpgradeResponse } from "./websocket-upgrade-response.js";
 import { isFetchForbiddenStandIn } from "./fetch-forbidden-method.js";
-import { loopbackRequestHost } from "../utils/localhost-url.js";
 
 type PagesApiRouteConfig = {
   runtime?: string;
@@ -207,7 +206,7 @@ async function _handlePagesApiRoute(options: HandlePagesApiRouteOptions): Promis
         edgeRequest,
         options.nextConfig
           ? {
-              requestHost: loopbackRequestHost(edgeRequest.url),
+              requestHost: new URL(edgeRequest.url).host,
               nextConfig: {
                 basePath: options.nextConfig.basePath,
                 i18n: options.nextConfig.i18n ?? undefined,
