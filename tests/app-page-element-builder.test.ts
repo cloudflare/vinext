@@ -6038,3 +6038,65 @@ describe("buildPageElements", () => {
     });
   });
 });
+
+// With experimental.parallelRouteMetadata, Next.js's metadata-parallel.tsx
+// recovers the selected branch's notFound() along its key path only
+// (resolveMetadataForBranch): a sibling intercept's is the route's layers down
+// to its fork, then its own.
+describe("buildPageElements with experimental.parallelRouteMetadata", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("recovers a sibling intercept's notFound() along its branch, down from its fork", async () => {
+    vi.stubEnv("__NEXT_PARALLEL_ROUTE_METADATA", "true");
+    const base = createBaseOptions({
+      route: createSyntheticRoute({
+        layouts: [
+          { default: () => null } as AppPageModule,
+          { default: () => null } as AppPageModule,
+          // Below the intercept's fork at `feed`, so off its branch.
+          {
+            default: () => null,
+            metadata: { description: "list layout description" },
+          } as AppPageModule,
+        ],
+        layoutTreePositions: [0, 1, 2],
+        notFound: {
+          default: () => null,
+          metadata: { title: "list not found title" },
+        } as AppPageModule,
+        notFoundTreePosition: 2,
+        page: createSyntheticPageModule(() => null),
+        pattern: "/feed/list",
+        routeSegments: ["feed", "list"],
+      }),
+      routePath: "/feed/photo",
+      // app/feed/(.)photo/page.tsx, intercepting from /feed/list.
+      opts: {
+        interceptBranchSegments: ["(.)photo"],
+        interceptLayouts: [],
+        interceptLayoutSegments: [],
+        interceptPage: {
+          default: () => null,
+          generateMetadata: () => notFound(),
+        } as AppPageModule,
+        interceptParams: {},
+        interceptSlotKey: SIBLING_PAGE_INTERCEPT_SLOT_KEY,
+        interceptSourcePageSegments: ["feed", "(.)photo"],
+      },
+    });
+    const elements = await buildPageElements({
+      ...base,
+      rootNotFoundModule: {
+        default: () => null,
+        metadata: { title: "root not found title" },
+      } as AppPageModule,
+    } as Parameters<typeof buildPageElements>[0]);
+    const metadata = (await resolveEntryHead(elements, "__vinext_streaming_metadata_body:")
+      .metadata) as { description?: string; title?: string } | null;
+
+    expect(metadata?.title).toBe("root not found title");
+    expect(metadata?.description).toBeUndefined();
+  });
+});
