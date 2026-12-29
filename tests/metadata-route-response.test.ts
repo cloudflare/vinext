@@ -2633,6 +2633,51 @@ describe("metadata route prospective errors under Cache Components", () => {
     }
   });
 
+  it("calls the route again when its first call throws while regenerating an expired entry", async () => {
+    // An expired entry is regenerated in the foreground, which Next.js
+    // prerenders as it does a background regeneration.
+    const { route, state } = robotsThrowingFirstCall();
+    const isrSet = vi.fn(async (_key: string, _value: unknown, _policy: unknown) => {});
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const response = await runWithRequestContext(createRequestContext(), () =>
+        handleMetadataRouteRequest({
+          cacheComponents: true,
+          cleanPathname: "/robots.txt",
+          isrRouteKey: (pathname) => pathname,
+          async isrGet() {
+            return {
+              isExpired: true,
+              isStale: true,
+              value: {
+                lastModified: 1,
+                cacheControl: { revalidate: 60, expire: 300 },
+                value: {
+                  kind: "APP_ROUTE",
+                  body: new TextEncoder().encode("User-Agent: *\nAllow: /expired\n").buffer,
+                  headers: { "content-type": "text/plain", "x-vinext-metadata-route-cache": "1" },
+                  status: 200,
+                },
+              },
+            };
+          },
+          isrSet,
+          makeThenableParams,
+          metadataRoutes: [route],
+        }),
+      );
+
+      expect(state.calls).toBe(2);
+      expect(await response?.text()).toContain("/call-2");
+      expect(isrSet).toHaveBeenCalledTimes(1);
+      expect(consoleError.mock.calls.flat().map(String).join("\n")).not.toContain(
+        "BOOM (first call)",
+      );
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+
   it("calls an on-demand revalidation's route once without Cache Components", async () => {
     const { route, state } = robotsThrowingFirstCall();
     await expect(revalidateOnDemand(route)).rejects.toThrow("BOOM (first call)");

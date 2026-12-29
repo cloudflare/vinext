@@ -739,8 +739,8 @@ async function writeRenderedMetadataRoute(
 }
 
 /**
- * Renders a matched metadata route. A background regeneration passes
- * `regeneration`.
+ * Renders a matched metadata route. A regeneration of a stored entry, in the
+ * background or after it expired, passes `regeneration`.
  */
 type MetadataRouteRender = (options?: {
   regeneration?: boolean;
@@ -854,7 +854,8 @@ async function renderMetadataRouteMiss(
   cachedEntry: ISRCacheEntry | null,
 ): Promise<Response | null> {
   const renderAndStore = async () => {
-    const rendered = await render();
+    // An expired entry is regenerated here, in the foreground.
+    const rendered = await render(cachedEntry ? { regeneration: true } : undefined);
     if (!rendered) return null;
     await writeMetadataRouteMiss(options, route, rendered, cachedEntry);
     return stripRouteHandlerFramingHeaders(rendered.response);

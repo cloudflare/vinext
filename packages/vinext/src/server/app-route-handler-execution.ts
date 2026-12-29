@@ -17,6 +17,7 @@ import {
 } from "vinext/shims/cache-request-state";
 import { discardCollectedFetchTags, discardFetchDedupeEntries } from "vinext/shims/fetch-cache";
 import { runWithRootParamsUsage } from "vinext/shims/root-params";
+import { throwIfStaticGenerationAccessError } from "vinext/shims/internal/headers-state";
 import { workUnitAsyncStorage } from "vinext/shims/internal/work-unit-async-storage";
 import {
   applyCdnResponseHeaders,
@@ -149,8 +150,12 @@ type RunAppRouteHandlerOptions = {
    * build. Its run counts as dynamic.
    */
   abandonAtTaskDeadline?: boolean;
-  /** For a background regeneration, which prerenders the handler as the build does. */
-  isRegeneration?: boolean;
+  /**
+   * The run regenerates an existing entry: in the background, on demand, or
+   * in the foreground after hard expiry. Like the build, it prerenders the
+   * handler.
+   */
+  isRevalidation?: boolean;
 };
 
 type RunAppRouteHandlerResult = {
@@ -314,8 +319,6 @@ type ExecuteAppRouteHandlerOptions = {
   initialDraftModeCookie?: string | null;
   isDraftMode?: boolean;
   isProduction: boolean;
-  /** An existing entry may require foreground regeneration after hard expiry. */
-  isRevalidation?: boolean;
   isrDebug?: AppRouteDebugLogger;
   isrRouteKey: (pathname: string) => string;
   isrSet: RouteHandlerCacheSetter;
@@ -352,8 +355,8 @@ function configureAppRouteStaticGenerationContext(options: RunAppRouteHandlerOpt
  * Under Cache Components, Next.js prerenders a Route Handler after a
  * prospective pass whose errors it ignores, so a handler that throws only on
  * its first call neither fails the prerender nor logs. That prerender runs at
- * build and when the route regenerates, in the background or on demand
- * (`prerenderToResponse` in route-modules/app-route/module.ts). Here the
+ * build and when the route regenerates, in the background, on demand or after
+ * hard expiry (`prerenderToResponse` in route-modules/app-route/module.ts). Here the
  * handler runs once more only when its first call throws, as a metadata route
  * does, so a handler that doesn't throw still runs once. A live request runs
  * it once, as before.
@@ -363,7 +366,7 @@ export async function runAppRouteHandler(
 ): Promise<RunAppRouteHandlerResult> {
   if (
     options.requiresTaskCompletion !== true ||
-    (options.isRegeneration !== true &&
+    (options.isRevalidation !== true &&
       process.env.VINEXT_PRERENDER !== "1" &&
       !_isOnDemandRevalidate())
   ) {
@@ -397,6 +400,9 @@ async function runAppRouteHandlerOnce(
     skipTrailingSlashRedirect: options.skipTrailingSlashRedirect,
     middlewareHeaders: options.middlewareRequestHeaders,
     onDynamicAccess() {
+      // A discarded prerender attempt's later work can't read the request,
+      // as its `headers()` and `cookies()` can't (runWithDetachableRequestContext).
+      throwIfStaticGenerationAccessError();
       options.markDynamicUsage();
     },
     requestMode:

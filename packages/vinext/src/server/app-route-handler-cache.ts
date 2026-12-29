@@ -149,7 +149,7 @@ export async function readAppRouteHandlerCacheResponse(
                     // aborting final pass, it stops at the deadline instead of
                     // holding its background slot for a handler that never settles.
                     abandonAtTaskDeadline: options.requiresTaskCompletion,
-                    isRegeneration: true,
+                    isRevalidation: true,
                     onHandlerSettled(completedWithinTask) {
                       handlerSettledWithinTask = completedWithinTask;
                     },
