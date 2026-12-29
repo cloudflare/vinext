@@ -988,13 +988,6 @@ async function renderAppPageLifecycleImpl(
                       options.peekRequestCacheLife?.(),
                     ),
                   mirrorNextFlight: () => rscErrorTracker.getCapturedSpecialError() !== null,
-                  onSsrError: createAppPageSsrErrorHandler(
-                    options.createRscOnErrorHandler(options.cleanPathname, options.routePattern, {
-                      ...errorContextOverrides,
-                      renderSource: "server-rendering",
-                    }),
-                    rscErrorTracker,
-                  ),
                   reactMaxHeadersLength: options.reactMaxHeadersLength,
                 },
               }
@@ -1005,7 +998,15 @@ async function renderAppPageLifecycleImpl(
           isForceStatic: options.isForceStatic,
           loadSsrHandler: options.loadSsrHandler,
           navigationContext: options.getNavigationContext(),
-          onSsrRenderError: rscErrorTracker.onSsrRenderError,
+          // The document's SSR errors are reported as an HTML request's are,
+          // whether it's stored or rendered for its status only.
+          onSsrError: createAppPageSsrErrorHandler(
+            options.createRscOnErrorHandler(options.cleanPathname, options.routePattern, {
+              ...errorContextOverrides,
+              renderSource: "server-rendering",
+            }),
+            rscErrorTracker,
+          ),
           rootParams: options.rootParams,
           routePattern: options.routePattern,
         })

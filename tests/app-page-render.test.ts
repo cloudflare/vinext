@@ -16,6 +16,7 @@ import {
   RSC_PAYLOAD_SCHEMA_VERSION,
 } from "../packages/vinext/src/server/artifact-compatibility.js";
 import { renderAppPageLifecycle } from "../packages/vinext/src/server/app-page-render.js";
+import type { AppPageSsrHandler } from "../packages/vinext/src/server/app-page-stream.js";
 import {
   createAppPageLayoutGate,
   registerAppPageLayoutGate,
@@ -976,6 +977,42 @@ describe("app page render lifecycle", () => {
     expect(common.createRscOnErrorHandler).toHaveBeenCalledWith("/posts/post", "/posts/[slug]", {
       renderSource: "server-rendering",
     });
+  });
+
+  // An RSC miss with a nonce stores no document, but renders it for its
+  // status. Its client component's SSR error is reported as an HTML request's
+  // is, and fails the render.
+  it("reports the SSR error of an RSC miss's document rendered only for its status", async () => {
+    const common = createCommonOptions();
+    const ssrError = new Error("client component failed during SSR");
+    const reportSsrError = vi.fn(() => "ssr-digest");
+    common.createRscOnErrorHandler.mockImplementation((_pathname, _routePath, overrides) =>
+      overrides?.renderSource === "server-rendering" ? reportSsrError : () => null,
+    );
+    const handleSsr = vi.fn<AppPageSsrHandler["handleSsr"]>(
+      async (_rscStream, _navigationContext, _fontData, options) => {
+        options?.onSsrError?.(ssrError);
+        return createStream(["<html>page</html>"]);
+      },
+    );
+
+    const response = await renderAppPageLifecycle({
+      ...common.options,
+      isCacheCandidate: true,
+      isProduction: true,
+      isRscRequest: true,
+      loadSsrHandler: async () => ({ handleSsr }),
+      revalidateSeconds: 60,
+      scriptNonce: "abc",
+    });
+
+    await expect(response.text()).resolves.toBe("flight-data");
+    await Promise.all(common.waitUntilPromises);
+    expect(handleSsr).toHaveBeenCalledOnce();
+    expect(handleSsr.mock.calls[0]?.[3]).toMatchObject({ isStaticGeneration: true });
+    expect(reportSsrError).toHaveBeenCalledOnce();
+    expect(reportSsrError).toHaveBeenCalledWith(ssrError, undefined, undefined);
+    expect(common.isrSet).not.toHaveBeenCalled();
   });
 
   it("prefers the captured RSC error over an SSR decoder error when rendering the error boundary", async () => {

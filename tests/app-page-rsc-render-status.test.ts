@@ -21,12 +21,12 @@ function resolveWithDocument(
       getFontData: () => ({ links: [], preloads: [], styles: [] }),
       getInitialNavigationCacheMetadata: () => ({}) as never,
       mirrorNextFlight: () => false,
-      onSsrError: () => undefined,
     },
     getCapturedSpecialError: () => specialError,
     getCapturedSpecialErrors: () => [],
     isCacheCandidate: true,
     isForceStatic: false,
+    onSsrError: () => undefined,
     loadSsrHandler,
     navigationContext: null,
     routePattern: "/page",
@@ -153,6 +153,7 @@ describe("createAppPageRscRenderStatusResolver special error a Suspense boundary
       getCapturedSpecialErrors: () => [],
       isCacheCandidate: true,
       isForceStatic: false,
+      onSsrError: () => undefined,
       loadSsrHandler: async () => ({ handleSsr: documentReportingAfterShell(redirectError) }),
       navigationContext: null,
       routePattern: "/page",
@@ -203,6 +204,7 @@ describe("createAppPageRscRenderStatusResolver special error that rejects the sh
         getCapturedSpecialErrors: () => [],
         isCacheCandidate: true,
         isForceStatic: false,
+        onSsrError: () => undefined,
         loadSsrHandler: async () => ({ handleSsr: shellRejectingAfter(caught, shellError) }),
         navigationContext: null,
         routePattern: "/page",
@@ -220,6 +222,7 @@ describe("createAppPageRscRenderStatusResolver special error that rejects the sh
         getCapturedSpecialErrors: () => [],
         isCacheCandidate: true,
         isForceStatic: false,
+        onSsrError: () => undefined,
         loadSsrHandler: async () => ({
           handleSsr: (...args) =>
             runWithNavigationContext(() => {

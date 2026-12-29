@@ -46,7 +46,6 @@ type AppPageRscRenderDocumentOptions = {
   getFontData: () => AppPageFontData;
   getInitialNavigationCacheMetadata: () => InitialNavigationCacheMetadata;
   mirrorNextFlight: () => boolean;
-  onSsrError: (error: unknown) => unknown;
   reactMaxHeadersLength?: number;
 };
 
@@ -70,11 +69,11 @@ type CreateAppPageRscRenderStatusResolverOptions = {
   loadSsrHandler: () => Promise<AppPageSsrHandler>;
   navigationContext: NavigationContext | null;
   /**
-   * Record an SSR error of a document rendered only for its status, which
-   * fails the render as the stored document's does (a client component that
-   * threw beside the special error). `document.onSsrError` records its own.
+   * Report and record the document's SSR error, as an HTML request's render
+   * does, whether the document is stored or rendered for its status only. A
+   * userland one (a client component that threw) fails the render.
    */
-  onSsrRenderError?: (error: unknown) => void;
+  onSsrError: (error: unknown) => unknown;
   rootParams?: RootParams;
   routePattern: string;
 };
@@ -221,20 +220,19 @@ async function renderAppPageRscRenderStatus(
               mirrorNextFlight: documentOptions.mirrorNextFlight,
               onSsrError(error) {
                 staticGenerationStatus.capture(error);
-                return documentOptions.onSsrError(error);
+                return options.onSsrError(error);
               },
               reactMaxHeadersLength: documentOptions.reactMaxHeadersLength,
               signal,
             }
           : {
               isStaticGeneration: true,
-              // The RSC render already reported its errors, and this document
-              // is discarded, but its own errors (a client component that
-              // threw during SSR) still fail the render.
+              // This document is discarded, but its own errors (a client
+              // component that threw during SSR) are reported, and fail the
+              // render. The RSC render's errors were reported already.
               onSsrError(error) {
                 staticGenerationStatus.capture(error);
-                options.onSsrRenderError?.(error);
-                return undefined;
+                return options.onSsrError(error);
               },
             }),
       }),
