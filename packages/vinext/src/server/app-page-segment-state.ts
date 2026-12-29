@@ -203,6 +203,25 @@ export function resolveAppPageSegmentStateKey(
 }
 
 /**
+ * The React key of the loading boundary a `loading.tsx` at `treePosition`
+ * renders: the state key of the segment directly below it, route groups
+ * included. Next.js keys each child segment's subtree, loading boundary
+ * included, by `createSegmentKey(activeSegment)` for the immediate child
+ * (`TemplateContext.Provider key={stateKey}` in
+ * `.nextjs-ref` client/components/layout-router.tsx), and group segments are
+ * present in the FlightRouterState. Sibling pages inside a group then share the
+ * boundary, and the group's layout stays mounted between them.
+ */
+export function resolveAppPageLoadingStateKey(
+  routeSegments: readonly string[],
+  treePosition: number,
+  params: AppPageParams,
+): string {
+  const segment = routeSegments[treePosition];
+  return segment === undefined ? "" : resolveSingleSegmentStateKey(segment, params);
+}
+
+/**
  * A branch segment already resolved by route matching: the interception marker
  * is split off and the param map that binds the segment is chosen. Downstream
  * layers serialise these; they never reparse filesystem interception syntax.

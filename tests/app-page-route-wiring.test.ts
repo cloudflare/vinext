@@ -6394,6 +6394,96 @@ describe("app page route wiring helpers", () => {
     expect(countSuspenseWithFallback(routeEntry, "LeafLoading")).toBe(1);
   });
 
+  // Next.js keys a loading boundary's subtree by the segment directly below the
+  // loading.tsx, route groups included (layout-router.tsx), so sibling pages in
+  // a group keep the group's layout mounted below it.
+  it("keys an ancestor loading boundary by the route group directly below it", () => {
+    function ParentLoading() {
+      return createElement("p", null, "Loading group");
+    }
+
+    const buildElements = (page: string) =>
+      buildAppPageElements({
+        element: createElement(PageProbe),
+        makeThenableParams(params) {
+          return Promise.resolve(params);
+        },
+        matchedParams: {},
+        route: {
+          error: null,
+          errors: [null, null],
+          layoutTreePositions: [0, 2],
+          layouts: [{ default: RootLayout }, { default: GroupLayout }],
+          loading: null,
+          loadings: [{ default: ParentLoading }],
+          loadingTreePositions: [1],
+          notFound: null,
+          notFounds: [null, null],
+          routeSegments: ["parent", "(shell)", page],
+          slots: {},
+          templateTreePositions: [],
+          templates: [],
+        },
+        routePath: `/parent/${page}`,
+        rootNotFoundModule: null,
+      });
+
+    // The layout entry's own copy of the boundary sits behind a render
+    // dependency barrier; the e2e spec action-group-layout-keep covers it.
+    for (const page of ["a", "b"]) {
+      const routeBoundary = findSuspenseWithFallback(
+        buildElements(page)[`route:/parent/${page}`],
+        "ParentLoading",
+      );
+      expect(routeBoundary?.key).toBe("(shell)");
+    }
+  });
+
+  it("keys a slot's branch loading boundary by the route group directly below it", () => {
+    function SlotRootLoading() {
+      return createElement("p", null, "Slot root loading");
+    }
+
+    const elements = buildAppPageElements({
+      element: createElement(PageProbe),
+      makeThenableParams(params) {
+        return Promise.resolve(params);
+      },
+      matchedParams: {},
+      route: {
+        error: null,
+        errors: [],
+        layoutTreePositions: [],
+        layouts: [],
+        loading: null,
+        notFound: null,
+        notFounds: [],
+        routeSegments: ["dashboard"],
+        slots: {
+          sidebar: {
+            default: null,
+            error: null,
+            layout: null,
+            layoutIndex: -1,
+            loading: { default: SlotRootLoading },
+            loadings: [{ default: SlotRootLoading }],
+            loadingTreePositions: [0],
+            name: "sidebar",
+            page: { default: SlotPage },
+            routeSegments: ["(group)", "photo"],
+          },
+        },
+        templateTreePositions: [],
+        templates: [],
+      },
+      routePath: "/dashboard",
+      rootNotFoundModule: null,
+    });
+
+    const slotEntry = elements[AppElementsWire.encodeSlotId("sidebar", "/")];
+    expect(findSuspenseWithFallback(slotEntry, "SlotRootLoading")?.key).toBe("(group)");
+  });
+
   it("repeats an ancestor loading boundary only in the outermost entry below it", async () => {
     function RootLoading() {
       return createElement("p", null, "Loading");
