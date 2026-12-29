@@ -61,6 +61,11 @@ type CreateAppPageRscRenderStatusResolverOptions = {
   document?: AppPageRscRenderDocumentOptions;
   getCapturedSpecialError: () => unknown;
   getCapturedSpecialErrors: (error: unknown) => readonly unknown[];
+  /**
+   * Whether the render may be stored. Only then does a render without a
+   * special error render its document, for its SSR errors.
+   */
+  isCacheCandidate: boolean;
   isForceStatic: boolean;
   loadSsrHandler: () => Promise<AppPageSsrHandler>;
   navigationContext: NavigationContext | null;
@@ -78,11 +83,12 @@ const PAGE_STATUS: AppPageRscRenderStatus = { kind: "page" };
 
 /**
  * Resolve an RSC-only render's status once its Flight payload is complete.
- * Every render renders the document from the same payload, as Next.js's static
- * generation renders HTML beside RSC: Flight can't tell where a special error
- * sits, and a client component's SSR error fails the render, as it fails every
- * output of a Next.js static generation (app-render.tsx, `response.ssrErrors`
- * + `isUserLandError`). Its server components don't run again.
+ * A render that may be stored, or that threw a special error, renders the
+ * document from the same payload, as Next.js's static generation renders HTML
+ * beside RSC: Flight can't tell where a special error sits, and a client
+ * component's SSR error fails the render, as it fails every output of a
+ * Next.js static generation (app-render.tsx, `response.ssrErrors` +
+ * `isUserLandError`). Its server components don't run again.
  *
  * With `document`, the document is kept to store beside the payload, as
  * Next.js keeps a page's document and RSC payload in one entry.
@@ -184,6 +190,10 @@ async function renderAppPageRscRenderStatus(
 ): Promise<AppPageRscRenderStatus> {
   const rscData = await options.capturedRscData;
   const documentOptions = options.document;
+  // A render that's never stored needs its shell only for a special error.
+  if (!documentOptions && !options.isCacheCandidate && options.getCapturedSpecialError() === null) {
+    return PAGE_STATUS;
+  }
 
   const ssrHandler = await options.loadSsrHandler();
   if (signal?.aborted) return expiredDocumentStatus(options);

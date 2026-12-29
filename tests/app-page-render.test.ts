@@ -764,7 +764,8 @@ describe("app page render lifecycle", () => {
       await Promise.all(common.waitUntilPromises);
 
       expect(common.isrSet.mock.calls.map(([key]) => key)).toEqual(keys);
-      expect(common.loadSsrHandler).toHaveBeenCalledTimes(keys.length - 1);
+      // An edge adapter still renders the document, for its SSR errors only.
+      expect(common.loadSsrHandler).toHaveBeenCalledTimes(1);
     } finally {
       setCdnCacheAdapter(new DefaultCdnCacheAdapter());
     }

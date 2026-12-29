@@ -1001,6 +1001,7 @@ async function renderAppPageLifecycleImpl(
             : {}),
           getCapturedSpecialError: rscErrorTracker.getCapturedSpecialError,
           getCapturedSpecialErrors: rscErrorTracker.getCapturedSpecialErrors,
+          isCacheCandidate: options.isCacheCandidate === true,
           isForceStatic: options.isForceStatic,
           loadSsrHandler: options.loadSsrHandler,
           navigationContext: options.getNavigationContext(),

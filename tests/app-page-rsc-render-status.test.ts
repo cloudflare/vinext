@@ -25,6 +25,7 @@ function resolveWithDocument(
     },
     getCapturedSpecialError: () => specialError,
     getCapturedSpecialErrors: () => [],
+    isCacheCandidate: true,
     isForceStatic: false,
     loadSsrHandler,
     navigationContext: null,
@@ -150,6 +151,7 @@ describe("createAppPageRscRenderStatusResolver special error a Suspense boundary
       capturedRscData: Promise.resolve(new ArrayBuffer(0)),
       getCapturedSpecialError: () => redirectError,
       getCapturedSpecialErrors: () => [],
+      isCacheCandidate: true,
       isForceStatic: false,
       loadSsrHandler: async () => ({ handleSsr: documentReportingAfterShell(redirectError) }),
       navigationContext: null,
@@ -199,6 +201,7 @@ describe("createAppPageRscRenderStatusResolver special error that rejects the sh
         capturedRscData: Promise.resolve(new ArrayBuffer(0)),
         getCapturedSpecialError: () => caught,
         getCapturedSpecialErrors: () => [],
+        isCacheCandidate: true,
         isForceStatic: false,
         loadSsrHandler: async () => ({ handleSsr: shellRejectingAfter(caught, shellError) }),
         navigationContext: null,
@@ -215,6 +218,7 @@ describe("createAppPageRscRenderStatusResolver special error that rejects the sh
         capturedRscData: Promise.resolve(new ArrayBuffer(0)),
         getCapturedSpecialError: () => redirectError,
         getCapturedSpecialErrors: () => [],
+        isCacheCandidate: true,
         isForceStatic: false,
         loadSsrHandler: async () => ({
           handleSsr: (...args) =>
