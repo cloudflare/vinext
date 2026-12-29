@@ -484,11 +484,14 @@ type RequestContextDetachment = { replaced: Map<unknown, unknown> | null };
 /**
  * The detachments of the detachable contexts a context runs in, innermost
  * first, for contexts inside one: detachable contexts and their nested scopes.
+ * On `globalThis`, like the ALS, so that every module instance (the RSC and
+ * SSR environments load their own) sees what another registered.
  */
-const _detachableAncestors = new WeakMap<
+const _DETACHABLE_ANCESTORS_KEY = Symbol.for("vinext.unifiedRequestContext.detachableAncestors");
+const _detachableAncestors = (_g[_DETACHABLE_ANCESTORS_KEY] ??= new WeakMap<
   UnifiedRequestContext,
   readonly RequestContextDetachment[]
->();
+>()) as WeakMap<UnifiedRequestContext, readonly RequestContextDetachment[]>;
 
 function followDetachedReference(
   value: unknown,

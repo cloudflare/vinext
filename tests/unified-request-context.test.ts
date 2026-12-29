@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vite-plus/test";
+import { describe, it, expect, vi } from "vite-plus/test";
 import {
   createRequestContext,
   runWithRequestContext,
@@ -6,6 +6,7 @@ import {
   isInsideUnifiedScope,
   runWithUnifiedStateMutation,
   bindRequestContext,
+  runWithDetachableRequestContext,
 } from "../packages/vinext/src/shims/unified-request-context.js";
 import {
   consumeRenderRequestApiUsage,
@@ -620,6 +621,40 @@ describe("unified-request-context", () => {
       expect(ctx.currentRequestTags).toEqual([]);
       expect(ctx.ssrContext).toBeNull();
       expect(ctx.ssrHeadChildren).toEqual([]);
+    });
+  });
+  describe("runWithDetachableRequestContext", () => {
+    it("detaches a nested scope another module instance opened", async () => {
+      // Vite's RSC and SSR environments load separate copies of this module,
+      // sharing the request context through a global slot. A nested scope the
+      // other copy opens inside a detachable context must follow it too.
+      vi.resetModules();
+      const other = await import("../packages/vinext/src/shims/unified-request-context.js");
+      expect(other.runWithUnifiedStateMutation).not.toBe(runWithUnifiedStateMutation);
+
+      const liveHeadersContext = { headers: new Headers({ "x-secret": "s" }), cookies: new Map() };
+      let readAfterDetach: (() => unknown) | undefined;
+      await runWithRequestContext(
+        createRequestContext({ headersContext: liveHeadersContext }),
+        async () => {
+          const attempt = runWithDetachableRequestContext(() =>
+            other.runWithUnifiedStateMutation(
+              (ctx) => {
+                ctx.serverContext = null;
+              },
+              () => {
+                readAfterDetach = bindRequestContext(() => getRequestContext().headersContext);
+              },
+            ),
+          );
+          await attempt.result;
+          attempt.detach({ hideRequest: { draftModeEnabled: false } });
+        },
+      );
+
+      const hidden = readAfterDetach?.() as { accessError?: Error } | null;
+      expect(hidden).not.toBe(liveHeadersContext);
+      expect(hidden?.accessError).toBeInstanceOf(Error);
     });
   });
 });
