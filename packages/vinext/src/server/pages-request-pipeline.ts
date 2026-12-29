@@ -40,6 +40,7 @@ import {
   normalizeTrailingSlash,
 } from "./request-pipeline.js";
 import { applyConfigHeadersToHeaderRecord } from "./config-headers.js";
+import { applyCdnResponseHeaders, NEVER_CACHE_CONTROL } from "./cache-control.js";
 import type { HeaderRecord } from "./request-pipeline.js";
 import {
   finalizeMissingStaticAssetResponse,
@@ -352,12 +353,24 @@ export type PagesPipelineDeps = {
   isDataRequest: boolean; // trusted data classification for middleware protocol handling
   hasMiddleware: boolean; // true only when the app defines middleware/proxy
   /**
+   * The development server: the 404 outside the basePath and the middleware
+   * data soft miss the pipeline answers get the Cache-Control Next.js's
+   * development server sends them.
+   */
+  isDev?: boolean;
+  /**
    * The build's own prerender of a page, which the adapter authenticated
    * against the build's prerender secret while prerendering. Like Next.js's
    * export worker, the build renders the page itself, so middleware does not
    * run for it.
    */
   isBuildPrerender?: boolean;
+  /**
+   * next.config `output: "export"`. Read from the embedded config: the
+   * pipeline runs unbundled in the Node prod server, without the
+   * `process.env.__NEXT_CONFIG_OUTPUT` define.
+   */
+  isStaticExport?: boolean;
   ctx?: unknown; // Cloudflare ExecutionContext or undefined (for Node)
   /** False when routing and middleware run outside the shared response stage. */
   recordCacheability?: boolean;
@@ -894,12 +907,25 @@ export async function runPagesRequest(
     // plain-text 404. That case sets status 404 after middleware's, so both
     // responses keep middleware's headers but not its status.
     deps.dataNotFoundResponse.body?.cancel().catch(() => {});
-    return {
-      type: "response",
-      response: isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))
-        ? notFoundStaticAssetResponse(headersFromRecord(middlewareHeaders), request.method)
-        : mergeHeaders(buildNextDataNotFoundResponse(), middlewareHeaders),
-    };
+    if (isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))) {
+      return {
+        type: "response",
+        response: notFoundStaticAssetResponse(headersFromRecord(middlewareHeaders), request.method),
+      };
+    }
+    // The development server's deferred miss carries the policy Next.js sends
+    // with its rendered /404 there, set after middleware's. With middleware,
+    // router-server.ts answers the data request before /404 renders, with the
+    // never-cache policy its 404 case set.
+    // Applied through the CDN adapter, so a provider-specific cache header
+    // middleware or next.config staged can't outrank it.
+    const response = mergeHeaders(buildNextDataNotFoundResponse(), middlewareHeaders);
+    const cacheControl =
+      deps.isDev && deps.hasMiddleware
+        ? NEVER_CACHE_CONTROL
+        : deps.dataNotFoundResponse.headers.get("cache-control");
+    if (cacheControl) applyCdnResponseHeaders(response.headers, { cacheControl });
+    return { type: "response", response };
   }
   if (isPrerenderNotFoundRequest(request) !== isPrerenderNotFoundPath) {
     // The page handler reads the marker from this request, against the
@@ -1052,20 +1078,37 @@ export async function runPagesRequest(
   // middleware next() headers) on the outside-basePath 404.
   // A subresource (an image, a font...) also gets the plain-text 404, as in
   // Next.js's router-server.ts `isNonHtmlSecFetchDest()` check.
-  const outOfBasePathNotFound = (): PagesPipelineResult => ({
-    type: "response",
-    response: isMissingBuildAsset()
-      ? notFoundStaticAssetResponse(headersFromRecord(middlewareHeaders))
-      : isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))
-        ? notFoundStaticAssetResponse(headersFromRecord(middlewareHeaders), request.method)
-        : mergeHeaders(
-            new Response("This page could not be found", {
-              status: 404,
-              headers: { "Content-Type": "text/html; charset=utf-8" },
-            }),
-            middlewareHeaders,
-          ),
-  });
+  const outOfBasePathNotFound = async (): Promise<PagesPipelineResult> => {
+    if (isMissingBuildAsset()) {
+      return {
+        type: "response",
+        response: notFoundStaticAssetResponse(headersFromRecord(middlewareHeaders)),
+      };
+    }
+    if (isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))) {
+      return {
+        type: "response",
+        response: notFoundStaticAssetResponse(headersFromRecord(middlewareHeaders), request.method),
+      };
+    }
+    const response = mergeHeaders(
+      new Response("This page could not be found", {
+        status: 404,
+        headers: { "Content-Type": "text/html; charset=utf-8" },
+      }),
+      middlewareHeaders,
+    );
+    if (deps.isDev) {
+      // Next.js's router-server.ts renders /404 here, and the development
+      // server sends that render with `no-store` (or the draft-mode policy).
+      // The helper loads only here, so production requests never pull it
+      // (and the preview cookie's node:crypto use) into their path.
+      const { pagesDevCacheControl } = await import("./pages-dev-cache-control.js");
+      const cacheControl = pagesDevCacheControl(response, request);
+      if (cacheControl !== null) applyCdnResponseHeaders(response.headers, { cacheControl });
+    }
+    return { type: "response", response };
+  };
 
   const handleResolvedApiRoute = async (): Promise<PagesPipelineResult | null> => {
     if (isOutsideBasePathUnclaimed()) return null;
@@ -1295,7 +1338,7 @@ export async function runPagesRequest(
     }
     const prefetchSkipResult = buildMiddlewarePrefetchSkipResult(renderPageMatch);
     if (prefetchSkipResult) return prefetchSkipResult;
-    if (isOutsideBasePathUnclaimed()) return outOfBasePathNotFound();
+    if (isOutsideBasePathUnclaimed()) return await outOfBasePathNotFound();
     // A data request must not defer-render the error page or run fallback rewrites.
     // All adapters normalize real `/_next/data/` URLs before this point.
     const shouldDeferErrorPageOnMiss =
@@ -1332,6 +1375,27 @@ export async function runPagesRequest(
     };
     let stagedHeaders = stageRenderHeaders(renderPageMatch);
 
+    // The build leaves a path a config rewrite moves to runtime outside
+    // `output: "export"` (below), so it never uses such a render. Next.js's
+    // export worker renders a listed path by its own page and never reaches
+    // the rewrite's destination, so the destination's getStaticPaths runs only
+    // for its own paths. Don't render a dynamic destination for the build.
+    const discardedBuildRender = (match: PageRouteMatch | null): PagesPipelineResult | null =>
+      deps.isBuildPrerender === true &&
+      resolvedUrl !== originalResolvedUrl &&
+      match?.route.isDynamic === true &&
+      deps.isStaticExport !== true
+        ? {
+            type: "response",
+            response: new Response(null, {
+              status: 200,
+              headers: { [VINEXT_PRERENDER_REWRITTEN_HEADER]: "1" },
+            }),
+          }
+        : null;
+    const discardedInitialRender = discardedBuildRender(renderPageMatch);
+    if (discardedInitialRender) return discardedInitialRender;
+
     if (renderPageMatch) {
       setFrameworkRequestRoute(matchedPathnameForRoute(renderPageMatch.route.pattern));
     }
@@ -1364,6 +1428,8 @@ export async function runPagesRequest(
         renderPageMatch = deps.matchPageRoute
           ? deps.matchPageRoute(resolvedPathname, request)
           : null;
+        const discardedFallbackRender = discardedBuildRender(renderPageMatch);
+        if (discardedFallbackRender) return discardedFallbackRender;
         if (renderPageMatch) {
           setFrameworkRequestRoute(matchedPathnameForRoute(renderPageMatch.route.pattern));
         }
@@ -1511,9 +1577,16 @@ export async function runPagesRequest(
       headers.set("content-type", "application/json");
       headers.set("x-nextjs-matched-path", matchResolvedPathname(pathname));
       const notFoundResponse = new Response("{}", { status: 200, headers });
+      const softMiss = mergeHeaders(notFoundResponse, matchedPathHeaders, undefined);
+      // Next.js's router-server.ts sets its never-cache 404 policy and answers
+      // this soft miss before any page renders, so in development it doesn't
+      // get the `no-store` the page handler gave the speculative 404.
+      if (deps.isDev) {
+        applyCdnResponseHeaders(softMiss.headers, { cacheControl: NEVER_CACHE_CONTROL });
+      }
       return {
         type: "response",
-        response: mergeHeaders(notFoundResponse, matchedPathHeaders, undefined),
+        response: softMiss,
         defaultContentType: "application/json",
       };
     }
@@ -1573,7 +1646,7 @@ export async function runPagesRequest(
   }
   const prefetchSkipResult = buildMiddlewarePrefetchSkipResult(devPageMatch);
   if (prefetchSkipResult) return prefetchSkipResult;
-  if (isOutsideBasePathUnclaimed()) return outOfBasePathNotFound();
+  if (isOutsideBasePathUnclaimed()) return await outOfBasePathNotFound();
   refreshDataRewriteHeader();
   if (devPageMatch) setFrameworkRequestRoute(matchedPathnameForRoute(devPageMatch.route.pattern));
 

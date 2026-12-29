@@ -1,4 +1,4 @@
-import { AppElementsWire, isSameOriginRefreshPathname } from "./app-elements.js";
+import { AppElementsWire, isSameOriginRefreshPathAndSearch } from "./app-elements.js";
 import type { TraverseDirection } from "./navigation-planner.js";
 import { isNonNegativeSafeInteger } from "../utils/number.js";
 import { isBfcacheSegmentId } from "./app-bfcache-identity.js";
@@ -10,13 +10,30 @@ const VINEXT_BFCACHE_VERSION_HISTORY_STATE_KEY = "__vinext_bfcacheVersion";
 const VINEXT_EXTERNAL_HISTORY_STATE_KEY = "__vinext_externalHistoryState";
 const VINEXT_TREE_SNAPSHOT_ID_HISTORY_STATE_KEY = "__vinext_treeSnapshotId";
 const VINEXT_TREE_SNAPSHOT_CLAIMED_HISTORY_STATE_KEY = "__vinext_treeSnapshotClaimed";
-const VINEXT_ACTIVE_ROUTE_PATHS_HISTORY_STATE_KEY = "__vinext_activeRoutePaths";
+const VINEXT_ACTIVE_SLOT_PATHS_HISTORY_STATE_KEY = "__vinext_activeSlotPaths";
+const VINEXT_COPIED_TREE_URL_HISTORY_STATE_KEY = "__vinext_copiedTreeUrl";
 
 type HistoryStateRecord = {
   [key: string]: unknown;
 };
 
 export type BfcacheIdMap = Readonly<Record<string, string>>;
+
+/**
+ * An active slot of a committed state with the URL a refresh or traversal
+ * refetches it from: the path and search, without basePath, of the navigation
+ * that rendered it, and whether it showed an intercept. History keeps each slot
+ * with its URL, as Next.js keeps a reused segment's refresh URL in the router
+ * tree it stores on the history entry, so a traversal fills each slot only from
+ * the render of the URL it was kept from.
+ * Ref: packages/next/src/client/components/render-tree.ts
+ * (reuseActiveSegmentInDefaultSlot)
+ */
+export type ActiveSlotPath = Readonly<{
+  intercepted: boolean;
+  pathAndSearch: string;
+  slotId: string;
+}>;
 
 export type HistoryTraversalIntent = {
   direction: TraverseDirection;
@@ -212,7 +229,7 @@ export function createHistoryStateWithPreviousNextUrl(
 export function createHistoryStateWithNavigationMetadata(
   state: unknown,
   metadata: {
-    activeRoutePaths?: readonly string[] | null;
+    activeSlotPaths?: readonly ActiveSlotPath[] | null;
     bfcacheIds?: BfcacheIdMap | null;
     bfcacheVersion?: number | null;
     previousNextUrl: string | null;
@@ -224,13 +241,13 @@ export function createHistoryStateWithNavigationMetadata(
     metadata.bfcacheIds !== undefined &&
     (metadata.bfcacheIds === null || Object.keys(metadata.bfcacheIds).length === 0);
 
-  if (metadata.activeRoutePaths !== undefined) {
-    if (metadata.activeRoutePaths === null || metadata.activeRoutePaths.length === 0) {
-      delete nextState[VINEXT_ACTIVE_ROUTE_PATHS_HISTORY_STATE_KEY];
+  if (metadata.activeSlotPaths !== undefined) {
+    if (metadata.activeSlotPaths === null || metadata.activeSlotPaths.length === 0) {
+      delete nextState[VINEXT_ACTIVE_SLOT_PATHS_HISTORY_STATE_KEY];
     } else {
-      nextState[VINEXT_ACTIVE_ROUTE_PATHS_HISTORY_STATE_KEY] = [
-        ...new Set(metadata.activeRoutePaths),
-      ];
+      nextState[VINEXT_ACTIVE_SLOT_PATHS_HISTORY_STATE_KEY] = metadata.activeSlotPaths.map(
+        (slotPath) => ({ ...slotPath }),
+      );
     }
   }
 
@@ -270,19 +287,39 @@ export function createHistoryStateWithNavigationMetadata(
   return Object.keys(nextState).length > 0 ? nextState : null;
 }
 
+/**
+ * The history state of an entry a raw `pushState`/`replaceState` writes: the
+ * caller's state with the current entry's router metadata copied onto it, as
+ * Next.js copies its router tree, refresh URLs included, onto such an entry.
+ * `currentHref` is the URL the current entry shows. The copied slot paths keep
+ * the URL each slot was rendered at; the entry also records the URL the copied
+ * tree's page was rendered at, so a traversal back to it can tell the slots
+ * that page rendered (which Next.js leaves without a refresh URL of their own
+ * and fills from the request for the entry's URL) from slots kept from an
+ * earlier page. An entry copied from another raw-write entry keeps the URL
+ * that entry recorded.
+ * Ref: packages/next/src/client/components/app-router.tsx
+ * (copyNextJsInternalHistoryState)
+ */
 export function createExternalHistoryStatePreservingMetadata(
   callerState: unknown,
   currentHistoryState: unknown,
+  currentHref?: string,
 ): unknown {
   const previousNextUrl = readHistoryStatePreviousNextUrl(currentHistoryState);
   const traversalIndex = readHistoryStateTraversalIndex(currentHistoryState);
   const bfcacheIds = readHistoryStateBfcacheIds(currentHistoryState);
   const bfcacheVersion = readHistoryStateBfcacheVersion(currentHistoryState);
   const treeSnapshotId = readHistoryStateTreeSnapshotId(currentHistoryState);
-  const activeRoutePaths = readHistoryStateActiveRoutePaths(currentHistoryState);
+  const activeSlotPaths = readHistoryStateActiveSlotPaths(currentHistoryState);
+  const copiedTreeUrl = isExternalHistoryState(currentHistoryState)
+    ? readHistoryStateCopiedTreeUrl(currentHistoryState)
+    : currentHref === undefined
+      ? null
+      : toHistoryPathAndSearch(currentHref);
 
   const state = createHistoryStateWithNavigationMetadata(callerState, {
-    activeRoutePaths,
+    activeSlotPaths,
     bfcacheIds,
     bfcacheVersion: bfcacheIds === null ? undefined : bfcacheVersion,
     previousNextUrl,
@@ -290,9 +327,13 @@ export function createExternalHistoryStatePreservingMetadata(
   });
   // Like Next.js' copied router tree, this identifies an entry whose browser
   // URL may differ while its rendered App Router tree remains the copied one.
+  if (state !== null) delete state[VINEXT_COPIED_TREE_URL_HISTORY_STATE_KEY];
   return {
     ...state,
     ...createExternalHistoryStateMarker(),
+    ...(copiedTreeUrl === null
+      ? {}
+      : { [VINEXT_COPIED_TREE_URL_HISTORY_STATE_KEY]: copiedTreeUrl }),
     ...(treeSnapshotId === null
       ? {}
       : {
@@ -324,6 +365,8 @@ export function isAppOwnedHistoryState(state: unknown): boolean {
 export function createAppOwnedHistoryState(state: unknown): unknown {
   const nextState = cloneHistoryState(state);
   delete nextState[VINEXT_EXTERNAL_HISTORY_STATE_KEY];
+  // An app-owned entry's tree is rendered at the entry's own URL.
+  delete nextState[VINEXT_COPIED_TREE_URL_HISTORY_STATE_KEY];
   return Object.keys(nextState).length > 0 ? nextState : null;
 }
 
@@ -372,40 +415,147 @@ function isTreeSnapshotId(value: unknown): value is string {
   return typeof value === "string" && value.length > 0;
 }
 
-export function readHistoryStateActiveRoutePaths(state: unknown): readonly string[] | null {
-  const value = readHistoryStateRecord(state)?.[VINEXT_ACTIVE_ROUTE_PATHS_HISTORY_STATE_KEY];
-  if (!Array.isArray(value)) return null;
-  const paths: string[] = [];
-  for (const entry of value) {
-    if (!isSameOriginRefreshPathname(entry)) return null;
-    paths.push(entry);
+function toHistoryPathAndSearch(href: string): string | null {
+  try {
+    const url = new URL(href, "http://n");
+    const pathAndSearch = `${url.pathname}${url.search}`;
+    return isSameOriginRefreshPathAndSearch(pathAndSearch) ? pathAndSearch : null;
+  } catch {
+    return null;
   }
-  return paths.length > 0 ? [...new Set(paths)] : null;
 }
 
 /**
- * The pathnames, without basePath, at which a refresh or traversal refetches
- * the active slots: the URL of the navigation that rendered each slot, which
- * the client records on its binding. The slots the current page rendered carry
- * its own URL, which the refresh request already covers. A binding without
- * one falls back to its route path.
+ * A render that commits on a raw-write entry without making it app-owned (a
+ * refresh, a traversal or a same-URL server action, which keep the entry's
+ * URL) replaces the tree the write copied: the entry now shows the render's
+ * tree, whose page rendered its own slots at `renderedHref`. Next.js likewise
+ * writes the committed tree onto the current entry. Other entries are
+ * returned unchanged.
+ * Ref: packages/next/src/client/components/app-router.tsx (HistoryUpdater)
  */
-export function resolveActiveRoutePaths(
+export function createHistoryStateWithRenderedTreeUrl(
+  state: unknown,
+  renderedHref: string,
+): unknown {
+  if (!isExternalHistoryState(state)) return state;
+  const renderedTreeUrl = toHistoryPathAndSearch(renderedHref);
+  const nextState = cloneHistoryState(state);
+  if (renderedTreeUrl === null) {
+    delete nextState[VINEXT_COPIED_TREE_URL_HISTORY_STATE_KEY];
+  } else {
+    nextState[VINEXT_COPIED_TREE_URL_HISTORY_STATE_KEY] = renderedTreeUrl;
+  }
+  return nextState;
+}
+
+export function isHistoryStateRenderedTreeUrlInSync(state: unknown, renderedHref: string): boolean {
+  return (
+    !isExternalHistoryState(state) ||
+    readHistoryStateCopiedTreeUrl(state) === toHistoryPathAndSearch(renderedHref)
+  );
+}
+
+function readHistoryStateCopiedTreeUrl(state: unknown): string | null {
+  const value = readHistoryStateRecord(state)?.[VINEXT_COPIED_TREE_URL_HISTORY_STATE_KEY];
+  // History state is page-writable: it must be a path and search on the
+  // current origin.
+  return isSameOriginRefreshPathAndSearch(value) ? value : null;
+}
+
+/**
+ * The slots a traversal to an entry keeps, each with the URL it was rendered
+ * at, and the URL, as the browser showed it (path and search, basePath
+ * included), at which the entry's page rendered its own slots: null for an
+ * entry the router wrote, whose page rendered them at the entry's own URL. An
+ * entry a raw history write created shows the tree it copied, whose page was
+ * rendered at the URL the write recorded; its own slots are refetched at the
+ * entry's URL, as Next.js fills the segments with no refresh URL of their own
+ * from its request for the restored URL, and the others at the URL they were
+ * kept from. Null when the entry names no slots, or is a raw-write entry that
+ * doesn't name the URL its tree was rendered at.
+ * Ref: packages/next/src/client/components/router-reducer/reducers/restore-reducer.ts,
+ * packages/next/src/client/components/render-tree.ts (createRouterStateForSegment)
+ */
+export function readHistoryStateTraversalSlotPaths(state: unknown): {
+  renderedAt: string | null;
+  slotPaths: readonly ActiveSlotPath[];
+} | null {
+  const slotPaths = readHistoryStateActiveSlotPaths(state);
+  if (slotPaths === null) return null;
+  if (!isExternalHistoryState(state)) return { renderedAt: null, slotPaths };
+  const renderedAt = readHistoryStateCopiedTreeUrl(state);
+  return renderedAt === null ? null : { renderedAt, slotPaths };
+}
+
+export function readHistoryStateActiveSlotPaths(state: unknown): readonly ActiveSlotPath[] | null {
+  const value = readHistoryStateRecord(state)?.[VINEXT_ACTIVE_SLOT_PATHS_HISTORY_STATE_KEY];
+  if (!Array.isArray(value)) return null;
+  const slotPaths: ActiveSlotPath[] = [];
+  const slotIds = new Set<string>();
+  // History state is page-writable: every entry must name a slot once and a
+  // URL on the current origin.
+  for (const entry of value) {
+    if (!entry || typeof entry !== "object") return null;
+    const { intercepted, pathAndSearch, slotId } = entry as Record<string, unknown>;
+    if (
+      typeof intercepted !== "boolean" ||
+      !isSameOriginRefreshPathAndSearch(pathAndSearch) ||
+      typeof slotId !== "string" ||
+      !AppElementsWire.isSlotId(slotId) ||
+      slotIds.has(slotId)
+    ) {
+      return null;
+    }
+    slotIds.add(slotId);
+    slotPaths.push({ intercepted, pathAndSearch, slotId });
+  }
+  return slotPaths.length > 0 ? slotPaths : null;
+}
+
+export function areActiveSlotPathsEqual(
+  a: readonly ActiveSlotPath[] | null,
+  b: readonly ActiveSlotPath[] | null,
+): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || a.length !== b.length) return false;
+  return a.every(
+    (slotPath, index) =>
+      slotPath.slotId === b[index].slotId &&
+      slotPath.pathAndSearch === b[index].pathAndSearch &&
+      slotPath.intercepted === b[index].intercepted,
+  );
+}
+
+/**
+ * The active slots a refresh or traversal refetches, each with the path and
+ * search, without basePath, it is refetched at: the URL of the navigation that
+ * rendered the slot, which the client records on its binding. The slots the
+ * current page rendered carry its own URL, which the refresh request already
+ * covers. A binding without one falls back to its route path.
+ */
+export function resolveActiveSlotPaths(
   slotBindings: readonly {
     activeRouteId?: string | null;
-    refreshPathname?: string;
+    interceptionId?: string | null;
+    refreshPathAndSearch?: string;
+    slotId: string;
     state: string;
   }[],
-): string[] {
-  const paths = new Set<string>();
+): ActiveSlotPath[] {
+  const slotPaths: ActiveSlotPath[] = [];
   for (const binding of slotBindings) {
     if (binding.state !== "active" || binding.activeRouteId == null) continue;
     const route = AppElementsWire.parseElementKey(binding.activeRouteId);
     if (route?.kind === "route" && route.interceptionContext === null) {
-      paths.add(binding.refreshPathname ?? route.path);
+      slotPaths.push({
+        intercepted: binding.interceptionId != null,
+        pathAndSearch: binding.refreshPathAndSearch ?? route.path,
+        slotId: binding.slotId,
+      });
     }
   }
-  return [...paths];
+  return slotPaths;
 }
 
 export function readHistoryStatePreviousNextUrl(state: unknown): string | null {
@@ -455,9 +605,9 @@ export function createHashOnlyHistoryStatePreservingNavigationMetadata(state: un
   const previousNextUrl = readHistoryStatePreviousNextUrl(state);
   const bfcacheIds = readHistoryStateBfcacheIds(state);
   const bfcacheVersion = readHistoryStateBfcacheVersion(state);
-  const activeRoutePaths = readHistoryStateActiveRoutePaths(state);
+  const activeSlotPaths = readHistoryStateActiveSlotPaths(state);
 
-  if (previousNextUrl === null && bfcacheIds === null && activeRoutePaths === null) {
+  if (previousNextUrl === null && bfcacheIds === null && activeSlotPaths === null) {
     return null;
   }
 
@@ -465,7 +615,7 @@ export function createHashOnlyHistoryStatePreservingNavigationMetadata(state: un
   // commitHashOnlyNavigation path. This shim fallback only preserves metadata
   // that can be safely transported without the browser router runtime.
   return createHistoryStateWithNavigationMetadata(null, {
-    activeRoutePaths,
+    activeSlotPaths,
     bfcacheIds,
     bfcacheVersion: bfcacheIds === null ? undefined : bfcacheVersion,
     previousNextUrl,

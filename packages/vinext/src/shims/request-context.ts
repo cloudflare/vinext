@@ -22,6 +22,7 @@
  */
 
 import { getOrCreateAls } from "./internal/als-registry.js";
+import type { PrerenderRouteParamsPayload } from "../server/prerender-route-params.js";
 import {
   isInsideUnifiedScope,
   getRequestContext,
@@ -79,6 +80,13 @@ export type ExecutionContextLike = {
   /** Marks an adapter-invoked regeneration of an entry stored for this build. */
   isStoredEntryRegeneration?: boolean;
   /**
+   * Set only by the prerender server and by the Pages and App response stages:
+   * the page and params the build's prerender names for a getStaticPaths path,
+   * verified against the build's prerender secret before its header was
+   * stripped.
+   */
+  prerenderRouteParams?: PrerenderRouteParamsPayload;
+  /**
    * Set only by the prerender server, on a request carrying the build's
    * prerender secret, and by the App response stage, on a full request whose
    * prerender state the request stage authenticated. Like Next.js's export
@@ -91,11 +99,34 @@ export type ExecutionContextLike = {
    * that escaped the shell, with the headers to store, for the build.
    */
   recordPrerenderSpecialError?: (marker: PrerenderSpecialErrorMarker) => void;
+  /**
+   * Installed only by the prerender server: records the Cache Components Route
+   * Handler response the server would store, with its lifetime and tags, for
+   * the build.
+   */
+  recordPrerenderRouteHandler?: (marker: PrerenderRouteHandlerMarker) => void;
+  /**
+   * Installed only by the prerender server: records that a Cache Components
+   * Route Handler threw within the task, which fails Next.js's build
+   * (`exportAppRoute` rethrows all but dynamic-usage errors).
+   */
+  recordPrerenderRouteHandlerError?: () => void;
 };
 
 export type PrerenderSpecialErrorMarker = {
   headers: Record<string, string>;
   status: number;
+};
+
+export type PrerenderRouteHandlerMarker = {
+  /** The headers its APP_ROUTE cache value stores. */
+  headers: Record<string, string | string[]>;
+  status: number;
+  /** Finite revalidate seconds; absent for `revalidate: false`. */
+  revalidate?: number;
+  expire?: number;
+  /** The tags the handler collected, without the route's implicit ones. */
+  tags: string[];
 };
 
 // ---------------------------------------------------------------------------

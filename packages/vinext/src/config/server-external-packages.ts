@@ -1,6 +1,8 @@
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "pathslash";
 import { isUnknownRecord } from "../utils/record.js";
+import { resolvePackageJsonPath } from "../utils/resolve-package-json.js";
 
 // Keep in sync with Next.js 16.2.6:
 // packages/next/src/lib/server-external-packages.jsonc
@@ -98,15 +100,70 @@ const DEFAULT_SERVER_EXTERNAL_PACKAGES = [
  * strict pnpm, instead of leaving an unresolvable bare import in dist/server.
  */
 export function findOpenTelemetryPackages(root: string): string[] {
-  const packageJsonPath = path.join(root, "package.json");
-  let packageJson: unknown;
+  return readDirectDependencyNames(root).filter((name) => name.startsWith("@opentelemetry/"));
+}
 
+/**
+ * The loaders native addons use to find their compiled binary relative to
+ * their own installed location. Turbopack models these same modules as
+ * well-known functions and resolves the binary itself:
+ * turbopack/crates/turbopack-ecmascript/src/analyzer/well_known/kinds.rs
+ * (`NodeBindings`, `NodeGypBuild`, `NodePreGypFind`) in Next.js.
+ */
+export const NATIVE_ADDON_LOADERS = [
+  "bindings",
+  "node-gyp-build",
+  "@mapbox/node-pre-gyp",
+  "node-pre-gyp",
+];
+
+/**
+ * Finds the project's direct dependencies that load a native addon: they ship
+ * a `binding.gyp` (node-gyp's input), or depend on one of the loaders above.
+ *
+ * Such a package locates its `.node` binary from the path of the file that
+ * calls the loader, so it only works when Node loads it from `node_modules`.
+ * Bundled into `dist/server`, the lookup starts from the bundle and fails.
+ * Next.js never bundles them either: webpack externalizes Pages Router
+ * dependencies, and Turbopack resolves these loaders itself. Externalizing
+ * the package that calls the loader keeps the loader's lookup inside it.
+ *
+ * Only direct dependencies are checked: an external package must resolve
+ * from the project root at runtime, and a transitive one may not.
+ */
+export function findNativeAddonPackages(root: string): string[] {
+  const resolver = createRequire(path.join(root, "package.json"));
+  return readDirectDependencyNames(root).filter((name) => {
+    const packageJsonPath = resolvePackageJsonPath(name, resolver);
+    if (!packageJsonPath) return false;
+    const packageDir = path.dirname(packageJsonPath);
+    if (fs.existsSync(path.join(packageDir, "binding.gyp"))) return true;
+    const packageJson = readPackageJson(packageDir);
+    if (!packageJson) return false;
+    return ["dependencies", "optionalDependencies"].some((field) => {
+      const dependencies = packageJson[field];
+      return (
+        isUnknownRecord(dependencies) &&
+        NATIVE_ADDON_LOADERS.some((loader) => Object.hasOwn(dependencies, loader))
+      );
+    });
+  });
+}
+
+function readPackageJson(dir: string): Record<string, unknown> | null {
+  let packageJson: unknown;
   try {
-    packageJson = JSON.parse(fs.readFileSync(packageJsonPath, "utf-8"));
+    packageJson = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf-8"));
   } catch {
-    return [];
+    // A missing or malformed package.json has no dependencies to report.
+    return null;
   }
-  if (!isUnknownRecord(packageJson)) return [];
+  return isUnknownRecord(packageJson) ? packageJson : null;
+}
+
+function readDirectDependencyNames(root: string): string[] {
+  const packageJson = readPackageJson(root);
+  if (!packageJson) return [];
 
   const packageNames = new Set<string>();
   for (const field of [
@@ -116,13 +173,9 @@ export function findOpenTelemetryPackages(root: string): string[] {
     "peerDependencies",
   ]) {
     const dependencies = packageJson[field];
-    if (!dependencies || typeof dependencies !== "object" || Array.isArray(dependencies)) {
-      continue;
-    }
+    if (!isUnknownRecord(dependencies)) continue;
     for (const packageName of Object.keys(dependencies)) {
-      if (packageName.startsWith("@opentelemetry/")) {
-        packageNames.add(packageName);
-      }
+      packageNames.add(packageName);
     }
   }
 

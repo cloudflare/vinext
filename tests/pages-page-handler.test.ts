@@ -32,6 +32,7 @@ import {
   pagesIsrCacheKey,
   isrSet,
   PRERENDER_REVALIDATE_HEADER,
+  PRERENDER_REVALIDATE_ONLY_GENERATED_HEADER,
 } from "../packages/vinext/src/server/isr-cache.js";
 import { after } from "../packages/vinext/src/shims/server.js";
 import { Main, NextScript } from "../packages/vinext/src/shims/document.js";
@@ -746,6 +747,157 @@ describe("createPagesPageHandler — on-demand terminal responses", () => {
     expect(response.headers.get(VINEXT_REVALIDATED_CACHE_TAG_HEADER)).toBe(
       encodeURIComponent("_N_T_/redirect"),
     );
+  });
+
+  // Next.js's pages-handler.ts ends an unstable_onlyGenerated miss before its
+  // development `no-store`, so the response keeps the policy it had.
+  it("keeps an unstable_onlyGenerated miss's own policy in development", async () => {
+    const route = makeRoute(
+      "/only-generated-dev-miss",
+      makePageModule({ getStaticProps: async () => ({ props: {}, revalidate: 60 }) }),
+    );
+    const handler = createPagesPageHandler(makeOpts({ pageRoutes: [route], isDev: true }));
+    const request = new Request("http://localhost/only-generated-dev-miss", {
+      headers: {
+        [PRERENDER_REVALIDATE_HEADER]: getRevalidateSecret(),
+        [PRERENDER_REVALIDATE_ONLY_GENERATED_HEADER]: "1",
+      },
+    });
+
+    const response = await handler(request, "/only-generated-dev-miss", null, null, null);
+
+    expect(response.status).toBe(404);
+    expect(await response.text()).toBe("This page could not be found");
+    expect(response.headers.get("x-nextjs-cache")).toBe("REVALIDATED");
+    expect(response.headers.get("cache-control")).toBeNull();
+  });
+
+  // A cached page reaches pages-handler.ts's development `no-store` like a
+  // rendered one; a cached redirect result leaves before it.
+  it("sends no-store for a cached page and keeps a cached redirect's policy in development", async () => {
+    setCdnCacheAdapter(new DefaultCdnCacheAdapter());
+    await isrSet(
+      pagesIsrCacheKey("/dev-cached-page", "test-build-id"),
+      {
+        kind: "PAGES",
+        html: "<p>cached</p>",
+        pageData: { pageProps: {} },
+        headers: undefined,
+        status: 200,
+      },
+      { cacheControl: { revalidate: 3600 } },
+    );
+    await isrSet(
+      pagesIsrCacheKey("/dev-cached-redirect", "test-build-id"),
+      {
+        kind: "REDIRECT",
+        props: { pageProps: { __N_REDIRECT: "/elsewhere", __N_REDIRECT_STATUS: 307 } },
+      },
+      { cacheControl: { revalidate: 3600 } },
+    );
+    const getStaticProps = async () => ({ props: {}, revalidate: 3600 });
+    const handler = createPagesPageHandler(
+      makeOpts({
+        isDev: true,
+        pageRoutes: [
+          makeRoute("/dev-cached-page", makePageModule({ getStaticProps })),
+          makeRoute("/dev-cached-redirect", makePageModule({ getStaticProps })),
+        ],
+      }),
+    );
+
+    const page = await handler(
+      new Request("http://localhost/dev-cached-page"),
+      "/dev-cached-page",
+      null,
+      null,
+      null,
+    );
+    expect(page.headers.get("x-vinext-cache")).toBe("HIT");
+    expect(await page.text()).toBe("<p>cached</p>");
+    expect(page.headers.get("cache-control")).toBe("no-store");
+
+    const redirect = await handler(
+      new Request("http://localhost/dev-cached-redirect"),
+      "/dev-cached-redirect",
+      null,
+      null,
+      null,
+    );
+    expect(redirect.status).toBe(307);
+    expect(redirect.headers.get("location")).toBe("/elsewhere");
+    expect(redirect.headers.get("cache-control")).toBe("s-maxage=3600, stale-while-revalidate");
+  });
+
+  // The 404 a getServerSideProps `notFound` result renders gets the
+  // development `no-store`, unless the 404 page's own hook ended the response:
+  // that one keeps the policy the handler gave it before (a known limitation).
+  it("leaves a 404 the 404 page's hook ended without the development no-store", async () => {
+    const notFoundPage = Object.assign(() => null, {
+      getInitialProps: ({ res }: { res: { end(body: string): void } }) => {
+        res.end("ended by the 404 page");
+        return {};
+      },
+    });
+    const source = makeRoute(
+      "/dev-gssp-not-found",
+      makePageModule({ getServerSideProps: async () => ({ notFound: true }) }),
+    );
+    const render = (notFoundRoute: PageRoute) =>
+      createPagesPageHandler(makeOpts({ isDev: true, pageRoutes: [source, notFoundRoute] }))(
+        new Request("http://localhost/dev-gssp-not-found"),
+        "/dev-gssp-not-found",
+        null,
+        null,
+        null,
+      );
+
+    const ended = await render(makeRoute("/404", { default: notFoundPage }));
+    expect(await ended.text()).toBe("ended by the 404 page");
+    expect(ended.status).toBe(404);
+    expect(ended.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+
+    const rendered = await render(makeRoute("/404"));
+    await rendered.text();
+    expect(rendered.status).toBe(404);
+    expect(rendered.headers.get("cache-control")).toBe("no-store");
+  });
+
+  // A custom /404 whose getStaticProps returns a redirect leaves
+  // pages-handler.ts before its development `no-store`, whether a route miss
+  // or a source page's `notFound` result rendered it.
+  it("keeps a custom 404 redirect's own policy in development", async () => {
+    const notFoundRoute = makeRoute(
+      "/404",
+      makePageModule({
+        getStaticProps: async () => ({ redirect: { destination: "/target", permanent: false } }),
+      }),
+    );
+    const source = makeRoute(
+      "/dev-gssp-not-found",
+      makePageModule({ getServerSideProps: async () => ({ notFound: true }) }),
+    );
+    const handler = createPagesPageHandler(
+      makeOpts({ isDev: true, pageRoutes: [source, notFoundRoute] }),
+    );
+
+    for (const pathname of ["/dev-route-miss", "/dev-gssp-not-found"]) {
+      const response = await handler(
+        new Request(`http://localhost${pathname}`),
+        pathname,
+        null,
+        null,
+        null,
+      );
+      await response.text();
+      expect(response.status).toBe(307);
+      expect(response.headers.get("location")).toBe("/target");
+      expect(response.headers.get("cache-control")).toBe(
+        "private, no-cache, no-store, max-age=0, must-revalidate",
+      );
+    }
   });
 });
 
