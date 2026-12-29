@@ -1772,6 +1772,34 @@ function propertyName(property: AstProperty): string | undefined {
   return undefined;
 }
 
+/**
+ * Whether a property could set `name` at runtime without `propertyName()`
+ * seeing it: a spread, or a computed key that is `name` or can't be read
+ * statically.
+ */
+function couldSetPropertyUnseen(property: AstObject["properties"][number], name: string): boolean {
+  if (property.type === "SpreadElement") return true;
+  if (!property.computed) return false;
+  const key = property.key;
+  if (key.type === "Literal") return String(key.value) === name;
+  if (key.type === "TemplateLiteral" && key.expressions.length === 0) {
+    return key.quasis[0]?.value.cooked === name;
+  }
+  return true;
+}
+
+/** Whether a property after `property` in `object` could replace it at runtime. */
+function isOverriddenLater(
+  object: AstObject,
+  property: AstProperty | undefined,
+  name: string,
+): boolean {
+  if (!property) return false;
+  return object.properties
+    .slice(object.properties.indexOf(property) + 1)
+    .some((later) => couldSetPropertyUnseen(later, name));
+}
+
 function findProperty(object: AstObject, name: string): AstProperty | undefined {
   return object.properties.find(
     (property): property is AstProperty =>
@@ -2244,14 +2272,9 @@ function ensureCloudflareViteEnvironment(
   );
   const existingViteEnvironment = viteEnvironmentProperties.at(-1);
   if (existingViteEnvironment) {
-    const propertyIndex = argumentObject.properties.lastIndexOf(existingViteEnvironment);
-    if (
-      argumentObject.properties
-        .slice(propertyIndex + 1)
-        .some((property) => property.type === "SpreadElement")
-    ) {
+    if (isOverriddenLater(argumentObject, existingViteEnvironment, "viteEnvironment")) {
       throw new Error(
-        "The cloudflare() viteEnvironment option must appear after any spread properties so vinext init can verify it.",
+        "The cloudflare() viteEnvironment option must appear after any spread or computed key that could replace it, so vinext init can verify it.",
       );
     }
     if (existingViteEnvironment.value.type !== "ObjectExpression") {
@@ -2271,6 +2294,7 @@ function ensureCloudflareViteEnvironment(
       if (
         environmentObject.properties.some((property) => property.type === "SpreadElement") ||
         nameProperties.length !== 1 ||
+        isOverriddenLater(environmentObject, name, "name") ||
         name?.value.type !== "Literal" ||
         name.value.value !== "ssr"
       ) {
@@ -2289,7 +2313,9 @@ function ensureCloudflareViteEnvironment(
     const hasAmbiguousProperties =
       environmentObject.properties.some((property) => property.type === "SpreadElement") ||
       nameProperties.length !== 1 ||
-      childEnvironmentProperties.length !== 1;
+      childEnvironmentProperties.length !== 1 ||
+      isOverriddenLater(environmentObject, name, "name") ||
+      isOverriddenLater(environmentObject, childEnvironments, "childEnvironments");
     const hasRequiredName = name?.value.type === "Literal" && name.value.value === "rsc";
     const hasRequiredChild =
       childEnvironments?.value.type === "ArrayExpression" &&
