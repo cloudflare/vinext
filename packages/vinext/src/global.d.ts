@@ -444,6 +444,15 @@ declare global {
       __VINEXT_CACHE_LIFE_PROFILES?: string;
 
       /**
+       * `experimental.useCacheTimeout` in seconds (server only), resolved
+       * like Next.js: 90% of `staticPageGenerationTimeout` when unset.
+       */
+      __VINEXT_USE_CACHE_TIMEOUT?: string;
+
+      /** `staticPageGenerationTimeout` in seconds (server only). */
+      __VINEXT_STATIC_PAGE_GENERATION_TIMEOUT?: string;
+
+      /**
        * JSON-encoded array of `RemotePattern` objects from
        * `next.config.js` → `images.remotePatterns`.
        */

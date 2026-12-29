@@ -133,6 +133,11 @@ export async function renderPagesResponse(
   } else if (props.kind === "pages-page" && dispatchOptions.regeneratesStoredEntry === true) {
     ctx = { ...ctx, isStoredEntryRegeneration: true };
   }
+  // The request stage verified the build's page and params against its
+  // prerender secret, which stays there, before filtering stripped them.
+  if (props.kind === "pages-page" && props.prerenderRouteParams !== undefined) {
+    ctx = { ...ctx, prerenderRouteParams: props.prerenderRouteParams };
+  }
   let runtimeDataKind: RuntimePagesDataKind | undefined;
   const runtimeDataKindIsRequestTime = (): boolean => {
     if (props.kind !== "pages-page") return false;
@@ -159,6 +164,8 @@ export async function renderPagesResponse(
         handleAppPrerenderEndpoint(request, {
           isPrerenderEnabled: () => true,
           loadPagesRoutes: async () => pagesEntry.pageRoutes,
+          loadPagesAppComponent: async () => pagesEntry.getPagesAppComponent?.() ?? null,
+          loadPagesErrorPageRoute: async () => pagesEntry.getPagesErrorPageRoute?.() ?? null,
           pathname: new URL(request.url).pathname,
           staticParamsMap: {},
         }),

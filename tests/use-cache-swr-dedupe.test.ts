@@ -71,7 +71,7 @@ describe("use cache background revalidation dedupe", () => {
     const request = <T>(fn: () => Promise<T>) =>
       runWithRequestContext(
         createRequestContext({
-          unstableCacheRevalidation: "background",
+          cacheRevalidationMode: "background",
           executionContext: { waitUntil: (promise) => void waitUntil.push(promise) },
         }),
         fn,

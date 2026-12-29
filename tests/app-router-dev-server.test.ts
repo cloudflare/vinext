@@ -1523,6 +1523,21 @@ describe("App Router integration", () => {
     expect(location).toContain("/about");
   });
 
+  // Next.js: packages/next/src/client/components/redirect.ts getRedirectError()
+  // throws `new Error(REDIRECT_ERROR_CODE)` ("NEXT_REDIRECT") and keeps the URL
+  // in the digest only. Code that rethrows on that message must still redirect.
+  it.each([
+    ["redirect()", "/redirect-message-test", 307],
+    ["permanentRedirect()", "/redirect-message-test/permanent", 308],
+  ])("%s throws an error whose message is exactly NEXT_REDIRECT", async (_, pathname, status) => {
+    const res = await fetch(`${baseUrl}${pathname}`, { redirect: "manual" });
+    const body = await res.text();
+    // The page renders the caught message when it isn't "NEXT_REDIRECT".
+    expect(body.match(/id="redirect-message">([^<]*)</)?.[1] ?? null).toBeNull();
+    expect(res.status).toBe(status);
+    expect(new URL(res.headers.get("location") ?? "", baseUrl).pathname).toBe("/about");
+  });
+
   // Issue #1529: an RSC client navigation that hits a next.config.js redirect
   // must keep the cache-busting `_rsc` query on the redirect Location so the
   // browser's auto-followed request to the destination is still treated as an
@@ -1575,9 +1590,9 @@ describe("App Router integration", () => {
     const text = await res.text();
     // The redirect must be embedded in the flight payload so the client router
     // can detect it and navigate. Match Next.js's encoding: the NEXT_REDIRECT
-    // digest is serialized as part of the React error chunk.
-    expect(text).toContain("NEXT_REDIRECT");
-    expect(text).toContain("/about");
+    // digest is serialized as part of the React error chunk. The URL is only
+    // in the digest: the error's message is exactly "NEXT_REDIRECT".
+    expect(text).toContain("NEXT_REDIRECT;replace;/about;307;");
   });
 
   it("permanentRedirect() from Server Component returns 200 + flight payload for RSC navigations", async () => {
@@ -1588,12 +1603,47 @@ describe("App Router integration", () => {
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toContain("text/x-component");
     const text = await res.text();
-    expect(text).toContain("NEXT_REDIRECT");
-    expect(text).toContain("/about");
     // The digest preserves the 308 status code so the client knows it's a
     // permanent redirect. Mirrors Next.js's `redirect()` vs
     // `permanentRedirect()` distinction in the flight payload encoding.
-    expect(text).toContain("308");
+    expect(text).toContain("NEXT_REDIRECT;replace;/about;308;");
+  });
+
+  // Libraries such as next-safe-action carry a copy of Next.js's
+  // isRedirectError, which reads the digest's five parts
+  // (`NEXT_REDIRECT;<type>;<url>;<status>;`), and rethrow only what it accepts.
+  // Next.js: packages/next/src/client/components/redirect.ts and
+  // redirect-error.ts.
+  it("redirect() is recognized by a copy of Next.js's isRedirectError in a render", async () => {
+    const res = await fetch(`${baseUrl}/redirect-error-copy-test?render=1`, {
+      redirect: "manual",
+    });
+    expect(res.status).toBe(307);
+    expect(new URL(res.headers.get("location")!, baseUrl).pathname).toBe("/about");
+  });
+
+  it("redirect() is recognized by a copy of Next.js's isRedirectError in a Server Action, with type push", async () => {
+    const html = await (await fetch(`${baseUrl}/redirect-error-copy-test`)).text();
+    const actionId = [...html.matchAll(/name="\$ACTION_ID_([^"]+)"/g)]
+      .map((match) => match[1])
+      .find((id) => id.endsWith("#safeRedirectAction"));
+    expect(actionId).toBeDefined();
+    const res = await fetch(`${baseUrl}/redirect-error-copy-test`, {
+      method: "POST",
+      headers: {
+        Accept: "text/x-component",
+        "Content-Type": "text/plain;charset=UTF-8",
+        "Next-Action": actionId!,
+        Origin: baseUrl,
+      },
+      body: "[]",
+      redirect: "manual",
+    });
+    await res.body?.cancel();
+    expect({
+      redirect: res.headers.get("x-action-redirect"),
+      type: res.headers.get("x-action-redirect-type"),
+    }).toEqual({ redirect: "/about", type: "push" });
   });
 
   // Ported from Next.js:
@@ -1611,8 +1661,7 @@ describe("App Router integration", () => {
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toContain("text/x-component");
     const text = await res.text();
-    expect(text).toContain("NEXT_REDIRECT");
-    expect(text).toContain("/about");
+    expect(text).toContain("NEXT_REDIRECT;replace;/about;307;");
   });
 
   it("redirect() from generateMetadata returns an HTML refresh for SSR document requests", async () => {

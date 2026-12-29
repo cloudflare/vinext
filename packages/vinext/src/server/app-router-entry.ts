@@ -298,7 +298,7 @@ async function handleRequest(
     // Pages Router Worker and the Node server do.
     const imageSignal = assets ? readImageOptimizationSignal(response) : null;
     if (imageSignal && assets) {
-      const { fetchSignalledPublicFile, serveWorkerImageOptimization } =
+      const { resolvePipelineImageSource, serveWorkerImageOptimization } =
         await import("./worker-image-optimization.js");
       response = await serveWorkerImageOptimization(
         request,
@@ -311,12 +311,12 @@ async function handleRequest(
           assetPathPrefix: __workerAssetPathPrefix,
           clientBuildFiles: __workerClientBuildFiles,
           // The source runs outside this request's cacheability context.
-          fetchPublicFile: async (sourceRequest) => {
+          fetchPipelineSource: async (sourceRequest) => {
             const sourceResult = await runWithExecutionContext(requestCtx, () =>
               rscHandler(sourceRequest, requestCtx),
             );
             return sourceResult instanceof Response
-              ? fetchSignalledPublicFile(sourceResult, sourceRequest, assets)
+              ? resolvePipelineImageSource(sourceResult, sourceRequest, assets)
               : null;
           },
         },

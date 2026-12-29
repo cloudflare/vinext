@@ -16,7 +16,13 @@ tests/fixtures/cf-app-basic/node_modules/*
 !tests/fixtures/pages-cjs-dependency/node_modules/
 !tests/fixtures/pages-cjs-dependency-linked/node_modules/
 !tests/fixtures/pages-typescript-version-warning/node_modules/
+!tests/fixtures/pages-valid-global-css/node_modules/
+tests/fixtures/pages-valid-global-css/node_modules/*
+!tests/fixtures/pages-valid-global-css/node_modules/fake-global-css/
 !tests/fixtures/pages-typescript-version-dev-transition/node_modules/
+!tests/fixtures/pages-relay-compiler/node_modules/
+tests/fixtures/pages-relay-compiler/node_modules/*
+!tests/fixtures/pages-relay-compiler/node_modules/relay-transpiled-lib/
 !tests/fixtures/prod-server-rebuild/commonjs/*/node_modules/
 dist/
 !packages/types/next/upstream/dist/
@@ -85,3 +91,13 @@ tests/fixtures/pages-babel-flow/node_modules/*
 !tests/fixtures/pages-babel-flow/node_modules/flow-typed-lib/
 !tests/fixtures/pages-babel-flow/node_modules/flow-typed-lib/**
 !tests/fixtures/pages-babel-flow/node_modules/flow-linked-lib
+!tests/fixtures/app-resolve-alias-false/node_modules/
+tests/fixtures/app-resolve-alias-false/node_modules/*
+!tests/fixtures/app-resolve-alias-false/node_modules/optional-dep-user/
+!tests/fixtures/app-resolve-alias-false/node_modules/optional-dep-user/**
+!tests/fixtures/app-resolve-alias-false/node_modules/override-dep-user/
+!tests/fixtures/app-resolve-alias-false/node_modules/override-dep-user/**
+!tests/fixtures/app-resolve-alias-false/node_modules/partly-aliased-lib/
+!tests/fixtures/app-resolve-alias-false/node_modules/partly-aliased-lib/**
+!tests/fixtures/app-resolve-alias-false/node_modules/per-compiler-lib/
+!tests/fixtures/app-resolve-alias-false/node_modules/per-compiler-lib/**
