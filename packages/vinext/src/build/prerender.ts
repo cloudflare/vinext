@@ -2378,9 +2378,7 @@ export async function prerenderApp({
             if (!ok || leftToRuntime || cacheControl.includes("no-store")) {
               // A render error's body is the error, which the build prints.
               const errorText = fatal && !ok ? await response.text() : null;
-              // Nothing waits on the cancel, as for the 404 page's: a fetch
-              // body's cancel can stay pending (it does under Vitest).
-              if (errorText === null) void response.body?.cancel().catch(() => {});
+              if (errorText === null) await response.body?.cancel();
               return {
                 cacheControl,
                 leftToRuntime,

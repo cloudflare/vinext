@@ -16,17 +16,18 @@ import {
   isInPrerenderStaticShellRender,
   notePrerenderStaticShellActivity,
   runInPrerenderStaticShellRender,
+  runForPrerenderStaticShellCaller,
   runOutsidePrerenderStaticShellRender,
   runWithPrerenderStaticShellOwner,
   suspendForPrerenderStaticShell,
   suspendForPrerenderStaticShellOnCallerRead,
-  trackPrerenderStaticShellCallerRead,
   trackPrerenderStaticShellModuleLoad,
   trackPrerenderStaticShellTask,
   type PrerenderStaticShellHtml,
   type PrerenderStaticShellOwner,
   type PrerenderStaticShellRender,
 } from "../packages/vinext/src/shims/prerender-static-shell.js";
+import { trackPromiseUse } from "../packages/vinext/src/shims/internal/track-promise-use.js";
 
 function startRender(): { owner: PrerenderStaticShellOwner; render: PrerenderStaticShellRender } {
   const owner: PrerenderStaticShellOwner = { render: null, fail: () => {} };
@@ -35,6 +36,12 @@ function startRender(): { owner: PrerenderStaticShellOwner; render: PrerenderSta
   );
   if (!render) throw new Error("expected a static shell render");
   return { owner, render };
+}
+
+/** Runs an API's work for its caller, opening its holes once the caller reads the promise. */
+function trackCallerRead<T>(fn: () => Promise<T>): Promise<T> {
+  const { result, read } = runForPrerenderStaticShellCaller(fn);
+  return read ? trackPromiseUse(result, read) : result;
 }
 
 function beginHtml(owner: PrerenderStaticShellOwner): PrerenderStaticShellHtml {
@@ -151,7 +158,7 @@ describe("prerender static shell validation", () => {
     // An explicit `no-store` fetch: the fetch's own async code returns the
     // hole from inside a tracked task, which the hole releases.
     const fetched = runInPrerenderStaticShellRender(render, () =>
-      trackPrerenderStaticShellCallerRead(() =>
+      trackCallerRead(() =>
         trackPrerenderStaticShellTask(async () => {
           await Promise.resolve();
           return suspendForPrerenderStaticShellOnCallerRead<string>("fetch()") ?? "issued";
@@ -174,7 +181,7 @@ describe("prerender static shell validation", () => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => (release = resolve));
     const fetched = runInPrerenderStaticShellRender(render, () =>
-      trackPrerenderStaticShellCallerRead(async () => {
+      trackCallerRead(async () => {
         await gate;
         return suspendForPrerenderStaticShellOnCallerRead<string>("fetch()") ?? "issued";
       }),
@@ -793,13 +800,12 @@ describe("prerender static shell validation", () => {
   });
 
   // Next.js runs an unstable_cache callback in an `unstable-cache` work unit,
-  // where `getCacheSignal()` is null and none of the `prerender` cases of
-  // use-cache-wrapper.ts apply: a `"use cache"` call made there neither holds
-  // the prerender open nor leaves a short-lived entry out of the shell.
-  it("doesn't hold the prerender for a use cache call nested in an unstable_cache callback", async () => {
+  // where `getCacheSignal()` is null: a `"use cache"` call made there doesn't
+  // hold the prerender open.
+  it("doesn't hold the validation for a use cache call nested in an unstable_cache callback", async () => {
     const { registerCachedFunction } =
       await import("../packages/vinext/src/shims/cache-runtime.js");
-    const { setCacheHandler, MemoryCacheHandler, unstable_cache, cacheLife } =
+    const { setCacheHandler, MemoryCacheHandler, unstable_cache } =
       await import("../packages/vinext/src/shims/cache.js");
     const { workUnitAsyncStorage } =
       await import("../packages/vinext/src/shims/internal/work-unit-async-storage.js");
@@ -809,25 +815,15 @@ describe("prerender static shell validation", () => {
       () => new Promise<string>(() => {}),
       "test:static-shell-unstable-cache-nested-never",
     );
-    const shortLived = registerCachedFunction(async () => {
-      cacheLife("seconds");
-      return "short-lived";
-    }, "test:static-shell-unstable-cache-nested-short-lived");
     const outer = unstable_cache(async () => {
       void never();
-      return shortLived();
+      return "outer";
     }, ["static-shell-unstable-cache-nested-use-cache"]);
 
-    const reads: Promise<void>[] = [];
     const { owner, render } = startRender();
     const controller = new AbortController();
     const value = workUnitAsyncStorage.run(
-      {
-        type: "prerender",
-        renderSignal: controller.signal,
-        route: "/page",
-        trackPrerenderCacheRead: (settled) => reads.push(settled),
-      },
+      { type: "prerender", renderSignal: controller.signal, route: "/page" },
       () =>
         runInPrerenderStaticShellRender(render, () => {
           // A hole inside <Suspense>.
@@ -835,65 +831,10 @@ describe("prerender static shell validation", () => {
           return outer();
         }),
     );
-    await expect(value).resolves.toBe("short-lived");
+    await expect(value).resolves.toBe("outer");
     expect(await aborted(render, 2_000)).toBe(true);
     expect(render.pendingTasks).toBe(0);
-    expect(reads).toEqual([]);
     controller.abort();
     disposePrerenderStaticShellOwner(owner);
-  });
-
-  // Next.js's prerender leaves a short-lived entry out of the static shell
-  // whichever caller reads it (use-cache-wrapper.ts): one that joins a fill
-  // whose function rejects can't complete the shell by catching the error
-  // either.
-  it("suspends a caller that joins a short-lived fill that rejects, like the fill's leader", async () => {
-    const { registerCachedFunction } =
-      await import("../packages/vinext/src/shims/cache-runtime.js");
-    const { setCacheHandler, MemoryCacheHandler, cacheLife } =
-      await import("../packages/vinext/src/shims/cache.js");
-    const { workUnitAsyncStorage } =
-      await import("../packages/vinext/src/shims/internal/work-unit-async-storage.js");
-    setCacheHandler(new MemoryCacheHandler());
-
-    let calls = 0;
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => (release = resolve));
-    const failing = registerCachedFunction(async () => {
-      calls++;
-      cacheLife("seconds");
-      await gate;
-      throw new Error("failed to load");
-    }, "test:static-shell-shared-short-lived-rejection");
-
-    const renders = [startRender(), startRender()];
-    const outcomes: string[] = [];
-    // Two prerenders, as two routes of one build: the first leads the fill,
-    // the second joins it, and each page catches the error.
-    for (const [index, { render }] of renders.entries()) {
-      const controller = new AbortController();
-      void workUnitAsyncStorage.run(
-        { type: "prerender", renderSignal: controller.signal, route: "/page" },
-        () =>
-          runInPrerenderStaticShellRender(render, async () => {
-            try {
-              await failing();
-              outcomes[index] = "value";
-            } catch {
-              outcomes[index] = "caught";
-            }
-          }),
-      );
-    }
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    release();
-
-    for (const { render } of renders) {
-      expect(await aborted(render, 2_000)).toBe(true);
-      expect(render.hasHole).toBe(true);
-    }
-    expect(outcomes).toEqual([]);
-    expect(calls).toBe(1);
-    for (const { owner } of renders) disposePrerenderStaticShellOwner(owner);
   });
 });

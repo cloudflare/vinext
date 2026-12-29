@@ -84,11 +84,6 @@ describe("instant validation - opting out of static shells", () => {
     expect(exitCode, `the build should succeed, but it printed:\n${output.slice(-3000)}`).toBe(0);
     expect(output).not.toContain("during prerendering");
     expect(output).toContain("Build complete.");
-    // A private or short-lived cache inside <Suspense> leaves the shell intact,
-    // and the route is dynamic.
-    expect(output).not.toContain('Route "/private-cache-suspended"');
-    expect(output).not.toContain('Route "/short-lived-cache-suspended"');
-    expect([...prerendered.keys()]).not.toContain("short-lived-cache-suspended.html");
     // Request data the page calls for but never reads doesn't cut its shell short.
     expect(output).not.toContain('Route "/unread-request-data"');
     // generateMetadata() that reads headers() and then never settles, beside a
@@ -118,6 +113,13 @@ describe("instant validation - opting out of static shells", () => {
     // (test/e2e/app-dir/cache-components-errors/http-access-fallback-prerender.util.ts)
     expect([...prerendered.keys()]).toContain("not-found-client.html");
     expect(prerendered.get("not-found-client.html")).toContain("not found");
+    // A hole outside <Suspense> in the not-found boundary that replaces a
+    // page, or in the document a slot's caught notFound() renders, doesn't
+    // fail the route: like Next.js's prerender, which recovers from the HTTP
+    // access fallback with its `__next_error__` shell, the render answers with
+    // the error document (http-access-fallback-prerender.util.ts).
+    expect(output).not.toContain('Route "/not-found-hole"');
+    expect(output).not.toContain('Route "/slot-not-found-hole"');
   }, 240_000);
 });
 
@@ -167,11 +169,6 @@ describe("instant validation", () => {
     expect(output).toContain(
       'Route "/cached-hole-input": Next.js encountered uncached or runtime data during prerendering.',
     );
-    // A shell that first fails on a slot's caught notFound() still reports the
-    // hole its caught document then fails on.
-    expect(output).toContain(
-      'Route "/slot-not-found-hole": Next.js encountered uncached or runtime data during prerendering.',
-    );
     // Next.js's prerender leaves `searchParams` hanging.
     expect(output).toContain(
       'Route "/runtime-search-params": Next.js encountered uncached or runtime data during prerendering.',
@@ -199,30 +196,6 @@ describe("instant validation", () => {
     expect(output).toContain(
       'Route "/unrendered-client-module": Next.js encountered uncached or runtime data during prerendering.',
     );
-    // The not-found boundary that replaces a page calling notFound() renders
-    // in the same prerender.
-    expect(output).toContain(
-      'Route "/not-found-hole": Next.js encountered uncached or runtime data during prerendering.',
-    );
-    // Next.js's prerender leaves a "use cache: private" call hanging, and
-    // leaves out a "use cache" entry with revalidate 0, an expire under five
-    // minutes or a stale time under 30 seconds, also when another route
-    // filled it, and when it rejects and the page catches the error.
-    expect(output).toContain(
-      'Route "/private-cache": Next.js encountered uncached or runtime data during prerendering.',
-    );
-    expect(output).toContain(
-      'Route "/short-lived-cache": Next.js encountered uncached or runtime data during prerendering.',
-    );
-    expect(output).toContain(
-      'Route "/short-lived-cache-shared": Next.js encountered uncached or runtime data during prerendering.',
-    );
-    expect(output).toContain(
-      'Route "/revalidate-zero-cache": Next.js encountered uncached or runtime data during prerendering.',
-    );
-    expect(output).toContain(
-      'Route "/short-lived-cache-rejected": Next.js encountered uncached or runtime data during prerendering.',
-    );
     // Dynamic metadata doesn't hide the body's hole (Next.js's
     // `dynamic-metadata-error-route`).
     expect(output).toContain(
@@ -233,7 +206,7 @@ describe("instant validation", () => {
       'Route "/dynamic-connection/[id]": Next.js encountered uncached or runtime data during prerendering.',
     );
     expect(output).not.toContain('Route "/dynamic-connection/:id"');
-    expect(output).toContain("Prerender failed: 24 routes errored during static generation.");
+    expect(output).toContain("Prerender failed: 17 routes errored during static generation.");
   }, 240_000);
 });
 

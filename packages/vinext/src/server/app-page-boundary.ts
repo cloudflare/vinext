@@ -334,8 +334,10 @@ export async function renderAppPageBoundaryResponse<TElement>(
   // runWithRequestContext to keep ALS state alive after this synchronous call
   // returns. See app-page-render.ts for the same pattern.
   const onError = options.createRscOnErrorHandler();
-  // A build prerender whose page validated its static shell validates the
-  // boundary document that replaces it too.
+  // In a build prerender whose page validated its static shell, the boundary
+  // document that replaces it suspends at its request data accesses too, as
+  // Next.js renders the boundary in the same prerender. A hole outside
+  // <Suspense> answers with the error document (see `handleSsr`).
   const staticShell = options.isRscRequest ? null : continuePrerenderStaticShellRender();
   const rscStream = runWithFetchDedupe(() =>
     staticShell

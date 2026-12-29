@@ -249,7 +249,9 @@ function createRender(route: string, owner: PrerenderStaticShellOwner): Prerende
  * the page (a `not-found.tsx`, `forbidden.tsx` or error boundary with the
  * layouts above it), when the page's own render validated. Next.js renders
  * that boundary inside the same prerender, so its request data accesses
- * outside `<Suspense>` leave the route without a static shell too. Returns
+ * suspend too. Like Next.js's recovery from an HTTP access fallback, which
+ * answers with its error shell, a hole outside `<Suspense>` doesn't fail the
+ * route: the document's HTML render answers with the error document. Returns
  * null when the request doesn't validate.
  */
 export function continuePrerenderStaticShellRender(): PrerenderStaticShellRender | null {
@@ -541,7 +543,7 @@ export function suspendForPrerenderStaticShell<T>(expression: string): Promise<T
 /**
  * The application's read of the promise a request data API hands it, when
  * the API leaves its hole on the way, after work of its own (an explicit
- * `no-store` fetch, a `"use cache"` call): the API's own code waits on the
+ * `no-store` fetch): the API's own code waits on the
  * hole, which mustn't count as the application reading it.
  */
 type PrerenderStaticShellCallerRead = { read: boolean; readonly holes: (() => void)[] };
@@ -571,15 +573,6 @@ export function runForPrerenderStaticShellCaller<T>(fn: () => T): {
       for (const open of caller.holes.splice(0)) open();
     },
   };
-}
-
-/**
- * `runForPrerenderStaticShellCaller` for an API that returns its promise as
- * is: the hole opens once the application reads the returned promise.
- */
-export function trackPrerenderStaticShellCallerRead<T>(fn: () => Promise<T>): Promise<T> {
-  const { result, read } = runForPrerenderStaticShellCaller(fn);
-  return read ? trackPromiseUse(result, read) : result;
 }
 
 /**

@@ -617,9 +617,10 @@ export async function handleSsr(
     // HTML render too. The route's client modules evaluate outside it, and the
     // render waits for those it asks for while they still load, as Next.js's
     // prerender waits for its pending module loads. A fallback document
-    // (`not-found.tsx`, an error boundary) only validates its Flight render:
-    // like Next.js's fallback recovery, its HTML render isn't held to a static
-    // shell. A PPR fallback shell suspends on its own.
+    // (`not-found.tsx`, an error boundary) isn't held to a static shell, as
+    // Next.js's fallback recovery isn't: its Flight render's holes suspend,
+    // and one outside <Suspense> answers with the error document. A PPR
+    // fallback shell suspends on its own.
     const staticShellHtml =
       options?.isBoundaryRender || options?.pprFallbackShellSignal
         ? null
@@ -1127,8 +1128,15 @@ export async function handleSsr(
           } catch (error) {
             void streamingHtmlStream?.cancel().catch(() => {});
             // A hole outside <Suspense> left the route without a static shell,
-            // which fails its build prerender.
-            if (isPrerenderStaticShellHoleError(error)) {
+            // which fails its build prerender. A boundary document
+            // (`not-found.tsx`) recovers with the error document instead, as
+            // Next.js's prerender recovers from an HTTP access fallback with
+            // its `__next_error__` shell over the original Flight data, and
+            // fails only on an empty prelude, which that shell never is
+            // (`getErrorRSCPayload` in app-render.tsx).
+            const recoversStaticShellHole =
+              isPrerenderStaticShellHoleError(error) && options?.isBoundaryRender === true;
+            if (isPrerenderStaticShellHoleError(error) && !recoversStaticShellHole) {
               reportPrerenderStaticShellMissing();
               throw error;
             }
@@ -1152,11 +1160,12 @@ export async function handleSsr(
                   htmlStream = caughtHtmlStream;
                 } catch (caughtRenderError) {
                   void caughtHtmlStream?.cancel().catch(() => {});
-                  // The caught document's shell failed on a hole: the route has
-                  // no static shell either, whichever error came first.
+                  // The caught document's shell failed on a hole: like
+                  // Next.js's recovery from the HTTP access fallback, the
+                  // render answers with its error document.
                   if (isPrerenderStaticShellHoleError(caughtRenderError)) {
-                    reportPrerenderStaticShellMissing();
-                    throw caughtRenderError;
+                    htmlStream = renderCaughtErrorShell(error, caughtRenderError);
+                    break;
                   }
                   const widenedRoot = widenCaughtNotFoundRoot(error, caughtRenderError);
                   if (widenedRoot) {
@@ -1168,7 +1177,7 @@ export async function handleSsr(
                 break;
               }
             } else if (
-              options?.fallbackToErrorDocumentOnShellError !== true ||
+              (options?.fallbackToErrorDocumentOnShellError !== true && !recoversStaticShellHole) ||
               isNavigationSignalError(error) ||
               isBailoutToCSRError(error) ||
               isDynamicServerError(error)
@@ -1186,7 +1195,9 @@ export async function handleSsr(
               streamedReferences.unlinked = streamedReferences.unlinked.filter((id) =>
                 streamedReferences.streamed.has(id),
               );
-              if (options?.isServerComponentError?.(error) !== true) ssrOnlyShellError = error;
+              if (!recoversStaticShellHole && options?.isServerComponentError?.(error) !== true) {
+                ssrOnlyShellError = error;
+              }
               htmlStream = renderSsrErrorDocumentShell(
                 bootstrapModuleUrl,
                 options?.scriptNonce,
