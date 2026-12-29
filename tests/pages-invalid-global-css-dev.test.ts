@@ -715,6 +715,7 @@ async function withCloudflareDevServer<T>(
   fixtureName: string,
   run: (root: string, baseUrl: string) => Promise<T>,
   nextConfig?: NextConfigInput,
+  extraPlugins: (root: string) => Plugin[] = () => [],
 ): Promise<T> {
   const root = await createIsolatedFixture(
     fixturePath(fixtureName),
@@ -740,6 +741,7 @@ async function withCloudflareDevServer<T>(
         vinext({ appDir: root, nextConfig }),
         cloudflare({ inspectorPort: false, viteEnvironment: { name: "ssr" } }),
         sourceVinextWorkerDeps(),
+        ...extraPlugins(root),
       ],
       server: { host: "127.0.0.1", port: 0 },
       logLevel: "silent",
@@ -848,6 +850,59 @@ export default function Home() {
     });
   }, 180_000);
 
+  // The Worker's check is a module whose `load` walks the page's client
+  // graph. Vite links the files the walk read to that module only once `load`
+  // returns, so an edit whose file event Vite handles during the walk can't
+  // invalidate it.
+  it("reports an import added while the check walks the page", async () => {
+    let editDuringWalk = true;
+    const editPlugin = (root: string): Plugin => {
+      const pageFile = path.join(root, "pages/index.js");
+      let handled: () => void = () => {};
+      return {
+        name: "test:edit-during-walk",
+        hotUpdate({ file }) {
+          if (this.environment.name === "ssr" && path.resolve(file) === pageFile) handled();
+        },
+        async transform(_code, id) {
+          if (!editDuringWalk || this.environment.name !== "client") return;
+          if (path.resolve(id.split("?")[0]) !== pageFile) return;
+          editDuringWalk = false;
+          // The walk goes on with the page as it was read.
+          const hotUpdateHandled = new Promise<void>((resolve) => (handled = resolve));
+          await fs.writeFile(
+            pageFile,
+            `import { theme } from "../components/theme.js";
+
+export default function Home() {
+  return <div className={theme}>This page imports global CSS now.</div>;
+}
+`,
+          );
+          await Promise.race([hotUpdateHandled, new Promise((r) => setTimeout(r, 10_000))]);
+          await new Promise((r) => setTimeout(r, 200));
+        },
+      };
+    };
+    await withCloudflareDevServer(
+      "cf-pages-invalid-global-css",
+      async (_root, baseUrl) => {
+        await fetchPage(baseUrl);
+        expect(editDuringWalk).toBe(false);
+        await vi.waitFor(
+          async () => {
+            const { status, html } = await fetchPage(baseUrl);
+            expect(status).toBe(500);
+            expect(renderedErrorMessage(html)).toContain("Location: components/theme.js");
+          },
+          { timeout: 15_000, interval: 250 },
+        );
+      },
+      undefined,
+      (root) => [editPlugin(root)],
+    );
+  }, 180_000);
+
   // With skipProxyUrlNormalize, a stale data URL routes first and gets its
   // JSON 404 after middleware and config redirects, where Next.js renders /404.
   it("answers a stale data URL with the 404 page's error under skipProxyUrlNormalize", async () => {
@@ -891,17 +946,25 @@ export default function Home() {
     );
   }, 180_000);
 
-  it("answers a data request with _error's document after an HTML render stored its entry", async () => {
+  // `next dev` caches no render (pages-handler.ts sets a response-cache key
+  // only when `!routeModule.isDev`), so `_error` with getStaticProps shows
+  // each request's own error, and answers each data request with its document
+  // (`isNextDataRequest && !isErrorPage && !is500Page`).
+  it("renders each request's error with _error's getStaticProps", async () => {
     await withCloudflareDevServer(
       "cf-pages-invalid-global-css-error-static-props",
       async (_root, baseUrl) => {
-        // The first render stores `_error`'s getStaticProps entry.
         const page = await fetchPage(baseUrl, "/invalid");
         expect(page.status).toBe(500);
         expect(renderedPage(page.html)).toBe("/_error");
+        expect(renderedErrorMessage(page.html)).toContain("Location: components/theme.js");
 
-        // Next.js never answers `_error` with its page props, cached or not
-        // (pages-handler.ts: `isNextDataRequest && !isErrorPage && !is500Page`).
+        // The 404 page fails on its own import, not on the page's.
+        const missing = await fetchPage(baseUrl, "/missing");
+        expect(missing.status).toBe(500);
+        expect(renderedPage(missing.html)).toBe("/_error");
+        expect(renderedErrorMessage(missing.html)).toContain("Location: pages/404.js");
+
         for (let attempt = 0; attempt < 2; attempt++) {
           const data = await fetchData(baseUrl, "test-build-id/invalid.json");
           expect(data.status, `attempt ${attempt}`).toBe(500);

@@ -9,8 +9,11 @@
  *
  * The module watches every file the walk read, so editing one makes Vite
  * reload it, as for any module. An added or removed file or directory (a new
- * `_app`, an `app/` directory) reloads every page's module.
+ * `_app`, an `app/` directory) reloads every page's module. Vite links those
+ * files to the module only once `load` returns, so `load` walks again when
+ * one of them changes during the walk.
  */
+import { toSlash } from "pathslash";
 import type { Plugin, ViteDevServer } from "vite";
 import { collectPagesDevGlobalCssImportError } from "../server/pages-dev-stylesheets.js";
 import type { PagesDevGlobalCssImportCheck } from "./pages-global-css-imports.js";
@@ -26,6 +29,8 @@ export function createPagesDevGlobalCssErrorModulePlugin(options: {
   isPageFile: (file: string) => boolean;
 }): Plugin {
   let devServer: ViteDevServer | null = null;
+  // The files changed during each walk in flight.
+  const walkChanges = new Set<Set<string>>();
   return {
     name: "vinext:pages-dev-global-css-error",
     apply: "serve",
@@ -43,6 +48,12 @@ export function createPagesDevGlobalCssErrorModulePlugin(options: {
       };
       server.watcher.on("add", invalidate);
       server.watcher.on("unlink", invalidate);
+      const recordChange = (file: string) => {
+        for (const changes of walkChanges) changes.add(toSlash(file));
+      };
+      server.watcher.on("change", recordChange);
+      server.watcher.on("add", recordChange);
+      server.watcher.on("unlink", recordChange);
       server.watcher.on("addDir", invalidate);
       server.watcher.on("unlinkDir", invalidate);
     },
@@ -60,13 +71,31 @@ export function createPagesDevGlobalCssErrorModulePlugin(options: {
           "file",
         ) || null;
       if (file !== null && !options.isPageFile(file)) return "export default null;";
-      const { error, files } = await collectPagesDevGlobalCssImportError(
-        devServer,
-        [options.getAppFile(), file],
-        options.check,
-      );
-      for (const watchedFile of files) this.addWatchFile(watchedFile);
-      return `export default ${JSON.stringify(error)};`;
+      for (;;) {
+        const changes = new Set<string>();
+        walkChanges.add(changes);
+        let result: Awaited<ReturnType<typeof collectPagesDevGlobalCssImportError>>;
+        try {
+          result = await collectPagesDevGlobalCssImportError(
+            devServer,
+            [options.getAppFile(), file],
+            options.check,
+          );
+        } finally {
+          walkChanges.delete(changes);
+        }
+        const changedFiles = result.files.filter((watchedFile) => changes.has(watchedFile));
+        if (changedFiles.length === 0) {
+          for (const watchedFile of result.files) this.addWatchFile(watchedFile);
+          return `export default ${JSON.stringify(result.error)};`;
+        }
+        // An edit the walk may have missed, which can't invalidate this module
+        // before Vite links its files to it. Vite invalidates the file's
+        // client modules only after its watcher handler awaits `watchChange`:
+        // invalidate them now, so the next walk reads them again.
+        const clientGraph = devServer.environments.client.moduleGraph;
+        for (const changedFile of changedFiles) clientGraph.onFileChange(changedFile);
+      }
     },
   };
 }

@@ -1,6 +1,6 @@
-// A custom error page with getStaticProps. Next.js answers its rendered page
-// with the HTML document on a data request too (pages-handler.ts), even once
-// an earlier render has stored its entry.
+// A custom error page with getStaticProps. `next dev` renders it for each
+// request, with that request's error, and answers a data request with its
+// HTML document (pages-handler.ts).
 export async function getStaticProps() {
   return { props: { fromStaticProps: true } };
 }

@@ -1080,8 +1080,13 @@ export function createPagesPageHandler(
       }
     }
 
-    const routeIsrGet = isCacheabilityProbe || cacheIdentityDiverges ? async () => null : isrGet;
-    const routeIsrSet = isCacheabilityProbe || cacheIdentityDiverges ? async () => {} : isrSet;
+    // A dev error render carries its request's `err`, so it neither reads nor
+    // stores a shared entry: `next dev` caches no render (pages-handler.ts
+    // sets a response-cache key only when `!routeModule.isDev`).
+    const bypassesIsr =
+      isCacheabilityProbe || cacheIdentityDiverges || options?.__serializeDevError === true;
+    const routeIsrGet = bypassesIsr ? async () => null : isrGet;
+    const routeIsrSet = bypassesIsr ? async () => {} : isrSet;
     const isStaticPropsRender =
       isStaticPropsRoute && typeof pageModule.getServerSideProps !== "function";
     const shouldCoalesceOnDemand =
