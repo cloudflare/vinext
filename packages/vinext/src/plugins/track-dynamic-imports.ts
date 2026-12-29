@@ -98,8 +98,10 @@ export function createTrackDynamicImportsPlugin(getCacheComponents: () => boolea
     // compiler (vinext's own `pre` proxy, or an `@mdx-js/rollup` the app
     // registers anywhere in the plugin list).
     enforce: "post",
+    // Resolved after the config hook has loaded next.config, so an app
+    // without `cacheComponents` never runs the transform's filter.
     applyToEnvironment(environment) {
-      return environment.name === "ssr";
+      return environment.name === "ssr" && getCacheComponents();
     },
     transform: {
       filter: {
@@ -107,9 +109,7 @@ export function createTrackDynamicImportsPlugin(getCacheComponents: () => boolea
         code: DYNAMIC_IMPORT_PRESCAN,
       },
       handler(code, id) {
-        if (id.startsWith("\0") || COMMONJS_MODULE_ID_RE.test(id) || !getCacheComponents()) {
-          return null;
-        }
+        if (id.startsWith("\0") || COMMONJS_MODULE_ID_RE.test(id)) return null;
         return transformTrackDynamicImports(code, MDX_ID_RE.test(id) ? "jsx" : undefined);
       },
     },

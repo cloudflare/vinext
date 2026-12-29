@@ -20,6 +20,7 @@ import {
   type RenderToReadableStreamOptions,
 } from "react-dom/server";
 import clientReferences, { routeClientReferences } from "virtual:vite-rsc/client-references";
+import assetsManifest from "virtual:vite-rsc/assets-manifest";
 import type { NavigationContext } from "vinext/shims/navigation-server";
 import {
   ServerInsertedHTMLContext,
@@ -309,6 +310,10 @@ if (process.env.NODE_ENV === "production") {
       Array.isArray(async) ? async.map((index) => routeClientReferences!.references[index]!) : [],
     ),
     (id) => (clientReferences as Record<string, (() => Promise<unknown>) | undefined>)[id],
+    // A client prerender links the assets of the references it hasn't loaded.
+    String(process.env.__NEXT_CACHE_COMPONENTS) === "true"
+      ? assetsManifest.clientReferenceDeps
+      : undefined,
   );
 }
 
@@ -628,9 +633,7 @@ export async function handleSsr(
     // A render waits for its route's client references, so a cold render
     // shows the same document as a warm one, except for those whose modules
     // evaluate asynchronously, which it streams like Next.js. A PPR fallback
-    // shell aborts on the next tick, so it loads every reference first. A
-    // client prerender loads the streamed ones only as its payload names them,
-    // and waits for those before it aborts (see `wrapClientReferenceRequire`).
+    // shell aborts on the next tick, so it loads every reference first.
     const resolvedReferences = options?.pprFallbackShellSignal
       ? undefined
       : resolveRouteClientReferences(routeClientReferences, options?.preloadRoutePattern);
@@ -643,17 +646,19 @@ export async function handleSsr(
       options?.scriptNonce,
       assetCrossOrigin,
     );
-    // A client prerender doesn't start the streamed references: as in Next.js,
-    // a module that evaluates asynchronously loads once the Flight client asks
-    // for it, so one the render never names doesn't start imports the
-    // prerender would wait for (see `shims/internal/track-dynamic-import.ts`).
-    const streamedIds = streamedReferences?.streamed;
-    await clientReferencePreloader.preload(
-      clientPrerender && streamedIds
-        ? routeReferences?.references.filter((id) => !streamedIds.has(id))
-        : routeReferences?.references,
-      streamedIds,
-    );
+    // A client prerender preloads none of them: as in Next.js, which never
+    // evaluates a client module the render doesn't use, a reference loads
+    // once the Flight client asks for it, and the prerender waits for the
+    // loads its payload starts before it aborts (see
+    // `wrapClientReferenceRequire`). So a module the render never names
+    // doesn't run, nor start imports the prerender would wait for (see
+    // `shims/internal/track-dynamic-import.ts`).
+    if (!clientPrerender || !routeReferences) {
+      await clientReferencePreloader.preload(
+        routeReferences?.references,
+        streamedReferences?.streamed,
+      );
+    }
 
     setNavigationContext(ssrNavigationContext);
 

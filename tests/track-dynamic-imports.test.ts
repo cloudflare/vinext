@@ -107,6 +107,16 @@ describe("createTrackDynamicImportsPlugin", () => {
     expect(plugin.enforce).toBe("post");
   });
 
+  it("applies only to the SSR environment of a cacheComponents app", () => {
+    type ApplyToEnvironment = (environment: { name: string }) => boolean;
+    const applies = plugin.applyToEnvironment as ApplyToEnvironment;
+    expect(applies({ name: "ssr" })).toBe(true);
+    expect(applies({ name: "rsc" })).toBe(false);
+    expect(applies({ name: "client" })).toBe(false);
+    const disabled = createTrackDynamicImportsPlugin(() => false);
+    expect((disabled.applyToEnvironment as ApplyToEnvironment)({ name: "ssr" })).toBe(false);
+  });
+
   it("leaves CommonJS modules alone, which can't take the helper's import", () => {
     expect(handler(code, "/app/lib/load.cjs")).toBeNull();
     expect(handler(code, "/app/lib/load.cts?v=1")).toBeNull();

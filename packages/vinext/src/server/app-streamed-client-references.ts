@@ -44,7 +44,6 @@ import { setOnClientReference } from "@vitejs/plugin-rsc/ssr";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { getOrCreateAls, runOutsideRequestScopes } from "vinext/shims/internal/als-registry";
 import { trackPendingServerLoad } from "vinext/shims/internal/track-dynamic-import";
-import { workUnitAsyncStorage } from "vinext/shims/internal/work-unit-async-storage";
 import {
   elementKey,
   payloadElementKey,
@@ -166,13 +165,22 @@ function linkStreamedStylesheetsBefore(render: StreamedClientReferences, id: str
  * loads; a production build calls this as its SSR entry starts. `asyncIds` are
  * the references any route may stream, and `getLoader` returns a reference's
  * own loader from the client-references module.
+ *
+ * With `cacheComponents`, `referenceAssets` are every reference's assets from
+ * plugin-rsc's assets manifest. A client prerender loads a reference only as
+ * its payload names it (see `trackClientPrerenderLoads`), so a render links
+ * the stylesheets and scripts of the references it hasn't loaded from them.
  */
 export function wrapClientReferenceRequire(
   asyncIds: ReadonlySet<string>,
   getLoader: (id: string) => ClientReferenceLoader | undefined,
+  referenceAssets?: Readonly<Record<string, AssetDeps>>,
 ): void {
   const load: ClientReferenceRequire | undefined = globalThis.__vite_rsc_client_require__;
   if (typeof load !== "function" || WRAPPED in load) return;
+  if (referenceAssets) {
+    for (const [id, deps] of Object.entries(referenceAssets)) referenceDeps.set(id, deps);
+  }
   setOnClientReference(({ id, deps }) => {
     referenceDeps.set(id, deps);
     const render = renderStorage.getStore();
@@ -184,28 +192,21 @@ export function wrapClientReferenceRequire(
   // module's load state on. Every render in the isolate awaits it, so it
   // carries the tag of the request that starts the load.
   const loads = new Map<string, Promise<unknown>>();
-  const settledLoads = new Set<string>();
-  // Runs a function outside every request and render, React's included. The
-  // SSR entry wraps the loader as it starts, before any render.
-  const runOutsideRequests = runOutsideRequestScopes(() => AsyncLocalStorage.snapshot());
+  const clientPrerenderLoads =
+    String(process.env.__NEXT_CACHE_COMPONENTS) === "true" ? trackClientPrerenderLoads() : null;
   const wrapped: ClientReferenceRequire = (id) => {
     // The Flight client asks for a module as it reads the row naming it.
     const render = renderStorage.getStore();
-    const streamed = render?.streamed.has(id) === true;
+    if (render?.streamed.has(id)) {
+      const deps = referenceDeps.get(id);
+      if (deps) linkScripts(deps, render);
+    }
     let loading = loads.get(id);
     if (!loading) {
       const loader = asyncIds.has(id) ? getLoader(id) : undefined;
       const start = (): Promise<[unknown, unknown]> => Promise.all([load(id), loader?.()]);
-      // A streamed module the render loads first (a client prerender doesn't
-      // preload them) loads outside every request, as a preloaded module does.
-      // Its top level, such as a time read after a top-level await, then runs
-      // as it loads, not as part of the render it would abort (Next.js
-      // evaluates such a module in its prospective client prerender and
-      // discards that pass's aborts), and plugin-rsc's own hints for its
-      // assets, which carry neither the nonce nor the configured crossOrigin,
-      // reach no render: the render's own are linked below.
       loading = tagPromiseWithRequest(
-        (streamed ? runOutsideRequests(start) : workUnitAsyncStorage.exit(start)).then(
+        (clientPrerenderLoads ? clientPrerenderLoads.start(id, start) : start()).then(
           ([mod, exports]) =>
             new Proxy(mod as object, {
               get(target, key, receiver) {
@@ -230,27 +231,49 @@ export function wrapClientReferenceRequire(
         ),
       );
       loads.set(id, loading);
-      const markSettled = (): void => {
-        settledLoads.add(id);
-      };
-      loading.then(markSettled, markSettled);
     }
-    // plugin-rsc registers a reference's assets as its load starts, so a cold
-    // load's are known here.
-    if (render && streamed) {
-      const deps = referenceDeps.get(id);
-      if (deps) linkScripts(deps, render);
-    }
-    // A Cache Components client prerender waits for the modules its payload
-    // names, and only those, before it aborts what is still pending, as
-    // Next.js tracks the module loads its Flight client starts
-    // (`trackPendingModules`). A route reference the render never names isn't
-    // waited for, however long its module takes to evaluate.
-    if (render && !settledLoads.has(id)) trackPendingServerLoad(loading);
+    if (render) clientPrerenderLoads?.track(id, loading);
     return loading;
   };
   Object.defineProperty(wrapped, WRAPPED, { value: true });
   globalThis.__vite_rsc_client_require__ = wrapped;
+}
+
+/**
+ * How a `cacheComponents` app loads client references, for its client
+ * prerenders, which load a reference only once their payload names it (see
+ * `server/app-ssr-entry.ts`), as Next.js never evaluates a client module the
+ * render doesn't use.
+ *
+ * A reference loads outside every request and render, React's included, as a
+ * preloaded one does. Its top level, such as a time read after a top-level
+ * await, then runs as it loads, not as part of the render it would abort
+ * (Next.js evaluates such a module in its prospective client prerender and
+ * discards that pass's aborts), and plugin-rsc's own links for its assets,
+ * which carry neither the nonce nor the configured crossOrigin, reach no
+ * render: the render links them itself.
+ *
+ * A client prerender waits for the modules its payload names, and only those,
+ * before it aborts what is still pending, as Next.js tracks the module loads
+ * its Flight client starts (`trackPendingModules`).
+ */
+function trackClientPrerenderLoads() {
+  const settled = new Set<string>();
+  // The SSR entry wraps the loader as it starts, before any render.
+  const runOutsideRequests = runOutsideRequestScopes(() => AsyncLocalStorage.snapshot());
+  return {
+    start<T>(id: string, run: () => Promise<T>): Promise<T> {
+      const loading = runOutsideRequests(run);
+      const markSettled = (): void => {
+        settled.add(id);
+      };
+      loading.then(markSettled, markSettled);
+      return loading;
+    },
+    track(id: string, loading: Promise<unknown>): void {
+      if (!settled.has(id)) trackPendingServerLoad(loading);
+    },
+  };
 }
 
 /**
