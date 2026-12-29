@@ -328,6 +328,30 @@ describe("vinext:require-condition-resolution", () => {
     expect(result?.code).not.toContain("vinext-require");
   });
 
+  // vite-plugin-commonjs converts a linked module outside node_modules, and
+  // the synthetic target too, so such a target keeps that, as before.
+  it("gives a linked module's target that can't be imported by its real path a synthetic target", async () => {
+    const resolve = vi.fn(async (specifier: string, _importer: string, isRequire: boolean) =>
+      isRequire
+        ? `/workspace/node_modules/${specifier}/main`
+        : `/workspace/node_modules/${specifier}/index.mjs`,
+    );
+    const plugin = createPlugin(
+      resolve,
+      () => true,
+      () => true,
+      undefined,
+      () => true,
+    );
+    const result = await getTransform(plugin)(
+      `module.exports = require("extensionless");`,
+      "/workspace/linked/index.js",
+    );
+    expect(result?.code).toContain(
+      'require("/workspace/node_modules/extensionless/main.vinext-require.js")',
+    );
+  });
+
   // Node's syntax detection, and plugin-rsc's CommonJS transform, read a file
   // with module syntax as an ES module, which no converter handles.
   it.each([
@@ -468,6 +492,46 @@ describe("vinext:require-condition-resolution", () => {
       expect(error).toBeInstanceOf(errorClass);
       expect(error).toMatchObject({ message, code });
       expect(requireFake).not.toHaveBeenCalled();
+    },
+  );
+
+  // The call's own scope may bind the error class's name; the error is still
+  // the global class.
+  it.each([
+    { message: 'Missing "." specifier in "import-only" package', errorClass: Error },
+    {
+      message: 'No known conditions for "#internal" specifier in "dependency" package',
+      errorClass: TypeError,
+    },
+  ])(
+    "throws the global $errorClass.name where the call's scope shadows it",
+    async ({ message, errorClass }) => {
+      const resolve = vi.fn(async (specifier: string, _importer: string, isRequire: boolean) => {
+        if (isRequire) throw new Error(message);
+        return `/app/node_modules/${specifier}/index.js`;
+      });
+      const plugin = createPlugin(
+        resolve,
+        () => true,
+        () => true,
+        undefined,
+        () => true,
+      );
+      const source = [
+        `const Error = undefined;`,
+        `function load(TypeError) {`,
+        `  try { return require("import-only"); } catch (error) { return error; }`,
+        `}`,
+        `module.exports = load;`,
+      ].join("\n");
+
+      const result = await getTransform(plugin)(source, "/app/node_modules/dependency/index.js");
+      const module = { exports: undefined as unknown };
+      vm.runInNewContext(String(result?.code ?? ""), { module, Error, TypeError });
+      const error = (module.exports as (value: unknown) => unknown)("not a class");
+      expect(error).toBeInstanceOf(errorClass);
+      expect((error as Error).constructor).toBe(errorClass);
+      expect(error).toMatchObject({ message });
     },
   );
 

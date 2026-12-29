@@ -1,0 +1,6 @@
+{
+  "name": "linked-extensionless-wrapper",
+  "version": "1.0.0",
+  "description": "Linked CommonJS wrapper outside the app root that requires extensionless-native-addon, for tests",
+  "main": "index.js"
+}

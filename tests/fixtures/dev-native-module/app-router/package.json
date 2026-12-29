@@ -9,6 +9,7 @@
     "dual-exports-module-scope-wrapper": "1.0.0",
     "dual-exports-ts-wrapper": "1.0.0",
     "dual-exports-wrapper": "1.0.0",
+    "linked-extensionless-wrapper": "1.0.0",
     "native-addon": "1.0.0",
     "native-addon-wrapper": "1.0.0"
   }

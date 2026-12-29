@@ -117,6 +117,17 @@ for (const router of ["pages-router", "app-router"] as const) {
         expect(readProps(html)).toEqual({ linkedCondition: "require" });
       });
 
+      // A `require` target without an extension can't be imported by its real
+      // path; a linked package's `.js` file keeps the synthetic target, which
+      // vite-plugin-commonjs converts.
+      it("keeps an extensionless require target in a linked package's .js file outside the root", async () => {
+        const res = await fetch(`${baseUrl}/linked-extensionless`);
+        const html = await res.text();
+        expect(html).not.toContain("bindings:");
+        expect(res.status).toBe(200);
+        expect(readProps(html)).toEqual({ loadedFromPackage: true });
+      });
+
       // App Router counterparts of tests/pages-cjs-dependency.test.ts's
       // import-only tests: plugin-rsc would import the `import` branch.
       it("fails a dependency's require of a package with only an import condition, as Node does", async () => {
