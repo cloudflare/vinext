@@ -137,12 +137,18 @@ function resolutionErrorStatements(
 // quote, a backslash or a line break would make its output invalid.
 const UNQUOTABLE_PATH_RE = /["\\\n\r\u2028\u2029]/;
 
-// Vite's resolver adds a `v` version query to a dependency's id in dev; any
-// other query names another module.
-function withoutVersionQuery(id: string): string {
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+// Vite's resolver adds the environment's dependency optimizer hash to a
+// dependency's id in dev, as a `v` query; any other query, a `v` of another
+// value included, names another module.
+function withoutVersionQuery(id: string, browserHash: string | undefined): string {
   const queryStart = id.indexOf("?");
-  if (queryStart === -1) return id;
+  if (queryStart === -1 || !browserHash) return id;
   const params = new URLSearchParams(id.slice(queryStart + 1));
+  if (params.get("v") !== browserHash) return id;
   params.delete("v");
   const query = params.toString();
   return query ? `${id.slice(0, queryStart)}?${query}` : id.slice(0, queryStart);
@@ -449,33 +455,40 @@ export function createRequireConditionResolutionPlugin(
         // ahead of Vite's resolver) resolves the specifier itself, its
         // resolution stands and the specifier stays. A prebundled copy of the
         // package isn't such a resolution.
-        const resolvedByPlugin = async (specifier: string, importResolution?: string) => {
+        const environment = this.environment;
+        const depsOptimizer =
+          environment.mode === "dev" ? (environment as DevEnvironment).depsOptimizer : undefined;
+        const resolvedByPlugin = async (
+          specifier: string,
+          importResolution: string | undefined,
+          importError: string | undefined,
+        ) => {
           let resolved: Awaited<ReturnType<typeof this.resolve>>;
           try {
             resolved = await this.resolve(specifier, id);
           } catch (error) {
-            // Vite's resolver failing as the import resolution above did (an
-            // exports map with only a `require` condition) isn't a plugin's
-            // doing. Any other failure fails the transform, as it would have
-            // failed the converter's import.
-            if (importResolution === undefined) return false;
+            // Vite's resolver failing with the error the import resolution
+            // above reported (an exports map with only a `require` condition)
+            // isn't a plugin's doing. Any other failure fails the transform,
+            // as it would have failed the converter's import.
+            if (importError !== undefined && errorMessage(error).includes(importError)) {
+              return false;
+            }
             throw error;
           }
           if (!resolved) return false;
           // An external import (`resolve.external`) stays the external import
           // it was: Vite externalizes bare specifiers only.
           if (resolved.external) return true;
+          const browserHash = depsOptimizer?.metadata.browserHash;
           if (
             importResolution !== undefined &&
-            withoutVersionQuery(resolved.id) === withoutVersionQuery(importResolution)
+            withoutVersionQuery(resolved.id, browserHash) ===
+              withoutVersionQuery(importResolution, browserHash)
           ) {
             return false;
           }
-          const environment = this.environment;
-          return !(
-            environment.mode === "dev" &&
-            (environment as DevEnvironment).depsOptimizer?.isOptimizedDepFile(resolved.id)
-          );
+          return !depsOptimizer?.isOptimizedDepFile(resolved.id);
         };
         // Synthetic script modules intentionally pass through this transform
         // again so nested package require() calls retain their own conditions.
@@ -485,6 +498,7 @@ export function createRequireConditionResolutionPlugin(
           // on the import side. A require-side error stays an error where the
           // `require()` runs, as Node's `require` throws, rather than falling
           // back to the import branch.
+          let importError: string | undefined;
           const [requireResult, importResolution] = await Promise.all([
             toleratesErrors
               ? resolveRequire(this.environment, specifier, id).then(
@@ -493,7 +507,10 @@ export function createRequireConditionResolutionPlugin(
                 )
               : resolveRequire(this.environment, specifier, id).then((resolved) => ({ resolved })),
             toleratesErrors
-              ? resolveImport(this.environment, specifier, id).catch(() => undefined)
+              ? resolveImport(this.environment, specifier, id).catch((error: unknown) => {
+                  importError = errorMessage(error);
+                  return undefined;
+                })
               : resolveImport(this.environment, specifier, id),
           ]);
           // The converter may hoist an import out of a `try` or a function,
@@ -501,7 +518,7 @@ export function createRequireConditionResolutionPlugin(
           // the call itself throws Node's error where it runs, and imports
           // nothing.
           if (toRealTarget && "error" in requireResult) {
-            if (await resolvedByPlugin(specifier, importResolution)) continue;
+            if (await resolvedByPlugin(specifier, importResolution, importError)) continue;
             const { error } = requireResult;
             const message = error instanceof Error ? error.message : String(error);
             const statements = resolutionErrorStatements(
@@ -540,7 +557,9 @@ export function createRequireConditionResolutionPlugin(
             ? stripViteModuleQuery(importResolution)
             : importResolution;
           if (requirePath === importPath) continue;
-          if (toRealTarget && (await resolvedByPlugin(specifier, importResolution))) continue;
+          if (toRealTarget && (await resolvedByPlugin(specifier, importResolution, importError))) {
+            continue;
+          }
           if (
             toRealTarget &&
             REAL_REQUIRE_TARGET_RE.test(requirePath) &&

@@ -56,7 +56,11 @@ function createPlugin(
   return plugin;
 }
 
-function getTransform(plugin: ReturnType<typeof createPlugin>, pipeline?: TestPipelineResolve) {
+function getTransform(
+  plugin: ReturnType<typeof createPlugin>,
+  pipeline?: TestPipelineResolve,
+  environment: object = {},
+) {
   const hook = plugin.transform;
   const handler = typeof hook === "function" ? hook : hook?.handler;
   if (!handler) throw new Error("missing transform hook");
@@ -64,7 +68,7 @@ function getTransform(plugin: ReturnType<typeof createPlugin>, pipeline?: TestPi
   return async (code: string, id: string) => {
     const moduleType = id.endsWith(".tsx") ? "tsx" : /\.c?ts$/.test(id) ? "ts" : "js";
     const context = {
-      environment: {},
+      environment,
       resolve: async (specifier: string, importer: string) =>
         resolve ? resolve(specifier, importer) : null,
     };
@@ -422,9 +426,11 @@ describe("vinext:require-condition-resolution", () => {
   });
 
   it("keeps a specifier the pipeline resolves to another id or an external, and its failures", async () => {
+    const requireOnlyError = (specifier: string) =>
+      `No known conditions for "." specifier in "${specifier}" package`;
     const resolve = vi.fn(async (specifier: string, _importer: string, isRequire: boolean) => {
-      if (!isRequire && specifier === "require-only") {
-        throw new Error('No known conditions for "." specifier in "require-only" package');
+      if (!isRequire && specifier.startsWith("require-only")) {
+        throw new Error(requireOnlyError(specifier));
       }
       return isRequire
         ? `/app/node_modules/${specifier}/index.cjs`
@@ -438,36 +444,50 @@ describe("vinext:require-condition-resolution", () => {
       () => true,
     );
     const pipeline = vi.fn(async (specifier: string) => {
-      if (specifier === "require-only" || specifier === "throwing") {
+      // Vite's resolver, in the pipeline, fails as it did above.
+      if (specifier === "require-only") throw new Error(`[vite] ${requireOnlyError(specifier)}`);
+      // A plugin fails first.
+      if (specifier === "require-only-plugin" || specifier === "throwing") {
         throw new Error(`cannot resolve ${specifier}`);
       }
       if (specifier === "external") return { id: specifier, external: true };
-      // Vite's own version query is still Vite's resolution.
+      // Vite's own version query, the optimizer's hash, is still its
+      // resolution; a plugin's `v` of another value is another module.
       if (specifier === "versioned") return { id: `/app/node_modules/versioned/index.mjs?v=1a2b` };
+      if (specifier === "custom-version") {
+        return { id: `/app/node_modules/custom-version/index.mjs?v=custom` };
+      }
       // Another module than Vite's own resolution, by its query only.
       return { id: `/app/node_modules/${specifier}/index.mjs?custom` };
     });
-    const transform = getTransform(plugin, pipeline);
+    const environment = {
+      mode: "dev",
+      depsOptimizer: { metadata: { browserHash: "1a2b" }, isOptimizedDepFile: () => false },
+    };
+    const transform = getTransform(plugin, pipeline, environment);
     const result = await transform(
       [
         `const queried = require("queried");`,
         `const external = require("external");`,
-        // Vite's resolver fails on the import side as the pipeline does.
         `const requireOnly = require("require-only");`,
         `const versioned = require("versioned");`,
+        `const customVersion = require("custom-version");`,
       ].join("\n"),
       "/app/node_modules/dependency/index.js",
     );
     expect(result?.code).toContain('require("/app/node_modules/versioned/index.cjs")');
+    expect(result?.code).toContain('require("custom-version")');
     expect(result?.code).toContain('require("queried")');
     expect(result?.code).toContain('require("external")');
     expect(result?.code).toContain('require("/app/node_modules/require-only/index.cjs")');
 
-    // A plugin that throws for a specifier Vite resolves fails the transform,
-    // as it would have failed the converter's import.
-    await expect(
-      transform(`require("throwing");`, "/app/node_modules/dependency/index.js"),
-    ).rejects.toThrow("cannot resolve throwing");
+    // A plugin that throws fails the transform, as it would have failed the
+    // converter's import, whether or not Vite's import resolution fails too.
+    for (const specifier of ["throwing", "require-only-plugin"]) {
+      await expect(
+        transform(`require("${specifier}");`, "/app/node_modules/dependency/index.js"),
+      ).rejects.toThrow(`cannot resolve ${specifier}`);
+    }
   });
 
   // Node's syntax detection, and plugin-rsc's CommonJS transform, read a file
