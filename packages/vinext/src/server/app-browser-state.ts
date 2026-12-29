@@ -67,8 +67,6 @@ export {
   readHistoryStateActiveSlotPaths,
   readHistoryStatePreviousNextUrl,
   readHistoryStateTraversalIndex,
-  readHistoryStateTraversalKeptSlotPaths,
-  readHistoryStateTraversalSourcePaths,
   resolveActiveSlotPaths,
   resolveHistoryTraversalIntent,
   type ActiveSlotPath,

@@ -975,6 +975,9 @@ describe("next/navigation shim", () => {
     const previousWindow = (globalThis as any).window;
     const externalHistoryStateKey = "__vinext_externalHistoryState";
     const historyActiveSlotPathsKey = "__vinext_activeSlotPaths";
+    // A raw write records the URL of the tree it copies: the current entry's,
+    // or, on top of another raw-write entry, the one that entry recorded.
+    const historyCopiedTreeUrlKey = "__vinext_copiedTreeUrl";
     const activeSlotPaths = [
       { intercepted: false, pathAndSearch: "/feed", slotId: "slot:children:/" },
       { intercepted: true, pathAndSearch: "/photo/1", slotId: "slot:modal:/" },
@@ -1038,6 +1041,7 @@ describe("next/navigation shim", () => {
       win.history.pushState({ myData: { foo: "bar" } }, "", "/photo/1?filter=active");
       expect(win.history.state).toEqual({
         [externalHistoryStateKey]: true,
+        [historyCopiedTreeUrlKey]: "/photo/1",
         [historyActiveSlotPathsKey]: activeSlotPaths,
         [historyPreviousNextUrlKey]: "/feed",
         [historyTraversalIndexKey]: 4,
@@ -1047,6 +1051,7 @@ describe("next/navigation shim", () => {
       win.history.pushState(null, "", "/photo/1?filter=pending");
       expect(win.history.state).toEqual({
         [externalHistoryStateKey]: true,
+        [historyCopiedTreeUrlKey]: "/photo/1",
         [historyActiveSlotPathsKey]: activeSlotPaths,
         [historyPreviousNextUrlKey]: "/feed",
         [historyTraversalIndexKey]: 4,
@@ -1055,6 +1060,7 @@ describe("next/navigation shim", () => {
       win.history.replaceState(null, "", "/photo/1?filter=archived");
       expect(win.history.state).toEqual({
         [externalHistoryStateKey]: true,
+        [historyCopiedTreeUrlKey]: "/photo/1",
         [historyActiveSlotPathsKey]: activeSlotPaths,
         [historyPreviousNextUrlKey]: "/feed",
         [historyTraversalIndexKey]: 4,
@@ -1063,6 +1069,7 @@ describe("next/navigation shim", () => {
       win.history.replaceState(undefined, "", "/photo/1?filter=all");
       expect(win.history.state).toEqual({
         [externalHistoryStateKey]: true,
+        [historyCopiedTreeUrlKey]: "/photo/1",
         [historyActiveSlotPathsKey]: activeSlotPaths,
         [historyPreviousNextUrlKey]: "/feed",
         [historyTraversalIndexKey]: 4,
@@ -1072,6 +1079,7 @@ describe("next/navigation shim", () => {
       win.history.pushState({ next: true }, "", "/photo/1?filter=done");
       expect(win.history.state).toEqual({
         [externalHistoryStateKey]: true,
+        [historyCopiedTreeUrlKey]: "/photo/1?filter=all",
         [historyTraversalIndexKey]: 7,
         next: true,
       });
@@ -1199,6 +1207,7 @@ describe("next/navigation shim", () => {
         savedPushState({ own: true }, "", "/before");
         expect(win.history.state).toEqual({
           [externalHistoryStateKey]: true,
+          __vinext_copiedTreeUrl: "/a",
           [historyTraversalIndexKey]: 4,
           own: true,
         });
@@ -1235,11 +1244,19 @@ describe("next/navigation shim", () => {
       pushHistoryStateWithoutNotify(null, "", "/b", land);
       expect(landingEvents).toEqual(["land after 1 claims", "commit at http://localhost/b"]);
       expect(win.location.href).toBe("http://localhost/extra");
-      expect(win.history.state).toEqual({ [externalHistoryStateKey]: true });
+      // The wrapper's raw writes record the URL of the tree they copy: the
+      // router's entry, here at /b, then at /c.
+      expect(win.history.state).toEqual({
+        [externalHistoryStateKey]: true,
+        __vinext_copiedTreeUrl: "/b",
+      });
       expect(claimCurrentHistoryTreeSnapshot).toHaveBeenCalledTimes(2);
       replaceHistoryStateWithoutNotify(null, "", "/c");
       expect(win.location.href).toBe("http://localhost/extra-replace");
-      expect(win.history.state).toEqual({ [externalHistoryStateKey]: true });
+      expect(win.history.state).toEqual({
+        [externalHistoryStateKey]: true,
+        __vinext_copiedTreeUrl: "/c",
+      });
       expect(claimCurrentHistoryTreeSnapshot).toHaveBeenCalledTimes(3);
       // State-only bookkeeping (scroll position, tree snapshot, metadata) is
       // kept off the wrapper; Next.js passes the URL on every router write.

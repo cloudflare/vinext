@@ -137,7 +137,7 @@ import {
   resolveSupplementalRefreshes,
   supplyRetainedElements,
   takesSupplementalRefreshes,
-  withRequestedUrlSlotPaths,
+  resolveHistoryTraversalSlotPaths,
   withShownUrlSlotBindings,
 } from "./app-browser-supplemental-refresh.js";
 import { createAppBrowserNavigationAbortCoordinator } from "./app-browser-navigation-abort.js";
@@ -167,8 +167,6 @@ import {
   isCompleteAppPayloadMetadata,
   isExternalHistoryState,
   readHistoryStatePreviousNextUrl,
-  readHistoryStateTraversalKeptSlotPaths,
-  readHistoryStateTraversalSourcePaths,
   resolveActiveSlotPaths,
   resolveInterceptionContextFromPreviousNextUrl,
   resolveNavigationInterceptionSource,
@@ -2762,30 +2760,22 @@ function bootstrapHydration(
             : [];
         // A traversal starts from another entry: the slots that entry kept,
         // each with the URL it was rendered at, come from its history state,
-        // unless a raw history write made it (see
-        // readHistoryStateTraversalKeptSlotPaths).
-        // A redirect hop requests another URL than the entry's: the slots the
-        // entry's page rendered come from that request.
+        // which a raw history write copies from the entry it was made on. The
+        // slots the entry's page rendered come from the request for the URL
+        // the traversal requests: the entry's own, or a redirect hop's.
         const traversalActiveSlotPaths =
           navigationKind === "traverse"
-            ? withRequestedUrlSlotPaths(
-                readHistoryStateTraversalKeptSlotPaths(activeTraversalIntent?.historyState),
-                new URL(href, window.location.origin),
-                url,
-                __basePath,
-              )
+            ? resolveHistoryTraversalSlotPaths({
+                basePath: __basePath,
+                entryUrl: new URL(href, window.location.origin),
+                historyState: activeTraversalIntent?.historyState,
+                requestedUrl: url,
+              })
             : null;
         const persistedSourcePageRefreshes = shouldSupplementVisibleBranches
           ? resolvePersistedSourcePageRefreshes({
               activeSlotPaths:
-                navigationKind === "traverse"
-                  ? (traversalActiveSlotPaths ??
-                    readHistoryStateTraversalSourcePaths(
-                      activeTraversalIntent?.historyState,
-                      url.search,
-                    ) ??
-                    [])
-                  : undefined,
+                navigationKind === "traverse" ? (traversalActiveSlotPaths ?? []) : undefined,
               basePath: __basePath,
               refreshUrl: url,
               state:

@@ -83,6 +83,74 @@ test("keeps a retained slot's URL and the page on a cache-miss traversal", async
   await expect(page.locator("#active-page")).toHaveText("three");
 });
 
+// A raw history write copies the router's slots, with the URL each was
+// rendered at, onto the entry it creates, as Next.js copies its router tree,
+// refresh URLs included (app-router.tsx, copyNextJsInternalHistoryState).
+// Going back to that entry from a reloaded document, which keeps no tree for
+// it, refetches the retained slot at the URL it was kept from, never with the
+// entry's search, and the entry's own page stays in children.
+test("keeps a retained slot's URL on a cache-miss traversal to a shallow history entry", async ({
+  page,
+}) => {
+  await page.goto(`${BASE}${PREFIX}/one?value=first`);
+  await waitForAppRouterHydration(page);
+
+  await page.locator(`a[href="${PREFIX}/two?value=second"]`).click();
+  await expect(page.locator("#active-page")).toHaveText("two");
+  await page.evaluate(
+    (href) => window.history.pushState(null, "", href),
+    `${PREFIX}/two?value=shallow`,
+  );
+  await expect(page).toHaveURL(`${BASE}${PREFIX}/two?value=shallow`);
+
+  await page.locator(`a[href="${PREFIX}/three?value=third"]`).click();
+  await expect(page.locator("#active-page")).toHaveText("three");
+  await page.reload();
+  await waitForAppRouterHydration(page);
+
+  const traversalRequests: string[] = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.searchParams.has("_rsc")) traversalRequests.push(`${url.pathname}${url.search}`);
+  });
+  await page.goBack();
+  await expect(page).toHaveURL(`${BASE}${PREFIX}/two?value=shallow`);
+  await expect(page.locator("#active-page")).toHaveText("two");
+  await expect(page.locator("#retained-value")).toHaveText("first");
+  // The traversal missed the cache: it fetched the retained slot at its own
+  // URL, never with the entry's search.
+  expect(traversalRequests.some((url) => url.startsWith(`${PREFIX}/one?value=first&`))).toBe(true);
+  expect(traversalRequests.some((url) => url.startsWith(`${PREFIX}/one?value=shallow&`))).toBe(
+    false,
+  );
+});
+
+// The slots the copied tree's page rendered have no URL of their own in
+// Next.js' copied tree, so its traversal fills them from the request for the
+// entry's URL. They come back with the entry's search, never the one the
+// page was committed at.
+test("renders a shallow history entry's own slots at its URL on a cache-miss traversal", async ({
+  page,
+}) => {
+  await page.goto(`${BASE}${PREFIX}/one?value=first`);
+  await waitForAppRouterHydration(page);
+  await page.evaluate(
+    (href) => window.history.pushState(null, "", href),
+    `${PREFIX}/one?value=shallow`,
+  );
+  await expect(page).toHaveURL(`${BASE}${PREFIX}/one?value=shallow`);
+
+  await page.locator(`a[href="${PREFIX}/two?value=second"]`).click();
+  await expect(page.locator("#active-page")).toHaveText("two");
+  await page.reload();
+  await waitForAppRouterHydration(page);
+
+  await page.goBack();
+  await expect(page).toHaveURL(`${BASE}${PREFIX}/one?value=shallow`);
+  await expect(page.locator("#active-page")).toHaveText("one");
+  await expect(page.locator("#retained-value")).toHaveText("shallow");
+});
+
 // A refresh the server redirects to another search of the same page renders
 // the page's own slots from the redirected response, as Next.js fills the
 // segments with no refresh URL of their own from its primary request and

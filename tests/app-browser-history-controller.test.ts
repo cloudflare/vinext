@@ -15,11 +15,11 @@ import {
   isExternalHistoryState,
   readHistoryStateActiveSlotPaths,
   readHistoryStateTraversalIndex,
-  readHistoryStateTraversalKeptSlotPaths,
-  readHistoryStateTraversalSourcePaths,
+  readHistoryStateTraversalSlotPaths,
   readHistoryStateTreeSnapshotId,
   type ActiveSlotPath,
 } from "../packages/vinext/src/server/app-history-state.js";
+import { resolveHistoryTraversalSlotPaths } from "../packages/vinext/src/server/app-browser-supplemental-refresh.js";
 import {
   AppElementsWire,
   normalizeAppElements,
@@ -802,9 +802,9 @@ describe("AppBrowserHistoryController raw pushes from entries without a live tre
   });
 
   // A child's layout effect runs before the root's hydration write. The entry
-  // its raw write made moved the URL without a render, so the hydrated slots'
-  // URLs are not the ones it shows: a traversal reads it as any raw-write
-  // entry, refetching its slots' pathnames with the traversal's search.
+  // its raw write made moved the URL without a render: it keeps the URL its
+  // tree was rendered at, the document's, so a traversal back to it refetches
+  // the slots the hydrated page rendered at the entry's own URL.
   it("keeps an entry a layout effect writes during hydration external", () => {
     for (const historyUpdateMode of ["push", "replace"] as const) {
       const { controller, store } = createController({
@@ -815,7 +815,11 @@ describe("AppBrowserHistoryController raw pushes from entries without a live tre
         }),
       });
       const initialEntryState = store.state;
-      const shallowEntryState = createExternalHistoryStatePreservingMetadata({}, initialEntryState);
+      const shallowEntryState = createExternalHistoryStatePreservingMetadata(
+        {},
+        initialEntryState,
+        store.readCurrentHref(),
+      );
       if (historyUpdateMode === "push") {
         store.pushHistoryState(shallowEntryState, "/one?value=new");
       } else {
@@ -833,10 +837,19 @@ describe("AppBrowserHistoryController raw pushes from entries without a live tre
       expect(readHistoryStateActiveSlotPaths(store.state)).toEqual([
         sideSlotPath("/one?value=first"),
       ]);
-      expect(readHistoryStateTraversalKeptSlotPaths(store.state)).toBeNull();
-      expect(readHistoryStateTraversalSourcePaths(store.state, "?value=new")).toEqual([
-        { pathAndSearch: "/one?value=new" },
-      ]);
+      expect(readHistoryStateTraversalSlotPaths(store.state)).toEqual({
+        renderedAt: "/one?value=first",
+        slotPaths: [sideSlotPath("/one?value=first")],
+      });
+      const entryUrl = new URL("https://example.com/one?value=new");
+      expect(
+        resolveHistoryTraversalSlotPaths({
+          basePath: "",
+          entryUrl,
+          historyState: store.state,
+          requestedUrl: entryUrl,
+        }),
+      ).toEqual([sideSlotPath("/one?value=new")]);
     }
   });
 
@@ -853,9 +866,10 @@ describe("AppBrowserHistoryController raw pushes from entries without a live tre
     });
 
     expect(isExternalHistoryState(store.state)).toBe(false);
-    expect(readHistoryStateTraversalKeptSlotPaths(store.state)).toEqual([
-      sideSlotPath("/one?value=first"),
-    ]);
+    expect(readHistoryStateTraversalSlotPaths(store.state)).toEqual({
+      renderedAt: null,
+      slotPaths: [sideSlotPath("/one?value=first")],
+    });
   });
 
   it("does not give a later navigation's tree to an entry whose tree was released", () => {

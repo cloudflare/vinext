@@ -12,7 +12,11 @@ import {
   type AppElementsSlotBinding,
 } from "./app-elements.js";
 import { rendersSiblingIntercept, type AppRouterState } from "./app-browser-state.js";
-import { resolveActiveSlotPaths, type ActiveSlotPath } from "./app-history-state.js";
+import {
+  readHistoryStateTraversalSlotPaths,
+  resolveActiveSlotPaths,
+  type ActiveSlotPath,
+} from "./app-history-state.js";
 import { isRouteMissInterceptionSource } from "./app-interception-context-header.js";
 import { isNestedBfcacheSlotSegmentIdFor } from "./bfcache-identity.js";
 import type {
@@ -157,24 +161,33 @@ export function withShownUrlSlotBindings<
 }
 
 /**
- * A history entry's slot paths as of the URL a traversal to it requests. A
- * redirect hop requests another URL than the entry's: the slots the entry's
- * page rendered at its own URL come from that request, as Next.js fills the
- * segments with no refresh URL of their own from its primary request on a
- * redirect (see withShownUrlSlotBindings). The others keep their URL.
+ * The slots a traversal keeps from the history entry it goes to, each with the
+ * URL it is refetched at, or null when the entry names none. The entry
+ * records each slot with the URL it was rendered at, and the URL its page
+ * rendered its own slots at: the entry's own URL, or, for an entry a raw
+ * history write created, the URL of the tree the write copied
+ * (readHistoryStateTraversalSlotPaths). The page's own slots come from the
+ * request the traversal makes, for the entry's URL or a redirect hop's, as
+ * Next.js fills the segments with no refresh URL of their own from its
+ * primary request (see withShownUrlSlotBindings). The others keep their URL.
+ * Ref: packages/next/src/client/components/router-reducer/reducers/restore-reducer.ts
  */
-export function withRequestedUrlSlotPaths(
-  slotPaths: readonly ActiveSlotPath[] | null,
-  entryUrl: URL,
-  requestedUrl: URL,
-  basePath: string,
-): readonly ActiveSlotPath[] | null {
-  if (slotPaths === null) return null;
-  const entryPathAndSearch = `${stripBasePath(entryUrl.pathname, basePath)}${entryUrl.search}`;
-  const requestedPathAndSearch = `${stripBasePath(requestedUrl.pathname, basePath)}${requestedUrl.search}`;
-  if (entryPathAndSearch === requestedPathAndSearch) return slotPaths;
+export function resolveHistoryTraversalSlotPaths(options: {
+  basePath: string;
+  entryUrl: URL;
+  historyState: unknown;
+  requestedUrl: URL;
+}): readonly ActiveSlotPath[] | null {
+  const traversalSlotPaths = readHistoryStateTraversalSlotPaths(options.historyState);
+  if (traversalSlotPaths === null) return null;
+  const { renderedAt, slotPaths } = traversalSlotPaths;
+  const renderedUrl =
+    renderedAt === null ? options.entryUrl : new URL(renderedAt, options.entryUrl);
+  const renderedPathAndSearch = `${stripBasePath(renderedUrl.pathname, options.basePath)}${renderedUrl.search}`;
+  const requestedPathAndSearch = `${stripBasePath(options.requestedUrl.pathname, options.basePath)}${options.requestedUrl.search}`;
+  if (renderedPathAndSearch === requestedPathAndSearch) return slotPaths;
   return slotPaths.map((slotPath) =>
-    slotPath.pathAndSearch === entryPathAndSearch
+    slotPath.pathAndSearch === renderedPathAndSearch
       ? { ...slotPath, pathAndSearch: requestedPathAndSearch }
       : slotPath,
   );

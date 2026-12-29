@@ -11,6 +11,7 @@ const VINEXT_EXTERNAL_HISTORY_STATE_KEY = "__vinext_externalHistoryState";
 const VINEXT_TREE_SNAPSHOT_ID_HISTORY_STATE_KEY = "__vinext_treeSnapshotId";
 const VINEXT_TREE_SNAPSHOT_CLAIMED_HISTORY_STATE_KEY = "__vinext_treeSnapshotClaimed";
 const VINEXT_ACTIVE_SLOT_PATHS_HISTORY_STATE_KEY = "__vinext_activeSlotPaths";
+const VINEXT_COPIED_TREE_URL_HISTORY_STATE_KEY = "__vinext_copiedTreeUrl";
 
 type HistoryStateRecord = {
   [key: string]: unknown;
@@ -286,9 +287,24 @@ export function createHistoryStateWithNavigationMetadata(
   return Object.keys(nextState).length > 0 ? nextState : null;
 }
 
+/**
+ * The history state of an entry a raw `pushState`/`replaceState` writes: the
+ * caller's state with the current entry's router metadata copied onto it, as
+ * Next.js copies its router tree, refresh URLs included, onto such an entry.
+ * `currentHref` is the URL the current entry shows. The copied slot paths keep
+ * the URL each slot was rendered at; the entry also records the URL the copied
+ * tree's page was rendered at, so a traversal back to it can tell the slots
+ * that page rendered (which Next.js leaves without a refresh URL of their own
+ * and fills from the request for the entry's URL) from slots kept from an
+ * earlier page. An entry copied from another raw-write entry keeps the URL
+ * that entry recorded.
+ * Ref: packages/next/src/client/components/app-router.tsx
+ * (copyNextJsInternalHistoryState)
+ */
 export function createExternalHistoryStatePreservingMetadata(
   callerState: unknown,
   currentHistoryState: unknown,
+  currentHref?: string,
 ): unknown {
   const previousNextUrl = readHistoryStatePreviousNextUrl(currentHistoryState);
   const traversalIndex = readHistoryStateTraversalIndex(currentHistoryState);
@@ -296,6 +312,11 @@ export function createExternalHistoryStatePreservingMetadata(
   const bfcacheVersion = readHistoryStateBfcacheVersion(currentHistoryState);
   const treeSnapshotId = readHistoryStateTreeSnapshotId(currentHistoryState);
   const activeSlotPaths = readHistoryStateActiveSlotPaths(currentHistoryState);
+  const copiedTreeUrl = isExternalHistoryState(currentHistoryState)
+    ? readHistoryStateCopiedTreeUrl(currentHistoryState)
+    : currentHref === undefined
+      ? null
+      : toHistoryPathAndSearch(currentHref);
 
   const state = createHistoryStateWithNavigationMetadata(callerState, {
     activeSlotPaths,
@@ -306,9 +327,13 @@ export function createExternalHistoryStatePreservingMetadata(
   });
   // Like Next.js' copied router tree, this identifies an entry whose browser
   // URL may differ while its rendered App Router tree remains the copied one.
+  if (state !== null) delete state[VINEXT_COPIED_TREE_URL_HISTORY_STATE_KEY];
   return {
     ...state,
     ...createExternalHistoryStateMarker(),
+    ...(copiedTreeUrl === null
+      ? {}
+      : { [VINEXT_COPIED_TREE_URL_HISTORY_STATE_KEY]: copiedTreeUrl }),
     ...(treeSnapshotId === null
       ? {}
       : {
@@ -340,6 +365,8 @@ export function isAppOwnedHistoryState(state: unknown): boolean {
 export function createAppOwnedHistoryState(state: unknown): unknown {
   const nextState = cloneHistoryState(state);
   delete nextState[VINEXT_EXTERNAL_HISTORY_STATE_KEY];
+  // An app-owned entry's tree is rendered at the entry's own URL.
+  delete nextState[VINEXT_COPIED_TREE_URL_HISTORY_STATE_KEY];
   return Object.keys(nextState).length > 0 ? nextState : null;
 }
 
@@ -388,42 +415,46 @@ function isTreeSnapshotId(value: unknown): value is string {
   return typeof value === "string" && value.length > 0;
 }
 
-/**
- * The slots a traversal to an entry keeps, each with the URL it was rendered
- * at, or null when the entry can't name them: an entry a raw history write
- * created (a shallow write moves the URL without a render, so the slots it
- * copied may not be the ones it shows). A traversal to such an entry merges
- * its retained renders unconstrained, as before slots were kept with their
- * URLs.
- */
-export function readHistoryStateTraversalKeptSlotPaths(
-  state: unknown,
-): readonly ActiveSlotPath[] | null {
-  return isExternalHistoryState(state) ? null : readHistoryStateActiveSlotPaths(state);
+function toHistoryPathAndSearch(href: string): string | null {
+  try {
+    const url = new URL(href, "http://n");
+    const pathAndSearch = `${url.pathname}${url.search}`;
+    return isSameOriginRefreshPathAndSearch(pathAndSearch) ? pathAndSearch : null;
+  } catch {
+    return null;
+  }
+}
+
+function readHistoryStateCopiedTreeUrl(state: unknown): string | null {
+  const value = readHistoryStateRecord(state)?.[VINEXT_COPIED_TREE_URL_HISTORY_STATE_KEY];
+  // History state is page-writable: it must be a path and search on the
+  // current origin.
+  return isSameOriginRefreshPathAndSearch(value) ? value : null;
 }
 
 /**
- * The URLs a traversal to an entry refetches the slots it kept from, without
- * basePath. An entry that can't name its slots' URLs (see
- * readHistoryStateTraversalKeptSlotPaths) has them refetched at their pathnames
- * with the traversal URL's search, as before: the pathnames of the slots a raw
- * history write copied.
+ * The slots a traversal to an entry keeps, each with the URL it was rendered
+ * at, and the URL, as the browser showed it (path and search, basePath
+ * included), at which the entry's page rendered its own slots: null for an
+ * entry the router wrote, whose page rendered them at the entry's own URL. An
+ * entry a raw history write created shows the tree it copied, whose page was
+ * rendered at the URL the write recorded; its own slots are refetched at the
+ * entry's URL, as Next.js fills the segments with no refresh URL of their own
+ * from its request for the restored URL, and the others at the URL they were
+ * kept from. Null when the entry names no slots, or is a raw-write entry that
+ * doesn't name the URL its tree was rendered at.
+ * Ref: packages/next/src/client/components/router-reducer/reducers/restore-reducer.ts,
+ * packages/next/src/client/components/render-tree.ts (createRouterStateForSegment)
  */
-export function readHistoryStateTraversalSourcePaths(
-  state: unknown,
-  traversalSearch: string,
-): readonly Pick<ActiveSlotPath, "pathAndSearch">[] | null {
-  const keptSlotPaths = readHistoryStateTraversalKeptSlotPaths(state);
-  if (keptSlotPaths !== null) return keptSlotPaths;
-  const copiedSlotPaths = readHistoryStateActiveSlotPaths(state);
-  if (copiedSlotPaths === null) return null;
-  const sourcePaths = new Set<string>();
-  for (const { pathAndSearch } of copiedSlotPaths) {
-    const searchIndex = pathAndSearch.indexOf("?");
-    const pathname = searchIndex === -1 ? pathAndSearch : pathAndSearch.slice(0, searchIndex);
-    sourcePaths.add(`${pathname}${traversalSearch}`);
-  }
-  return sourcePaths.size > 0 ? [...sourcePaths].map((pathAndSearch) => ({ pathAndSearch })) : null;
+export function readHistoryStateTraversalSlotPaths(state: unknown): {
+  renderedAt: string | null;
+  slotPaths: readonly ActiveSlotPath[];
+} | null {
+  const slotPaths = readHistoryStateActiveSlotPaths(state);
+  if (slotPaths === null) return null;
+  if (!isExternalHistoryState(state)) return { renderedAt: null, slotPaths };
+  const renderedAt = readHistoryStateCopiedTreeUrl(state);
+  return renderedAt === null ? null : { renderedAt, slotPaths };
 }
 
 export function readHistoryStateActiveSlotPaths(state: unknown): readonly ActiveSlotPath[] | null {

@@ -9,6 +9,7 @@ import {
   resolvePersistedSourcePageRefreshes,
   resolveServerActionSupplementalRefresh,
   resolveHistoryKeptSlots,
+  resolveHistoryTraversalSlotPaths,
   resolveKeptSlots,
   resolveSupplementalRefreshes,
   SupplementalRefreshError,
@@ -25,11 +26,10 @@ import {
 } from "../packages/vinext/src/server/app-elements.js";
 import { holdsInterceptionSourceTree } from "../packages/vinext/src/server/app-retained-elements.js";
 import {
+  createAppOwnedHistoryState,
   createExternalHistoryStatePreservingMetadata,
   createHistoryStateWithNavigationMetadata,
   readHistoryStateActiveSlotPaths,
-  readHistoryStateTraversalKeptSlotPaths,
-  readHistoryStateTraversalSourcePaths,
   resolveActiveSlotPaths,
   type ActiveSlotPath,
 } from "../packages/vinext/src/server/app-history-state.js";
@@ -1270,31 +1270,126 @@ describe("parallel route supplemental refreshes", () => {
       withShownUrlSlotBindings(state, new URL("https://example.com/docs/same?value=new"), "/docs")
         .slotBindings,
     ).toEqual(shownState.slotBindings);
+  });
 
-    // The entry the write creates can't name the slots it shows: the write
-    // moved the URL without a render. A cache-miss traversal back to it reads
-    // it as before slots were kept with their URLs, refetching their pathnames
-    // with its own search and merging their renders unconstrained.
+  it("refreshes a shallow history entry's slots at the URLs of the tree it copied", () => {
+    // The page was committed at /same?value=old, with the side slot kept from
+    // /other?tab=a; history.pushState then moved the URL to /same?value=new.
+    // The entry it creates copies the slots with their URLs and the URL their
+    // page was rendered at, as Next.js copies its router tree, refresh URLs
+    // included, onto it. A cache-miss traversal back to it refetches the
+    // retained slot at its own URL and the page's own slots at the entry's.
+    const slotBindings: AppElementsSlotBinding[] = [
+      {
+        activeRouteId: "route:/same",
+        ownerLayoutId: "layout:/",
+        refreshPathAndSearch: "/same?value=old",
+        slotId: "slot:children:/",
+        state: "active",
+      },
+      {
+        activeRouteId: "route:/other",
+        ownerLayoutId: "layout:/",
+        refreshPathAndSearch: "/other?tab=a",
+        slotId: "slot:side:/",
+        state: "active",
+      },
+    ];
+    const committedEntryState = createHistoryStateWithNavigationMetadata(null, {
+      activeSlotPaths: resolveActiveSlotPaths(slotBindings),
+      previousNextUrl: null,
+      traversalIndex: 0,
+    });
     const shallowEntryState = createExternalHistoryStatePreservingMetadata(
       null,
-      createHistoryStateWithNavigationMetadata(null, {
-        activeSlotPaths: resolveActiveSlotPaths(slotBindings),
-        previousNextUrl: null,
-      }),
+      committedEntryState,
+      "https://example.com/same?value=old",
     );
+    const entryUrl = new URL("https://example.com/same?value=new");
+    const traversalSlotPaths = (
+      historyState: unknown,
+      url: URL = entryUrl,
+      requestedUrl: URL = url,
+      basePath = "",
+    ) => resolveHistoryTraversalSlotPaths({ basePath, entryUrl: url, historyState, requestedUrl });
+    const keptAtEntryUrl = [
+      { intercepted: false, pathAndSearch: "/same?value=new", slotId: "slot:children:/" },
+      { intercepted: false, pathAndSearch: "/other?tab=a", slotId: "slot:side:/" },
+    ];
+
+    expect(traversalSlotPaths(shallowEntryState)).toEqual(keptAtEntryUrl);
     expect(
       resolvePersistedSourcePageRefreshes({
-        activeSlotPaths:
-          readHistoryStateTraversalSourcePaths(shallowEntryState, refreshUrl.search) ?? [],
+        activeSlotPaths: traversalSlotPaths(shallowEntryState) ?? [],
         basePath: "",
-        refreshUrl,
+        refreshUrl: entryUrl,
         state: { previousNextUrl: null, slotBindings: [] },
       }),
-    ).toEqual(["/other?value=new"]);
-    expect(readHistoryStateTraversalKeptSlotPaths(shallowEntryState)).toBeNull();
+    ).toEqual(["/other?tab=a"]);
+    expect(resolveHistoryKeptSlots(traversalSlotPaths(shallowEntryState))).toEqual(
+      new Map([
+        ["slot:children:/", { intercepted: false, pathAndSearch: "/same?value=new" }],
+        ["slot:side:/", { intercepted: false, pathAndSearch: "/other?tab=a" }],
+      ]),
+    );
+
+    // A write on top of that entry copies the URL it recorded: the tree is
+    // still the one rendered at /same?value=old.
+    const chainedEntryState = createExternalHistoryStatePreservingMetadata(
+      { own: true },
+      shallowEntryState,
+      entryUrl.href,
+    );
+    const chainedUrl = new URL("https://example.com/same?value=newer");
+    expect(traversalSlotPaths(chainedEntryState, chainedUrl)).toEqual([
+      { intercepted: false, pathAndSearch: "/same?value=newer", slotId: "slot:children:/" },
+      { intercepted: false, pathAndSearch: "/other?tab=a", slotId: "slot:side:/" },
+    ]);
+
+    // A traversal the server redirects requests the page's own slots at the
+    // redirect hop's URL.
     expect(
-      resolveHistoryKeptSlots(readHistoryStateTraversalKeptSlotPaths(shallowEntryState)),
-    ).toBeNull();
+      traversalSlotPaths(
+        shallowEntryState,
+        entryUrl,
+        new URL("https://example.com/same?value=redirected"),
+      ),
+    ).toEqual([
+      { intercepted: false, pathAndSearch: "/same?value=redirected", slotId: "slot:children:/" },
+      { intercepted: false, pathAndSearch: "/other?tab=a", slotId: "slot:side:/" },
+    ]);
+
+    // A basePath is part of the browser URL, not of a slot's.
+    expect(
+      traversalSlotPaths(
+        createExternalHistoryStatePreservingMetadata(
+          null,
+          committedEntryState,
+          "https://example.com/docs/same?value=old",
+        ),
+        new URL("https://example.com/docs/same?value=new"),
+        undefined,
+        "/docs",
+      ),
+    ).toEqual(keptAtEntryUrl);
+
+    // An entry the router wrote rendered its page at its own URL.
+    expect(
+      traversalSlotPaths(committedEntryState, new URL("https://example.com/same?value=old")),
+    ).toEqual(resolveActiveSlotPaths(slotBindings));
+
+    // History state is page-writable: a raw-write entry that doesn't name an
+    // URL on this origin for its tree names no slots.
+    const shallowEntryRecord = shallowEntryState as Record<string, unknown>;
+    for (const copiedTreeUrl of [undefined, "//evil.example/same?value=old", "/same#hash", 1]) {
+      expect(
+        traversalSlotPaths({ ...shallowEntryRecord, __vinext_copiedTreeUrl: copiedTreeUrl }),
+      ).toBeNull();
+    }
+    // Nor does a router write that makes it app-owned keep the copied URL.
+    expect(createAppOwnedHistoryState(shallowEntryState)).not.toHaveProperty(
+      "__vinext_copiedTreeUrl",
+    );
   });
 
   it("never refreshes a retained path on another origin", () => {

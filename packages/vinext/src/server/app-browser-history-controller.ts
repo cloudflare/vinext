@@ -775,9 +775,10 @@ export class AppBrowserHistoryController {
    * bootstrap write already made the entry app-owned, so an external marker
    * here comes from a raw history write in a child's layout effect, which runs
    * before this root effect. That entry stays external: like any raw-write
-   * entry, it moved the URL without a render, so a traversal can't read the
-   * hydrated slots' URLs as the ones it shows
-   * (readHistoryStateTraversalKeptSlotPaths).
+   * entry, it moved the URL without a render, and records the URL its tree was
+   * rendered at, the hydrated document's, so a traversal back to it refetches
+   * the slots the hydrated page rendered at the entry's own URL
+   * (readHistoryStateTraversalSlotPaths).
    */
   writeHydratedHistoryMetadata(options: {
     activeSlotPaths: readonly ActiveSlotPath[];
