@@ -534,11 +534,13 @@ type RenderPageOptions = {
   /** Source gSSP headers that seed the recursively rendered notFound page. */
   __notFoundSourceHeaders?: Record<string, string | number | boolean | string[]>;
   /**
-   * Whether `next build` prerenders the page whose notFound result renders this
-   * 404: its export renders the 404 too, so the 404's render error fails the
-   * build for that page, whatever the 404 page itself exports.
+   * Whether a render error fails `next build` for the page this render answers:
+   * the page whose notFound result renders this 404, or whose thrown render
+   * this `/500` or `_error` page answers. Its export renders that answer too, so
+   * an error the answer throws fails the build only for such a page, whatever
+   * the 404 or error page itself exports.
    */
-  __notFoundSourcePrerendered?: boolean;
+  __sourcePrerendered?: boolean;
   /** Internal recursion guard while a top-level on-demand request owns the batch. */
   __skipOnDemandCoalesce?: boolean;
   /** Patterns of `fallback: false` routes that rejected this path; matching skips them. */
@@ -1659,7 +1661,7 @@ export function createPagesPageHandler(
                 __notFoundExpireSeconds: pageDataResult.expireSeconds,
                 __notFoundCachePathname: isrCachePathname,
                 __notFoundSourceHeaders: pageDataResult.responseHeaders,
-                __notFoundSourcePrerendered: pagesRenderErrorFailsBuild(
+                __sourcePrerendered: pagesRenderErrorFailsBuild(
                   pageModule,
                   AppComponent,
                   isEdgeRuntime,
@@ -1919,7 +1921,7 @@ export function createPagesPageHandler(
         // (export/worker.ts).
         const prerenderedByNextBuild =
           vinextConfig.isStaticExport === true ||
-          (options?.__notFoundSourcePrerendered ??
+          (options?.__sourcePrerendered ??
             (e instanceof PagesStaticPathsUsageError
               ? pagesStaticPathsUsageFailsBuild(pageModule, AppComponent, isEdgeRuntime)
               : pagesRenderErrorFailsBuild(pageModule, AppComponent, isEdgeRuntime, routePattern)));
@@ -1968,6 +1970,7 @@ export function createPagesPageHandler(
                   __isInternalErrorRender: true,
                   __isEdgeRuntime: isEdgeRuntime,
                   __forcedRoute: errorRoute,
+                  __sourcePrerendered: prerenderedByNextBuild,
                   err: e instanceof Error ? e : new Error(String(e)),
                   isBuildPrerender,
                 },
