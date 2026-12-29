@@ -876,6 +876,34 @@ export default { plugins: [vinext(), cloudflare({ viteEnvironment: {} })] };
     ).toThrow('viteEnvironment option must statically set name: "rsc"');
   });
 
+  it.each([
+    [
+      'cloudflare({ viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] }, [key]: { name: "app" } })',
+      "must appear after any spread or computed properties",
+    ],
+    [
+      'cloudflare({ viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] }, ["viteEnvironment"]: { name: "app" } })',
+      "must appear after any spread or computed properties",
+    ],
+    [
+      'cloudflare({ viteEnvironment: { name: "rsc", childEnvironments: ["ssr"], [nameKey]: "app" } })',
+      'viteEnvironment option must statically set name: "rsc"',
+    ],
+  ])("rejects %s, whose computed key could replace the RSC environment", (call, message) => {
+    const input = `import vinext from "vinext";
+import { cloudflare } from "@cloudflare/vite-plugin";
+const key = "viteEnvironment";
+const nameKey = "name";
+export default { plugins: [vinext(), ${call}] };
+`;
+
+    expect(() =>
+      updateViteConfigForCloudflare("vite.config.ts", input, {
+        isAppRouter: true,
+      }),
+    ).toThrow(message);
+  });
+
   it("preserves a complete existing viteEnvironment", () => {
     const input = `import vinext from "vinext";
 import { cloudflare } from "@cloudflare/vite-plugin";
@@ -965,7 +993,19 @@ export default { plugins: [vinext(), cloudflare({ viteEnvironment: { name: "ssr"
       ["cloudflare({ viteEnvironment: environment })", /must be a static object with name/],
       [
         'cloudflare({ viteEnvironment: { name: "ssr" }, ...cloudflareOptions })',
-        /must appear after any spread properties/,
+        /must appear after any spread or computed properties/,
+      ],
+      [
+        'cloudflare({ viteEnvironment: { name: "ssr" }, [key]: { name: "worker" } })',
+        /must appear after any spread or computed properties/,
+      ],
+      [
+        'cloudflare({ viteEnvironment: { name: "ssr" }, ["viteEnvironment"]: { name: "worker" } })',
+        /must appear after any spread or computed properties/,
+      ],
+      [
+        'cloudflare({ viteEnvironment: { name: "ssr", [nameKey]: "worker" } })',
+        /must statically set name/,
       ],
       ["cloudflare(cloudflareOptions)", /options must be a static object/],
     ])("rejects %s, which would build the Worker outside dist/server", (setup, message) => {
@@ -974,9 +1014,20 @@ import { cloudflare } from "@cloudflare/vite-plugin";
 const environmentName = "ssr";
 const environment = { name: environmentName };
 const cloudflareOptions = {};
+const key = "viteEnvironment";
+const nameKey = "name";
 export default { plugins: [vinext(), ${setup}] };
 `;
       expect(() => updateViteConfigForCloudflare("vite.config.ts", input, legacy)).toThrow(message);
+    });
+
+    it("keeps an ssr viteEnvironment that follows a computed property", () => {
+      const input = `import vinext from "vinext";
+import { cloudflare } from "@cloudflare/vite-plugin";
+const key = "viteEnvironment";
+export default { plugins: [vinext(), cloudflare({ [key]: { name: "worker" }, viteEnvironment: { name: "ssr" } })] };
+`;
+      expect(updateViteConfigForCloudflare("vite.config.ts", input, legacy)).toBe(input);
     });
 
     it("leaves the viteEnvironment of a non-legacy Pages Router config alone", () => {

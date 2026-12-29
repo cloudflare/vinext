@@ -1772,6 +1772,10 @@ function propertyName(property: AstProperty): string | undefined {
   return undefined;
 }
 
+function isSpreadOrComputedProperty(property: AstObject["properties"][number]): boolean {
+  return property.type === "SpreadElement" || property.computed;
+}
+
 function findProperty(object: AstObject, name: string): AstProperty | undefined {
   return object.properties.find(
     (property): property is AstProperty =>
@@ -2245,13 +2249,10 @@ function ensureCloudflareViteEnvironment(
   const existingViteEnvironment = viteEnvironmentProperties.at(-1);
   if (existingViteEnvironment) {
     const propertyIndex = argumentObject.properties.lastIndexOf(existingViteEnvironment);
-    if (
-      argumentObject.properties
-        .slice(propertyIndex + 1)
-        .some((property) => property.type === "SpreadElement")
-    ) {
+    // A later spread or computed key can replace viteEnvironment at runtime.
+    if (argumentObject.properties.slice(propertyIndex + 1).some(isSpreadOrComputedProperty)) {
       throw new Error(
-        "The cloudflare() viteEnvironment option must appear after any spread properties so vinext init can verify it.",
+        "The cloudflare() viteEnvironment option must appear after any spread or computed properties so vinext init can verify it.",
       );
     }
     if (existingViteEnvironment.value.type !== "ObjectExpression") {
@@ -2269,7 +2270,7 @@ function ensureCloudflareViteEnvironment(
     if (!isAppRouter) {
       const name = nameProperties[0];
       if (
-        environmentObject.properties.some((property) => property.type === "SpreadElement") ||
+        environmentObject.properties.some(isSpreadOrComputedProperty) ||
         nameProperties.length !== 1 ||
         name?.value.type !== "Literal" ||
         name.value.value !== "ssr"
@@ -2287,7 +2288,7 @@ function ensureCloudflareViteEnvironment(
     const name = nameProperties[0];
     const childEnvironments = childEnvironmentProperties[0];
     const hasAmbiguousProperties =
-      environmentObject.properties.some((property) => property.type === "SpreadElement") ||
+      environmentObject.properties.some(isSpreadOrComputedProperty) ||
       nameProperties.length !== 1 ||
       childEnvironmentProperties.length !== 1;
     const hasRequiredName = name?.value.type === "Literal" && name.value.value === "rsc";
