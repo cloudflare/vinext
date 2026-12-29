@@ -189,7 +189,10 @@ function deferPrerenderSpecialErrorMarker(): () => void {
  * static. Such an attempt is kept from its read on, a single render as
  * before: its dynamic usage keeps it out of the cache, and what it held back
  * is logged, reported and recorded on its span while that is still open.
- * Returns the unsubscribe.
+ * The watch lasts until the keep-or-discard decision, which follows the
+ * attempt's settling with no await between; a discarded attempt is detached
+ * with the request hidden, so its later work can't read it either. Returns
+ * the unsubscribe.
  */
 function keepAttemptOnLiveRequestRead(
   attempt: PrerenderAttemptErrors,
@@ -300,7 +303,7 @@ export async function renderAppPagePrerenderWithRetry(
   const stopWatchingLiveReads = keepAttemptOnLiveRequestRead(attempt, store);
   let result: PrerenderAttemptResult;
   // The attempt reads and writes the request's state until it is discarded.
-  let detachAttempt = () => {};
+  let detachAttempt: (options?: { hideRequest?: boolean }) => void = () => {};
   try {
     const attemptRun = runWithDetachableRequestContext(() =>
       runWithPrerenderAttemptErrors(attempt, () => readAttempt(store, options.render, work)),
@@ -342,7 +345,8 @@ export async function renderAppPagePrerenderWithRetry(
   // An attempt a request API read still holds goes on running beside the
   // next render (React's render takes no signal), with its read held back
   // from the owner, as Next.js ignores its prospective render's dynamic usage.
-  detachAttempt();
+  // Outside a prerender work unit, it can no longer read the live request.
+  detachAttempt({ hideRequest: store === undefined });
   discardAttempt(attempt, options.routePattern, failure);
   await waitForAttemptCacheReads(work.cacheReads);
   // Its `"use cache"` calls from here on stay apart from the next render's.
@@ -403,7 +407,7 @@ export async function renderWithPrerenderRetry<T>(options: {
     return result.value;
   }
 
-  attemptRun.detach();
+  attemptRun.detach({ hideRequest: store === undefined });
   discardAttempt(attempt, options.routePattern, "error" in result ? result : undefined);
   await waitForAttemptCacheReads(work.cacheReads);
   work.detached = true;

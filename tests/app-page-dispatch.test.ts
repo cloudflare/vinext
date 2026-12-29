@@ -5019,15 +5019,21 @@ describe("app page dispatch", () => {
       }
     }
 
-    async function revalidateOnDemand(options: Parameters<typeof createRegenerationOptions>[0]) {
+    async function revalidateOnDemand(
+      options: Parameters<typeof createRegenerationOptions>[0] & { request?: Request },
+    ) {
       const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
       try {
+        const { request, ...regenerationOptions } = options;
         const regeneration = createRegenerationOptions({
           isrGet: vi.fn(async () => null),
-          ...options,
+          ...regenerationOptions,
         });
         const response = await runWithRequestContext(
-          createRequestContext({ isOnDemandRevalidate: true }),
+          createRequestContext({
+            isOnDemandRevalidate: true,
+            ...(request ? { headersContext: headersContextFromRequest(request) } : {}),
+          }),
           () => dispatchAppPage(regeneration.options),
         );
         await response.text();
@@ -5104,6 +5110,42 @@ describe("app page dispatch", () => {
       expect(result.state.renders).toBe(1);
       expect(result.isrSet.mock.calls.map(([key]) => key)).not.toContain("html:/posts/hello");
       expect(result.state.reportedErrors).toEqual([result.state.renderedErrors[0]]);
+    });
+
+    it("keeps the live request from a discarded on-demand render's queued work", async () => {
+      // Work the first render queued runs once it is discarded. Reading the
+      // request there could leave request data in module state for the
+      // second render to store as static.
+      let secondRenderStarted = false;
+      let lateRead: Promise<string | null> | undefined;
+      const result = await revalidateOnDemand({
+        failingRenders: (render) => render === 1,
+        onRender(render) {
+          if (render !== 1) {
+            secondRenderStarted = true;
+            return;
+          }
+          const step = () => {
+            if (!secondRenderStarted) {
+              setImmediate(step);
+              return;
+            }
+            lateRead = headers().then(
+              (requestHeaders) => requestHeaders.get("x-secret"),
+              () => "rejected",
+            );
+          };
+          setImmediate(step);
+        },
+        request: new Request("https://example.test/posts/hello", {
+          headers: { "x-secret": "s" },
+        }),
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(result.state.renders).toBe(2);
+      expect(result.isrSet.mock.calls.map(([key]) => key)).toContain("html:/posts/hello");
+      expect(await lateRead).toBe("rejected");
     });
 
     it("renders an on-demand revalidation once when its first render succeeds", async () => {

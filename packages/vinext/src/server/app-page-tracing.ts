@@ -1,4 +1,5 @@
 import { patternToNextFormat } from "../routing/route-validation.js";
+import { isPromiseLike } from "../utils/promise.js";
 import { recordFrameworkSpanError, type FrameworkSpan } from "./framework-tracer.js";
 import { isAppRenderAbortError } from "./app-render-abort-error.js";
 import { getDigestForWellKnownError } from "./app-rsc-errors.js";
@@ -11,9 +12,28 @@ export function traceAppPageRender<T>(
   operation: "prerender" | "render",
   callback: (span: FrameworkSpan) => T,
 ): T {
+  // A render that throws or rejects marks its span failed as the tracer would,
+  // but only once a Cache Components prerender attempt it belongs to is kept:
+  // a discarded attempt's rejection is ignored, as its other errors are.
+  const recordFailure = (span: FrameworkSpan, error: unknown) => {
+    runWhenPrerenderAttemptKept(() => recordFrameworkSpanError(span, error));
+  };
   return frameworkTracer.trace(
-    createAppPageRenderSpanDescriptor(routePattern, operation),
-    callback,
+    { ...createAppPageRenderSpanDescriptor(routePattern, operation), recordErrors: false },
+    (span) => {
+      let result: T;
+      try {
+        result = callback(span);
+      } catch (error) {
+        recordFailure(span, error);
+        throw error;
+      }
+      if (!isPromiseLike(result)) return result;
+      return Promise.resolve(result).catch((error: unknown) => {
+        recordFailure(span, error);
+        throw error;
+      }) as T;
+    },
   );
 }
 

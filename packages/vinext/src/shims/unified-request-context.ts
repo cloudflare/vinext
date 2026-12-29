@@ -471,7 +471,8 @@ export function runWithUnifiedStateMutation<T>(
  * `detach()` is called. From then on, the work `fn` started still runs, but
  * reads and writes a copy taken then, with its own request tags, fetch URLs,
  * request API usage, dynamic usage latch, cookies and head content, so
- * nothing it does reaches the request any more. Without a request context,
+ * nothing it does reaches the request any more. With `hideRequest`, its
+ * `headers()` and `cookies()` reject from then on. Without a request context,
  * `detach()` does nothing.
  *
  * For a page prerender's first attempt, which may be discarded and rendered
@@ -482,7 +483,7 @@ export function runWithUnifiedStateMutation<T>(
  */
 export function runWithDetachableRequestContext<T>(fn: () => T): {
   result: T;
-  detach: () => void;
+  detach: (options?: { hideRequest?: boolean }) => void;
 } {
   const parentCtx = _als.getStore();
   if (!parentCtx) return { result: fn(), detach() {} };
@@ -497,10 +498,22 @@ export function runWithDetachableRequestContext<T>(fn: () => T): {
     ownKeys: () => Reflect.ownKeys(target),
     getOwnPropertyDescriptor: (_parent, key) => Reflect.getOwnPropertyDescriptor(target, key),
   });
-  const detach = () => {
+  const detach = (options?: { hideRequest?: boolean }) => {
     if (target !== parentCtx) return;
     target = {
       ...parentCtx,
+      // A discarded attempt outside a prerender work unit would read the live
+      // request, whose values the next render could then use without reading
+      // them itself. Its `headers()` and `cookies()` reject instead.
+      ...(options?.hideRequest === true && parentCtx.headersContext
+        ? {
+            headersContext: {
+              headers: new Headers(),
+              cookies: new Map(),
+              accessError: new Error("The request is not available to a discarded render."),
+            },
+          }
+        : {}),
       currentRequestTags: [...parentCtx.currentRequestTags],
       dynamicFetchUrls: new Set(parentCtx.dynamicFetchUrls),
       uncachedFetchUrls: new Set(parentCtx.uncachedFetchUrls),

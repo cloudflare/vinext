@@ -2,6 +2,7 @@ import {
   headers,
   draftMode,
   getDraftModeCookieHeader,
+  headersContextFromRequest,
   markDynamicUsage,
 } from "../packages/vinext/src/shims/headers.js";
 import { describe, expect, it, vi } from "vite-plus/test";
@@ -2277,13 +2278,18 @@ describe("metadata route prospective errors under Cache Components", () => {
 
   async function revalidateOnDemand(
     route: MetadataRuntimeRoute,
-    options: { cacheComponents?: boolean } = {},
+    options: { cacheComponents?: boolean; request?: Request } = {},
   ) {
     const isrSet = vi.fn(async (_key: string, _value: unknown, _policy: unknown) => {});
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       const response = await runWithRequestContext(
-        createRequestContext({ isOnDemandRevalidate: true }),
+        createRequestContext({
+          isOnDemandRevalidate: true,
+          ...(options.request
+            ? { headersContext: headersContextFromRequest(options.request) }
+            : {}),
+        }),
         () =>
           handleMetadataRouteRequest({
             cacheComponents: options.cacheComponents,
@@ -2355,6 +2361,30 @@ describe("metadata route prospective errors under Cache Components", () => {
       "BOOM (first call)",
     );
     expect(state.calls).toBe(1);
+  });
+
+  it("keeps the live request from a discarded call's queued work", async () => {
+    // Work the first call queued runs after it is discarded, while the
+    // retry waits for its cache reads. Reading the request there could leave
+    // request data in module state for the second call to store as static.
+    let lateRead: Promise<string | null> | undefined;
+    const { route, state } = robotsThrowingFirstCall((call) => {
+      if (call !== 1) return;
+      setTimeout(() => {
+        lateRead = headers().then(
+          (requestHeaders) => requestHeaders.get("x-secret"),
+          () => "rejected",
+        );
+      }, 0);
+    });
+    const result = await revalidateOnDemand(route, {
+      cacheComponents: true,
+      request: new Request("https://example.test/robots.txt", { headers: { "x-secret": "s" } }),
+    });
+
+    expect(state.calls).toBe(2);
+    expect(await result.response?.text()).toContain("/call-2");
+    expect(await lateRead).toBe("rejected");
   });
 
   it("calls an on-demand revalidation's route once without Cache Components", async () => {
