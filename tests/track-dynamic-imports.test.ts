@@ -13,7 +13,7 @@ import {
 } from "../packages/vinext/src/plugins/track-dynamic-imports.js";
 
 type TransformHook = {
-  filter: { id: { include: RegExp[] }; code: RegExp };
+  filter: { id: { exclude: RegExp }; code: RegExp };
   handler: (code: string, id: string) => { code: string } | null;
 };
 
@@ -92,6 +92,13 @@ describe("trackDynamicImports", () => {
     ]);
   });
 
+  it("wraps phased imports", () => {
+    const code = 'const s = import.source("./a.wasm");\nconst d = import.defer("./b");';
+    const output = trackDynamicImports(code, "/app/a.js")!.code;
+    expect(output).toContain('__vinext_trackDynamicImport(import.source("./a.wasm"))');
+    expect(output).toContain('__vinext_trackDynamicImport(import.defer("./b"))');
+  });
+
   it("tracks compiled MDX, parsed as JSX", () => {
     const code = 'export default () => <Lazy load={() => import("./a")} />;';
     const output = trackDynamicImports(code, "/app/page.mdx")!.code;
@@ -116,13 +123,34 @@ describe("createTrackDynamicImportsPlugin", () => {
     expect(disabled.handler(code, "/app/a.ts")).toBeNull();
   });
 
-  it("includes compiled MDX modules", () => {
+  it("includes every compiled module but vinext's virtual ones", () => {
+    // A custom page extension, such as `.md` compiled by the app's MDX plugin,
+    // is JavaScript by the time this `post` transform runs.
     const { filter } = createTrackDynamicImportsPlugin(() => true).transform as TransformHook;
-    const included = (id: string) => filter.id.include.some((pattern) => pattern.test(id));
+    const included = (id: string) => !filter.id.exclude.test(id);
     expect(included("/app/page.mdx")).toBe(true);
     expect(included("/app/page.mdx?import")).toBe(true);
+    expect(included("/app/page.md")).toBe(true);
     expect(included("/app/host.tsx")).toBe(true);
-    expect(included("/app/styles.css")).toBe(false);
+    expect(included("\0virtual:vinext-app-ssr-entry")).toBe(false);
+  });
+
+  it("admits phased imports to the transform, and not import.meta", () => {
+    const { filter } = createTrackDynamicImportsPlugin(() => true).transform as TransformHook;
+    expect(filter.code.test('import("./a")')).toBe(true);
+    expect(filter.code.test('import /* x */ ("./a")')).toBe(true);
+    expect(filter.code.test('import.source("./a.wasm")')).toBe(true);
+    expect(filter.code.test('import . defer("./a")')).toBe(true);
+    expect(filter.code.test("const url = import.meta.url;")).toBe(false);
+    expect(filter.code.test('import a from "./a";')).toBe(false);
+  });
+
+  it("tracks a compiled Markdown page's import()", () => {
+    const plugin = createTrackDynamicImportsPlugin(() => true).transform as TransformHook;
+    const code = 'export default () => <Lazy load={() => import("./a")} />;';
+    expect(plugin.handler(code, "/app/notes/page.md")?.code).toContain(
+      '() => __vinext_trackDynamicImport(import("./a"))',
+    );
   });
 });
 

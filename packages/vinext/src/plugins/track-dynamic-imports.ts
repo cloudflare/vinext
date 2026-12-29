@@ -18,7 +18,6 @@ import type { ESTree, Plugin } from "vite";
 import {
   DYNAMIC_IMPORT_PRESCAN,
   parseProgram,
-  SCRIPT_MODULE_ID_RE,
   scriptParserLanguage,
   walkAst,
 } from "./ast-utils.js";
@@ -31,9 +30,19 @@ import { magicStringTransformResult, type MagicStringTransformResult } from "./t
 
 const TRACK_HELPER = "__vinext_trackDynamicImport";
 
-// The `vinext:mdx` pre-plugin compiles `.mdx` modules to JSX under their own id,
-// and an MDX expression or a recma plugin can write an `import()`.
-const MDX_ID_RE = /\.mdx(?:[?#].*)?$/i;
+// vinext's own virtual modules. Every other module is compiled to JavaScript by
+// the time this `post` transform sees it, whatever its extension: `.mdx`, a
+// custom page extension such as `.md` that the app's MDX plugin compiles, or a
+// framework file. Like Next.js, which tracks the `import()`s of every
+// ECMAScript module (Turbopack) and of the MDX loader's output (webpack).
+const VIRTUAL_MODULE_ID_RE = /^\0/;
+
+// `import(`, with any comment before its parenthesis (DYNAMIC_IMPORT_PRESCAN),
+// and the phased `import.source(` and `import.defer(`, which Next.js's
+// transform wraps too (any `Callee::Import`). `import.meta` doesn't match.
+const TRACKED_IMPORT_PRESCAN = new RegExp(
+  `${DYNAMIC_IMPORT_PRESCAN.source}|\\bimport\\s*\\.\\s*(?:source|defer)\\b`,
+);
 
 // A hoisted declaration, so it can go after the module's code, past any
 // directive prologue. The key is the one server/app-ssr-work-unit.ts installs.
@@ -64,8 +73,8 @@ export function createTrackDynamicImportsPlugin(isCacheComponents: () => boolean
     },
     transform: {
       filter: {
-        id: { include: [SCRIPT_MODULE_ID_RE, MDX_ID_RE] },
-        code: DYNAMIC_IMPORT_PRESCAN,
+        id: { exclude: VIRTUAL_MODULE_ID_RE },
+        code: TRACKED_IMPORT_PRESCAN,
       },
       handler(code, id) {
         if (!isCacheComponents()) return null;
@@ -78,7 +87,8 @@ export function createTrackDynamicImportsPlugin(isCacheComponents: () => boolean
 export function trackDynamicImports(code: string, id: string): MagicStringTransformResult | null {
   let ast: ESTree.Program;
   try {
-    // Compiled MDX, which scriptParserLanguage doesn't know, is JSX.
+    // A module scriptParserLanguage doesn't know (compiled MDX or Markdown, a
+    // framework file) is parsed as JSX; one that doesn't parse is left alone.
     ast = parseProgram(code, { lang: scriptParserLanguage(id) ?? "jsx" });
   } catch {
     return null;
