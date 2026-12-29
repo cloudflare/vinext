@@ -1015,6 +1015,43 @@ describe("app page render lifecycle", () => {
     expect(common.isrSet).not.toHaveBeenCalled();
   });
 
+  // Admission waits for the status, so a document rendered for its status only
+  // is given up at admission's deadline, and the render isn't admitted.
+  it("gives up an RSC miss's document rendered only for its status at admission's deadline", async () => {
+    const common = createCommonOptions();
+    let signal: AbortSignal | undefined;
+    const handleSsr = vi.fn<AppPageSsrHandler["handleSsr"]>(
+      (_rscStream, _navigationContext, _fontData, options) => {
+        signal = options?.signal;
+        return new Promise(() => {});
+      },
+    );
+    const state: RouteCacheabilityState = {
+      captureDeadlineAt: Date.now() + 20,
+      mode: "probe",
+      route: { kind: "app-page", pattern: "/posts/[slug]" },
+    };
+    const executionContext: ExecutionContextLike = { waitUntil() {} };
+    Reflect.set(executionContext, CACHEABILITY_REQUEST_STATE, state);
+
+    const response = await runWithRequestContext(createRequestContext({ executionContext }), () =>
+      renderAppPageLifecycle({
+        ...common.options,
+        isCacheCandidate: true,
+        isProduction: true,
+        isRscRequest: true,
+        loadSsrHandler: async () => ({ handleSsr }),
+        revalidateSeconds: 60,
+        scriptNonce: "abc",
+      }),
+    );
+
+    await expect(response.text()).resolves.toBe("flight-data");
+    await expect(state.completion).resolves.toMatchObject({ cacheable: false });
+    expect(handleSsr).toHaveBeenCalledOnce();
+    expect(signal?.aborted).toBe(true);
+  });
+
   it("prefers the captured RSC error over an SSR decoder error when rendering the error boundary", async () => {
     const common = createCommonOptions();
     const rscError = new Error("rsc-original");

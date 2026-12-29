@@ -38,11 +38,6 @@ export type AppPageRscRenderStatus =
 /** What the page's document renders with, as an HTML request renders it. */
 type AppPageRscRenderDocumentOptions = {
   clientTraceMetadata?: readonly string[];
-  /**
-   * When the document's render is given up, as completed-response admission
-   * gives up a body it hasn't captured by its deadline.
-   */
-  deadlineAt?: number;
   getFontData: () => AppPageFontData;
   getInitialNavigationCacheMetadata: () => InitialNavigationCacheMetadata;
   mirrorNextFlight: () => boolean;
@@ -52,6 +47,12 @@ type AppPageRscRenderDocumentOptions = {
 type CreateAppPageRscRenderStatusResolverOptions = {
   basePath?: string;
   capturedRscData: Promise<ArrayBuffer>;
+  /**
+   * When the document's render is given up, as completed-response admission
+   * gives up a body it hasn't captured by its deadline. A document rendered
+   * for its status only proves nothing once given up, so it isn't stored.
+   */
+  deadlineAt?: number;
   /**
    * Render the page's document from the payload, to be stored beside it.
    * Without it, the document still renders for its status only, and is
@@ -102,7 +103,7 @@ export function createAppPageRscRenderStatusResolver(
 async function resolveAppPageRscRenderStatus(
   options: CreateAppPageRscRenderStatusResolverOptions,
 ): Promise<AppPageRscRenderStatus> {
-  const deadlineAt = options.document?.deadlineAt;
+  const deadlineAt = options.deadlineAt;
   if (deadlineAt === undefined) return renderAppPageRscRenderStatus(options);
   const expired = new AbortController();
   const remaining = deadlineAt - Date.now();
@@ -175,12 +176,16 @@ async function readDocumentHtml(
 
 /**
  * A document given up at its deadline isn't stored. A render without a
- * special error is still a 200, but one with a special error needs its shell.
+ * special error is still a 200 beside a document it would have stored, but
+ * one with a special error needs its shell, and a document rendered for its
+ * status only hasn't shown that no client component threw during SSR.
  */
 function expiredDocumentStatus(
   options: CreateAppPageRscRenderStatusResolverOptions,
 ): AppPageRscRenderStatus {
-  return options.getCapturedSpecialError() === null ? PAGE_STATUS : { kind: "unstorable" };
+  return options.document && options.getCapturedSpecialError() === null
+    ? PAGE_STATUS
+    : { kind: "unstorable" };
 }
 
 async function renderAppPageRscRenderStatus(
@@ -234,6 +239,7 @@ async function renderAppPageRscRenderStatus(
                 staticGenerationStatus.capture(error);
                 return options.onSsrError(error);
               },
+              signal,
             }),
       }),
       signal,

@@ -967,15 +967,16 @@ async function renderAppPageLifecycleImpl(
       ? createAppPageRscRenderStatusResolver({
           basePath: options.basePath,
           capturedRscData,
+          // Admission waits for the document, so it gives it up at its own
+          // deadline, whether the document is stored or rendered for its
+          // status only.
+          ...(captureAdmittedDocument || !rendersDocument
+            ? { deadlineAt: getRouteCacheabilityCaptureOptions()?.captureDeadlineAt }
+            : {}),
           ...(rendersDocument
             ? {
                 document: {
                   clientTraceMetadata: options.clientTraceMetadata,
-                  // Admission waits for the document, so it gives it up at its
-                  // own deadline.
-                  ...(captureAdmittedDocument
-                    ? { deadlineAt: getRouteCacheabilityCaptureOptions()?.captureDeadlineAt }
-                    : {}),
                   getFontData: () =>
                     createAppPageFontData({
                       getLinks: options.getFontLinks,
