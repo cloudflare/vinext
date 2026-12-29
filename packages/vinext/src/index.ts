@@ -60,7 +60,8 @@ import {
   findFileWithExts,
   findRouteFileWithExts,
 } from "./routing/file-matcher.js";
-import { createSSRHandler } from "./server/dev-server.js";
+import { createSSRHandler, devPagesErrorCacheControl } from "./server/dev-server.js";
+import { NEVER_CACHE_CONTROL } from "./server/cache-control.js";
 import { handleApiRoute } from "./server/api-handler.js";
 import { signalFromNodeResponse } from "./server/node-response-signal.js";
 import {
@@ -495,6 +496,7 @@ import { hasMdxFiles, loadMdxEsmReader, pageExtensionsIncludeMdx } from "./utils
 import { scanPublicFileRoutes, scanPublicFiles } from "./utils/public-routes.js";
 import { publicFileRouteKey } from "./utils/public-file-path.js";
 import {
+  isNonHtmlSubresourceRequest,
   methodNotAllowedResponse,
   notFoundStaticAssetResponse,
 } from "./server/http-error-responses.js";
@@ -8847,6 +8849,19 @@ export const loadServerActionClient = ${
                     req.method,
                     req.headers["sec-fetch-dest"],
                   );
+                  // Next.js's router-server.ts renders /404 for this miss, and
+                  // pages-handler.ts sends it with the development `no-store`,
+                  // or the private draft-mode policy under a valid preview.
+                  // With middleware, it answers the data request before that,
+                  // with the never-cache policy its 404 case set.
+                  if (!isNonHtmlSubresourceRequest(req.method, req.headers["sec-fetch-dest"])) {
+                    notFound.headers.set(
+                      "Cache-Control",
+                      capturedMiddlewarePath !== null
+                        ? NEVER_CACHE_CONTROL
+                        : devPagesErrorCacheControl(req),
+                    );
+                  }
                   if (!nextConfig?.skipProxyUrlNormalize) {
                     await writeWebResponseToNodeRes(res, notFound);
                     return;
@@ -9022,6 +9037,7 @@ export const loadServerActionClient = ${
                 isDataReq,
                 isDataRequest,
                 hasMiddleware: capturedMiddlewarePath !== null,
+                isDev: true,
                 dataNotFoundResponse,
                 // Raw query so redirect Locations aren't re-encoded by URL parsing.
                 rawSearch: url.includes("?") ? url.slice(url.indexOf("?")) : "",
