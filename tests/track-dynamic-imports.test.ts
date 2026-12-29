@@ -397,7 +397,7 @@ describe("the client prerender's import tracking", () => {
       await import("../packages/vinext/src/shims/request-context.js");
     const waited: Promise<unknown>[] = [];
     const load = deferred();
-    runWithExecutionContext(
+    void runWithExecutionContext(
       { hostRuntime: "node", waitUntil: (promise) => waited.push(promise) },
       () => globalTracker().track(load.promise),
     );
