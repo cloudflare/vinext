@@ -337,6 +337,9 @@ function registerRouteModules(routes: AppRoute[], imports: ImportAllocator): voi
         for (const loadingPath of ir.loadingPaths ?? []) {
           imports.getLazyLoaderVar(loadingPath);
         }
+        for (const nestedSlotPath of collectNestedParallelSlotFiles(ir.branchSlots?.nestedSlots)) {
+          imports.getLazyLoaderVar(nestedSlotPath);
+        }
       }
     }
     for (const ir of route.siblingIntercepts ?? []) {
@@ -362,6 +365,9 @@ function registerRouteModules(routes: AppRoute[], imports: ImportAllocator): voi
       }
       for (const loadingPath of ir.loadingPaths ?? []) {
         imports.getLazyLoaderVar(loadingPath);
+      }
+      for (const nestedSlotPath of collectNestedParallelSlotFiles(ir.branchSlots?.nestedSlots)) {
+        imports.getLazyLoaderVar(nestedSlotPath);
       }
     }
   }
@@ -405,6 +411,18 @@ function nestedSlotEntries(
         }`,
   );
   return `[${entries.join(", ")}]`;
+}
+
+/** An interception branch's own slots (see `InterceptBranchSlots` in app-route-graph.ts). */
+function interceptBranchSlotsEntry(
+  branchSlots: AppRoute["siblingIntercepts"][number]["branchSlots"],
+  imports: ImportAllocator,
+): string {
+  if (!branchSlots) return "null";
+  return `{
+          pageSlots: ${JSON.stringify(branchSlots.pageSlots)},
+          nestedSlots: ${nestedSlotEntries(branchSlots.nestedSlots, imports)},
+        }`;
 }
 
 function buildRouteEntries(routes: AppRoute[], imports: ImportAllocator): string[] {
@@ -462,6 +480,7 @@ function buildRouteEntries(routes: AppRoute[], imports: ImportAllocator): string
       interceptErrors: ${moduleArray(ir.errorPaths?.length ?? 0)},
       __loadInterceptErrors: ${lazyLoaderArray(ir.errorPaths ?? [], imports)},
       interceptErrorTreePositions: ${JSON.stringify(ir.errorTreePositions ?? [])},
+      interceptBranchSlots: ${interceptBranchSlotsEntry(ir.branchSlots, imports)},
       params: ${JSON.stringify(ir.params)},
     }`,
     );
@@ -499,6 +518,7 @@ function buildRouteEntries(routes: AppRoute[], imports: ImportAllocator): string
           interceptErrors: ${moduleArray(ir.errorPaths?.length ?? 0)},
           __loadInterceptErrors: ${lazyLoaderArray(ir.errorPaths ?? [], imports)},
           interceptErrorTreePositions: ${JSON.stringify(ir.errorTreePositions ?? [])},
+      interceptBranchSlots: ${interceptBranchSlotsEntry(ir.branchSlots, imports)},
           params: ${JSON.stringify(ir.params)},
         }`,
       );

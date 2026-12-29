@@ -1,8 +1,19 @@
 import path from "node:path";
 import { describe, expect, it } from "vite-plus/test";
+import {
+  isAppInterceptRenderedDynamically,
+  isAppPageRouteRenderedDynamically,
+} from "../packages/vinext/src/build/app-page-static-eligibility.js";
+import { toLinkPrefetchRoutes } from "../packages/vinext/src/entries/app-browser-entry.js";
 import { generateAppRequestRscEntry } from "../packages/vinext/src/entries/app-rsc-entry.js";
+import { buildAppRouteGraph } from "../packages/vinext/src/routing/app-route-graph.js";
 import { appRouter, invalidateAppRouteCache } from "../packages/vinext/src/routing/app-router.js";
-import { createAppRscRouteMatcher } from "../packages/vinext/src/server/app-rsc-route-matching.js";
+import { createValidFileMatcher } from "../packages/vinext/src/routing/file-matcher.js";
+import { resolveAppPageInterceptSegmentConfig } from "../packages/vinext/src/server/app-page-intercept-segment-config.js";
+import {
+  createAppRscRouteMatcher,
+  SIBLING_PAGE_INTERCEPT_SLOT_KEY,
+} from "../packages/vinext/src/server/app-rsc-route-matching.js";
 
 const appDir = path.resolve(import.meta.dirname, "fixtures/app-intercept-force-dynamic-owner/app");
 
@@ -95,6 +106,73 @@ describe("intercepting route force-dynamic", () => {
     ]);
   });
 
+  it("counts the slots of the intercepting route's own layouts", async () => {
+    invalidateAppRouteCache();
+    const routes = await appRouter(appDir);
+    const code = generateAppRequestRscEntry(appDir, routes);
+    const requestRoutes = JSON.parse(code.match(/^const __routes = (.+);$/m)![1]!);
+    const studio = (requestRoutes as RequestStageRoute[]).find(
+      (route) => route.pattern === "/studio",
+    );
+    expect(studio?.forceDynamic).toBe(false);
+    // @modal/(.)shot/[id]/layout's own @info page is force-dynamic.
+    const modal = Object.values(studio!.slots).find((slot) => slot.name === "modal");
+    expect(modal?.intercepts).toEqual([
+      expect.objectContaining({
+        forceDynamic: true,
+        targetPattern: "/studio/shot/:id",
+        wholeRouteForceDynamic: true,
+      }),
+    ]);
+  });
+
+  // Each config the interception's render reads takes the intercepting
+  // route's own slots, beside its layouts and page.
+  it.each([
+    ["a slot interception", "modal@app/studio/@modal"],
+    ["a sibling interception", SIBLING_PAGE_INTERCEPT_SLOT_KEY],
+  ])("resolves the config of %s from its layouts' own slots", (_name, interceptSlotKey) => {
+    const resolve = (info: Record<string, unknown>) =>
+      resolveAppPageInterceptSegmentConfig(
+        {
+          layouts: [{}],
+          layoutTreePositions: [0],
+          routeSegments: ["studio"],
+          slots: {
+            "modal@app/studio/@modal": { name: "modal", ownerTreePosition: 1, default: {} },
+          },
+        },
+        {
+          interceptBranchSegments: ["shot", "[id]"],
+          interceptBranchSlots: {
+            pageSlots: [],
+            nestedSlots: [{ name: "info", ownerTreePosition: 2, page: info }],
+          },
+          interceptLayoutSegments: [["shot", "[id]"]],
+          interceptLayouts: [{}],
+          interceptPage: { generateStaticParams: async () => [] },
+          interceptSlotKey,
+          interceptSourcePageSegments: ["studio", "(.)shot", "[id]"],
+        },
+      );
+    expect(resolve({}).dynamicConfig).toBeUndefined();
+    expect(resolve({ dynamic: "force-dynamic" }).dynamicConfig).toBe("force-dynamic");
+    expect(resolve({ revalidate: 0 }).revalidateSeconds).toBe(0);
+    expect(resolve({ fetchCache: "force-no-store" }).fetchCacheMode).toBe("force-no-store");
+    expect(resolve({ unstable_dynamicStaleTime: 30 }).dynamicStaleTimeSeconds).toBe(30);
+    const edge = resolve({ runtime: "edge" });
+    expect(edge.isEdgeRuntime).toBe(true);
+    expect(edge.isStaticGenerationEdgeRuntime).toBe(true);
+    expect(resolve({}).isStaticGenerationEdgeRuntime).toBe(false);
+    // And the policy trees that admit its params.
+    expect(resolve({}).dynamicParamsConfig).toBeUndefined();
+    expect(resolve({ dynamicParams: false }).dynamicParamsConfig).toBe(false);
+    expect(resolve({}).staticParamsDynamicConfig).toBeUndefined();
+    expect(resolve({ dynamic: "force-dynamic" }).staticParamsDynamicConfig).toBe("force-dynamic");
+    expect(resolve({}).staticParamsRevalidateSeconds).toBeNull();
+    expect(resolve({ revalidate: 0 }).staticParamsRevalidateSeconds).toBe(0);
+  });
+
   it("takes a stand-in owner's sibling intercept flag from the source that renders it", async () => {
     invalidateAppRouteCache();
     const routes = await appRouter(appDir);
@@ -124,5 +202,41 @@ describe("intercepting route force-dynamic", () => {
     const fromPic = matcher.findIntercept("/album/pic/2", "/album/pic/1");
     expect(requestRoutes[fromPic!.sourceRouteIndex]?.pattern).toBe("/album/pic/:id");
     expect(fromPic?.forceDynamic).toBe(true);
+
+    // The intercepting route's own force-dynamic @info page renders with it,
+    // whichever source renders it.
+    expect(
+      (requestRoutes as Array<{ pattern: string; forceDynamic: boolean }>).find(
+        (route) => route.pattern === "/reel/list",
+      )?.forceDynamic,
+    ).toBe(false);
+    expect(matcher.findIntercept("/reel/clip", "/reel/list")?.forceDynamic).toBe(true);
+  });
+
+  // The browser manifest classifies the intercepted render from the same
+  // tree, so automatic prefetches never reuse its full payload.
+  it("marks an interception dynamic in the prefetch manifest from its layouts' own slots", async () => {
+    const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+    const prefetchRoutes = toLinkPrefetchRoutes(graph.routes, {
+      route: (route) => isAppPageRouteRenderedDynamically(route, null),
+      intercept: (intercept, layoutPaths, slotDefaultPaths) =>
+        isAppInterceptRenderedDynamically(intercept, layoutPaths, null, slotDefaultPaths),
+    });
+    const interceptsOf = (pattern: string) =>
+      prefetchRoutes
+        .find((route) => route.patternParts.join("/") === pattern)
+        ?.intercepts?.map((intercept) => [
+          intercept.sourcePatternParts.join("/"),
+          intercept.rendersDynamically,
+        ]);
+    // A slot interception, @modal/(.)shot/[id], and a sibling one, (.)clip.
+    // Without their @info pages, both would render statically.
+    expect(interceptsOf("studio/shot/:id")).toEqual([["studio", true]]);
+    expect(interceptsOf("reel/clip")).toEqual([["reel", true]]);
+    // The intercepted route's own render stays static.
+    expect(
+      prefetchRoutes.find((route) => route.patternParts.join("/") === "reel/clip")
+        ?.rendersDynamically,
+    ).toBeUndefined();
   });
 });

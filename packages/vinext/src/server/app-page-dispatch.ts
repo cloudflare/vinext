@@ -157,6 +157,7 @@ import { isRscErrorReported } from "./app-rsc-errors.js";
 import { toWholeInterceptingRouteRender } from "./app-page-whole-intercepting-route.js";
 import {
   hasNestedSlotPageWithoutDefaultExport,
+  type AppPageInterceptBranchSlots,
   type AppPageRouteWiringNestedSlot,
 } from "./app-page-route-wiring.js";
 
@@ -191,6 +192,7 @@ type AppPageDispatchIntercept<TPage = unknown> = {
   // intercept match flows through `toInterceptOptions` in both directions.
   interceptLayouts?: readonly unknown[] | null;
   interceptLayoutSegments?: readonly (readonly string[])[] | null;
+  interceptBranchSlots?: AppPageInterceptBranchSlots | null;
   interceptBranchSegments?: readonly string[] | null;
   interceptLoadings?: readonly unknown[] | null;
   interceptLoadingTreePositions?: readonly number[] | null;
@@ -224,6 +226,7 @@ type AppPageDispatchInterceptOptions<TPage = unknown> = {
   interceptionContext: string | null;
   interceptLayouts?: readonly unknown[] | null;
   interceptLayoutSegments?: readonly (readonly string[])[] | null;
+  interceptBranchSlots?: AppPageInterceptBranchSlots | null;
   interceptBranchSegments?: readonly string[] | null;
   interceptLoadings?: readonly unknown[] | null;
   interceptLoadingTreePositions?: readonly number[] | null;
@@ -715,6 +718,7 @@ function toInterceptOptions(
     interceptLayouts: intercept.interceptLayouts,
     interceptLayoutSegments: intercept.interceptLayoutSegments,
     interceptBranchSegments: intercept.interceptBranchSegments,
+    interceptBranchSlots: intercept.interceptBranchSlots ?? null,
     interceptLoadings: intercept.interceptLoadings,
     interceptLoadingTreePositions: intercept.interceptLoadingTreePositions,
     interceptNotFoundBranchSegments: intercept.interceptNotFoundBranchSegments,
@@ -772,12 +776,17 @@ function rendersInterceptPageWithoutDefaultExport(interceptOpts: unknown): boole
  * without one. It reads the route the render shows, once interception is
  * resolved: an interception's source route rather than the matched target,
  * with a whole intercepting route's slots at their defaults, and without the
- * slot an intercepting page replaces, whose nested slots don't render.
+ * slot an intercepting page replaces, whose nested slots don't render. The
+ * intercepting route's own layouts render their slots instead.
  */
 function rendersNestedSlotPageWithoutDefaultExport(
   route: AppPageDispatchRoute,
   interceptOpts: unknown,
 ): boolean {
+  const branchSlots = isUnknownRecord(interceptOpts)
+    ? (interceptOpts.interceptBranchSlots as AppPageInterceptBranchSlots | null | undefined)
+    : null;
+  if (hasNestedSlotPageWithoutDefaultExport({ branch: branchSlots })) return true;
   const renderedRoute = resolveRenderedRoute(route, interceptOpts);
   const replacedSlotKey =
     isUnknownRecord(interceptOpts) &&
