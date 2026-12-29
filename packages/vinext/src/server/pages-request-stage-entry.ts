@@ -37,6 +37,7 @@ import {
   isNonHtmlSubresourceRequest,
   notFoundStaticAssetResponse,
 } from "./http-error-responses.js";
+import { readTrustedPrerenderRouteParamsFromHeaders } from "./prerender-route-params.js";
 import { withRequestStageBypassCacheState } from "./cache-headers.js";
 import { isExternalUrl } from "../utils/external-url.js";
 import { applyMiddlewareResponseHeadersToRequest } from "../utils/middleware-request-headers.js";
@@ -461,6 +462,13 @@ async function handleRequestImpl(
       process.env?.VINEXT_PRERENDER === "1" &&
       workerCapabilityMatches(prerenderSecret, pagesEntry.prerenderSecret);
 
+    // The page and params the build names for a getStaticPaths path, read
+    // before filtering strips them and carried to the response stage, so the
+    // render admits the path without calling getStaticPaths again.
+    const prerenderRouteParams = isBuildPrerender
+      ? readTrustedPrerenderRouteParamsFromHeaders(request.headers, pagesEntry.prerenderSecret)
+      : null;
+
     // Strip internal headers from inbound requests so callers cannot forge
     // framework state. Request.headers is immutable in Workers.
     const filteredHeaders = ctx.isInternalPagesRevalidation
@@ -605,6 +613,7 @@ async function handleRequestImpl(
       basePath,
       trailingSlash,
       skipTrailingSlashRedirect,
+      skipProxyUrlNormalize: vinextConfig?.skipProxyUrlNormalize ?? false,
       i18nConfig,
       configRedirects,
       configRewrites,
@@ -615,6 +624,7 @@ async function handleRequestImpl(
       hasMiddleware,
       isDev: pagesEntry.isDev === true,
       isBuildPrerender,
+      isStaticExport: vinextConfig?.output === "export",
       ctx,
       recordCacheability: forceCacheBypass,
       restoreLocaleRootTrailingSlash,
@@ -708,6 +718,7 @@ async function handleRequestImpl(
             resolvedRoutePathname: new URL(resolvedUrl, req.url).pathname,
           },
           kind: "pages-page" as const,
+          ...(prerenderRouteParams ? { prerenderRouteParams } : {}),
           protocolVersion: PAGES_RESPONSE_STAGE_PROTOCOL_VERSION,
           requestHost: new URL(req.url).host,
           renderOptions: isDataReq

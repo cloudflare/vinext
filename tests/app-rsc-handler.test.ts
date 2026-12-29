@@ -23,6 +23,8 @@ import {
   VINEXT_MW_CTX_HEADER,
   VINEXT_PARAMS_HEADER,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+  VINEXT_PRERENDER_RESUMED_ROUTE_HEADER,
+  VINEXT_PRERENDER_REWRITTEN_HEADER,
   VINEXT_RENDERED_PATH_AND_SEARCH_HEADER,
   VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER,
   VINEXT_ROUTE_MISS_HEADER,
@@ -33,6 +35,10 @@ import { createTrackedAppRouteRequest } from "../packages/vinext/src/server/app-
 import { readActionFormDataWithLimit } from "../packages/vinext/src/server/app-server-action-execution.js";
 import { getRequestContext } from "../packages/vinext/src/shims/unified-request-context.js";
 import { cacheForRequest } from "../packages/vinext/src/shims/cache-for-request.js";
+import {
+  getDataCacheHandler,
+  setDataCacheHandler,
+} from "../packages/vinext/src/shims/cache-handler.js";
 import { captureFrameworkRequestRoute } from "../packages/vinext/src/server/request-tracing.js";
 import { markRouteMissResponse } from "../packages/vinext/src/server/route-miss-response.js";
 import { notFoundStaticAssetResponse } from "../packages/vinext/src/server/http-error-responses.js";
@@ -331,6 +337,147 @@ function useSplitPolicyAdapter(): void {
 afterEach(() => setCdnCacheAdapter(new DefaultCdnCacheAdapter()));
 
 describe("createAppRscHandler", () => {
+  // Next.js's patch-fetch serves a stale fetch entry to a dynamic request and
+  // revalidates it in the background; only a render whose result is stored
+  // waits for fresh data.
+  it("serves a stale fetch entry to an ordinary page request and refetches it in the background", async () => {
+    let hits = 0;
+    const server = createServer((_request, response) => {
+      hits += 1;
+      response.end(`fresh-${hits}`);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/data`;
+    const previousHandler = getDataCacheHandler();
+    let markWritten!: () => void;
+    const written = new Promise<void>((resolve) => {
+      markWritten = resolve;
+    });
+    setDataCacheHandler({
+      async get(_key, ctx) {
+        if (ctx?.kind !== "FETCH") return null;
+        return {
+          lastModified: Date.now() - 120_000,
+          cacheState: "stale",
+          value: {
+            kind: "FETCH",
+            data: { headers: {}, body: Buffer.from("stale-data").toString("base64"), url },
+            revalidate: 60,
+          },
+        };
+      },
+      async set() {
+        markWritten();
+      },
+      async revalidateTag() {},
+    });
+
+    try {
+      const handler = createHandler({
+        async dispatchMatchedPage() {
+          const upstream = await fetch(url, { next: { revalidate: 60 } });
+          return new Response(await upstream.text());
+        },
+      });
+      const response = await handler(new Request("https://example.test/docs/about"), null);
+
+      expect(await response.text()).toBe("stale-data");
+      await written;
+      expect(hits).toBe(1);
+    } finally {
+      setDataCacheHandler(previousHandler);
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  // An adapter's regeneration of a stored entry (the Response Store's
+  // regenerate callback) stores the render, so like Next.js's patch-fetch it
+  // waits for fresh data; any other response-stage render serves stale.
+  it.each([
+    { regeneratesStoredEntry: true, expected: "fresh-1" },
+    { regeneratesStoredEntry: undefined, expected: "stale-data" },
+  ])(
+    "reads a stale fetch entry as $expected in an App page response stage with regeneratesStoredEntry $regeneratesStoredEntry",
+    async ({ regeneratesStoredEntry, expected }) => {
+      let hits = 0;
+      const server = createServer((_request, response) => {
+        hits += 1;
+        response.end(`fresh-${hits}`);
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/data`;
+      const previousHandler = getDataCacheHandler();
+      let markWritten!: () => void;
+      const written = new Promise<void>((resolve) => {
+        markWritten = resolve;
+      });
+      setDataCacheHandler({
+        async get(_key, ctx) {
+          if (ctx?.kind !== "FETCH") return null;
+          return {
+            lastModified: Date.now() - 120_000,
+            cacheState: "stale",
+            value: {
+              kind: "FETCH",
+              data: { headers: {}, body: Buffer.from("stale-data").toString("base64"), url },
+              revalidate: 60,
+            },
+          };
+        },
+        async set() {
+          markWritten();
+        },
+        async revalidateTag() {},
+      });
+
+      try {
+        const handler = createHandler({
+          async dispatchMatchedPage() {
+            const upstream = await fetch(url, { next: { revalidate: 60 } });
+            return new Response(await upstream.text());
+          },
+        });
+        const response = await handler.handleResponseStage(
+          new Request("https://example.test/docs/about"),
+          null,
+          {
+            kind: "app-page",
+            buildId: "build-id",
+            cacheability: { policyHeaders: null, probeMode: null, resolvedRoutePathname: "/about" },
+            bypassInterceptionContextCache: false,
+            cachePathname: "/about",
+            canUseCanonicalLoadingShell: false,
+            canonicalPathname: "/about",
+            cleanPathname: "/about",
+            draftModeCookie: null,
+            interceptionContext: null,
+            interceptionId: null,
+            isRscRequest: false,
+            matchKind: "resolved",
+            middlewareCookieOverlay: null,
+            mountedSlotsHeader: null,
+            params: {},
+            protocolVersion: APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION,
+            requestOrigin: "https://example.test",
+            renderMode: "navigation",
+            resolvedUrl: "/about",
+            routePattern: "/about",
+            routePathname: "/about",
+            scriptNonce: null,
+          },
+          { cache: "shared", regeneratesStoredEntry },
+        );
+
+        expect(await response.text()).toBe(expected);
+        await written;
+        expect(hits).toBe(1);
+      } finally {
+        setDataCacheHandler(previousHandler);
+        await new Promise((resolve) => server.close(resolve));
+      }
+    },
+  );
+
   // Ported from Next.js: test/e2e/invalid-static-asset-404-app
   // https://github.com/vercel/next.js/tree/canary/test/e2e/invalid-static-asset-404-app
   it.each(["", "/assets", "https://cdn.example.test/assets"])(
@@ -6198,14 +6345,20 @@ describe("createAppRscHandler", () => {
     },
   );
 
-  // The build's prerender reads this marker as its own render's error, so a
-  // proxied upstream can't set it, as next.config headers and middleware can't.
+  // The build's prerender reads the render error and prerender markers from
+  // the response it fetched, so a proxied upstream can't set any of vinext's
+  // internal response markers, as next.config headers and middleware can't.
   it.each(["beforeFiles", "afterFiles", "fallback", "middleware"] as const)(
-    "drops vinext's prerender render error marker from a %s external rewrite's upstream",
+    "drops vinext's internal response markers from a %s external rewrite's upstream",
     async (rewrite) => {
       const upstream = createServer((_req, res) => {
         res.statusCode = 500;
         res.setHeader(VINEXT_PRERENDER_RENDER_ERROR_HEADER, "not-found");
+        res.setHeader(VINEXT_PRERENDER_REWRITTEN_HEADER, "0");
+        res.setHeader(VINEXT_PRERENDER_RESUMED_ROUTE_HEADER, "/outside");
+        res.setHeader(VINEXT_SPECIAL_ERROR_STATUS_HEADER, "404");
+        res.setHeader(VINEXT_ROUTE_MISS_HEADER, "1");
+        res.setHeader(VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER, "1");
         res.setHeader("x-upstream-header", "1");
         res.end("upstream error");
       });
@@ -6237,7 +6390,16 @@ describe("createAppRscHandler", () => {
         expect(response.status).toBe(500);
         expect(await response.text()).toBe("upstream error");
         expect(response.headers.get("x-upstream-header")).toBe("1");
-        expect(response.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+        expect(
+          [
+            VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+            VINEXT_PRERENDER_REWRITTEN_HEADER,
+            VINEXT_PRERENDER_RESUMED_ROUTE_HEADER,
+            VINEXT_SPECIAL_ERROR_STATUS_HEADER,
+            VINEXT_ROUTE_MISS_HEADER,
+            VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER,
+          ].filter((name) => response.headers.has(name)),
+        ).toEqual([]);
       } finally {
         upstream.closeAllConnections();
         await new Promise<void>((resolve) => upstream.close(() => resolve()));

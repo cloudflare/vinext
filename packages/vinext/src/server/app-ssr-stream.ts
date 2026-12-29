@@ -570,13 +570,15 @@ export function getInlineCss(manifest: InlineCssManifest, href: string): string 
     return manifest[href] ?? "";
   }
 
+  // The manifest keys a stylesheet by its emitted path. Its link can carry a
+  // query (the deployment ID's `?dpl=`), and an absolute asset prefix's origin.
   try {
-    const pathname = new URL(href).pathname;
+    const pathname = new URL(href, "http://vinext.local").pathname;
     if (Object.prototype.hasOwnProperty.call(manifest, pathname)) {
       return manifest[pathname] ?? "";
     }
   } catch {
-    // Relative asset URLs are looked up by their emitted href.
+    // An href that isn't a URL isn't an emitted stylesheet.
   }
 
   return null;

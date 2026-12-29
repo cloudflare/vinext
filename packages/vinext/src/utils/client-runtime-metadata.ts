@@ -24,6 +24,7 @@ import {
 } from "./manifest-paths.js";
 import { isAbsoluteAssetPrefix, resolveAssetsDir } from "./asset-prefix.js";
 import type { ClientReferenceChunks } from "./client-reference-chunks.js";
+import { appendDeploymentIdQuery } from "./deployment-id.js";
 import {
   collectSubresourceIntegrityManifest,
   type SubresourceIntegrityManifest,
@@ -184,6 +185,7 @@ export function computeClientRuntimeMetadata(opts: {
   assetPrefix: string;
   includeClientEntry?: boolean | "pages-client-entry";
   sriAlgorithm?: string;
+  deploymentId?: string;
 }): ClientRuntimeMetadata {
   const buildManifestPath = path.join(opts.clientDir, ".vite", "manifest.json");
   const buildManifest = readClientBuildManifest(buildManifestPath);
@@ -219,7 +221,13 @@ export function computeClientRuntimeMetadata(opts: {
       modules: referenceChunks.modules.map((module) => ({
         file: appAssetUrl(module.file),
         imports: module.imports.map(appAssetUrl),
-        css: module.css.map(appAssetUrl),
+        // The server links a stylesheet with the deployment query, and the
+        // loader only skips one whose `<link>` has the same href. Its chunks
+        // stay unversioned for their module identity.
+        css: module.css.map((file) => {
+          const url = appAssetUrl(file);
+          return opts.deploymentId ? appendDeploymentIdQuery(url, opts.deploymentId) : url;
+        }),
         ...(module.host
           ? { host: { file: appAssetUrl(module.host.file), index: module.host.index } }
           : {}),
