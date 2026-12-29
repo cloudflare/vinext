@@ -196,9 +196,10 @@ describe("App Router ISR: Server Component error after the shell flushed", () =>
     });
 
     // An RSC request with a CSP nonce stores its payload but no document beside
-    // it. Its document still renders from the payload, for a caught special
-    // error's status and for its SSR errors, which fail the render too.
-    describe("an RSC render whose document isn't stored beside it", () => {
+    // it. A render whose Suspense boundary caught notFound() still renders the
+    // document from the payload for its status, and that document's SSR error
+    // fails the render too.
+    describe("an RSC render whose document renders only for its status", () => {
       const nonceRscRequest = async (pathname: string) => {
         const headers = new Headers(RSC_REQUEST.headers);
         headers.set("content-security-policy", "script-src 'nonce-abc'");
@@ -217,17 +218,6 @@ describe("App Router ISR: Server Component error after the shell flushed", () =>
       it("does not store the payload when its client component failed during SSR", async () => {
         await nonceRscRequest("/client-caught/broken");
         expect(storedKeys("/client-caught/broken")).toEqual([]);
-      });
-
-      // Without a special error, the document renders only for its SSR errors.
-      it("stores a page's payload whose document renders whole", async () => {
-        await nonceRscRequest("/client-broken/nonce-ok");
-        expect(storedKeys("/client-broken/nonce-ok").length).toBeGreaterThan(0);
-      });
-
-      it("does not store a page's payload whose document's client component failed", async () => {
-        await nonceRscRequest("/client-broken/broken-nonce");
-        expect(storedKeys("/client-broken/broken-nonce")).toEqual([]);
       });
     });
 

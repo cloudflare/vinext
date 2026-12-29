@@ -58,13 +58,6 @@ type CreateAppPageRscRenderStatusResolverOptions = {
    * Without it, only a render that threw a special error renders its shell.
    */
   document?: AppPageRscRenderDocumentOptions;
-  /**
-   * Without `document`, still render the document from the payload for its
-   * SSR errors, which fail the render as Next.js's static generation fails
-   * when the HTML it renders beside the payload does. The document is
-   * discarded.
-   */
-  checkDocumentErrors?: boolean;
   getCapturedSpecialError: () => unknown;
   getCapturedSpecialErrors: (error: unknown) => readonly unknown[];
   isForceStatic: boolean;
@@ -90,8 +83,7 @@ const PAGE_STATUS: AppPageRscRenderStatus = { kind: "page" };
  * without a special error is a 200.
  *
  * With `document`, every render renders its document from the payload, as
- * Next.js keeps a page's document and RSC payload in one entry. With
- * `checkDocumentErrors`, every render renders it only for its SSR errors.
+ * Next.js keeps a page's document and RSC payload in one entry.
  */
 export function createAppPageRscRenderStatusResolver(
   options: CreateAppPageRscRenderStatusResolverOptions,
@@ -190,13 +182,7 @@ async function renderAppPageRscRenderStatus(
 ): Promise<AppPageRscRenderStatus> {
   const rscData = await options.capturedRscData;
   const documentOptions = options.document;
-  if (
-    !documentOptions &&
-    options.checkDocumentErrors !== true &&
-    options.getCapturedSpecialError() === null
-  ) {
-    return PAGE_STATUS;
-  }
+  if (!documentOptions && options.getCapturedSpecialError() === null) return PAGE_STATUS;
 
   const ssrHandler = await options.loadSsrHandler();
   if (signal?.aborted) return expiredDocumentStatus(options);

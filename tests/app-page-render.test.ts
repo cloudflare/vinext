@@ -738,8 +738,6 @@ describe("app page render lifecycle", () => {
     expect(consumeDynamicUsage).toHaveBeenCalledTimes(3);
   });
 
-  // Both render the document from the payload; an edge adapter renders it
-  // only for its SSR errors, which fail the render, and doesn't store it.
   it.each([
     {
       label: "an adapter that keeps origin page entries",
@@ -751,7 +749,7 @@ describe("app page render lifecycle", () => {
       createAdapter: () => new CloudflareCdnCacheAdapter(),
       keys: ["rsc:/posts/post"],
     },
-  ])("stores an RSC miss's document only for $label", async ({ createAdapter, keys }) => {
+  ])("renders an RSC miss's document to store only for $label", async ({ createAdapter, keys }) => {
     setCdnCacheAdapter(createAdapter());
     const common = createCommonOptions();
     try {
@@ -766,7 +764,7 @@ describe("app page render lifecycle", () => {
       await Promise.all(common.waitUntilPromises);
 
       expect(common.isrSet.mock.calls.map(([key]) => key)).toEqual(keys);
-      expect(common.loadSsrHandler).toHaveBeenCalledOnce();
+      expect(common.loadSsrHandler).toHaveBeenCalledTimes(keys.length - 1);
     } finally {
       setCdnCacheAdapter(new DefaultCdnCacheAdapter());
     }
