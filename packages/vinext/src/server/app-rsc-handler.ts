@@ -18,13 +18,16 @@ import {
   getEffectiveRequestCookieHeader,
   getDraftModeCookieHeader,
   getHeadersContext,
+  getRequestRoutePattern,
   hasEffectiveRequestCookieChanges,
   headersContextFromRequest,
   isDraftModeEnabled,
   isDraftModeRequest,
   runStaticParamsCheckDetached,
   runWithHeadersContext,
+  setRequestRoutePattern,
 } from "vinext/shims/headers";
+import { UNDERSCORE_NOT_FOUND_ROUTE } from "vinext/shims/constants";
 import {
   ACTION_REVALIDATED_HEADER,
   FLIGHT_HEADERS,
@@ -2769,6 +2772,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     setRootParams(
       pickRootParams(renderedPreActionMatch.params, renderedPreActionMatch.route.rootParamNames),
     );
+    setRequestRoutePattern(renderedPreActionMatch.route.pattern);
   }
 
   // A Pages client navigating to a path that middleware rewrites into App
@@ -3089,37 +3093,45 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           return response;
         }
       : undefined;
-    const pagesFallbackResponse =
-      !isFinalRouteMatch && (match === null || match.route.isDynamic)
-        ? ((await runOutsideWorkStoreScope(() =>
-            options.renderPagesFallback?.({
-              appRouteMatch: match ?? null,
-              allowRscDocumentFallback:
-                didMiddlewareRewritePathname || allowInternalRscDocumentFallback,
-              // As in the Pages pipeline: the build leaves a rewritten Pages
-              // render to runtime outside `output: "export"`, and Next.js's
-              // export worker never renders the rewrite's destination, so the
-              // destination's getStaticPaths runs only for its own paths.
-              discardsDynamicPageRender:
-                getRequestExecutionContext()?.isBuildPrerender === true &&
-                resolvedUrl !== originalResolvedUrl &&
-                process.env.__NEXT_CONFIG_OUTPUT !== "export",
-              dispatchPagesResponseStage,
-              isDataRequest,
-              isRscRequest,
-              matchKind,
-              middlewareContext,
-              noFallbackRoutes: pagesNoFallbackRoutes,
-              pathname: pagesRouteUrl,
-              pagesDataRequest,
-              request,
-              requestBasePath: hadBasePath ? options.basePath : "",
-              url,
-            }),
-          )) ?? null)
-        : null;
+    const canRenderPages = !isFinalRouteMatch && (match === null || match.route.isDynamic);
+    // A Pages route has no Next.js work store, so cache-scope errors in it name
+    // no route, not the App route it outranks. A declined request gets the App
+    // route back.
+    const appRoutePattern = getRequestRoutePattern();
+    if (canRenderPages) setRequestRoutePattern(null);
+    const pagesFallbackResponse = canRenderPages
+      ? ((await runOutsideWorkStoreScope(() =>
+          options.renderPagesFallback?.({
+            appRouteMatch: match ?? null,
+            allowRscDocumentFallback:
+              didMiddlewareRewritePathname || allowInternalRscDocumentFallback,
+            // As in the Pages pipeline: the build leaves a rewritten Pages
+            // render to runtime outside `output: "export"`, and Next.js's
+            // export worker never renders the rewrite's destination, so the
+            // destination's getStaticPaths runs only for its own paths.
+            discardsDynamicPageRender:
+              getRequestExecutionContext()?.isBuildPrerender === true &&
+              resolvedUrl !== originalResolvedUrl &&
+              process.env.__NEXT_CONFIG_OUTPUT !== "export",
+            dispatchPagesResponseStage,
+            isDataRequest,
+            isRscRequest,
+            matchKind,
+            middlewareContext,
+            noFallbackRoutes: pagesNoFallbackRoutes,
+            pathname: pagesRouteUrl,
+            pagesDataRequest,
+            request,
+            requestBasePath: hadBasePath ? options.basePath : "",
+            url,
+          }),
+        )) ?? null)
+      : null;
     if (pagesFallbackResponse) preserveRouteCacheabilityResponsePolicy();
-    if (!pagesFallbackResponse) return null;
+    if (!pagesFallbackResponse) {
+      setRequestRoutePattern(appRoutePattern);
+      return null;
+    }
     // The bridge has made the `is404Page` check on a marked render, here or
     // in the response stage that rendered it; drop the marker. Next.js sets
     // the plain-text 404's no-store Cache-Control after middleware's
@@ -3536,6 +3548,9 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           ? pickRootParams(finalRouteMatch.params, finalRouteMatch.route.rootParamNames)
           : null,
       );
+      // Next.js runs an action on a path with no route inside its
+      // `/_not-found` page, so cache-scope errors in the action name it.
+      setRequestRoutePattern(finalRouteMatch?.route.pattern ?? UNDERSCORE_NOT_FOUND_ROUTE);
       if (isServerActionRequest) {
         const serverActionResponse = await handleServerAction(
           finalRouteMatch,
@@ -3551,6 +3566,10 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
 
     const renderUnmatchedRoute = async (): Promise<Response> => {
       setFrameworkRequestRoute("/404", isRscRequest);
+      // Next.js renders an unmatched URL as its `/_not-found` page, so
+      // cache-scope errors in the 404 name that route, not a match routing
+      // discarded (an afterFiles rewrite, a rejected match).
+      setRequestRoutePattern(UNDERSCORE_NOT_FOUND_ROUTE);
       const notFoundResponseStage = transportedResponseStage ?? options.renderResponseStageLocally;
       if (notFoundResponseStage) {
         const response = await notFoundResponseStage(responseStageRequest(), {
@@ -3724,6 +3743,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     ) {
       // The rejected match seeded its root params before routing finished.
       setRootParams(null);
+      setRequestRoutePattern(null);
       // The next matching route or a fallback rewrite that claims the URL
       // answers with its own route's tree; otherwise the URL gets the unmatched
       // route's 404.
@@ -3793,6 +3813,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     });
     const rootParams = pickRootParams(renderParams, route.rootParamNames);
     setRootParams(rootParams);
+    setRequestRoutePattern(route.pattern);
 
     // Dispatch clears the headers context, so keep middleware's request headers
     // for a route miss to read.
@@ -4082,6 +4103,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       params: {},
     });
     setRootParams(null);
+    setRequestRoutePattern(null);
     bypassInterceptionContextCache = bypassInterceptionContextCacheBeforeMatch;
     setInterceptionResponseUncacheable(interceptionResponseUncacheableBeforeMatch);
     if (match) rejectedRoutePatterns.add(match.route.pattern);
