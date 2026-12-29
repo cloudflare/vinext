@@ -14069,6 +14069,24 @@ describe("NextURL basePath and locale properties", () => {
     },
   };
 
+  it("reads options from the third argument after a string or URL base", async () => {
+    // Next.js's next-url.ts takes a string base, or an object with `pathname`,
+    // as the base, and then its options from the third argument.
+    const { NextURL } = await import("../packages/vinext/src/shims/server.js");
+    const opts = {
+      forceLocale: true,
+      nextConfig: { ...i18nConfig.nextConfig, basePath: "/app" },
+    };
+
+    for (const base of ["http://localhost.com", new URL("http://localhost.com")]) {
+      const url = new NextURL("/app/about", base, opts);
+      expect(url.basePath).toBe("/app");
+      expect(url.locale).toBe("en");
+      expect(url.pathname).toBe("/about");
+      expect(url.href).toBe("http://localhost.com/app/en/about");
+    }
+  });
+
   it("basePath defaults to empty string when no config provided", async () => {
     const { NextURL } = await import("../packages/vinext/src/shims/server.js");
     const url = new NextURL("http://localhost/dashboard");
