@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { toSlash } from "pathslash";
 import rsc from "@vitejs/plugin-rsc";
-import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import { createBuilder } from "vite";
 import vinext from "../packages/vinext/src/index.js";
 import { RSC_ENTRIES } from "./helpers.js";
@@ -17,6 +17,10 @@ let handler: BuiltHandler;
 let actionIds: Record<string, string>;
 let builtSource = "";
 let encryptionKey: CryptoKey;
+// Production action ids are salted with the Server Actions encryption key, as
+// in Next.js. Pinning it lets the test compute an id offline, as anyone who
+// knows a deployment's key could.
+const SERVER_ACTIONS_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString("base64");
 
 async function write(relativePath: string, contents: string): Promise<void> {
   const filePath = path.join(fixtureRoot, relativePath);
@@ -252,13 +256,18 @@ export default function Page() {
 `,
     );
 
-    const builder = await createBuilder({
-      root: fixtureRoot,
-      configFile: false,
-      plugins: [vinext({ appDir: fixtureRoot, rsc: false }), rsc({ entries: RSC_ENTRIES })],
-      logLevel: "silent",
-    });
-    await builder.buildApp();
+    vi.stubEnv("NEXT_SERVER_ACTIONS_ENCRYPTION_KEY", SERVER_ACTIONS_ENCRYPTION_KEY);
+    try {
+      const builder = await createBuilder({
+        root: fixtureRoot,
+        configFile: false,
+        plugins: [vinext({ appDir: fixtureRoot, rsc: false }), rsc({ entries: RSC_ENTRIES })],
+        logLevel: "silent",
+      });
+      await builder.buildApp();
+    } finally {
+      vi.unstubAllEnvs();
+    }
 
     builtSource = await readBuiltJavaScript(path.join(fixtureRoot, "dist", "server"));
     actionIds = {
@@ -307,7 +316,12 @@ export default function Page() {
         await fs.realpath(path.join(fixtureRoot, "app/admin/actions.ts")),
       ),
     );
-    const offlineActionId = `${createHash("sha256").update(normalizedActionPath).digest("hex").slice(0, 12)}#deleteEverything`;
+    const offlineActionId = `${createHash("sha256")
+      .update(SERVER_ACTIONS_ENCRYPTION_KEY)
+      .update("\0")
+      .update(normalizedActionPath)
+      .digest("hex")
+      .slice(0, 12)}#deleteEverything`;
 
     expect(actionIds.deleteEverything).toBe(offlineActionId);
     const response = await handler(actionRequest("/", offlineActionId, []));
