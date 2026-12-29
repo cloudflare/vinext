@@ -901,6 +901,7 @@ export function generateRscEntry(
     maximumRedirects: config?.imageConfig?.maximumRedirects,
   };
   const manifestCode = buildAppRscManifestCode({
+    cacheComponents,
     deferEagerImports: Boolean(instrumentationPath),
     routes,
     metadataRoutes,

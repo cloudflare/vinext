@@ -81,6 +81,11 @@ type AppRscManifestCode = {
 };
 
 type BuildAppRscManifestCodeOptions = {
+  /**
+   * Whether `cacheComponents` is on, so the build checks root params on each
+   * route's whole loader tree (appRouteTreeStaticParamsKey).
+   */
+  cacheComponents?: boolean;
   deferEagerImports?: boolean;
   routes: AppRoute[];
   metadataRoutes?: MetadataFileRoute[];
@@ -664,6 +669,7 @@ function buildGenerateStaticParamsEntries(
   routes: AppRoute[],
   imports: ImportAllocator,
   namesByPattern: Map<string, string[]>,
+  cacheComponents: boolean,
 ): string[] {
   const sourcesByPattern = new Map<string, string[]>();
   // A route's params come only from its own tree: never from the page at a
@@ -711,7 +717,7 @@ function buildGenerateStaticParamsEntries(
   // Under Cache Components, a route's root param values may come from a
   // parallel slot's generator, which Next.js chains with the main tree's.
   const treeSourcesByPattern = new Map<string, string[]>();
-  for (const route of routes) {
+  for (const route of cacheComponents ? routes : []) {
     if (!route.isDynamic || !route.rootParamNames?.length || route.parallelSlots.length === 0) {
       continue;
     }
@@ -862,6 +868,7 @@ export function buildAppRscManifestCode(
       options.routes,
       imports,
       namesByPattern,
+      options.cacheComponents === true,
     ),
     rootParamNameEntries: buildRootParamNameEntries(namesByPattern),
     rootNotFoundVar,
