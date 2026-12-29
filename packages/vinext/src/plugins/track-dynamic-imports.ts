@@ -30,12 +30,16 @@ import { magicStringTransformResult, type MagicStringTransformResult } from "./t
 
 const TRACK_HELPER = "__vinext_trackDynamicImport";
 
-// vinext's own virtual modules. Every other module is compiled to JavaScript by
-// the time this `post` transform sees it, whatever its extension: `.mdx`, a
-// custom page extension such as `.md` that the app's MDX plugin compiles, or a
-// framework file. Like Next.js, which tracks the `import()`s of every
-// ECMAScript module (Turbopack) and of the MDX loader's output (webpack).
-const VIRTUAL_MODULE_ID_RE = /^\0/;
+// The virtual modules vinext generates (`\0virtual:vinext-…`, `\0vinext:…`,
+// `\0vinext-…`) and those of the RSC plugin it drives (`\0virtual:vite-rsc/…`),
+// whose client reference loaders the client prerender waits for on its own.
+// Every other module is tracked, an app's or a plugin's virtual module
+// included: it is JavaScript by the time this `post` transform sees it,
+// whatever its extension (`.mdx`, a custom page extension such as `.md` that
+// the app's MDX plugin compiles, a framework file). Like Next.js, which tracks
+// the `import()`s of every ECMAScript module (Turbopack) and of the MDX
+// loader's output (webpack).
+const FRAMEWORK_VIRTUAL_MODULE_ID_RE = /^\0(?:virtual:vinext-|vinext[:-]|virtual:vite-rsc\/)/;
 
 // `import(`, with any comment before its parenthesis (DYNAMIC_IMPORT_PRESCAN),
 // and the phased `import.source(` and `import.defer(`, which Next.js's
@@ -73,7 +77,7 @@ export function createTrackDynamicImportsPlugin(isCacheComponents: () => boolean
     },
     transform: {
       filter: {
-        id: { exclude: VIRTUAL_MODULE_ID_RE },
+        id: { exclude: FRAMEWORK_VIRTUAL_MODULE_ID_RE },
         code: TRACKED_IMPORT_PRESCAN,
       },
       handler(code, id) {

@@ -123,7 +123,7 @@ describe("createTrackDynamicImportsPlugin", () => {
     expect(disabled.handler(code, "/app/a.ts")).toBeNull();
   });
 
-  it("includes every compiled module but vinext's virtual ones", () => {
+  it("includes every compiled module but the framework's virtual ones", () => {
     // A custom page extension, such as `.md` compiled by the app's MDX plugin,
     // is JavaScript by the time this `post` transform runs.
     const { filter } = createTrackDynamicImportsPlugin(() => true).transform as TransformHook;
@@ -132,7 +132,22 @@ describe("createTrackDynamicImportsPlugin", () => {
     expect(included("/app/page.mdx?import")).toBe(true);
     expect(included("/app/page.md")).toBe(true);
     expect(included("/app/host.tsx")).toBe(true);
+    // An app's or a plugin's virtual module can be a Client Component.
+    expect(included("\0virtual:my-plugin/widget.tsx")).toBe(true);
+    expect(included("\0widget")).toBe(true);
     expect(included("\0virtual:vinext-app-ssr-entry")).toBe(false);
+    expect(included("\0virtual:vinext-client-reference-group-0")).toBe(false);
+    expect(included("\0vinext:empty-alias-exports:fs")).toBe(false);
+    expect(included("\0vinext-image-url:/app/a.png")).toBe(false);
+    expect(included("\0virtual:vite-rsc/client-references")).toBe(false);
+  });
+
+  it("tracks a third-party virtual Client Component's import()", () => {
+    const plugin = createTrackDynamicImportsPlugin(() => true).transform as TransformHook;
+    const code = 'import { lazy } from "react";\nexport const W = lazy(() => import("./w"));';
+    expect(plugin.handler(code, "\0virtual:my-plugin/widget")?.code).toContain(
+      '__vinext_trackDynamicImport(import("./w"))',
+    );
   });
 
   it("admits phased imports to the transform, and not import.meta", () => {
