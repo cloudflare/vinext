@@ -104,6 +104,29 @@ describe("trackDynamicImports", () => {
     const output = trackDynamicImports(code, "/app/page.mdx")!.code;
     expect(output).toContain('() => __vinext_trackDynamicImport(import("./a"))');
   });
+
+  it("tracks a CommonJS module with grammar ESM rejects", () => {
+    // A project-local CommonJS module reaches the SSR transform before
+    // Rolldown's CommonJS pass in a production build, its top-level `return`
+    // still in place.
+    const code = [
+      'if (typeof window !== "undefined") return;',
+      'module.exports.load = () => import("./a");',
+    ].join("\n");
+    for (const id of ["/app/lib/legacy.js", "/app/lib/legacy.cjs"]) {
+      const output = trackDynamicImports(code, id)!.code;
+      expect(output).toContain('if (typeof window !== "undefined") return;');
+      expect(output).toContain('() => __vinext_trackDynamicImport(import("./a"))');
+      expect(output).toContain("function __vinext_trackDynamicImport(load)");
+      // Still a valid CommonJS body, the helper hoisted past the `return`.
+      const load = vm.runInThisContext(`(function (module) {\n${output}\n})`) as (module: {
+        exports: object;
+      }) => void;
+      const module = { exports: {} as { load?: () => Promise<unknown> } };
+      load(module);
+      expect(typeof module.exports.load).toBe("function");
+    }
+  });
 });
 
 describe("createTrackDynamicImportsPlugin", () => {

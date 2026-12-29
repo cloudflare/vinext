@@ -89,13 +89,22 @@ export function createTrackDynamicImportsPlugin(isCacheComponents: () => boolean
 }
 
 export function trackDynamicImports(code: string, id: string): MagicStringTransformResult | null {
+  // A module scriptParserLanguage doesn't know (compiled MDX or Markdown, a
+  // framework file) is parsed as JSX; one that doesn't parse is left alone.
+  const lang = scriptParserLanguage(id) ?? "jsx";
   let ast: ESTree.Program;
   try {
-    // A module scriptParserLanguage doesn't know (compiled MDX or Markdown, a
-    // framework file) is parsed as JSX; one that doesn't parse is left alone.
-    ast = parseProgram(code, { lang: scriptParserLanguage(id) ?? "jsx" });
+    ast = parseProgram(code, { lang });
   } catch {
-    return null;
+    // A project-local CommonJS module reaches this transform before Rolldown's
+    // CommonJS pass in a production build. CommonJS grammar admits what it may
+    // have and ESM may not, such as a top-level `return`. The helper is a
+    // hoisted declaration, so it is defined even past such a `return`.
+    try {
+      ast = parseProgram(code, { lang, sourceType: "commonjs" });
+    } catch {
+      return null;
+    }
   }
   const output = new MagicString(code);
   const imports: ESTree.Node[] = [];
