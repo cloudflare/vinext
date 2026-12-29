@@ -135,6 +135,34 @@ describe("trackDynamicImports", () => {
     );
   });
 
+  it("tracks strict code whose block declares function globalThis", () => {
+    // Annex B doesn't apply to strict code: the function stays in its block,
+    // and the module's globalThis is still the global object.
+    const block = "if (false) { function globalThis() {} }";
+    for (const [code, id] of [
+      [`export {};\n${block}\nexport const W = lazy(() => import("./w"));`, "/app/a.js"],
+      [`import { lazy } from "react";\n${block}\nlazy(() => import("./w"));`, "/app/a.tsx"],
+      [`"use strict";\n${block}\nmodule.exports.load = () => import("./w");`, "/app/a.cjs"],
+      [`${block}\nlazy(() => import("./w"));`, "/app/a.mjs"],
+    ]) {
+      const output = trackDynamicImports(code, id)?.code;
+      expect(output, id).toContain('__vinext_trackDynamicImport(import("./w"))');
+      if (id.endsWith(".cjs")) {
+        // Still runs: the helper reaches the global object.
+        const load = vm.runInThisContext(`(function (module) {\n${output}\n})`) as (module: {
+          exports: object;
+        }) => void;
+        const module = { exports: {} as { load?: () => Promise<unknown> } };
+        load(module);
+        let pending: Promise<unknown> | undefined;
+        expect(() => {
+          pending = module.exports.load!();
+        }).not.toThrow();
+        void pending?.catch(() => {});
+      }
+    }
+  });
+
   it("tracks compiled MDX, parsed as JSX", () => {
     const code = 'export default () => <Lazy load={() => import("./a")} />;';
     const output = trackDynamicImports(code, "/app/page.mdx")!.code;

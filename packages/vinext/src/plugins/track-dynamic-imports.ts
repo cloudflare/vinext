@@ -62,17 +62,42 @@ function trackHelperDeclaration(name: string): string {
 
 // Whether the module declares its own `globalThis` in the scope the helper is
 // declared in, where the helper can't reach the global object.
-function bindsGlobalThis(program: ESTree.Program): boolean {
+function bindsGlobalThis(program: ESTree.Program, id: string): boolean {
   const scope = createAstScope(null);
   collectDirectScopeBindings(program, scope);
   collectVarScopeBindings(program, scope);
-  return scope.bindings.has("globalThis") || hoistsGlobalThisFunction(program);
+  if (scope.bindings.has("globalThis")) return true;
+  return mayBeSloppy(program, id) && hoistsGlobalThisFunction(program);
+}
+
+const STRICT_MODULE_ID_RE = /\.m[jt]s(?:$|\?)/;
+
+// Whether the module may run as sloppy code, such as a CommonJS module. An ES
+// module (import or export syntax, an `.mjs` or `.mts` file) is strict, as is
+// a script whose directive prologue says "use strict".
+function mayBeSloppy(program: ESTree.Program, id: string): boolean {
+  if (STRICT_MODULE_ID_RE.test(id)) return false;
+  for (const statement of program.body) {
+    if (
+      statement.type === "ImportDeclaration" ||
+      statement.type === "ExportNamedDeclaration" ||
+      statement.type === "ExportDefaultDeclaration" ||
+      statement.type === "ExportAllDeclaration"
+    ) {
+      return false;
+    }
+  }
+  for (const statement of program.body) {
+    if (statement.type !== "ExpressionStatement" || typeof statement.directive !== "string") break;
+    if (statement.directive === "use strict") return false;
+  }
+  return true;
 }
 
 // Whether a block of the module's own scope declares `function globalThis`.
 // In sloppy code, a CommonJS module's, Annex B (B.3.3) also binds it in the
 // enclosing function's scope, `undefined` until the block runs. Strict code
-// keeps it in its block, so this only leaves such a module untracked.
+// keeps it in its block, so only sloppy code is scanned (see `mayBeSloppy`).
 function hoistsGlobalThisFunction(node: ESTree.Node, root = true): boolean {
   if (node.type === "FunctionDeclaration" && node.id?.name === "globalThis") return true;
   if (
@@ -143,7 +168,7 @@ export function trackDynamicImports(code: string, id: string): MagicStringTransf
     else if (node.type === "ImportExpression") imports.push(node);
   });
   // A module with its own `globalThis` stays as it was, untracked.
-  if (imports.length === 0 || bindsGlobalThis(ast)) return null;
+  if (imports.length === 0 || bindsGlobalThis(ast, id)) return null;
   // Like Next.js's transform, which binds its helper to a fresh private name.
   let helper = TRACK_HELPER;
   for (let suffix = 1; names.has(helper); suffix++) helper = `${TRACK_HELPER}${suffix}`;
