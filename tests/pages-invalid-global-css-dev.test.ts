@@ -52,6 +52,14 @@ function renderedErrorMessage(html: string): string {
   return nextData.err?.message ?? "";
 }
 
+/** The page whose `__NEXT_DATA__` the dev server rendered. */
+function renderedPage(html: string): string | undefined {
+  const match = /<script id="__NEXT_DATA__" type="application\/json"[^>]*>([^<]*)<\/script>/.exec(
+    html,
+  );
+  return match ? (JSON.parse(match[1]) as { page?: string }).page : undefined;
+}
+
 // A fixed build ID, for `_next/data` URLs.
 const NEXT_CONFIG = { generateBuildId: () => "test-build-id" };
 
@@ -769,12 +777,15 @@ describe("Invalid Global CSS (Cloudflare dev)", () => {
     await withCloudflareDevServer("cf-pages-invalid-global-css", async (root, baseUrl) => {
       expect((await fetchPage(baseUrl)).status).toBe(200);
 
-      // The 500 page carries the error in `__NEXT_DATA__`, as in the Node dev
-      // handler, for the dev overlay.
+      // `_error` carries the error in `__NEXT_DATA__`, as in the Node dev
+      // handler, for the dev overlay. `next dev` doesn't use the custom /500
+      // there (base-server.ts skips ensuring /500 in development).
       const page = await fetch(`${baseUrl}/invalid`, { redirect: "manual" });
       const html = await page.text();
       expect(page.status).toBe(500);
       expect(page.headers.get("location")).toBeNull();
+      expect(renderedPage(html)).toBe("/_error");
+      expect(html).not.toContain("Custom 500 page.");
       expect(renderedErrorMessage(html)).toContain(CSS_GLOBAL_TEXT);
       expect(renderedErrorMessage(html)).toContain("Location: components/theme.js");
       expect(renderedErrorMessage(html)).toContain("Import path: ../styles/global.css");
@@ -788,6 +799,7 @@ describe("Invalid Global CSS (Cloudflare dev)", () => {
       // Without middleware, Next.js answers each of these by rendering /404.
       const missing = await fetchPage(baseUrl, "/missing");
       expect(missing.status).toBe(500);
+      expect(renderedPage(missing.html)).toBe("/_error");
       expect(renderedErrorMessage(missing.html)).toContain("Location: pages/404.js");
       for (const dataPath of ["test-build-id/missing.json", "stale-build-id/missing.json"]) {
         const dataMiss = await fetchData(baseUrl, dataPath);

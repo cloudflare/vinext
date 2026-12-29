@@ -747,21 +747,26 @@ export function createPagesPageHandler(
     const err = options && options.err;
     // Render /500 (else `_error`) for an error, as Next.js base-server.ts does
     // when SSR throws. Fixes #1458. null when there is no error page or it
-    // failed to render.
+    // failed to render. `skipStatusPage` renders `_error` without looking for
+    // /500, as `next dev` does for a 500 (base-server.ts skips ensuring /500
+    // in development, where the dev overlay is used instead).
     const renderServerErrorPage = async (
       e: unknown,
       isEdgeRuntime?: boolean,
       serializeDevError?: boolean,
+      skipStatusPage?: boolean,
     ): Promise<Response | null> => {
       let errorRoute: PageRoute | null = null;
-      for (let i = 0; i < pageRoutes.length; i++) {
-        if (pageRoutes[i].pattern === "/500") {
-          errorRoute = pageRoutes[i];
-          break;
+      if (!skipStatusPage) {
+        for (let i = 0; i < pageRoutes.length; i++) {
+          if (pageRoutes[i].pattern === "/500") {
+            errorRoute = pageRoutes[i];
+            break;
+          }
         }
       }
       if (!errorRoute && errorPageRoute) {
-        traceFindPageComponents("/500", () => undefined);
+        if (!skipStatusPage) traceFindPageComponents("/500", () => undefined);
         errorRoute = errorPageRoute;
       }
       if (!errorRoute) return null;
@@ -1007,8 +1012,9 @@ export function createPagesPageHandler(
     }
     // Dev: `next dev` fails the page's compilation on a css-global error
     // before any of its code runs, so neither its data methods nor the ISR
-    // cache answer it. A page or an error page that fails renders the 500
-    // page with the error, as a failed render does; the 500 page that fails
+    // cache answer it. A page or an error page that fails renders `_error`
+    // with the error, never a custom /500, which `next dev` doesn't use
+    // (base-server.ts skips ensuring /500 in development); `_error` that fails
     // too, or a data request, gets the error as text.
     if (getDevGlobalCssImportError && !skipDevGlobalCssImportCheck) {
       const message = await getDevGlobalCssImportError(route.filePath ?? null);
@@ -1022,7 +1028,7 @@ export function createPagesPageHandler(
         pages404PageRenders.delete(request);
         const errorResponse =
           !isInternalErrorRender && !isDataReq
-            ? await renderServerErrorPage(error, undefined, true)
+            ? await renderServerErrorPage(error, undefined, true, true)
             : null;
         return errorResponse ?? pagesDevGlobalCssImportErrorResponse(message);
       }
