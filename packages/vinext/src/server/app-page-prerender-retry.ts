@@ -2,6 +2,7 @@ import {
   workUnitAsyncStorage,
   type PrerenderStore,
 } from "vinext/shims/internal/work-unit-async-storage";
+import { isRenderDynamicLatched, onRenderDynamicLatched } from "vinext/shims/headers";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
 import { runWithDetachableRequestContext } from "vinext/shims/unified-request-context";
 import { copyLinkHeaderProvenance } from "./app-response-header-provenance.js";
@@ -9,6 +10,7 @@ import { preserveFullyBufferedBodyMetadata } from "./fully-buffered-response.js"
 import { isReactLargeShellError } from "./react-large-shell-error.js";
 import { waitForImmediateThenTimer } from "./prerender-work-unit-setup.js";
 import {
+  runWhenPrerenderAttemptKept,
   runWithPrerenderAttemptErrors,
   type PrerenderAttemptErrors,
 } from "./prerender-attempt-errors.js";
@@ -159,18 +161,51 @@ async function readAttempt(
 /**
  * Holds back the special error the attempt records for the prerender server,
  * which trusts any recorded marker whose status matches the response it gets,
- * so that only a kept attempt's marker reaches it. Returns the restore.
+ * so that only a kept attempt's marker reaches it: a pending attempt's waits
+ * until it is kept, and a discarded attempt's is dropped, even one its late
+ * work records while the next render runs. A marker recorded outside the
+ * attempt, such as by the next render, reaches the server at once. Returns
+ * the restore.
  */
-function deferPrerenderSpecialErrorMarker(attempt: PrerenderAttemptErrors): () => void {
+function deferPrerenderSpecialErrorMarker(): () => void {
   const ctx = getRequestExecutionContext();
   const record = ctx?.recordPrerenderSpecialError;
   if (!ctx || !record) return () => {};
   ctx.recordPrerenderSpecialError = (marker) => {
-    attempt.keptEffects.push(() => record(marker));
+    runWhenPrerenderAttemptKept(() => record(marker));
   };
   return () => {
     ctx.recordPrerenderSpecialError = record;
   };
+}
+
+/**
+ * Keeps the attempt once it may have read the live request. Outside a
+ * prerender work unit, as in an on-demand revalidation at runtime, request
+ * APIs resolve with the request's own values and mark the render dynamic,
+ * where Next.js's prerender would hang them. Rendering again after a reset
+ * would let the next render return what the attempt read, such as a header
+ * it kept in module state, without reading it again, and be stored as
+ * static. Such an attempt is kept from its read on, a single render as
+ * before: its dynamic usage keeps it out of the cache, and what it held back
+ * is logged, reported and recorded on its span while that is still open.
+ * Returns the unsubscribe.
+ */
+function keepAttemptOnLiveRequestRead(
+  attempt: PrerenderAttemptErrors,
+  store: PrerenderStore | undefined,
+): () => void {
+  if (store) return () => {};
+  if (isRenderDynamicLatched()) {
+    keepAttempt(attempt);
+    return () => {};
+  }
+  return onRenderDynamicLatched(() => keepAttempt(attempt));
+}
+
+/** Whether the attempt was kept, or read the live request (see above). */
+function isAttemptKept(attempt: PrerenderAttemptErrors, store: PrerenderStore | undefined) {
+  return attempt.kept === true || (store === undefined && isRenderDynamicLatched());
 }
 
 function rebuildResponse(result: Extract<PrerenderAttemptRead, { kind: "response" }>): Response {
@@ -203,6 +238,7 @@ function createAttempt(): PrerenderAttemptErrors {
  * is logged and reported at once.
  */
 function keepAttempt(attempt: PrerenderAttemptErrors): void {
+  if (attempt.kept) return;
   attempt.kept = true;
   for (const effect of attempt.keptEffects) effect();
   for (const entry of attempt.deferredLogs) entry.log();
@@ -260,7 +296,8 @@ export async function renderAppPagePrerenderWithRetry(
   const workUnit = workUnitAsyncStorage.getStore();
   const store = workUnit?.type === "prerender" ? workUnit : undefined;
   const work: PrerenderAttemptWork = { cacheReads: new Set() };
-  const restoreMarker = deferPrerenderSpecialErrorMarker(attempt);
+  const restoreMarker = deferPrerenderSpecialErrorMarker();
+  const stopWatchingLiveReads = keepAttemptOnLiveRequestRead(attempt, store);
   let result: PrerenderAttemptResult;
   // The attempt reads and writes the request's state until it is discarded.
   let detachAttempt = () => {};
@@ -270,15 +307,22 @@ export async function renderAppPagePrerenderWithRetry(
     );
     detachAttempt = attemptRun.detach;
     result = await attemptRun.result;
-  } finally {
+  } catch (error) {
     restoreMarker();
+    throw error;
+  } finally {
+    stopWatchingLiveReads();
   }
+  // An attempt a request API read still holds may record a marker until its
+  // read settles, so it records through the attempt until then.
+  if (result.kind === "bailout") void result.rest.then(restoreMarker);
+  else restoreMarker();
 
   // A render that rejected or a document that failed is dropped too, as
   // Next.js ignores a prospective render's rejected result.
   const failure =
     result.kind === "error" ? result : result.kind === "response" ? result.bodyError : undefined;
-  if (!attempt.hasRenderError && !failure) {
+  if ((!attempt.hasRenderError && !failure) || isAttemptKept(attempt, store)) {
     // What the attempt reports from here on, such as a sibling's error after
     // a request API read ended it, is logged and reported at once.
     keepAttempt(attempt);
@@ -321,7 +365,8 @@ export async function renderAppPagePrerenderWithRetry(
  * the request's state alone, and its `"use cache"` reads are waited for
  * before the next render. A request API read in the attempt still reaches
  * the owner: Next.js treats a route whose prospective pass used one as
- * dynamic, without a final pass.
+ * dynamic, without a final pass. Outside a prerender work unit, an attempt
+ * that read the live request is kept (`keepAttemptOnLiveRequestRead`).
  */
 export async function renderWithPrerenderRetry<T>(options: {
   render: () => Promise<T>;
@@ -336,6 +381,7 @@ export async function renderWithPrerenderRetry<T>(options: {
   const runRender = store
     ? () => workUnitAsyncStorage.run(createAttemptCacheStore(store, work), options.render)
     : options.render;
+  const stopWatchingLiveReads = keepAttemptOnLiveRequestRead(attempt, store);
   const attemptRun = runWithDetachableRequestContext(
     async (): Promise<{ value: T } | { error: unknown }> => {
       try {
@@ -345,9 +391,15 @@ export async function renderWithPrerenderRetry<T>(options: {
       }
     },
   );
-  const result = await attemptRun.result;
-  if ("value" in result && !attempt.hasRenderError) {
+  let result: { value: T } | { error: unknown };
+  try {
+    result = await attemptRun.result;
+  } finally {
+    stopWatchingLiveReads();
+  }
+  if (("value" in result && !attempt.hasRenderError) || isAttemptKept(attempt, store)) {
     keepAttempt(attempt);
+    if ("error" in result) throw result.error;
     return result.value;
   }
 

@@ -50,6 +50,7 @@ import {
 } from "../packages/vinext/src/shims/ppr-fallback-shell.js";
 import { makeThenableParams } from "../packages/vinext/src/shims/thenable-params.js";
 import {
+  getRequestExecutionContext,
   runWithExecutionContext,
   type ExecutionContextLike,
   type PrerenderSpecialErrorMarker,
@@ -3909,6 +3910,91 @@ describe("app page dispatch", () => {
       expect(result.loggedErrors).toEqual([]);
     });
 
+    it("drops the special-error marker a held attempt records once the page renders again", async () => {
+      // The prerender server trusts any recorded marker whose status matches
+      // the response, so the discarded attempt's late one must not reach it.
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      const { renderAppPagePrerenderWithRetry } =
+        await import("../packages/vinext/src/server/app-page-prerender-retry.js");
+      const onError = createRscOnErrorHandler({
+        errorContext: {
+          routerKind: "App Router",
+          routePath: "/held",
+          routeType: "render",
+          revalidateReason: undefined,
+        },
+        reportRequestError() {},
+        requestInfo: { path: "/held", method: "GET", headers: {} },
+      });
+      const recorded: PrerenderSpecialErrorMarker[] = [];
+      const executionContext: ExecutionContextLike = {
+        waitUntil() {},
+        recordPrerenderSpecialError(marker) {
+          recorded.push(marker);
+        },
+      };
+      const store: PrerenderStore = {
+        type: "prerender",
+        renderSignal: new AbortController().signal,
+        route: "/held",
+        signalPrerenderBailout() {},
+      };
+      let startSecondRender!: () => void;
+      const secondRenderStarted = new Promise<void>((resolve) => {
+        startSecondRender = resolve;
+      });
+      let staleRecorded!: () => void;
+      const staleMarkerRecorded = new Promise<void>((resolve) => {
+        staleRecorded = resolve;
+      });
+      const kept = { headers: { location: "/kept" }, status: 307 };
+      let renders = 0;
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const response = await runWithExecutionContext(executionContext, () =>
+          workUnitAsyncStorage.run(store, () =>
+            renderAppPagePrerenderWithRetry({
+              async render() {
+                renders += 1;
+                if (renders === 2) {
+                  startSecondRender();
+                  // The discarded attempt records its marker while this
+                  // render runs.
+                  await staleMarkerRecorded;
+                  getRequestExecutionContext()?.recordPrerenderSpecialError?.(kept);
+                  return new Response(null, { status: 307 });
+                }
+                onError(new Error("first render"));
+                const workUnit = workUnitAsyncStorage.getStore();
+                if (workUnit?.type === "prerender") workUnit.signalPrerenderBailout?.("headers()");
+                return new Response(
+                  new ReadableStream<Uint8Array>({
+                    async start(controller) {
+                      await secondRenderStarted;
+                      getRequestExecutionContext()?.recordPrerenderSpecialError?.({
+                        headers: { location: "/stale" },
+                        status: 307,
+                      });
+                      staleRecorded();
+                      controller.close();
+                    },
+                  }),
+                );
+              },
+              resetRenderState() {},
+              routePattern: "/held",
+            }),
+          ),
+        );
+
+        expect(renders).toBe(2);
+        expect(response.status).toBe(307);
+        expect(recorded).toEqual([kept]);
+      } finally {
+        consoleError.mockRestore();
+      }
+    });
+
     it("drops what a held attempt reports once it is discarded, and its request API read", async () => {
       vi.stubEnv("VINEXT_PRERENDER", "1");
       const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -4846,6 +4932,7 @@ describe("app page dispatch", () => {
   describe("Cache Components regeneration errors", () => {
     function createRegenerationOptions(options: {
       failingRenders: (render: number) => boolean;
+      onRender?: (render: number) => void;
       pprRuntime?: CreateDispatchOptionsOverrides["pprRuntime"];
       isrGet?: CreateDispatchOptionsOverrides["isrGet"];
     }) {
@@ -4888,6 +4975,7 @@ describe("app page dispatch", () => {
         pprRuntime: "pprRuntime" in options ? options.pprRuntime : appPagePprRuntime,
         renderToReadableStream(_element, renderOptions) {
           state.renders += 1;
+          options.onRender?.(state.renders);
           if (options.failingRenders(state.renders)) {
             const error = new Error(`render ${state.renders} failed`);
             state.renderedErrors.push(error);
@@ -4999,6 +5087,23 @@ describe("app page dispatch", () => {
       expect(result.isrSet.mock.calls.map(([key]) => key)).toContain("html:/posts/hello");
       expect(result.loggedErrors).toEqual([]);
       expect(result.state.reportedErrors).toEqual([]);
+    });
+
+    it("keeps an on-demand revalidation's first render that read the live request", async () => {
+      // At runtime a request API resolves with the request's own values. A
+      // second render could return what the first read without reading it
+      // again, and be stored as static, so the first render is kept, as a
+      // single render was: dynamic, and not stored.
+      const result = await revalidateOnDemand({
+        failingRenders: (render) => render === 1,
+        onRender(render) {
+          if (render === 1) markDynamicUsage();
+        },
+      });
+
+      expect(result.state.renders).toBe(1);
+      expect(result.isrSet.mock.calls.map(([key]) => key)).not.toContain("html:/posts/hello");
+      expect(result.state.reportedErrors).toEqual([result.state.renderedErrors[0]]);
     });
 
     it("renders an on-demand revalidation once when its first render succeeds", async () => {

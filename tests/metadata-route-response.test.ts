@@ -2,6 +2,7 @@ import {
   headers,
   draftMode,
   getDraftModeCookieHeader,
+  markDynamicUsage,
 } from "../packages/vinext/src/shims/headers.js";
 import { describe, expect, it, vi } from "vite-plus/test";
 import {
@@ -2341,6 +2342,19 @@ describe("metadata route prospective errors under Cache Components", () => {
 
     expect(state.calls).toBe(1);
     expect(await result.response?.text()).toContain("/once");
+  });
+
+  it("keeps an on-demand revalidation's first call that read the live request", async () => {
+    // At runtime a request API resolves with the request's own values. A
+    // second call could return what the first read without reading it
+    // again, and be stored as static, so the first call is kept, as before.
+    const { route, state } = robotsThrowingFirstCall((call) => {
+      if (call === 1) markDynamicUsage();
+    });
+    await expect(revalidateOnDemand(route, { cacheComponents: true })).rejects.toThrow(
+      "BOOM (first call)",
+    );
+    expect(state.calls).toBe(1);
   });
 
   it("calls an on-demand revalidation's route once without Cache Components", async () => {
