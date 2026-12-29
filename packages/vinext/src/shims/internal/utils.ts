@@ -16,7 +16,7 @@ export type NEXT_DATA = {
   autoExport?: boolean;
   isFallback?: boolean;
   dynamicIds?: (string | number)[];
-  err?: { message: string; statusCode: number; name?: string };
+  err?: Error & { statusCode?: number; source?: "server" | "edge-server" };
   isExperimentalCompile?: boolean;
   gsp?: boolean;
   gssp?: boolean;

@@ -157,6 +157,28 @@ export function serializePagesProductionError(): NonNullable<PagesNextDataExtras
   };
 }
 
+const ANSI_ESCAPE_RE = new RegExp(`${String.fromCharCode(27)}\\[[0-?]*[ -/]*[@-~]`, "g");
+
+/**
+ * The development shape of a render error in `__NEXT_DATA__.err`, for the
+ * Pages handler when it serves development (the Cloudflare dev Worker).
+ *
+ * Ported from Next.js: `errorToJSON` in `packages/next/src/server/render.tsx`,
+ * which `serializeError(dev = true)` returns. The Node dev server writes the
+ * same shape with `serializeDevPagesError` in `dev-server.ts`.
+ */
+export function serializePagesDevelopmentError(
+  err: Error,
+): NonNullable<PagesNextDataExtras["err"]> & { digest?: unknown } {
+  return {
+    name: err.name,
+    source: "server",
+    message: err.message.replace(ANSI_ESCAPE_RE, ""),
+    stack: err.stack,
+    digest: (err as Error & { digest?: unknown }).digest,
+  };
+}
+
 export type PagesI18nRenderContext = {
   locale?: string;
   locales?: string[];

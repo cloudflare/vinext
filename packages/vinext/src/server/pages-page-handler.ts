@@ -45,6 +45,7 @@ import { pagesDevCacheControl } from "./pages-dev-cache-control.js";
 import {
   applyPagesPrerenderRevalidateHeader,
   renderPagesPageResponse,
+  serializePagesDevelopmentError,
   serializePagesProductionError,
 } from "./pages-page-response.js";
 import { tracePagesDocumentStream, traceFindPageComponents } from "./pages-execution-tracing.js";
@@ -1221,19 +1222,23 @@ export function createPagesPageHandler(
           // serves a string `Component`), which has none. An edge-runtime
           // page's entry renders its error page without `renderOpts.err`
           // (build/templates/edge-ssr.ts), so that one has none either.
+          // Development prerenders nothing, and its error is errorToJSON
+          // (render.tsx `serializeError(dev = true)`).
           err:
-            err instanceof Error &&
-            !isEdgeRuntime &&
-            !servesPrerenderedPagesStatusDocument({
-              routePattern,
-              renderStatusCode,
-              autoExport: pagesReadiness.autoExport === true,
-              pageModule,
-              appComponent: AppComponent,
-              hasI18n: !!i18nConfig,
-            })
-              ? serializePagesProductionError()
-              : undefined,
+            !(err instanceof Error) || isEdgeRuntime
+              ? undefined
+              : isDev
+                ? serializePagesDevelopmentError(err)
+                : servesPrerenderedPagesStatusDocument({
+                      routePattern,
+                      renderStatusCode,
+                      autoExport: pagesReadiness.autoExport === true,
+                      pageModule,
+                      appComponent: AppComponent,
+                      hasI18n: !!i18nConfig,
+                    })
+                  ? undefined
+                  : serializePagesProductionError(),
           __vinext: {
             ...pagesNextData.__vinext,
             pageModuleUrl,
