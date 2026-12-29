@@ -1167,14 +1167,15 @@ export function createPagesPageHandler(
 
         const PageComponent = pageModule.default as ComponentType | undefined;
         if (!PageComponent) {
-          // Next.js throws here (render.tsx: "The default export is not a
-          // React Component in page"), which fails `next build` for a page it
-          // prerenders.
-          const response = withDevCacheControl(renderErrorResponse("Page has no default export"));
-          return (options?.__notFoundSourcePrerendered ??
-            pagesStaticPathsUsageFailsBuild(pageModule, AppComponent, isEdgeRuntime))
-            ? markPagesPrerenderPageError(response, VINEXT_PRERENDER_PAGE_RENDER_ERROR)
-            : response;
+          // `next build` fails for every page without a default export, before
+          // it decides whether to prerender it (build/utils.ts `isPageStatic`
+          // throws INVALID_DEFAULT_EXPORT, which build/index.ts collects into
+          // "Build optimization failed"), so a getServerSideProps, edge or
+          // getInitialProps page fails it too.
+          return markPagesPrerenderPageError(
+            withDevCacheControl(renderErrorResponse("Page has no default export")),
+            VINEXT_PRERENDER_PAGE_RENDER_ERROR,
+          );
         }
 
         // Next.js answers 405 only for a getStaticProps page (base-server.ts

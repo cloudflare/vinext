@@ -1050,6 +1050,23 @@ describe("createPagesPageHandler — prerender render errors", () => {
     },
   );
 
+  it("marks a missing default export even where next build doesn't prerender the page", async () => {
+    // `next build` checks every page's default export before it decides
+    // whether to prerender it (build/utils.ts `isPageStatic`), so a page a
+    // custom `_app.getInitialProps` opts out of static generation fails it too.
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    const routes = [makeRoute("/missing-default", {})]; // no `default`
+    const handler = createPagesPageHandler(
+      makeOpts({
+        pageRoutes: routes,
+        AppComponent: Object.assign(() => null, { getInitialProps: async () => ({}) }),
+      }),
+    );
+    const res = await handler(makeRequest("/missing-default"), "/missing-default", null, null, null);
+    expect(res.status).toBe(500);
+    expect(res.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("page-render");
+  });
+
   it("marks the plain 500 for a rejected getStaticProps redirect", async () => {
     vi.stubEnv("VINEXT_PRERENDER", "1");
     const route = makeRoute(

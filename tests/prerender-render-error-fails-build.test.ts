@@ -65,9 +65,10 @@ it("fails `vinext build` when a prerendered page throws while it renders (defaul
   // page without segment config (prerendered speculatively), a Pages Router
   // page that its custom 500 page answers, one whose `_app` sent a redirect
   // before it threw, a `dynamic = "error"` page that read a Cloudflare
-  // binding, and both routers' 404 pages.
+  // binding, a Pages page without a default export (even one `next build`
+  // doesn't prerender), and both routers' 404 pages.
   expect(exitCode, `vinext build should fail like next build\n${output}`).not.toBe(0);
-  expect(output).toContain("Prerender failed: 10 routes errored during static generation.");
+  expect(output).toContain("Prerender failed: 11 routes errored during static generation.");
   const failedRoutes = [
     "/force-static",
     "/force-static-suspense",
@@ -77,6 +78,7 @@ it("fails `vinext build` when a prerendered page throws while it renders (defaul
     "/sent-then-throws",
     "/dynamic-error-binding",
     "/force-static-revalidate-zero",
+    "/app-initial-props-no-default",
   ];
   for (const route of failedRoutes) {
     expect(output).toMatch(new RegExp(`\\n\\s+${route}: `));
@@ -96,6 +98,9 @@ it("fails `vinext build` when a prerendered page throws while it renders (defaul
   // opts out of static generation.
   expect(output).not.toMatch(/\n\s+\/edge-throws: /);
   expect(output).not.toMatch(/\n\s+\/app-initial-props-throws: /);
+  // A parallel slot's `revalidate = 0` makes the route dynamic in Next.js, so
+  // its sibling page's render error fails no build.
+  expect(output).not.toMatch(/\n\s+\/slot-revalidate-zero: /);
 }, 120_000);
 
 it("fails a static export when a page without segment config throws while it renders", async () => {

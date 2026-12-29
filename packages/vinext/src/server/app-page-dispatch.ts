@@ -827,14 +827,28 @@ export async function dispatchAppPage<TRoute extends AppPageDispatchRoute>(
 }
 
 /**
- * Whether Next.js bails out of the route's prerender at one of its layouts or
- * its page: one with `dynamic = "force-dynamic"`, or `revalidate = 0` without
+ * Whether Next.js bails out of the route's prerender at one of the segments it
+ * renders: one with `dynamic = "force-dynamic"`, or `revalidate = 0` without
  * force-static in effect from a segment above it or the segment itself
  * (createComponentTreeInternal, as assertAppPageSegmentDefaultExports reads it).
+ * Next.js builds every parallel route's tree too, so a slot's layouts and its
+ * page (or default) count, below the layouts down to the slot's owner.
  */
 function bailsOutOfAppPagePrerender(route: AppPageDispatchRoute): boolean {
+  if (bailsOutOfAppPageSegmentChain([...route.layouts, route.page])) return true;
+  for (const slot of Object.values(route.slots ?? {})) {
+    const ownerLayouts = appPageSlotOwnerLayouts(route, slot);
+    const slotSegments = [slot.layout, ...(slot.configLayouts ?? []), slot.page ?? slot.default];
+    if (bailsOutOfAppPageSegmentChain([...ownerLayouts, ...slotSegments])) return true;
+  }
+  return false;
+}
+
+function bailsOutOfAppPageSegmentChain(
+  modules: readonly (AppPageModule | null | undefined)[],
+): boolean {
   let forceStatic = false;
-  for (const module of [...route.layouts, route.page]) {
+  for (const module of modules) {
     if (!module) continue;
     if (module.dynamic === "force-dynamic") return true;
     // `dynamic = "error"` keeps the force-static it inherits.
@@ -844,6 +858,22 @@ function bailsOutOfAppPagePrerender(route: AppPageDispatchRoute): boolean {
     if (module.revalidate === 0 && !forceStatic) return true;
   }
   return false;
+}
+
+/** The route's layouts from the root down to the one that owns the slot. */
+function appPageSlotOwnerLayouts(
+  route: AppPageDispatchRoute,
+  slot: AppPageDispatchSlot,
+): readonly AppPageModule[] {
+  const positions = route.layoutTreePositions;
+  if (typeof slot.ownerTreePosition === "number" && positions) {
+    const ownerPosition = slot.ownerTreePosition;
+    return route.layouts.filter((_, index) => (positions[index] ?? Infinity) <= ownerPosition);
+  }
+  if (typeof slot.layoutIndex === "number" && slot.layoutIndex >= 0) {
+    return route.layouts.slice(0, slot.layoutIndex + 1);
+  }
+  return route.layouts;
 }
 
 /**
