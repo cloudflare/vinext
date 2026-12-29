@@ -52,4 +52,96 @@ test.describe("next/image", () => {
     await expect.poll(() => styleColor("img2")).toBe("");
     await expect.poll(() => styleColor("img1")).toBe("transparent");
   });
+
+  test("suppresses redundant preloads after load when sizes shrinks, but still preloads on quality/src/loader changes", async ({
+    page,
+    request,
+  }) => {
+    // Ported from Next.js: test/e2e/next-image-new/preload-sizes/preload-sizes.test.ts
+    const ssrRes = await request.get("/nextjs-compat/image-preload-sizes");
+    expect(ssrRes.status()).toBe(200);
+    const ssrHtml = await ssrRes.text();
+    expect(ssrHtml).toMatch(/<link[^>]*rel="preload"[^>]*as="image"[^>]*imagesizes="100vw"/i);
+
+    await page.goto("/nextjs-compat/image-preload-sizes");
+    await waitForAppRouterHydration(page);
+
+    const image = page.locator("#preload-img");
+    await expect
+      .poll(async () =>
+        image.evaluate(
+          (el) => el instanceof HTMLImageElement && el.complete && el.naturalWidth > 0,
+        ),
+      )
+      .toBe(true);
+
+    const extraImageRequests: string[] = [];
+    page.on("request", (req) => {
+      if (req.url().includes("/_next/image")) {
+        extraImageRequests.push(req.url());
+      }
+    });
+
+    await page.locator("#shrink-sizes").click();
+    await expect(image).toHaveAttribute("sizes", "33vw");
+    // Give Chromium a brief tick to verify no redundant preload hint or fetch fires.
+    await page.waitForTimeout(200);
+
+    expect(await page.locator('link[rel="preload"][as="image"][imagesizes="33vw"]').count()).toBe(
+      0,
+    );
+    expect(extraImageRequests).toEqual([]);
+
+    // Changing quality removes the loaded candidate from srcSet -> new preload emitted.
+    await page.locator("#change-quality").click();
+    await expect
+      .poll(async () =>
+        page.locator('link[rel="preload"][as="image"][imagesrcset*="q=50"]').count(),
+      )
+      .toBeGreaterThan(0);
+
+    // Changing src -> new preload emitted.
+    await page.locator("#change-src").click();
+    await expect
+      .poll(async () =>
+        page
+          .locator('link[rel="preload"][as="image"][imagesrcset*="get-image-props-dark.png"]')
+          .count(),
+      )
+      .toBeGreaterThan(0);
+
+    // Custom loader: shrinking sizes does not emit a redundant preload, while switching loader does.
+    await page.locator("#use-relative-loader").click();
+    await expect
+      .poll(async () =>
+        image.evaluate(
+          (el) =>
+            el instanceof HTMLImageElement &&
+            el.complete &&
+            el.naturalWidth > 0 &&
+            el.currentSrc.includes("/image-fill-sizes-100vw.png?w=1000"),
+        ),
+      )
+      .toBe(true);
+
+    await page.locator("#shrink-sizes").click();
+    await expect(image).toHaveAttribute("sizes", "33vw");
+    await page.waitForTimeout(200);
+    expect(
+      await page
+        .locator(
+          'link[rel="preload"][as="image"][href*="/image-fill-sizes-100vw.png?w=1000"][imagesizes="33vw"]',
+        )
+        .count(),
+    ).toBe(0);
+
+    await page.locator("#switch-relative-loader").click();
+    await expect
+      .poll(async () =>
+        page
+          .locator('link[rel="preload"][as="image"][href*="/image-fill-sizes-100vw.png?v=2"]')
+          .count(),
+      )
+      .toBeGreaterThan(0);
+  });
 });
