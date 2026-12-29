@@ -810,17 +810,40 @@ export async function dispatchAppPage<TRoute extends AppPageDispatchRoute>(
   } else {
     response = await options.pprRuntime.run(options.pprFallbackShell, dispatch);
   }
-  // Next.js never prerenders a route its segment config makes dynamic
-  // (force-dynamic, or revalidate = 0), so its render error fails no build.
+  // Next.js leaves an edge runtime page to runtime, and bails out of a
+  // prerender at a segment its config makes dynamic, so their render errors
+  // fail no build.
   if (
     response.status >= 500 &&
+    process.env.VINEXT_PRERENDER === "1" &&
+    options.isStaticGenerationEdgeRuntime !== true &&
     options.dynamicConfig !== "force-dynamic" &&
-    options.revalidateSeconds !== 0
+    !bailsOutOfAppPagePrerender(options.route)
   ) {
     response = markAppPagePrerenderRenderError(response);
   }
 
   return options.isRscRequest ? response : traceResponseStart(response);
+}
+
+/**
+ * Whether Next.js bails out of the route's prerender at one of its layouts or
+ * its page: one with `dynamic = "force-dynamic"`, or `revalidate = 0` without
+ * force-static in effect from a segment above it or the segment itself
+ * (createComponentTreeInternal, as assertAppPageSegmentDefaultExports reads it).
+ */
+function bailsOutOfAppPagePrerender(route: AppPageDispatchRoute): boolean {
+  let forceStatic = false;
+  for (const module of [...route.layouts, route.page]) {
+    if (!module) continue;
+    if (module.dynamic === "force-dynamic") return true;
+    // `dynamic = "error"` keeps the force-static it inherits.
+    if (typeof module.dynamic === "string" && module.dynamic !== "error") {
+      forceStatic = module.dynamic === "force-static";
+    }
+    if (module.revalidate === 0 && !forceStatic) return true;
+  }
+  return false;
 }
 
 /**

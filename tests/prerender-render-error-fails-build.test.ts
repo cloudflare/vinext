@@ -58,6 +58,7 @@ it("fails `vinext build` when a prerendered page throws while it renders (defaul
   expect(output).toContain("boom from not-found render");
   expect(output).toContain("boom from pages 404 render");
   expect(output).toContain("boom from speculative page render");
+  expect(output).toContain("boom from force-static page with revalidate = 0");
   expect(output).toContain('Error occurred prerendering page "/dynamic-error-binding"');
   // ...and, as in `next build`, the build fails for each of them: a static
   // page, one whose error follows its shell, a generateStaticParams path, a
@@ -66,7 +67,7 @@ it("fails `vinext build` when a prerendered page throws while it renders (defaul
   // before it threw, a `dynamic = "error"` page that read a Cloudflare
   // binding, and both routers' 404 pages.
   expect(exitCode, `vinext build should fail like next build\n${output}`).not.toBe(0);
-  expect(output).toContain("Prerender failed: 9 routes errored during static generation.");
+  expect(output).toContain("Prerender failed: 10 routes errored during static generation.");
   const failedRoutes = [
     "/force-static",
     "/force-static-suspense",
@@ -75,6 +76,7 @@ it("fails `vinext build` when a prerendered page throws while it renders (defaul
     "/pages-throws",
     "/sent-then-throws",
     "/dynamic-error-binding",
+    "/force-static-revalidate-zero",
   ];
   for (const route of failedRoutes) {
     expect(output).toMatch(new RegExp(`\\n\\s+${route}: `));
@@ -89,6 +91,11 @@ it("fails `vinext build` when a prerendered page throws while it renders (defaul
   // leaves it to runtime, like a binding read.
   expect(output).toContain("Cloudflare waitUntil is unavailable during build-time prerendering.");
   expect(output).not.toMatch(/\n\s+\/speculative-wait-until: /);
+  // Pages `next build` doesn't prerender fail no build for their errors: an
+  // edge runtime page, and a Pages page that a custom `_app`'s getInitialProps
+  // opts out of static generation.
+  expect(output).not.toMatch(/\n\s+\/edge-throws: /);
+  expect(output).not.toMatch(/\n\s+\/app-initial-props-throws: /);
 }, 120_000);
 
 it("fails a static export when a page without segment config throws while it renders", async () => {

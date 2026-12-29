@@ -1162,11 +1162,12 @@ export function createPagesPageHandler(
         const PageComponent = pageModule.default as ComponentType | undefined;
         if (!PageComponent) {
           // Next.js throws here (render.tsx: "The default export is not a
-          // React Component in page"), which fails `next build`.
-          return markPagesPrerenderPageError(
-            withDevCacheControl(renderErrorResponse("Page has no default export")),
-            VINEXT_PRERENDER_PAGE_RENDER_ERROR,
-          );
+          // React Component in page"), which fails `next build` for a page it
+          // prerenders.
+          const response = withDevCacheControl(renderErrorResponse("Page has no default export"));
+          return pagesStaticPathsUsageFailsBuild(pageModule, AppComponent, isEdgeRuntime)
+            ? markPagesPrerenderPageError(response, VINEXT_PRERENDER_PAGE_RENDER_ERROR)
+            : response;
         }
 
         // Next.js answers 405 only for a getStaticProps page (base-server.ts
@@ -1890,15 +1891,21 @@ export function createPagesPageHandler(
         await reportSsrError(e);
 
         // A render error marks whatever answers it, so the prerender fails
-        // the build for this page. A data-method error that `next build`
+        // the build for this page, when `next build` prerenders it (off the
+        // edge runtime, with no getServerSideProps and no getInitialProps of
+        // its own or a custom `_app`'s). A data-method error that `next build`
         // rejects keeps its own mark, which fails a static export too.
+        const prerenderedByNextBuild = pagesStaticPathsUsageFailsBuild(
+          pageModule,
+          AppComponent,
+          isEdgeRuntime,
+        );
         const pageErrorKind =
-          e instanceof PagesStaticPathsUsageError &&
-          pagesStaticPathsUsageFailsBuild(pageModule, AppComponent, isEdgeRuntime)
+          e instanceof PagesStaticPathsUsageError
             ? VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR
             : VINEXT_PRERENDER_PAGE_RENDER_ERROR;
         const markPageError = (response: Response) =>
-          markPagesPrerenderPageError(response, pageErrorKind);
+          prerenderedByNextBuild ? markPagesPrerenderPageError(response, pageErrorKind) : response;
 
         // Next.js keeps a response `_app` or `_document` already sent for a
         // getStaticProps page and only reports the error. A build prerender
