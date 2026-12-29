@@ -27,7 +27,9 @@ import {
   runStaticParamsCheckDetached,
   runWithDetachedDynamicUsage,
   setHeadersContext,
+  setRequestRoutePattern,
 } from "vinext/shims/headers";
+import { UNDERSCORE_NOT_FOUND_ROUTE } from "vinext/shims/constants";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
 import {
   closeAfterResponse,
@@ -48,7 +50,6 @@ import {
   setCurrentFetchRevalidate,
   setCurrentForceDynamicFetchDefault,
   setCurrentFetchSoftTags,
-  setRefreshStaleFetchesInForeground,
 } from "vinext/shims/fetch-cache";
 import type { AppOutgoingElements } from "./app-elements.js";
 import type { AppPagePprFallbackCacheShell } from "./app-ppr-fallback-shell.js";
@@ -63,11 +64,7 @@ import {
 } from "./app-page-boundary.js";
 import { getDefaultHttpAccessFallbackModule } from "./default-http-access-fallback-modules.js";
 import { isAppClientReference } from "./app-render-dependency.js";
-import {
-  patternToNextRoute,
-  routePattern as filesystemRoutePattern,
-} from "../routing/route-pattern.js";
-import { isInvisibleSegment } from "../routing/utils.js";
+import { patternToNextRoute } from "../routing/route-pattern.js";
 import {
   resolveAppPageSpecialErrorStoredHeaders,
   buildAppPageSpecialErrorResponse,
@@ -82,6 +79,7 @@ import { resolveAppPageMethodResponse } from "./app-page-method.js";
 import { isAppPageStaticEligible } from "./app-segment-config.js";
 import {
   appPageInterceptRouteName,
+  appPageInterceptRoutePattern,
   resolveAppPageInterceptSegmentConfig,
   type AppPageInterceptSegmentConfig,
 } from "./app-page-intercept-segment-config.js";
@@ -667,6 +665,8 @@ async function runAppPageRevalidationContext<
     renderRoute: string;
     rootParams?: RootParams;
     routePattern: string;
+    /** The route cache-scope errors name, when it isn't `routePattern`. */
+    cacheScopeRoutePattern?: string;
     routeSegments: readonly string[];
     setNavigationContext: DispatchAppPageOptions<AppPageDispatchRoute>["setNavigationContext"];
   },
@@ -687,14 +687,15 @@ async function runAppPageRevalidationContext<
     currentForceDynamicFetchDefault: options.dynamicConfig === "force-dynamic",
     executionContext: getRequestExecutionContext(),
     rootParams: options.rootParams ?? null,
-    unstableCacheRevalidation: "foreground",
+    // The route cache-scope errors name, as Next.js restores its work store's.
+    routePattern: options.cacheScopeRoutePattern ?? options.routePattern,
+    cacheRevalidationMode: "foreground",
   });
 
   const revalidation = runWithRequestContext(requestContext, () =>
     runInPageRenderScope(options.renderRoute, () =>
       runInWorkStoreScope(async () => {
         ensureFetchPatch();
-        setRefreshStaleFetchesInForeground(process.env.VINEXT_PRERENDER === "1");
         setCurrentFetchSoftTags(buildAppPageTags(options.cleanPathname, [], options.routeSegments));
         options.setNavigationContext({
           pathname: options.displayPathname ?? options.cleanPathname,
@@ -894,11 +895,8 @@ async function withResolvedIntercept<TRoute extends AppPageDispatchRoute>(
     // The interception renders below the source's root layout.
     rootParamNames: configRoute.rootParamNames ?? [],
     routeSegments: config.routeSegments,
-    // Next.js renders an interception as its own page, and names it as
-    // normalizeAppPath does: without groups and slots, with the marker.
-    staticParamsRoutePattern: filesystemRoutePattern(
-      config.routeSegments.filter((segment) => !isInvisibleSegment(segment)).join("/"),
-    ),
+    // Next.js renders an interception as its own page, and names it so.
+    staticParamsRoutePattern: appPageInterceptRoutePattern(config),
   };
   if (interceptState.kind === "source-route") {
     return { ...options, interceptState, interceptStaticParams };
@@ -1056,15 +1054,24 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       },
     );
   };
+  const isRouteTreeOrLoadingShellPrefetch =
+    options.renderMode === APP_RSC_RENDER_MODE_PREFETCH_EMPTY ||
+    options.renderMode === APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL;
+  // Without PPR, a route-tree prefetch and a loading-shell prefetch stop short
+  // of the page, as Next.js's walkTreeWithFlightRouterState() sends only the
+  // router state for one and createComponentTreeInternal() stops at the
+  // loading boundary for the other. A page without a default export doesn't
+  // fail them: only the navigation that follows reaches it. Both bailouts are
+  // gated on !isRoutePPREnabled, so with cacheComponents they reach the page.
+  const rendersPage = !isRouteTreeOrLoadingShellPrefetch || options.pprRuntime !== undefined;
   // Dev and the build's prerender build the page's tree anyway, which throws
-  // Next.js's "The default export is not a React Component" error for it,
-  // except for the prefetches that stop short of the page (see
-  // buildPageElements).
+  // Next.js's "The default export is not a React Component" error for it (see
+  // buildPageElements), except for the prefetches above, whose tree leaves
+  // the page out. Other renders that reach the page answer with a 500.
   const checksSegmentDefaultExports =
-    (process.env.NODE_ENV === "development" || isPrerender) &&
-    options.renderMode !== APP_RSC_RENDER_MODE_PREFETCH_EMPTY &&
-    options.renderMode !== APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL;
-  if (options.hasPageModule && !options.hasPageDefaultExport && !checksSegmentDefaultExports) {
+    (process.env.NODE_ENV === "development" || isPrerender) && !isRouteTreeOrLoadingShellPrefetch;
+  const respondsWithoutPageDefaultExport = rendersPage && !checksSegmentDefaultExports;
+  if (options.hasPageModule && !options.hasPageDefaultExport && respondsWithoutPageDefaultExport) {
     return respondWithoutPageDefaultExport();
   }
 
@@ -1340,6 +1347,10 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
               ) ?? patternToNextRoute(revalidationTarget.route.pattern),
             rootParams: revalidationRootParams,
             routePattern: revalidationTarget.route.pattern,
+            // An interception regenerates as its own page, as it renders.
+            ...(revalidationTarget.interceptOpts && options.interceptStaticParams
+              ? { cacheScopeRoutePattern: options.interceptStaticParams.staticParamsRoutePattern }
+              : {}),
             routeSegments: revalidationTarget.route.routeSegments,
             setNavigationContext: options.setNavigationContext,
           },
@@ -1587,6 +1598,9 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
         });
       }
       setRootParams(null);
+      // Cache-scope errors in the root not-found name Next.js's `/_not-found`
+      // page, not the rejected one.
+      setRequestRoutePattern(UNDERSCORE_NOT_FOUND_ROUTE);
       setHeadersContext(requestHeadersContext);
       setCurrentFetchSoftTags([]);
       setCurrentFetchCacheMode(null);
@@ -1734,7 +1748,10 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     AppPageElement
   >({
     async buildPageElement(interceptRoute, interceptParams, interceptOpts, interceptSearchParams) {
-      if (!checksSegmentDefaultExports && rendersInterceptPageWithoutDefaultExport(interceptOpts)) {
+      if (
+        respondsWithoutPageDefaultExport &&
+        rendersInterceptPageWithoutDefaultExport(interceptOpts)
+      ) {
         interceptPageHasNoDefaultExport = true;
         return null;
       }
@@ -1773,6 +1790,11 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
         interceptOpts,
       );
       if (interceptRootParams) setRootParams(interceptRootParams);
+      // Next.js renders the interception as its own page, so cache-scope
+      // errors in it name the intercepting route, not the target.
+      if (options.interceptStaticParams) {
+        setRequestRoutePattern(options.interceptStaticParams.staticParamsRoutePattern);
+      }
       try {
         return await options.buildPageElement(
           interceptRoute,
@@ -1898,10 +1920,15 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     return interceptResult.response;
   }
   if (
-    !checksSegmentDefaultExports &&
+    respondsWithoutPageDefaultExport &&
     rendersInterceptPageWithoutDefaultExport(interceptResult.interceptOpts)
   ) {
     return respondWithoutPageDefaultExport();
+  }
+  // An interception of the matched route renders it with the interception's
+  // tree, which Next.js renders as the intercepting route's own page.
+  if (interceptResult.interceptOpts && options.interceptStaticParams) {
+    setRequestRoutePattern(options.interceptStaticParams.staticParamsRoutePattern);
   }
 
   // A route that renders as an interception's source renders under the

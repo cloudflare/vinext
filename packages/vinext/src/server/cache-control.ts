@@ -21,6 +21,18 @@ const STALE_REVALIDATE_CACHE_CONTROL = "s-maxage=0, stale-while-revalidate";
 
 export const NO_STORE_CACHE_CONTROL = "no-store, must-revalidate";
 
+/**
+ * The policy Next.js sends on every development document and RSC / data
+ * response. A browser reuses a stored response for a history navigation
+ * without revalidating it, so anything storable would let a back navigation
+ * restore a page from before the latest edit. Development static assets are
+ * not covered: they stay revalidatable.
+ *
+ * Next.js: `app-page-runtime.ts`, `pages-handler.ts` (`routeModule.isDev`),
+ * test/development/dev-cache-control/dev-cache-control.test.ts
+ */
+export const DEV_DOCUMENT_CACHE_CONTROL = "no-store";
+
 const SHARED_CACHE_DIRECTIVE_RE = /(?:^|,)\s*s-maxage\s*=/i;
 export function shouldUseNextDeployCacheControl(): boolean {
   return process.env.VINEXT_NEXT_DEPLOY_CACHE_CONTROL === "1";

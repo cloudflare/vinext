@@ -1,0 +1,5 @@
+{
+  "name": "app-prefetch-no-default-export-fixture",
+  "private": true,
+  "type": "module"
+}

@@ -479,6 +479,14 @@ export function middleware(request: NextRequest) {
     return NextResponse.rewrite(new URL("/404", request.url), { request: { headers } });
   }
 
+  // Rebuilds the request headers without the flight headers. Next.js keeps
+  // them anyway (server/web/adapter.ts: "Flight headers are not overridable /
+  // removable").
+  if (url.pathname === "/flight-header-override") {
+    const headers = new Headers({ "x-from-middleware": "rebuilt" });
+    return NextResponse.next({ request: { headers } });
+  }
+
   if (url.pathname === "/header-override-delete") {
     const headers = new Headers(request.headers);
     headers.delete("authorization");

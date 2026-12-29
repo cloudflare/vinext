@@ -1592,7 +1592,7 @@ describe("App Router integration", () => {
     // can detect it and navigate. Match Next.js's encoding: the NEXT_REDIRECT
     // digest is serialized as part of the React error chunk. The URL is only
     // in the digest: the error's message is exactly "NEXT_REDIRECT".
-    expect(text).toContain("NEXT_REDIRECT;;%2Fabout");
+    expect(text).toContain("NEXT_REDIRECT;replace;/about;307;");
   });
 
   it("permanentRedirect() from Server Component returns 200 + flight payload for RSC navigations", async () => {
@@ -1606,7 +1606,44 @@ describe("App Router integration", () => {
     // The digest preserves the 308 status code so the client knows it's a
     // permanent redirect. Mirrors Next.js's `redirect()` vs
     // `permanentRedirect()` distinction in the flight payload encoding.
-    expect(text).toContain("NEXT_REDIRECT;replace;%2Fabout;308");
+    expect(text).toContain("NEXT_REDIRECT;replace;/about;308;");
+  });
+
+  // Libraries such as next-safe-action carry a copy of Next.js's
+  // isRedirectError, which reads the digest's five parts
+  // (`NEXT_REDIRECT;<type>;<url>;<status>;`), and rethrow only what it accepts.
+  // Next.js: packages/next/src/client/components/redirect.ts and
+  // redirect-error.ts.
+  it("redirect() is recognized by a copy of Next.js's isRedirectError in a render", async () => {
+    const res = await fetch(`${baseUrl}/redirect-error-copy-test?render=1`, {
+      redirect: "manual",
+    });
+    expect(res.status).toBe(307);
+    expect(new URL(res.headers.get("location")!, baseUrl).pathname).toBe("/about");
+  });
+
+  it("redirect() is recognized by a copy of Next.js's isRedirectError in a Server Action, with type push", async () => {
+    const html = await (await fetch(`${baseUrl}/redirect-error-copy-test`)).text();
+    const actionId = [...html.matchAll(/name="\$ACTION_ID_([^"]+)"/g)]
+      .map((match) => match[1])
+      .find((id) => id.endsWith("#safeRedirectAction"));
+    expect(actionId).toBeDefined();
+    const res = await fetch(`${baseUrl}/redirect-error-copy-test`, {
+      method: "POST",
+      headers: {
+        Accept: "text/x-component",
+        "Content-Type": "text/plain;charset=UTF-8",
+        "Next-Action": actionId!,
+        Origin: baseUrl,
+      },
+      body: "[]",
+      redirect: "manual",
+    });
+    await res.body?.cancel();
+    expect({
+      redirect: res.headers.get("x-action-redirect"),
+      type: res.headers.get("x-action-redirect-type"),
+    }).toEqual({ redirect: "/about", type: "push" });
   });
 
   // Ported from Next.js:
@@ -1624,7 +1661,7 @@ describe("App Router integration", () => {
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toContain("text/x-component");
     const text = await res.text();
-    expect(text).toContain("NEXT_REDIRECT;;%2Fabout");
+    expect(text).toContain("NEXT_REDIRECT;replace;/about;307;");
   });
 
   it("redirect() from generateMetadata returns an HTML refresh for SSR document requests", async () => {
@@ -2225,12 +2262,13 @@ describe("App Router integration", () => {
     expect(ts1![2]).not.toBe(ts2![2]);
   });
 
-  it("non-force-dynamic pages do not set no-store", async () => {
+  // Next.js sends exactly no-store on every development page response,
+  // whatever its segment config.
+  // https://github.com/vercel/next.js/blob/canary/test/development/dev-cache-control/dev-cache-control.test.ts
+  it("non-force-dynamic pages send the development no-store", async () => {
     const res = await fetch(`${baseUrl}/about`);
     expect(res.status).toBe(200);
-    const cacheControl = res.headers.get("cache-control");
-    // Normal pages should not have no-store
-    expect(cacheControl).toBeNull();
+    expect(res.headers.get("cache-control")).toBe("no-store");
   });
 
   it("classes a document dynamic when a Client Component calls noStore() during SSR", async () => {
@@ -2243,7 +2281,7 @@ describe("App Router integration", () => {
     expect(html).toContain('"initialCacheKind":"dynamic"');
   });
 
-  it("export const dynamic = 'force-static' sets long-lived Cache-Control", async () => {
+  it("export const dynamic = 'force-static' renders as static", async () => {
     const res = await fetch(`${baseUrl}/static-test`);
     expect(res.status).toBe(200);
 
@@ -2251,9 +2289,8 @@ describe("App Router integration", () => {
     expect(html).toContain("Force Static Page");
     expect(html).toContain('data-testid="static-test-page"');
 
-    // force-static should set s-maxage for indefinite caching
-    const cacheControl = res.headers.get("cache-control");
-    expect(cacheControl).toContain("s-maxage=31536000");
+    // Treated as static, but a development response is never stored.
+    expect(res.headers.get("cache-control")).toBe("no-store");
     expect(res.headers.get("x-vinext-cache")).toBe("STATIC");
   });
 
@@ -2274,9 +2311,8 @@ describe("App Router integration", () => {
     const html = await res.text();
     expect(html).toContain("Error Dynamic Page");
     expect(html).toContain('data-testid="error-dynamic-page"');
-    // Should be treated as static — long-lived cache
-    const cacheControl = res.headers.get("cache-control");
-    expect(cacheControl).toContain("s-maxage=31536000");
+    // Treated as static, but a development response is never stored.
+    expect(res.headers.get("cache-control")).toBe("no-store");
     expect(res.headers.get("x-vinext-cache")).toBe("STATIC");
   });
 
@@ -2453,7 +2489,7 @@ describe("App Router integration", () => {
     );
   });
 
-  it("export const revalidate sets ISR Cache-Control header", async () => {
+  it("export const revalidate page sends the development no-store", async () => {
     const res = await fetch(`${baseUrl}/revalidate-test`);
     expect(res.status).toBe(200);
 
@@ -2461,32 +2497,34 @@ describe("App Router integration", () => {
     expect(html).toContain("ISR Revalidate Page");
     expect(html).toContain('data-testid="revalidate-test-page"');
 
-    // revalidate=60 should set s-maxage=60 on first request (cache MISS)
-    const cacheControl = res.headers.get("cache-control");
-    expect(cacheControl).toContain("s-maxage=60");
-    expect(cacheControl).toContain("stale-while-revalidate");
+    // A development response is never stored, whatever its revalidate period.
+    expect(res.headers.get("cache-control")).toBe("no-store");
   });
 
   it("keeps a revalidate page that imports CSS cacheable", async () => {
     // React's dev build serializes element props as debug info, which calls
-    // `searchParams.then`. That must not count as the page reading it.
+    // `searchParams.then`. That must not count as the page reading it. The
+    // development Cache-Control is always no-store, so the RSC payload's
+    // pending stale time, which a render that read the request omits, shows
+    // the classification.
     const res = await fetch(`${baseUrl}/nextjs-compat/revalidate-css-module`);
     expect(res.status).toBe(200);
     expect(await res.text()).toContain('data-testid="revalidate-css-module"');
+    expect(res.headers.get("cache-control")).toBe("no-store");
 
-    const cacheControl = res.headers.get("cache-control");
-    expect(cacheControl).toContain("s-maxage=60");
-    expect(cacheControl).toContain("stale-while-revalidate");
+    const rsc = await fetchRsc(baseUrl, "/nextjs-compat/revalidate-css-module");
+    await rsc.arrayBuffer();
+    expect(rsc.status).toBe(200);
+    expect(rsc.headers.get("cache-control")).toBe("no-store");
+    expect(rsc.headers.get("x-vinext-stale-time-pending")).toBe("1");
   });
 
-  it("applies revalidate exported from a layout to child pages", async () => {
+  // tests/app-segment-config.test.ts covers the revalidate period a layout sets.
+  it("renders a child page of a layout that exports revalidate", async () => {
     const res = await fetch(`${baseUrl}/layout-segment-config/revalidate`);
     expect(res.status).toBe(200);
     expect(await res.text()).toContain('data-testid="layout-segment-config-revalidate"');
-
-    const cacheControl = res.headers.get("cache-control");
-    expect(cacheControl).toContain("s-maxage=30");
-    expect(cacheControl).toContain("stale-while-revalidate");
+    expect(res.headers.get("cache-control")).toBe("no-store");
   });
 
   it("applies dynamic = 'force-dynamic' exported from a layout to child pages", async () => {

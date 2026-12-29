@@ -1,4 +1,5 @@
-import { describe, it, expect, vi } from "vite-plus/test";
+import { afterEach, describe, it, expect, vi } from "vite-plus/test";
+import { CloudflareCdnCacheAdapter } from "../packages/cloudflare/src/cache/cdn-adapter.runtime.js";
 import {
   runPagesRequest,
   wrapMiddlewareWithBasePath,
@@ -6,7 +7,15 @@ import {
   type MiddlewareResult,
   type PagesRenderOptions,
 } from "../packages/vinext/src/server/pages-request-pipeline.js";
-import { MIDDLEWARE_SKIP_HEADER } from "../packages/vinext/src/server/headers.js";
+import {
+  MIDDLEWARE_SKIP_HEADER,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+  VINEXT_PRERENDER_RESUMED_ROUTE_HEADER,
+  VINEXT_PRERENDER_REWRITTEN_HEADER,
+  VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER,
+  VINEXT_ROUTE_MISS_HEADER,
+  VINEXT_SPECIAL_ERROR_STATUS_HEADER,
+} from "../packages/vinext/src/server/headers.js";
 import {
   DefaultCdnCacheAdapter,
   setCdnCacheAdapter,
@@ -111,6 +120,36 @@ describe("missing static assets after routing", () => {
     expect(result.response.status).toBe(404);
     expect(result.response.headers.get("cache-control")).toContain("no-store");
   });
+  // Next.js's router-server.ts renders /404 for a document outside the
+  // basePath, which the development server sends with `no-store` over a
+  // next.config Cache-Control. A subresource keeps the never-cache policy.
+  it.each([
+    ["the render adapter", true, undefined, "no-store"],
+    ["the dev intent path", false, undefined, "no-store"],
+    ["a subresource", true, "image", "private, no-cache, no-store, max-age=0, must-revalidate"],
+  ])(
+    "sends a development 404 outside basePath with its Cache-Control (%s)",
+    async (_name, render, dest, expected) => {
+      const result = await runPagesRequest(
+        makeRequest("/outside", dest ? { "sec-fetch-dest": dest } : undefined),
+        baseDeps({
+          isDev: true,
+          basePath: "/app",
+          hadBasePath: false,
+          configHeaders: [
+            {
+              source: "/:path*",
+              headers: [{ key: "Cache-Control", value: "public, max-age=3600" }],
+            },
+          ],
+          renderPage: render ? makeRenderPage() : undefined,
+        }),
+      );
+      if (result.type !== "response") throw new Error("expected response");
+      expect(result.response.status).toBe(404);
+      expect(result.response.headers.get("cache-control")).toBe(expected);
+    },
+  );
   it.each([false, true])(
     "preserves terminal middleware 404s (render adapter: %s)",
     async (render) => {
@@ -503,6 +542,35 @@ describe("middleware", () => {
     expect(result.response.headers.get("x-mw-seen")).toBe("1");
   });
 
+  // router-server.ts's 404 case sets its never-cache policy after middleware,
+  // and with middleware answers the data request before /404 renders, so the
+  // development `no-store` the deferred miss carries doesn't apply.
+  it("sends a development deferred data 404 with middleware the never-cache policy", async () => {
+    const result = await runPagesRequest(
+      makeRequest("/_next/data/stale/journal.json"),
+      baseDeps({
+        isDev: true,
+        hasMiddleware: true,
+        dataNotFoundResponse: new Response("{}", {
+          status: 404,
+          headers: { "cache-control": "no-store" },
+        }),
+        isDataReq: true,
+        isDataRequest: true,
+        runMiddleware: makeMiddleware({
+          continue: true,
+          responseHeaders: [["cache-control", "public, max-age=3600"]],
+        }),
+      }),
+    );
+
+    if (result.type !== "response") throw new Error("expected response");
+    expect(result.response.status).toBe(404);
+    expect(result.response.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+  });
+
   // Next.js routes a stale data URL through middleware to router-server.ts's
   // 404 case, which reads `Sec-Fetch-Dest` from the request as middleware
   // left it (`isNonHtmlSecFetchDest()`), and sets its status and content type
@@ -564,14 +632,15 @@ describe("middleware", () => {
   // handleRSCRequest (base-server.ts) sets before middleware and again on the
   // render pass, so an override that removes or adds `RSC` doesn't make the
   // RSC request a subresource 404. The render still sees the header as
-  // middleware left it.
+  // middleware left it. Middleware can only remove `RSC` under
+  // `skipProxyUrlNormalize`; otherwise Next.js re-adds the flight headers.
   it.each([
     ["removes RSC", { RSC: "1" }, false, null, true, "<html>404</html>"],
     ["adds RSC", {}, true, "1", undefined, "<html>404</html>"],
     ["leaves RSC out", {}, false, null, undefined, "Not Found"],
   ])(
     "classifies a /404 rewrite by the RSC header before or after middleware (%s)",
-    async (_name, rscHeader, addsRsc, renderedRsc, isRscRequest, body) => {
+    async (name, rscHeader, addsRsc, renderedRsc, isRscRequest, body) => {
       // A /404 render a response-stage cache stored, with the page handler's marker.
       const renderPage = vi.fn(
         async (_request: Request, _url: string, _options?: PagesRenderOptions) =>
@@ -584,6 +653,7 @@ describe("middleware", () => {
         makeRequest("/mw-override-404", { ...rscHeader, "Sec-Fetch-Dest": "image" }),
         baseDeps({
           hasMiddleware: true,
+          skipProxyUrlNormalize: name === "removes RSC",
           runMiddleware: makeMiddleware({
             continue: true,
             rewriteUrl: "/404",
@@ -605,6 +675,57 @@ describe("middleware", () => {
       if (result.type !== "response") return;
       expect(result.response.status).toBe(404);
       await expect(result.response.text()).resolves.toBe(body);
+    },
+  );
+
+  // Next.js re-adds the request's flight headers to a non-empty request-header
+  // override (server/web/adapter.ts: "Flight headers are not overridable /
+  // removable so they are applied at the end"), except under
+  // `skipProxyUrlNormalize`, where middleware sees them and its override
+  // applies as given.
+  it.each([
+    ["keeps", false, "1", "1"],
+    ["applies the override to", true, null, null],
+  ])(
+    "%s flight headers in a middleware request-header override (skipProxyUrlNormalize: %s)",
+    async (_name, skipProxyUrlNormalize, renderedRsc, renderedPrefetch) => {
+      const renderPage = makeRenderPage();
+      const result = await runPagesRequest(
+        makeRequest("/flight", {
+          RSC: "1",
+          "Next-Router-Prefetch": "1",
+          Authorization: "Bearer secret",
+        }),
+        baseDeps({
+          hasMiddleware: true,
+          skipProxyUrlNormalize,
+          runMiddleware: makeMiddleware({
+            continue: true,
+            responseHeaders: [
+              ["x-middleware-override-headers", "x-from-middleware"],
+              ["x-middleware-request-x-from-middleware", "rebuilt"],
+              ["x-mw-seen", "1"],
+            ],
+          }),
+          matchPageRoute: vi
+            .fn()
+            .mockReturnValue({ route: { isDynamic: false, pattern: "/flight" } }),
+          renderPage,
+        }),
+      );
+      expect(renderPage).toHaveBeenCalledTimes(1);
+      const [rendered] = renderPage.mock.calls[0];
+      expect(rendered.headers.get("rsc")).toBe(renderedRsc);
+      expect(rendered.headers.get("next-router-prefetch")).toBe(renderedPrefetch);
+      expect(rendered.headers.get("x-from-middleware")).toBe("rebuilt");
+      expect(rendered.headers.get("authorization")).toBeNull();
+      expect(result.type).toBe("response");
+      if (result.type !== "response") return;
+      // Middleware's ordinary response header still applies, and its
+      // request-header protocol stays internal.
+      expect(result.response.headers.get("x-mw-seen")).toBe("1");
+      expect(result.response.headers.get("x-middleware-override-headers")).toBeNull();
+      expect(result.response.headers.get("x-middleware-request-rsc")).toBeNull();
     },
   );
 
@@ -1040,6 +1161,36 @@ describe("middleware", () => {
     expect(result.response.headers.get("content-type")).toContain("application/json");
     expect(result.response.headers.get("x-nextjs-matched-path")).toBe("/unknown");
     expect(await result.response.text()).toBe("{}");
+  });
+
+  // Next.js's router-server.ts sets its never-cache 404 policy, then answers
+  // the middleware data soft miss before any page renders, so the development
+  // `no-store` of a rendered page never reaches it.
+  it("sends a development middleware data miss with the never-cache policy", async () => {
+    const result = await runPagesRequest(
+      makeRequest("/unknown"),
+      baseDeps({
+        isDev: true,
+        isDataReq: true,
+        isDataRequest: true,
+        hasMiddleware: true,
+        runMiddleware: makeMiddleware({
+          continue: true,
+          responseHeaders: new Headers({ "cache-control": "public, max-age=3600" }),
+        }),
+        matchPageRoute: vi.fn().mockReturnValue(null),
+        renderPage: vi.fn(
+          async () =>
+            new Response("not found", { status: 404, headers: { "cache-control": "no-store" } }),
+        ),
+      }),
+    );
+
+    if (result.type !== "response") throw new Error("expected response");
+    expect(await result.response.text()).toBe("{}");
+    expect(result.response.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
   });
 
   it("keeps data misses as JSON 404 when generated wiring provides a no-op middleware", async () => {
@@ -1714,6 +1865,151 @@ describe("external proxy", () => {
       }).toEqual({ cacheControl: "public, max-age=60", ...expected });
     },
   );
+
+  // The build's Pages prerender takes x-vinext-prerender-rewritten: "0" as the
+  // page's own render for this exact URL and writes it as a static page, so a
+  // proxied upstream can't set it or vinext's other internal response markers,
+  // as next.config headers and middleware can't.
+  it.each(["beforeFiles", "afterFiles", "fallback", "middleware"] as const)(
+    "drops vinext's internal response markers from a %s external rewrite's upstream during prerender",
+    async (rewrite) => {
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      try {
+        const destination = "https://upstream.example/";
+        const configRewrite = [{ source: "/proxy-me", destination }];
+        const result = await runPagesRequest(
+          makeRequest("/proxy-me"),
+          baseDeps({
+            configRewrites: {
+              beforeFiles: rewrite === "beforeFiles" ? configRewrite : [],
+              afterFiles: rewrite === "afterFiles" ? configRewrite : [],
+              fallback: rewrite === "fallback" ? configRewrite : [],
+            },
+            matchPageRoute: () => null,
+            renderPage: makeRenderPage(404, "not found"),
+            proxyExternal: async () =>
+              new Response("upstream html", {
+                headers: {
+                  "content-type": "text/html",
+                  "x-upstream-header": "1",
+                  [VINEXT_PRERENDER_RENDER_ERROR_HEADER]: "pages-data-methods",
+                  [VINEXT_PRERENDER_REWRITTEN_HEADER]: "0",
+                  [VINEXT_PRERENDER_RESUMED_ROUTE_HEADER]: "/proxy-me",
+                  [VINEXT_SPECIAL_ERROR_STATUS_HEADER]: "404",
+                  [VINEXT_ROUTE_MISS_HEADER]: "1",
+                  [VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER]: "1",
+                },
+              }),
+            ...(rewrite === "middleware"
+              ? { runMiddleware: makeMiddleware({ rewriteUrl: destination }) }
+              : {}),
+          }),
+        );
+
+        expect(result.type).toBe("response");
+        if (result.type !== "response") return;
+        expect(await result.response.text()).toBe("upstream html");
+        expect(result.response.headers.get("x-upstream-header")).toBe("1");
+        expect(
+          [
+            VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+            VINEXT_PRERENDER_REWRITTEN_HEADER,
+            VINEXT_PRERENDER_RESUMED_ROUTE_HEADER,
+            VINEXT_SPECIAL_ERROR_STATUS_HEADER,
+            VINEXT_ROUTE_MISS_HEADER,
+            VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER,
+          ].filter((name) => result.response.headers.has(name)),
+        ).toEqual([]);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
+  it("drops vinext's internal response markers middleware stages on its external rewrite during prerender", async () => {
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    try {
+      const result = await runPagesRequest(
+        makeRequest("/proxy-me"),
+        baseDeps({
+          proxyExternal: async () => new Response("upstream html"),
+          runMiddleware: makeMiddleware({
+            rewriteUrl: "https://upstream.example/",
+            responseHeaders: new Headers({
+              "x-mw-response-header": "1",
+              [VINEXT_PRERENDER_RENDER_ERROR_HEADER]: "pages-data-methods",
+              [VINEXT_PRERENDER_REWRITTEN_HEADER]: "0",
+              [VINEXT_PRERENDER_RESUMED_ROUTE_HEADER]: "/proxy-me",
+              [VINEXT_SPECIAL_ERROR_STATUS_HEADER]: "404",
+              [VINEXT_ROUTE_MISS_HEADER]: "1",
+              [VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER]: "1",
+            }),
+          }),
+        }),
+      );
+
+      expect(result.type).toBe("response");
+      if (result.type !== "response") return;
+      expect(await result.response.text()).toBe("upstream html");
+      expect(result.response.headers.get("x-mw-response-header")).toBe("1");
+      expect(
+        [
+          VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+          VINEXT_PRERENDER_REWRITTEN_HEADER,
+          VINEXT_PRERENDER_RESUMED_ROUTE_HEADER,
+          VINEXT_SPECIAL_ERROR_STATUS_HEADER,
+          VINEXT_ROUTE_MISS_HEADER,
+          VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER,
+        ].filter((name) => result.response.headers.has(name)),
+      ).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("drops vinext's internal response markers a config header stages on a middleware external rewrite during prerender", async () => {
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    try {
+      const result = await runPagesRequest(
+        makeRequest("/proxy-me"),
+        baseDeps({
+          configHeaders: [
+            {
+              source: "/proxy-me",
+              headers: [
+                { key: "x-config-header", value: "1" },
+                { key: VINEXT_PRERENDER_RENDER_ERROR_HEADER, value: "pages-data-methods" },
+                { key: VINEXT_PRERENDER_REWRITTEN_HEADER, value: "0" },
+                { key: VINEXT_PRERENDER_RESUMED_ROUTE_HEADER, value: "/proxy-me" },
+                { key: VINEXT_SPECIAL_ERROR_STATUS_HEADER, value: "404" },
+                { key: VINEXT_ROUTE_MISS_HEADER, value: "1" },
+                { key: VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER, value: "1" },
+              ],
+            },
+          ],
+          proxyExternal: async () => new Response("upstream html"),
+          runMiddleware: makeMiddleware({ rewriteUrl: "https://upstream.example/" }),
+        }),
+      );
+
+      expect(result.type).toBe("response");
+      if (result.type !== "response") return;
+      expect(await result.response.text()).toBe("upstream html");
+      expect(result.response.headers.get("x-config-header")).toBe("1");
+      expect(
+        [
+          VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+          VINEXT_PRERENDER_REWRITTEN_HEADER,
+          VINEXT_PRERENDER_RESUMED_ROUTE_HEADER,
+          VINEXT_SPECIAL_ERROR_STATUS_HEADER,
+          VINEXT_ROUTE_MISS_HEADER,
+          VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER,
+        ].filter((name) => result.response.headers.has(name)),
+      ).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 });
 
 // 9. beforeFiles rewrite with external URL → {type:"response"} from proxy
@@ -3998,5 +4294,104 @@ describe("wrapMiddlewareWithBasePath", () => {
     const wrapped = wrapMiddlewareWithBasePath(runMiddleware, "/root", true);
     await wrapped(makeRequest("/"), null, { isDataRequest: false });
     expect(runMiddleware.mock.calls[0][0].url).toBe("http://localhost/root");
+  });
+});
+
+// The development policies of early responses go through the CDN adapter, so
+// a cacheable provider-specific header that next.config or middleware staged,
+// which outranks Cache-Control at the edge, doesn't survive them.
+describe("development early responses with CDN-scoped cache headers", () => {
+  afterEach(() => setCdnCacheAdapter(new DefaultCdnCacheAdapter()));
+
+  const NEVER_CACHE = "private, no-cache, no-store, max-age=0, must-revalidate";
+  const cdnConfigHeaders = [
+    {
+      source: "/:path*",
+      headers: [
+        { key: "Cache-Control", value: "public, max-age=3600" },
+        { key: "CDN-Cache-Control", value: "public, max-age=3600" },
+        { key: "Cloudflare-CDN-Cache-Control", value: "public, max-age=3600" },
+      ],
+    },
+  ];
+  const expectNoCdnPolicy = (response: Response): void => {
+    expect(response.headers.get("cdn-cache-control")).toBeNull();
+    expect(response.headers.get("cloudflare-cdn-cache-control")).toBeNull();
+  };
+
+  it("clears them on a 404 outside basePath", async () => {
+    setCdnCacheAdapter(new CloudflareCdnCacheAdapter());
+    const result = await runPagesRequest(
+      makeRequest("/outside"),
+      baseDeps({
+        isDev: true,
+        basePath: "/app",
+        hadBasePath: false,
+        // Only a `basePath: false` rule matches outside the basePath.
+        configHeaders: cdnConfigHeaders.map((rule) => ({ ...rule, basePath: false as const })),
+        renderPage: makeRenderPage(),
+      }),
+    );
+    if (result.type !== "response") throw new Error("expected response");
+    expect(result.response.status).toBe(404);
+    expect(result.response.headers.get("cache-control")).toBe("no-store");
+    expectNoCdnPolicy(result.response);
+  });
+
+  // The deferred miss is answered before next.config headers are staged, so
+  // only middleware's headers reach it.
+  it("clears them on a deferred data 404 with middleware", async () => {
+    setCdnCacheAdapter(new CloudflareCdnCacheAdapter());
+    const result = await runPagesRequest(
+      makeRequest("/_next/data/stale/journal.json"),
+      baseDeps({
+        isDev: true,
+        hasMiddleware: true,
+        dataNotFoundResponse: new Response("{}", {
+          status: 404,
+          headers: { "cache-control": "no-store" },
+        }),
+        isDataReq: true,
+        isDataRequest: true,
+        runMiddleware: makeMiddleware({
+          continue: true,
+          responseHeaders: [
+            ["cdn-cache-control", "public, max-age=60"],
+            ["cloudflare-cdn-cache-control", "public, max-age=60"],
+          ],
+        }),
+      }),
+    );
+    if (result.type !== "response") throw new Error("expected response");
+    expect(result.response.status).toBe(404);
+    expect(result.response.headers.get("cache-control")).toBe(NEVER_CACHE);
+    expectNoCdnPolicy(result.response);
+  });
+
+  it("clears them on a middleware data soft miss", async () => {
+    setCdnCacheAdapter(new CloudflareCdnCacheAdapter());
+    const result = await runPagesRequest(
+      makeRequest("/unknown"),
+      baseDeps({
+        isDev: true,
+        isDataReq: true,
+        isDataRequest: true,
+        hasMiddleware: true,
+        configHeaders: cdnConfigHeaders,
+        runMiddleware: makeMiddleware({
+          continue: true,
+          responseHeaders: new Headers({ "cdn-cache-control": "public, max-age=60" }),
+        }),
+        matchPageRoute: vi.fn().mockReturnValue(null),
+        renderPage: vi.fn(
+          async () =>
+            new Response("not found", { status: 404, headers: { "cache-control": "no-store" } }),
+        ),
+      }),
+    );
+    if (result.type !== "response") throw new Error("expected response");
+    expect(await result.response.text()).toBe("{}");
+    expect(result.response.headers.get("cache-control")).toBe(NEVER_CACHE);
+    expectNoCdnPolicy(result.response);
   });
 });

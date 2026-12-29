@@ -1519,6 +1519,8 @@ importers:
 
   tests/fixtures/app-cache-components-route-handler-errors: {}
 
+  tests/fixtures/app-cache-components-route-handlers: {}
+
   tests/fixtures/app-cache-components-segment-config: {}
 
   tests/fixtures/app-cache-components-static: {}
@@ -1568,6 +1570,10 @@ importers:
 
   tests/fixtures/app-dynamic-root-404-path: {}
 
+  tests/fixtures/app-global-error-layout-error: {}
+
+  tests/fixtures/app-global-error-with-style-import: {}
+
   tests/fixtures/app-isr-post-shell-error: {}
 
   tests/fixtures/app-layout-error: {}
@@ -1602,6 +1608,10 @@ importers:
         version: 1.10.0(@opentelemetry/api@1.9.1)(@types/node@25.9.2)(@vitest/coverage-istanbul@5.1.2(vitest@5.1.2))(@vitest/ui@5.1.2(vitest@5.1.2))(esbuild@0.28.2)(jiti@2.7.0)(msw@2.14.6(@types/node@25.9.2)(typescript@7.0.2))(playwright@1.63.0)(sass@1.100.0)(tsx@4.21.1)(typescript@7.0.2)(yaml@2.9.0)
 
   tests/fixtures/app-ppr-fallback-shell: {}
+
+  tests/fixtures/app-prefetch-no-default-export: {}
+
+  tests/fixtures/app-prerender-404-forged-cache-life: {}
 
   tests/fixtures/app-prerender-error-output: {}
 
@@ -1840,6 +1850,8 @@ importers:
         version: 1.10.0(@opentelemetry/api@1.9.1)(@types/node@25.9.2)(@vitest/coverage-istanbul@5.1.2(vitest@5.1.2))(@vitest/ui@5.1.2(vitest@5.1.2))(esbuild@0.28.2)(jiti@2.7.0)(msw@2.14.6(@types/node@25.9.2)(typescript@7.0.2))(playwright@1.63.0)(sass@1.100.0)(tsx@4.21.1)(typescript@7.0.2)(yaml@2.9.0)
 
   tests/fixtures/cf-pages-cjs-package-scope: {}
+
+  tests/fixtures/cf-pages-dev-cache-control: {}
 
   tests/fixtures/cf-pages-font-lazy: {}
 
