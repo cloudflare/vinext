@@ -371,53 +371,38 @@ export async function runAppRouteHandler(
   ) {
     return runAppRouteHandlerOnce(options);
   }
-  const [{ renderWithPrerenderRetry }, { discardCollectedFetchTags, discardFetchDedupeEntries }] =
-    await Promise.all([
-      import("./app-page-prerender-retry.js"),
-      import("vinext/shims/fetch-cache"),
-    ]);
-  const restoreRenderState = captureRenderAttemptState();
-  // A first call that read the request is kept, even when it throws: in
-  // Next.js that read aborts the prospective pass, and the route is dynamic
-  // without a final pass. Calling the handler again could return what the
-  // first call read, kept in module state, without reading it, as static.
-  let calls = 0;
-  let firstCallReadRequest = false;
-  const outcome = await renderWithPrerenderRetry<
-    { result: RunAppRouteHandlerResult } | { requestReadError: unknown }
-  >({
-    async render() {
-      const isFirstCall = calls++ === 0;
-      try {
-        const result = await runAppRouteHandlerOnce(
-          isFirstCall
-            ? {
-                ...options,
-                markDynamicUsage() {
-                  firstCallReadRequest = true;
-                  options.markDynamicUsage();
-                },
-              }
-            : options,
-        );
-        return { result };
-      } catch (error) {
-        if (isFirstCall && firstCallReadRequest) return { requestReadError: error };
-        throw error;
-      }
+  const [
+    { renderWithPrerenderRetry },
+    {
+      discardCollectedFetchTags,
+      discardFetchDedupeEntries,
+      getCurrentFetchRevalidate,
+      setCurrentFetchRevalidate,
     },
+  ] = await Promise.all([
+    import("./app-page-prerender-retry.js"),
+    import("vinext/shims/fetch-cache"),
+  ]);
+  const restoreRenderState = captureRenderAttemptState();
+  const fetchRevalidate = getCurrentFetchRevalidate();
+  return renderWithPrerenderRetry({
+    render: () => runAppRouteHandlerOnce(options),
+    // A call that read the request or made an uncached fetch is kept, even
+    // when it throws: calling the handler again could return what it got,
+    // kept in module state, without fetching or reading it, as static.
+    keepOnDynamicUsage: true,
     resetRenderState() {
       restoreRenderState();
-      // The route's tags and cache life are the kept call's alone, and it
-      // fetches anew rather than reusing the discarded call's fetches.
+      // The route's tags, cache life and fetch revalidate are the kept call's
+      // alone, and it fetches anew rather than reusing the discarded call's
+      // fetches.
       _consumeRequestScopedCacheLife();
       discardCollectedFetchTags();
       discardFetchDedupeEntries();
+      setCurrentFetchRevalidate(fetchRevalidate);
     },
     routePattern: options.routePattern ?? new URL(options.request.url).pathname,
   });
-  if ("requestReadError" in outcome) throw outcome.requestReadError;
-  return outcome.result;
 }
 
 async function runAppRouteHandlerOnce(

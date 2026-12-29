@@ -104,6 +104,17 @@ describe("cacheComponents prospective render errors (standard build)", () => {
     expect(fs.existsSync(path.join(outDir, "routes/request-read.route"))).toBe(false);
   });
 
+  it("leaves dynamic a route handler whose first call makes an uncached fetch before it throws", () => {
+    const result = routes.find((r) => r.route === "/routes/no-store-fetch");
+    expect(result).toMatchObject({ status: "skipped", reason: "dynamic" });
+    expect(fs.existsSync(path.join(outDir, "routes/no-store-fetch.route"))).toBe(false);
+  });
+
+  it("doesn't store a metadata route whose first call makes an uncached fetch before it throws", () => {
+    expect(routes.find((r) => r.route === "/manifest.webmanifest")?.status).not.toBe("rendered");
+    expect(fs.existsSync(path.join(outDir, "manifest.webmanifest.route"))).toBe(false);
+  });
+
   it("prerenders a metadata route whose first call throws", () => {
     expect(routes.find((r) => r.route === "/sitemap.xml")).toMatchObject({ status: "rendered" });
     expect(fs.readFileSync(path.join(outDir, "sitemap.xml.route"), "utf8")).toContain(

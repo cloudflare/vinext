@@ -624,6 +624,56 @@ describe("unified-request-context", () => {
     });
   });
   describe("runWithDetachableRequestContext", () => {
+    it("detaches a nested scope's inherited request after the attempt cleared it", async () => {
+      // A nested scope copies the context it starts in. The attempt can clear
+      // or replace the request's headers context before it is discarded, as a
+      // page render's cleanup does, so the copy still holds the live one.
+      const liveHeadersContext = { headers: new Headers({ "x-secret": "s" }), cookies: new Map() };
+      let readAfterDetach: (() => unknown) | undefined;
+      await runWithRequestContext(
+        createRequestContext({ headersContext: liveHeadersContext }),
+        async () => {
+          const attempt = runWithDetachableRequestContext(() => {
+            void runWithUnifiedStateMutation(
+              (ctx) => {
+                ctx.serverContext = null;
+              },
+              () => {
+                readAfterDetach = bindRequestContext(() => getRequestContext().headersContext);
+              },
+            );
+            getRequestContext().headersContext = null;
+          });
+          attempt.detach({ hideRequest: { draftModeEnabled: false } });
+        },
+      );
+
+      expect(readAfterDetach?.()).not.toBe(liveHeadersContext);
+    });
+
+    it("keeps a headers context a nested scope set itself after the attempt is detached", async () => {
+      const ownHeadersContext = { headers: new Headers({ "x-own": "1" }), cookies: new Map() };
+      let readAfterDetach: (() => unknown) | undefined;
+      await runWithRequestContext(
+        createRequestContext({ headersContext: { headers: new Headers(), cookies: new Map() } }),
+        async () => {
+          const attempt = runWithDetachableRequestContext(() =>
+            runWithUnifiedStateMutation(
+              (ctx) => {
+                ctx.headersContext = ownHeadersContext;
+              },
+              () => {
+                readAfterDetach = bindRequestContext(() => getRequestContext().headersContext);
+              },
+            ),
+          );
+          attempt.detach({ hideRequest: { draftModeEnabled: false } });
+        },
+      );
+
+      expect(readAfterDetach?.()).toBe(ownHeadersContext);
+    });
+
     it("detaches a nested scope another module instance opened", async () => {
       // Vite's RSC and SSR environments load separate copies of this module,
       // sharing the request context through a global slot. A nested scope the

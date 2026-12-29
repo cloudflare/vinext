@@ -1130,6 +1130,10 @@ export function setCurrentFetchCacheMode(mode: FetchCacheMode | null): void {
   _getState().currentFetchCacheMode = mode;
 }
 
+export function getCurrentFetchRevalidate(): number | null {
+  return _getState().currentFetchRevalidate;
+}
+
 export function setCurrentFetchRevalidate(revalidate: number | null): void {
   _getState().currentFetchRevalidate = revalidate;
 }

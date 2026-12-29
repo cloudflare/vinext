@@ -443,6 +443,8 @@ export function runWithUnifiedStateMutation<T>(
   // the parent so the child shares it instead of latching a copy of its own.
   ensureRenderDynamicLatch(parentCtx);
   const childCtx = { ...parentCtx };
+  const detachable = _detachableScopes.get(parentCtx);
+  const beforeMutate = detachable ? pickDetachedFields(childCtx) : null;
   // NOTE: This is a shallow clone. Object/array fields (afterContext, pendingSetCookies,
   // serverInsertedHTMLCallbacks, currentRequestTags, ssrHeadChildren,
   // pendingCdnTagInvalidations), Set
@@ -464,34 +466,82 @@ export function runWithUnifiedStateMutation<T>(
   // UnifiedRequestContext: when adding a new reference-typed field, add it
   // here too and verify callers still follow the replace-not-mutate rule.
   mutate(childCtx);
-  const detachable = _detachableAncestors.get(parentCtx);
-  if (!detachable) return _als.run(childCtx, fn);
-  // In a detachable context, the nested scope follows its detachment: what it
-  // inherited and the detached copy replaced, it reads from the copy.
+  if (!detachable || !beforeMutate) return _als.run(childCtx, fn);
+  // In a detachable context, the nested scope follows its detachment. A
+  // field it inherited from the detachable context and still holds, it reads
+  // from the detached copy, even when the context replaced or cleared that
+  // field before it was detached. Other references the copy replaced, it
+  // reads from the copy too.
+  const inherited = new Map<string, unknown>();
+  for (const field of _detachedFields) {
+    const parentInherits =
+      detachable.inherited === null ||
+      (detachable.inherited.has(field) && detachable.inherited.get(field) === beforeMutate[field]);
+    if (parentInherits && childCtx[field] === beforeMutate[field]) {
+      inherited.set(field, childCtx[field]);
+    }
+  }
+  const { detachments } = detachable;
   const followingCtx = new Proxy(childCtx, {
-    get: (child, key) => followDetachedReference(Reflect.get(child, key), detachable),
+    get: (child, key) => {
+      const value: unknown = Reflect.get(child, key);
+      const detached = detachments[0]?.detached;
+      if (
+        detached &&
+        typeof key === "string" &&
+        inherited.has(key) &&
+        inherited.get(key) === value
+      ) {
+        return Reflect.get(detached, key);
+      }
+      return followDetachedReference(value, detachments);
+    },
   });
-  _detachableAncestors.set(followingCtx, detachable);
+  _detachableScopes.set(followingCtx, { detachments, inherited });
   return _als.run(followingCtx, fn);
 }
 
-/**
- * A detachable context's detachment: each reference of the request's context
- * that the detached copy replaced, mapped to the copy's. `null` until then.
- */
-type RequestContextDetachment = { replaced: Map<unknown, unknown> | null };
+function pickDetachedFields(ctx: UnifiedRequestContext): Record<string, unknown> {
+  const picked: Record<string, unknown> = {};
+  for (const field of _detachedFields) picked[field] = ctx[field];
+  return picked;
+}
 
 /**
- * The detachments of the detachable contexts a context runs in, innermost
- * first, for contexts inside one: detachable contexts and their nested scopes.
- * On `globalThis`, like the ALS, so that every module instance (the RSC and
- * SSR environments load their own) sees what another registered.
+ * A detachable context's detachment: the detached copy, and each reference of
+ * the request's context that the copy replaced, mapped to the copy's. `null`
+ * until then.
  */
-const _DETACHABLE_ANCESTORS_KEY = Symbol.for("vinext.unifiedRequestContext.detachableAncestors");
-const _detachableAncestors = (_g[_DETACHABLE_ANCESTORS_KEY] ??= new WeakMap<
+type RequestContextDetachment = {
+  detached: UnifiedRequestContext | null;
+  replaced: Map<unknown, unknown> | null;
+};
+
+/**
+ * A context inside a detachable one: a detachable context itself, or one of
+ * its nested scopes.
+ */
+type DetachableScope = {
+  /** The detachments of the detachable contexts it runs in, innermost first. */
+  detachments: readonly RequestContextDetachment[];
+  /**
+   * For a nested scope, the detached fields it inherited from the innermost
+   * detachable context, with their values then. `null` for the detachable
+   * context, which reads them live.
+   */
+  inherited: ReadonlyMap<string, unknown> | null;
+};
+
+/**
+ * The detachable scopes, by context. On `globalThis`, like the ALS, so that
+ * every module instance (the RSC and SSR environments load their own) sees
+ * what another registered.
+ */
+const _DETACHABLE_SCOPES_KEY = Symbol.for("vinext.unifiedRequestContext.detachableScopes");
+const _detachableScopes = (_g[_DETACHABLE_SCOPES_KEY] ??= new WeakMap<
   UnifiedRequestContext,
-  readonly RequestContextDetachment[]
->()) as WeakMap<UnifiedRequestContext, readonly RequestContextDetachment[]>;
+  DetachableScope
+>()) as WeakMap<UnifiedRequestContext, DetachableScope>;
 
 function followDetachedReference(
   value: unknown,
@@ -555,8 +605,8 @@ export function runWithDetachableRequestContext<T>(fn: () => T): {
   if (!parentCtx) return { result: fn(), detach() {} };
   ensureRenderDynamicLatch(parentCtx);
   let target: UnifiedRequestContext = parentCtx;
-  const outer = _detachableAncestors.get(parentCtx) ?? [];
-  const detachment: RequestContextDetachment = { replaced: null };
+  const outer = _detachableScopes.get(parentCtx)?.detachments ?? [];
+  const detachment: RequestContextDetachment = { detached: null, replaced: null };
   const ctx = new Proxy(parentCtx, {
     get: (_parent, key) => followDetachedReference(Reflect.get(target, key), outer),
     set: (_parent, key, value) => Reflect.set(target, key, value),
@@ -604,9 +654,10 @@ export function runWithDetachableRequestContext<T>(fn: () => T): {
       }
     }
     detachment.replaced = replaced;
+    detachment.detached = detached;
     target = detached;
   };
-  _detachableAncestors.set(ctx, [detachment, ...outer]);
+  _detachableScopes.set(ctx, { detachments: [detachment, ...outer], inherited: null });
   return { result: _als.run(ctx, fn), detach };
 }
 

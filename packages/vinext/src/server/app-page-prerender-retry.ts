@@ -396,6 +396,14 @@ export async function renderWithPrerenderRetry<T>(options: {
   /** Puts back the request state a discarded attempt changed. */
   resetRenderState: () => void;
   routePattern: string;
+  /**
+   * Keeps an attempt that used a dynamic API, such as a request read or an
+   * uncached fetch, inside a prerender work unit too, for an App Route: in
+   * Next.js that use aborts the prospective pass, and the route is dynamic
+   * without a final pass (`prerenderToResponse` in
+   * route-modules/app-route/module.ts).
+   */
+  keepOnDynamicUsage?: boolean;
 }): Promise<T> {
   const attempt = createAttempt();
   const workUnit = workUnitAsyncStorage.getStore();
@@ -404,7 +412,10 @@ export async function renderWithPrerenderRetry<T>(options: {
   const runRender = store
     ? () => workUnitAsyncStorage.run(createAttemptCacheStore(store, work), options.render)
     : options.render;
-  const stopWatchingLiveReads = keepAttemptOnLiveRequestRead(attempt, store);
+  // An App Route's attempt is kept on any dynamic API use, as an attempt
+  // outside a prerender work unit is.
+  const keepOnDynamicStore = options.keepOnDynamicUsage === true ? undefined : store;
+  const stopWatchingLiveReads = keepAttemptOnLiveRequestRead(attempt, keepOnDynamicStore);
   const attemptRun = runWithDetachableRequestContext(
     async (): Promise<{ value: T } | { error: unknown }> => {
       try {
@@ -420,7 +431,10 @@ export async function renderWithPrerenderRetry<T>(options: {
   } finally {
     stopWatchingLiveReads();
   }
-  if (("value" in result && !attempt.hasRenderError) || isAttemptKept(attempt, store)) {
+  if (
+    ("value" in result && !attempt.hasRenderError) ||
+    isAttemptKept(attempt, keepOnDynamicStore)
+  ) {
     keepAttempt(attempt);
     if ("error" in result) throw result.error;
     return result.value;

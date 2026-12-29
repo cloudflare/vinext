@@ -45,7 +45,9 @@ import {
   discardCollectedFetchTags,
   discardFetchDedupeEntries,
   ensureFetchPatch,
+  getCurrentFetchRevalidate,
   getCollectedFetchTags,
+  setCurrentFetchRevalidate,
   setCurrentFetchSoftTags,
 } from "vinext/shims/fetch-cache";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
@@ -772,15 +774,21 @@ function withMetadataRoutePrerenderRetry<T>(
     }
     const { renderWithPrerenderRetry } = await import("./app-page-prerender-retry.js");
     const restoreRenderState = captureRenderAttemptState();
+    const fetchRevalidate = getCurrentFetchRevalidate();
     return renderWithPrerenderRetry({
       render,
+      // A call that read the request or made an uncached fetch is kept, even
+      // when it throws, as for any App Route.
+      keepOnDynamicUsage: true,
       resetRenderState() {
         restoreRenderState();
-        // The route's tags and cache life are the kept call's alone, and it
-        // fetches anew rather than reusing the discarded call's fetches.
+        // The route's tags, cache life and fetch revalidate are the kept
+        // call's alone, and it fetches anew rather than reusing the discarded
+        // call's fetches.
         _consumeRequestScopedCacheLife();
         discardCollectedFetchTags();
         discardFetchDedupeEntries();
+        setCurrentFetchRevalidate(fetchRevalidate);
       },
       routePattern: route.servedUrl,
     });
