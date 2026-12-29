@@ -146,14 +146,28 @@ export function collectLiteralRequires(code: string, id: string): LiteralRequire
 
 // Import and export declarations: the module syntax by which Node's syntax
 // detection, and plugin-rsc's CommonJS transform (through es-module-lexer),
-// read a file without an explicit format as an ES module.
+// read a file without an explicit format as an ES module. A type-only one
+// (`import type`, `export type`, `export interface`, or an import of types
+// only) doesn't count: Vite's TypeScript transform erases it before any
+// CommonJS converter sees the file.
 function isModuleDeclaration(node: ESTree.Node): boolean {
-  return (
-    node.type === "ImportDeclaration" ||
-    node.type === "ExportNamedDeclaration" ||
-    node.type === "ExportDefaultDeclaration" ||
-    node.type === "ExportAllDeclaration"
-  );
+  switch (node.type) {
+    case "ImportDeclaration":
+      return (
+        node.importKind !== "type" &&
+        (node.specifiers.length === 0 ||
+          node.specifiers.some(
+            (specifier) => specifier.type !== "ImportSpecifier" || specifier.importKind !== "type",
+          ))
+      );
+    case "ExportNamedDeclaration":
+    case "ExportAllDeclaration":
+      return node.exportKind !== "type";
+    case "ExportDefaultDeclaration":
+      return true;
+    default:
+      return false;
+  }
 }
 
 /**

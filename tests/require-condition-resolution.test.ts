@@ -352,6 +352,32 @@ describe("vinext:require-condition-resolution", () => {
     expect(await getTransform(plugin)(code, "/app/node_modules/dependency/index.js")).toBeNull();
   });
 
+  // Vite's TypeScript transform erases type-only declarations before any
+  // CommonJS converter sees the file, so they aren't module syntax.
+  it("rewrites a TypeScript module whose only module syntax is type-only", async () => {
+    const resolve = vi.fn(async (_specifier: string, _importer: string, isRequire: boolean) =>
+      isRequire ? "/app/node_modules/library/index.cjs" : "/app/node_modules/library/index.mjs",
+    );
+    const plugin = createPlugin(
+      resolve,
+      () => true,
+      () => true,
+      undefined,
+      () => true,
+    );
+    const code = [
+      `import type { Options } from "./types";`,
+      `import { type Helper } from "./helper";`,
+      `export type Result = Options;`,
+      `export interface Shape {}`,
+      `const library: Helper = require("library");`,
+      `module.exports = { library, file: __filename };`,
+    ].join("\n");
+
+    const result = await getTransform(plugin)(code, "/app/node_modules/dependency/index.ts");
+    expect(result?.code).toContain('require("/app/node_modules/library/index.cjs")');
+  });
+
   // The converters there hoist a require() inside a function to the module's
   // top, so a module that throws can't stand in for it: the call throws
   // Node's error where it runs, and imports nothing.
