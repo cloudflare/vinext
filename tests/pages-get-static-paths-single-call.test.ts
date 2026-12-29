@@ -48,7 +48,8 @@ describe.each<Case>([
     // destination's getStaticPaths again.
     // `/chain/rest-listed`, listed by `chain/[...rest]`, matches the
     // `fallback: false` `chain/[slug]` first, which must not call its
-    // getStaticPaths for it. The path past it is left to runtime, as before.
+    // getStaticPaths for it. Like `next build`, the build stores it as
+    // `chain/[...rest]`'s render.
     // `invalid/[[...slug]]` lists an entry without its `slug` key, which the
     // build must not treat as listed, so `/invalid` isn't rendered. Next.js
     // fails the build on that entry (build/static-paths/pages.ts), so its
@@ -67,9 +68,10 @@ describe.each<Case>([
       "rewrite-after",
       "rewrite-to",
     ],
-    unrendered: ["/rewrite-before/a", "/rewrite-after/a", "/chain/rest-listed", "/invalid"],
+    unrendered: ["/rewrite-before/a", "/rewrite-after/a", "/invalid"],
     paths: [
       "/chain/slug-listed",
+      "/chain/rest-listed",
       LONG_PATH,
       "/rewrite-to/a",
       "/posts/a",
@@ -95,9 +97,10 @@ describe.each<Case>([
       "rewrite-after",
       "rewrite-to",
     ],
-    unrendered: ["/rewrite-before/a", "/rewrite-after/a", "/chain/rest-listed"],
+    unrendered: ["/rewrite-before/a", "/rewrite-after/a"],
     paths: [
       "/chain/slug-listed",
+      "/chain/rest-listed",
       "/posts/a",
       "/posts/b",
       "/root-string",
@@ -135,8 +138,15 @@ describe.each<Case>([
     hybrid,
     cloudflare: true,
     pages: ["chain-slug", "chain-rest", "posts", "root-string"],
-    unrendered: ["/chain/rest-listed"],
-    paths: ["/chain/slug-listed", "/posts/a", "/posts/b", "/root-string", "/root-string/x"],
+    unrendered: [],
+    paths: [
+      "/chain/slug-listed",
+      "/chain/rest-listed",
+      "/posts/a",
+      "/posts/b",
+      "/root-string",
+      "/root-string/x",
+    ],
   })),
 ])(
   "$name: Pages prerender getStaticPaths",
