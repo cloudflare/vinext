@@ -810,7 +810,13 @@ export async function dispatchAppPage<TRoute extends AppPageDispatchRoute>(
   } else {
     response = await options.pprRuntime.run(options.pprFallbackShell, dispatch);
   }
-  if (response.status >= 500) {
+  // Next.js never prerenders a route its segment config makes dynamic
+  // (force-dynamic, or revalidate = 0), so its render error fails no build.
+  if (
+    response.status >= 500 &&
+    options.dynamicConfig !== "force-dynamic" &&
+    options.revalidateSeconds !== 0
+  ) {
     response = markAppPagePrerenderRenderError(response);
   }
 

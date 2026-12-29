@@ -2630,6 +2630,17 @@ export async function prerenderApp({
             return { route: routePattern, status: "skipped", reason: "dynamic" };
           }
           if (htmlRender.fatal) {
+            // A page's own render error was logged by the server, with the
+            // prerender-error line, as next build's export worker prints it
+            // once. A render error whose body is the error is printed here.
+            if (htmlRender.errorText === null) {
+              return {
+                route: routePattern,
+                status: "error",
+                error: `RSC handler returned ${htmlRender.status}`,
+                fatal: true,
+              };
+            }
             const error = formatPrerenderRenderError(
               urlPath,
               htmlRender.errorText || `RSC handler returned ${htmlRender.status}`,
