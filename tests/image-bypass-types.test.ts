@@ -3,7 +3,8 @@ import { isAnimatedImage } from "../packages/vinext/src/server/image-animation.j
 import { ImageSourceReader } from "../packages/vinext/src/server/image-source-reader.js";
 import {
   handleImageOptimization,
-  markImageBuildAsset,
+  IMAGE_TYPE_NOT_ALLOWED_MESSAGE,
+  markImageStaticSource,
   sniffImageContentType,
 } from "../packages/vinext/src/server/image-optimization.js";
 
@@ -84,6 +85,24 @@ function chunkedSource(bytes: Uint8Array, chunkSize: number) {
   });
   return source;
 }
+
+/**
+ * A `text/html` source that fails with `reason` after 6 bytes: fewer than the
+ * 12 signature bytes, so it fails while its type is sniffed.
+ */
+function failingSignatureSource(reason: unknown): Response {
+  let sent = false;
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (sent) return controller.error(reason);
+      sent = true;
+      controller.enqueue(new TextEncoder().encode("<!doct"));
+    },
+  });
+  return new Response(body, { headers: { "Content-Type": "text/html" } });
+}
+
+const UPSTREAM_INVALID_MESSAGE = '"url" parameter is valid but upstream response is invalid';
 
 // A GIF frame whose image data runs to about 2 MiB, past what detection holds.
 const LARGE_GIF_FRAME = [
@@ -215,10 +234,10 @@ describe("handleImageOptimization formats Next.js does not optimize", () => {
       imageRequest("/_next/static/media/favicon.0a1b2c3d.ico"),
       {
         ...imageHandlers,
-        fetchAsset: async () => markImageBuildAsset(await imageHandlers.fetchAsset()),
+        fetchAsset: async () => markImageStaticSource(await imageHandlers.fetchAsset()),
       },
     );
-    expect(buildAsset.headers.get("Cache-Control")).toBe("public, max-age=31536000, immutable");
+    expect(buildAsset.headers.get("Cache-Control")).toBe("public, max-age=315360000, immutable");
     const publicFile = await handleImageOptimization(
       imageRequest("/avatars/_next/static/favicon.ico"),
       imageHandlers,
@@ -558,6 +577,29 @@ describe("handleImageOptimization fallback after the optimizer rejects early", (
     expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
   });
 
+  it("answers 500 when the source fetched again fails inside its signature bytes", async () => {
+    let fetches = 0;
+    const response = await handleImageOptimization(imageRequest, {
+      fetchAsset: async () => {
+        fetches += 1;
+        return fetches === 1
+          ? new Response(chunkedSource(bytes, 64).body, {
+              headers: { "Content-Type": "image/jpeg" },
+            })
+          : failingSignatureSource(new Error("source failed"));
+      },
+      transformImage: async (body) => {
+        const reader = body.getReader();
+        await reader.read();
+        reader.releaseLock();
+        throw new Error("transform failed after reading a chunk");
+      },
+    });
+    expect(fetches).toBe(2);
+    expect(response.status).toBe(500);
+    expect(await response.text()).toBe(UPSTREAM_INVALID_MESSAGE);
+  });
+
   it("cancels the source detection read before fetching it again", async () => {
     const { fetched, fetchAsset } = source(null);
     const response = await handleImageOptimization(imageRequest, {
@@ -781,6 +823,46 @@ describe("handleImageOptimization animation detection memory", () => {
     expect(response.status).toBe(400);
     expect(await response.text()).toBe('"url" parameter is valid but image type is not allowed');
   });
+
+  it("answers that a source fetched again that is no image isn't a valid image", async () => {
+    const animatedGif = new Uint8Array([...GIF_HEADER, ...LARGE_GIF_FRAME, ...GIF_FRAME, 0x3b]);
+    let fetches = 0;
+    const response = await handleImageOptimization(imageRequest, {
+      fetchAsset: async () => {
+        fetches += 1;
+        return fetches === 1
+          ? new Response(chunkedSource(animatedGif, 65_536).body, {
+              headers: { "Content-Type": "image/gif" },
+            })
+          : new Response("<!doctype html><title>Not an image</title>", {
+              headers: { "Content-Type": "text/html" },
+            });
+      },
+      transformImage: async () => new Response("transformed"),
+    });
+    expect(fetches).toBe(2);
+    expect(response.status).toBe(400);
+    expect(await response.text()).toBe("The requested resource isn't a valid image.");
+  });
+
+  it("answers 500 when a source fetched again fails inside its signature bytes", async () => {
+    const animatedGif = new Uint8Array([...GIF_HEADER, ...LARGE_GIF_FRAME, ...GIF_FRAME, 0x3b]);
+    let fetches = 0;
+    const response = await handleImageOptimization(imageRequest, {
+      fetchAsset: async () => {
+        fetches += 1;
+        return fetches === 1
+          ? new Response(chunkedSource(animatedGif, 65_536).body, {
+              headers: { "Content-Type": "image/gif" },
+            })
+          : failingSignatureSource(new Error("source failed"));
+      },
+      transformImage: async () => new Response("transformed"),
+    });
+    expect(fetches).toBe(2);
+    expect(response.status).toBe(500);
+    expect(await response.text()).toBe(UPSTREAM_INVALID_MESSAGE);
+  });
 });
 
 describe("handleImageOptimization source without an image Content-Type", () => {
@@ -855,14 +937,261 @@ describe("handleImageOptimization source without an image Content-Type", () => {
     expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
   });
 
-  it("still rejects a source whose bytes are not an allowed image", async () => {
-    for (const body of ["<!DOCTYPE html><p>page</p>", "<svg onload=alert(1)></svg>"]) {
+  // Ported from Next.js: test/e2e/image-optimizer/util.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/image-optimizer/util.ts
+  // ("should error if the resource isn't a valid image", "should not allow pdf
+  // format", "should not allow html because detectContentType returns null").
+  // Next.js' imageOptimizerTransform (image-optimizer/transform.ts) answers a
+  // source that is no image as not a valid image, and keeps the type-not-allowed
+  // message for SVG without dangerouslyAllowSVG.
+  it("rejects a source that is no image as not a valid image", async () => {
+    for (const [source, body, contentType] of [
+      ["/text.txt", "This is not an image.\n", "text/plain; charset=utf-8"],
+      ["/test.pdf", "%PDF-1.4\n%not really a pdf\n", "application/pdf"],
+      // A PDF's bytes are typed as one whatever its Content-Type says.
+      ["/test.pdf", "%PDF-1.4\n%not really a pdf\n", "text/plain"],
+      ["/test.html", "<!DOCTYPE html><p>page</p>", "text/html"],
+      ["/page", "<!DOCTYPE html><p>page</p>", "text/html"],
+      ["/data.bin", "\x00\x01\x02", "application/octet-stream"],
+    ]) {
+      const response = await handleImageOptimization(imageRequest(source), {
+        fetchAsset: async () =>
+          new Response(body, { status: 200, headers: { "Content-Type": contentType } }),
+      });
+      expect(response.status, `${source} ${contentType}`).toBe(400);
+      expect(await response.text(), `${source} ${contentType}`).toBe(
+        "The requested resource isn't a valid image.",
+      );
+    }
+  });
+
+  it("keeps rejecting SVG bytes as a type not allowed, whatever their Content-Type", async () => {
+    for (const body of [
+      "<svg onload=alert(1)></svg>",
+      '<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"></svg>',
+      // detectContentType also types an SVG whose root element follows a BOM,
+      // whitespace or a comment, even in a later chunk.
+      '\uFEFF\n  <!-- a comment --><svg xmlns="http://www.w3.org/2000/svg"></svg>',
+    ]) {
+      const bytes = new TextEncoder().encode(body);
+      const response = await handleImageOptimization(imageRequest("/page"), {
+        fetchAsset: async () =>
+          new Response(chunked(bytes), { status: 200, headers: { "Content-Type": "text/html" } }),
+      });
+      expect(response.status, body).toBe(400);
+      expect(await response.text(), body).toBe(
+        '"url" parameter is valid but image type is not allowed',
+      );
+    }
+  });
+
+  // image-size's SVG pattern, /<svg\s([^>"']|"[^"]*"|'[^']*')*>/, matched in
+  // one pass: a quoted `>` does not close the root, an unclosed quote fails
+  // that start but not a later `<svg`, and many unclosed starts stay cheap.
+  // Each body starts with a space, so the `<svg` signature does not type it.
+  it("types SVG bytes as image-size's root element pattern does", async () => {
+    for (const [body, message] of [
+      [" <svg a=\">\" b='>'>", IMAGE_TYPE_NOT_ALLOWED_MESSAGE],
+      [' <svg a="<svg b>', IMAGE_TYPE_NOT_ALLOWED_MESSAGE],
+      [' <svg a=">', "The requested resource isn't a valid image."],
+      [" <svg>", "The requested resource isn't a valid image."],
+      [" " + "<svg ".repeat(200), "The requested resource isn't a valid image."],
+    ] as const) {
       const response = await handleImageOptimization(imageRequest("/page"), {
         fetchAsset: async () =>
           new Response(body, { status: 200, headers: { "Content-Type": "text/html" } }),
       });
       expect(response.status, body).toBe(400);
-      expect(await response.text()).toBe('"url" parameter is valid but image type is not allowed');
+      expect(await response.text(), body).toBe(message);
     }
+  });
+
+  // Next.js' detectContentType types the bytes, never the declared type, so
+  // HTML served as SVG is not a valid image, and an SVG is still refused as one.
+  it("answers a refused image Content-Type as its bytes are typed", async () => {
+    for (const [body, message] of [
+      ["<!DOCTYPE html><p>page</p>", "The requested resource isn't a valid image."],
+      ['<svg xmlns="http://www.w3.org/2000/svg"></svg>', IMAGE_TYPE_NOT_ALLOWED_MESSAGE],
+    ]) {
+      const response = await handleImageOptimization(imageRequest("/img.svg"), {
+        fetchAsset: async () =>
+          new Response(body, { status: 200, headers: { "Content-Type": "image/svg+xml" } }),
+      });
+      expect(response.status, body).toBe(400);
+      expect(await response.text(), body).toBe(message);
+    }
+  });
+
+  it("types a refused source by its first bytes alone, whatever its chunks' size", async () => {
+    // One finite chunk far past the bytes typed, with an SVG root only past
+    // them, within maximumResponseBody: Next.js' SVG validator reads only the
+    // first 1000 bytes, so it is not a valid image there either.
+    const body = new TextEncoder().encode(`${" ".repeat(4 * 1024 * 1024)}<svg x="1"></svg>`);
+    const response = await handleImageOptimization(imageRequest("/page"), {
+      fetchAsset: async () =>
+        new Response(body, { status: 200, headers: { "Content-Type": "text/html" } }),
+    });
+    expect(response.status).toBe(400);
+    expect(await response.text()).toBe("The requested resource isn't a valid image.");
+  });
+
+  // Next.js' hasFtypBox (image-optimizer/detect-content-type.ts) rejects a box
+  // larger than the whole source, which it reads before typing it, so the box
+  // is checked against the source's length, not only the bytes it is typed by:
+  // a 2000-byte box in a 1500-byte source is no AVIF, and not a valid image.
+  it("checks a refused source's ftyp box against its whole length", async () => {
+    const ftypSource = (boxSize: number, length: number) => {
+      const bytes = new Uint8Array(length);
+      new DataView(bytes.buffer).setUint32(0, boxSize);
+      bytes.set(new TextEncoder().encode("ftypavif"), 4);
+      return bytes;
+    };
+    for (const [boxSize, message] of [
+      [2000, "The requested resource isn't a valid image."],
+      [1501, "The requested resource isn't a valid image."],
+    ] as const) {
+      const bytes = ftypSource(boxSize, 1500);
+      const response = await handleImageOptimization(imageRequest("/img.svg"), {
+        fetchAsset: async () =>
+          new Response(chunkedSource(bytes, 100).body, {
+            status: 200,
+            headers: { "Content-Type": "image/svg+xml" },
+          }),
+      });
+      expect(response.status, String(boxSize)).toBe(400);
+      expect(await response.text(), String(boxSize)).toBe(message);
+    }
+  });
+
+  // Next.js enforces images.maximumResponseBody while it fetches a source,
+  // before detectContentType, so a refused source read past it answers 413.
+  it("answers 413 when a refused source's ftyp box takes the read past maximumResponseBody", async () => {
+    const bytes = new Uint8Array(1500);
+    new DataView(bytes.buffer).setUint32(0, 2000);
+    bytes.set(new TextEncoder().encode("ftypavif"), 4);
+    const response = await handleImageOptimization(
+      imageRequest("/img.svg"),
+      {
+        fetchAsset: async () =>
+          new Response(chunkedSource(bytes, 100).body, {
+            status: 200,
+            headers: { "Content-Type": "image/svg+xml" },
+          }),
+      },
+      undefined,
+      { maximumResponseBody: 1000 },
+    );
+    expect(response.status).toBe(413);
+    expect(await response.text()).toBe('"url" parameter is valid but internal response is invalid');
+  });
+
+  // Like a source bound for the optimizer, a refused source that fails while
+  // it is read is an invalid upstream response, not typed by a partial head.
+  it("answers 500 when a refused source fails while it is read", async () => {
+    // `controller.error()` without an argument rejects the read with undefined.
+    for (const reason of [new Error("source failed"), undefined]) {
+      const response = await handleImageOptimization(imageRequest("/page"), {
+        fetchAsset: async () => {
+          let sent = false;
+          const body = new ReadableStream<Uint8Array>({
+            pull(controller) {
+              if (sent) return controller.error(reason);
+              sent = true;
+              // Past the 12 signature bytes, so the source fails in the probe.
+              controller.enqueue(new TextEncoder().encode("<!doctype html><html>"));
+            },
+          });
+          return new Response(body, { headers: { "Content-Type": "text/html" } });
+        },
+      });
+      expect(response.status, String(reason)).toBe(500);
+      expect(await response.text(), String(reason)).toBe(
+        '"url" parameter is valid but upstream response is invalid',
+      );
+    }
+  });
+
+  // A source that fails while its first 12 bytes are sniffed is an invalid
+  // upstream response too, not a rejection of handleImageOptimization.
+  it("answers 500 when a refused source fails inside its signature bytes", async () => {
+    for (const reason of [new Error("source failed"), undefined]) {
+      const response = await handleImageOptimization(imageRequest("/page"), {
+        fetchAsset: async () => failingSignatureSource(reason),
+      });
+      expect(response.status, String(reason)).toBe(500);
+      expect(await response.text(), String(reason)).toBe(UPSTREAM_INVALID_MESSAGE);
+    }
+  });
+
+  // Like the reader of a source bound for the optimizer, the probe stops once
+  // a source crosses images.maximumResponseBody, even below its 1000 bytes.
+  it("answers 413 when a refused source crosses a small limit and then stalls", async () => {
+    let cancelled = false;
+    const response = await handleImageOptimization(
+      imageRequest("/page"),
+      {
+        fetchAsset: async () => {
+          let sent = false;
+          const body = new ReadableStream<Uint8Array>({
+            pull(controller) {
+              if (sent) return new Promise<void>(() => {});
+              sent = true;
+              controller.enqueue(new TextEncoder().encode("<!doctype html><html>"));
+            },
+            cancel() {
+              cancelled = true;
+            },
+          });
+          return new Response(body, { headers: { "Content-Type": "text/html" } });
+        },
+      },
+      undefined,
+      { maximumResponseBody: 10 },
+    );
+    expect(response.status).toBe(413);
+    expect(await response.text()).toBe('"url" parameter is valid but internal response is invalid');
+    expect(cancelled).toBe(true);
+  });
+
+  it("cancels a refused source that stalls when the image request is aborted", async () => {
+    const controller = new AbortController();
+    let cancelReason: unknown;
+    let sourceRead!: () => void;
+    const sourceReadPromise = new Promise<void>((resolve) => {
+      sourceRead = resolve;
+    });
+    let pulls = 0;
+    const responsePromise = handleImageOptimization(
+      new Request("http://localhost/_next/image?url=%2Fpage&w=640&q=75", {
+        signal: controller.signal,
+      }),
+      {
+        fetchAsset: async () =>
+          new Response(
+            new ReadableStream<Uint8Array>({
+              pull(streamController) {
+                pulls += 1;
+                // Past the signature's bytes, the source never sends more.
+                if (pulls === 1) {
+                  streamController.enqueue(new TextEncoder().encode("<!DOCTYPE html><p>"));
+                  return;
+                }
+                sourceRead();
+                return new Promise(() => {});
+              },
+              cancel(reason) {
+                cancelReason = reason;
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "text/html" } },
+          ),
+      },
+    );
+    await sourceReadPromise;
+    const reason = new Error("client disconnected");
+    controller.abort(reason);
+    const response = await responsePromise;
+    expect(response.status).toBe(500);
+    expect(cancelReason).toBe(reason);
   });
 });

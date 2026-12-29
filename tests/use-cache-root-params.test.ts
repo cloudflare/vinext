@@ -219,7 +219,7 @@ describe('"use cache" root-param entry generation', () => {
       const request = async (lang: string) => {
         const pending: Promise<unknown>[] = [];
         const context = createRequestContext({
-          unstableCacheRevalidation: "background",
+          cacheRevalidationMode: "background",
           executionContext: { waitUntil: (promise) => void pending.push(promise) },
         });
         const value = await runWithRequestContext(context, () =>

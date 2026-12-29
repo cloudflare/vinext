@@ -145,6 +145,7 @@ export async function generatePagesRequestEntry(
     trailingSlash: nextConfig?.trailingSlash ?? false,
     skipTrailingSlashRedirect: nextConfig?.skipTrailingSlashRedirect ?? false,
     skipProxyUrlNormalize: nextConfig?.skipProxyUrlNormalize ?? false,
+    output: nextConfig?.output ?? "",
     redirects: nextConfig?.redirects ?? [],
     rewrites: nextConfig?.rewrites ?? { beforeFiles: [], afterFiles: [], fallback: [] },
     headers: nextConfig?.headers ?? [],
@@ -167,6 +168,7 @@ export async function generatePagesRequestEntry(
       contentSecurityPolicy: nextConfig?.images?.contentSecurityPolicy,
       minimumCacheTTL: nextConfig?.images?.minimumCacheTTL,
       maximumResponseBody: nextConfig?.images?.maximumResponseBody,
+      maximumRedirects: nextConfig?.images?.maximumRedirects,
     },
   });
   const instrumentationImportCode = instrumentationPath
@@ -430,6 +432,7 @@ export async function generateServerEntry(
     trailingSlash: nextConfig?.trailingSlash ?? false,
     skipTrailingSlashRedirect: nextConfig?.skipTrailingSlashRedirect ?? false,
     skipProxyUrlNormalize: nextConfig?.skipProxyUrlNormalize ?? false,
+    output: nextConfig?.output ?? "",
     redirects: nextConfig?.redirects ?? [],
     rewrites: nextConfig?.rewrites ?? { beforeFiles: [], afterFiles: [], fallback: [] },
     headers: nextConfig?.headers ?? [],
@@ -455,6 +458,7 @@ export async function generateServerEntry(
       contentSecurityPolicy: nextConfig?.images?.contentSecurityPolicy,
       minimumCacheTTL: nextConfig?.images?.minimumCacheTTL,
       maximumResponseBody: nextConfig?.images?.maximumResponseBody,
+      maximumRedirects: nextConfig?.images?.maximumRedirects,
     },
   });
 

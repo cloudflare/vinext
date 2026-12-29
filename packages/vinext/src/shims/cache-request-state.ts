@@ -24,7 +24,7 @@ export {
   getRegisteredCacheContext,
 } from "./internal/cache-context-accessor.js";
 
-export type UnstableCacheRevalidationMode = "foreground" | "background";
+export type CacheRevalidationMode = "foreground" | "background";
 export type ActionRevalidationKind = 0 | 1 | 2;
 
 type TagInvalidationDurations = { expire?: number } | undefined;
@@ -49,7 +49,19 @@ export type CacheState = {
   pendingRevalidatedTags: Set<string>;
   pendingRevalidations: Set<Promise<void>>;
   requestScopedCacheLife: CacheLifeConfig | null;
-  unstableCacheRevalidation: UnstableCacheRevalidationMode;
+  /**
+   * Set by App Router requests: whether this render may consume stale
+   * persistent cache entries (`"background"`: serve stale, refresh in the
+   * background, as an ordinary request does) or must refresh them first
+   * because it persists what it renders (`"foreground"`, an ISR regeneration).
+   * Like Next.js, which waits for fresh data whenever the render's result is
+   * stored, it governs `"use cache"`, `unstable_cache` and patched `fetch()`.
+   * `null` when no App Router request set it (the Pages Router, the dev
+   * server's other paths, work outside a request): `"use cache"` and
+   * `unstable_cache` then fail closed and refresh first, while `fetch()`, whose
+   * caching Next.js only has in the App Router, serves stale.
+   */
+  cacheRevalidationMode: CacheRevalidationMode | null;
 };
 
 const FALLBACK_KEY = Symbol.for("vinext.cache.fallback");
@@ -67,7 +79,7 @@ const fallbackState = (globalState[FALLBACK_KEY] ??= {
   pendingRevalidatedTags: new Set<string>(),
   pendingRevalidations: new Set<Promise<void>>(),
   requestScopedCacheLife: null,
-  unstableCacheRevalidation: "foreground",
+  cacheRevalidationMode: null,
 } satisfies CacheState) as CacheState;
 
 function getCacheState(): CacheState {
@@ -84,7 +96,7 @@ export function _runWithCacheState<T>(fn: () => T | Promise<T>): T | Promise<T> 
     return runWithUnifiedStateMutation((context) => {
       context.actionRevalidationKind = ACTION_DID_NOT_REVALIDATE;
       context.requestScopedCacheLife = null;
-      context.unstableCacheRevalidation = "foreground";
+      context.cacheRevalidationMode = null;
     }, fn);
   }
   const state: CacheState = {
@@ -94,7 +106,7 @@ export function _runWithCacheState<T>(fn: () => T | Promise<T>): T | Promise<T> 
     pendingRevalidatedTags: new Set<string>(),
     pendingRevalidations: new Set<Promise<void>>(),
     requestScopedCacheLife: null,
-    unstableCacheRevalidation: "foreground",
+    cacheRevalidationMode: null,
   };
   return cacheAls.run(state, fn);
 }
@@ -362,15 +374,28 @@ export function runWithDetachedCacheObservations<T>(fn: () => Promise<T>): Promi
 }
 
 /**
- * Whether a stale unstable_cache or "use cache" entry may be served while it
- * regenerates in the background. Like Next.js's `willConsumerServerCache`, it
- * may not when its immediate consumer will persist the result in a server
- * cache: a "use cache" (shared or private) or unstable_cache scope, even in a
- * dynamic request, or a request that regenerates in the foreground. That
- * consumer would store the stale value and extend its lifetime, so the entry
- * is regenerated first.
+ * Whether a stale "use cache" or unstable_cache entry may be served as is
+ * while it regenerates in the background (see `cacheRevalidationMode`). Like
+ * Next.js's `willConsumerServerCache`, it may not when its immediate consumer
+ * will persist the result in a server cache: a "use cache" (shared or private)
+ * or unstable_cache scope, even in a dynamic request, or a request that
+ * regenerates in the foreground. That consumer would store the stale value and
+ * extend its lifetime, so the entry is regenerated first.
  * Source: https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/work-unit-async-storage.external.ts
  */
-export function shouldServeStaleUnstableCacheEntry(): boolean {
-  return getCacheState().unstableCacheRevalidation === "background" && !isInsideAnyCacheScope();
+export function shouldServeStaleCacheEntry(): boolean {
+  return getCacheState().cacheRevalidationMode === "background" && !isInsideAnyCacheScope();
+}
+
+/**
+ * Whether a stale patched `fetch()` entry must be refetched before it is
+ * returned: in an App Router render that persists its output (an ISR
+ * regeneration sets `"foreground"`), or in a "use cache" or unstable_cache
+ * scope, even in a dynamic request, as Next.js's patch-fetch does
+ * (`willConsumerServerCache`). Elsewhere, including where no App Router request
+ * set a mode, the stale entry is served and refetched in the background.
+ * Source: https://github.com/vercel/next.js/blob/canary/packages/next/src/server/lib/patch-fetch.ts
+ */
+export function shouldRefreshStaleFetchFirst(): boolean {
+  return getCacheState().cacheRevalidationMode === "foreground" || isInsideAnyCacheScope();
 }
