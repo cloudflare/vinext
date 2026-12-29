@@ -3426,10 +3426,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // With an app/ directory, plugin-rsc's CommonJS transform converts the
   // CommonJS files of node_modules dependencies in those dev server
   // environments instead (vite-plugin-commonjs the ones that use `__filename`
-  // or `__dirname`), turning each `require()` into an import that Vite would
-  // resolve with the `import` condition. Their requires point at the real
-  // file of their `require` target, which is then converted, or not, as any
-  // other dependency file is. A CommonJS "use client" module keeps its
+  // or `__dirname`, and the `.cjs` files of a linked package outside the root
+  // and node_modules), turning each `require()` into an import that Vite
+  // would resolve with the `import` condition. Their requires point at the
+  // real file of their `require` target, which is then converted, or not, as
+  // any other dependency file is. A CommonJS "use client" module keeps its
   // synthetic targets (requireConditionCommonJsFilter).
   const appRouterConvertsCommonJsDependency = (
     environment: Environment,
@@ -3439,7 +3440,6 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     hasAppDir &&
     environment.mode === "dev" &&
     runsOnModuleRunner(environment) &&
-    toSlash(id).includes("/node_modules/") &&
     !isPathInside(__dirname, toSlash(stripViteModuleQuery(id))) &&
     conditionalRequireTargets.targetFile(id) === undefined &&
     importMetaUrlCapability.isBundledCommonJsDependencyId(id) &&

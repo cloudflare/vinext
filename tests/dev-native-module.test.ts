@@ -97,6 +97,16 @@ for (const router of ["pages-router", "app-router"] as const) {
         expect(readProps(html)).toEqual({ target: "require", optionalDependency: "missing" });
       });
 
+      // App Router counterpart of tests/pages-cjs-dependency.test.ts's linked
+      // assertion: vite-plugin-commonjs converts a linked package's `.cjs`
+      // file outside the root, and would import the `import` branch.
+      it("keeps the require condition in a linked package's .cjs file outside the root", async () => {
+        const res = await fetch(`${baseUrl}/linked-condition`);
+        const html = await res.text();
+        expect(res.status).toBe(200);
+        expect(readProps(html)).toEqual({ linkedCondition: "require" });
+      });
+
       // App Router counterparts of tests/pages-cjs-dependency.test.ts's
       // import-only tests: plugin-rsc would import the `import` branch.
       it("fails a dependency's require of a package with only an import condition, as Node does", async () => {
