@@ -60,7 +60,7 @@ const expected = {
 
 // Not in the Next.js test: re-exports, extensionless and dotfile importers,
 // attribute clauses with comments, escapes or a string attribute before
-// `type`, a data URI, and a dynamic import() with the attribute, which
+// `type`, and a dynamic import() with the attribute, which
 // Turbopack ignores.
 const expectedForms = {
   reexportedText: "hello world\n",
@@ -70,12 +70,6 @@ const expectedForms = {
   commentedText: "hello world\n",
   escapedText: "hello world\n",
   afterStringAttributeText: "hello world\n",
-  dataUriText: "hello world\n",
-  dataUriQueryText: "hello?vinext-import-type=bytes",
-  dataUriFragmentText: "hello#world",
-  dataUriSpaceText: "hello ",
-  dataUriPercentText: "100%",
-  dataUriBase64Text: "fo",
   queryBytes: { content: "this is some data\n", distinctModules: true },
   dynamicText: "executed as JavaScript",
 };
@@ -227,36 +221,6 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
       const loaded = await container.load(resolved!.id);
       const code = typeof loaded === "string" ? loaded : (loaded?.code ?? "");
       expect(code).toBe(`export default "hello world\\n";\n`);
-    }, 60_000);
-
-    // Turbopack's base64 decoding is canonical: `Zh==` has non-zero trailing
-    // bits.
-    it("rejects non-canonical base64 data URIs", async () => {
-      const container = server!.environments.rsc.pluginContainer;
-      const importer = path.join(root, "app/api/forms/route.js");
-      const resolved = await container.resolveId(
-        markedSpecifier("data:text/plain;base64,Zh=="),
-        importer,
-      );
-      if (!resolved) throw new Error("Expected the data URI to resolve");
-      await expect(container.load(resolved.id)).rejects.toThrow(/base64 data is invalid at "Zh=="/);
-    }, 60_000);
-
-    // Megabytes of data decode in one pass into one buffer.
-    it("decodes large data URIs", async () => {
-      const container = server!.environments.rsc.pluginContainer;
-      const importer = path.join(root, "app/api/forms/route.js");
-      const text = "x".repeat(3_000_000);
-      for (const uri of [
-        `data:text/plain;base64,${Buffer.from(text).toString("base64")}`,
-        `data:text/plain,${"%78".repeat(1_000_000)}${"x".repeat(2_000_000)}`,
-      ]) {
-        const resolved = await container.resolveId(markedSpecifier(uri), importer);
-        if (!resolved) throw new Error("Expected the data URI to resolve");
-        const loaded = await container.load(resolved.id);
-        const code = typeof loaded === "string" ? loaded : (loaded?.code ?? "");
-        expect(code).toBe(`export default ${JSON.stringify(text)};\n`);
-      }
     }, 60_000);
 
     // Only specifiers the plugin's own transform wrote, and virtual ids its
@@ -498,13 +462,13 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
       }
     });
 
-    it("gives data URIs an encoded specifier that Vite doesn't leave to the runtime", () => {
-      const uri = "data:text/plain,hi?vinext-import-type=bytes";
-      const code = `import t from "${uri}" with { type: "text" };\nexport default t;\n`;
-      const encoded = Buffer.from(uri).toString("base64url");
-      expect(transform(code, false)).toBe(
-        `import t from "vinext-import-type-data:${encoded}?vinext-import-type=text";\nexport default t;\n`,
-      );
+    it("leaves data URI sources alone", () => {
+      for (const statement of [
+        `import t from "data:text/plain,hi" with { type: "text" };`,
+        `export { default } from "data:text/plain,hi" with { type: "text" };`,
+      ]) {
+        expect(transform(`${statement}\n`, true), statement).toBeNull();
+      }
     });
 
     // Turbopack loads a dynamic import() as JavaScript and emits it with its

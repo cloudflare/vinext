@@ -1,6 +1,5 @@
 import MagicString from "magic-string";
-import { isUtf8 } from "node:buffer";
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "pathslash";
 import type { DevEnvironment, ESTree, Plugin } from "vite";
@@ -15,7 +14,6 @@ import { magicStringTransformResult } from "./transform-result.js";
 import { canonicalizeFilePath, stripViteModuleQuery } from "../utils/path.js";
 
 type ImportType = "text" | "bytes";
-type VirtualSource = { kind: "file"; path: string } | { kind: "data"; uri: string };
 
 const VIRTUAL_PREFIX = "\0vinext-import-type:";
 // The type goes last: an id that ends in the file's extension would be claimed
@@ -54,19 +52,9 @@ const IMPORT_TYPE_PRESCAN = new RegExp(
 // Vite and Turbopack treat a module whose file name has no extension as
 // JavaScript. A dotfile (`.route`) has none either, as for `path.extname`.
 const EXTENSIONLESS_MODULE_ID_RE = /(?:^|\/)\.?[^/.?#]+(?:[?#].*)?$/;
-// Vite leaves `data:` specifiers to the runtime (its dev import analysis and
-// module runner skip them), so a data URI imported with a type attribute
-// becomes this prefix and the URI base64url-encoded, which only this plugin
-// resolves.
+// A `data:` source is left alone, attribute clause included, as without this
+// plugin.
 const DATA_URI_RE = /^\s*data:/i;
-const DATA_URI_SPECIFIER_PREFIX = "vinext-import-type-data:";
-// Turbopack's `Request::DataUri` (`turbopack-core/src/resolve/parse.rs`):
-// the media type, an optional encoding, and everything after the first comma
-// as the data, `#` included.
-const DATA_URI_PARTS_RE = /^\s*data:([^;,]*)(?:;([^,]+))?,([\s\S]*)$/i;
-// base64Value() of "=" and of a character outside the base64 alphabet.
-const BASE64_PADDING = -1;
-const BASE64_INVALID = -2;
 
 /**
  * vinext:import-type-attributes — `with { type: "text" }` and
@@ -104,21 +92,21 @@ export function createImportTypeAttributesPlugin(
   // at the very end of a specifier counts.
   const markerParam = `vinext-import-type-${randomBytes(8).toString("hex")}`;
   const markerRe = new RegExp(`[?&]${markerParam}=(text|bytes)$`);
-  // The virtual modules `resolveId` made, by environment and id. `load` reads
-  // only the current environment's, so a virtual id a client writes
-  // (`/@id/__x00__vinext-import-type:...`) reads nothing, not even a file
-  // that a server environment imports. Vite shares plugin objects across
+  // The files of the virtual modules `resolveId` made, by environment and id.
+  // `load` reads only the current environment's, so a virtual id a client
+  // writes (`/@id/__x00__vinext-import-type:...`) reads nothing, not even a
+  // file that a server environment imports. Vite shares plugin objects across
   // environments, hence the environment in the key.
-  const virtualModules = new Map<string, VirtualSource>();
+  const virtualModules = new Map<string, string>();
   const virtualModuleKey = (environment: string, id: string) => `${environment}\n${id}`;
   const virtualId = (
     environment: string,
     label: string,
-    source: VirtualSource,
+    filePath: string,
     type: ImportType,
   ): string => {
     const id = `${VIRTUAL_PREFIX}${label}:${type}`;
-    virtualModules.set(virtualModuleKey(environment, id), source);
+    virtualModules.set(virtualModuleKey(environment, id), filePath);
     return id;
   };
 
@@ -160,15 +148,12 @@ export function createImportTypeAttributesPlugin(
           if (!node.source) continue;
           if (node.type === "ImportDeclaration" && node.importKind === "type") continue;
           if (node.type !== "ImportDeclaration" && node.exportKind === "type") continue;
+          if (DATA_URI_RE.test(node.source.value)) continue;
           const type = staticAttributeType(node.attributes);
           if (!supported(type)) continue;
           // Only the attribute clause (and a semicolon) follows the source.
           output ??= new MagicString(code);
-          // Turbopack reads data URIs as sources (`parse_data_uris` in
-          // `apply_esm_specific_options`), and the attribute applies to them.
-          const specifier = DATA_URI_RE.test(node.source.value)
-            ? `${DATA_URI_SPECIFIER_PREFIX}${Buffer.from(node.source.value).toString("base64url")}`
-            : node.source.value;
+          const specifier = node.source.value;
           output.overwrite(
             node.source.start,
             node.end,
@@ -207,20 +192,6 @@ export function createImportTypeAttributesPlugin(
         const type = match[1] as ImportType;
         const request = source.slice(0, match.index);
 
-        if (request.startsWith(DATA_URI_SPECIFIER_PREFIX)) {
-          const uri = Buffer.from(
-            request.slice(DATA_URI_SPECIFIER_PREFIX.length),
-            "base64url",
-          ).toString();
-          if (!DATA_URI_RE.test(uri)) {
-            return this.error(
-              `[vinext] "${request}" imported with { type: "${type}" } is not an encoded data URI.`,
-            );
-          }
-          const hash = createHash("sha256").update(uri).digest("base64url").slice(0, 16);
-          return virtualId(environmentOf(this), `data:${hash}`, { kind: "data", uri }, type);
-        }
-
         // Turbopack resolves these requests without extensions
         // (`turbopack-resolve/src/ecmascript.rs` clears them for
         // `ImportWithType`), so `./payload` never finds `payload.js`, nor
@@ -238,12 +209,7 @@ export function createImportTypeAttributesPlugin(
             );
           }
           const canonical = canonicalizeFilePath(filePath);
-          return virtualId(
-            environmentOf(this),
-            fileLabel(canonical, suffix),
-            { kind: "file", path: canonical },
-            type,
-          );
+          return virtualId(environmentOf(this), fileLabel(canonical, suffix), canonical, type);
         }
 
         const resolved = await this.resolve(request, importer, { ...options, skipSelf: true });
@@ -273,39 +239,23 @@ export function createImportTypeAttributesPlugin(
             `[vinext] Could not read "${request}" imported with { type: "${type}" }: it resolved to "${resolvedId}", which is not a file.`,
           );
         }
-        return virtualId(
-          environmentOf(this),
-          fileLabel(filePath, suffix),
-          { kind: "file", path: filePath },
-          type,
-        );
+        return virtualId(environmentOf(this), fileLabel(filePath, suffix), filePath, type);
       },
     },
 
     load: {
       filter: { id: VIRTUAL_ID_RE },
       handler(id) {
-        const source = virtualModules.get(virtualModuleKey(environmentOf(this), id));
-        if (!source) {
+        const filePath = virtualModules.get(virtualModuleKey(environmentOf(this), id));
+        if (!filePath) {
           return this.error(
             `[vinext] Unknown module "${id}": modules imported with a type attribute are only loaded for imports in the app's code.`,
           );
         }
         const type: ImportType = id.endsWith(":bytes") ? "bytes" : "text";
-        let bytes: Buffer;
-        if (source.kind === "data") {
-          try {
-            bytes = decodeDataUri(source.uri);
-          } catch (error) {
-            return this.error(
-              `[vinext] Could not read the data URI imported with { type: "${type}" }: ${error instanceof Error ? error.message : String(error)}`,
-            );
-          }
-        } else {
-          // Editing the file in dev invalidates its importers.
-          this.addWatchFile(source.path);
-          bytes = fs.readFileSync(source.path);
-        }
+        // Editing the file in dev invalidates its importers.
+        this.addWatchFile(filePath);
+        const bytes = fs.readFileSync(filePath);
 
         if (type === "text") {
           // Turbopack rejects invalid UTF-8 and keeps a byte order mark.
@@ -427,86 +377,4 @@ function splitQueryAndFragment(request: string): [path: string, suffix: string] 
 // files, or queries, never share a label.
 function fileLabel(filePath: string, suffix: string): string {
   return `${filePath}~${Buffer.from(suffix).toString("base64url")}`;
-}
-
-// Turbopack's `DataUriSource` (`turbopack-core/src/data_uri_source.rs`):
-// `base64` data is base64-decoded, data without an encoding is
-// percent-decoded, and any other encoding is an error.
-function decodeDataUri(uri: string): Buffer {
-  const match = DATA_URI_PARTS_RE.exec(uri);
-  if (!match) throw new Error("it has no comma before its data");
-  const encoding = match[2] ?? "";
-  const data = match[3];
-  if (encoding === "base64") return decodeBase64(data);
-  if (encoding === "") return percentDecode(data);
-  throw new Error(`its encoding "${encoding}" is not supported`);
-}
-
-// `data_encoding::BASE64.decode`: padded 4-character blocks, which may be
-// concatenated (`Zg==bw==`), each canonical (no non-zero trailing bits, so
-// `Zh==` is invalid). One pass into one buffer: runs of blocks up to a padded
-// block are decoded by Node in place.
-function decodeBase64(data: string): Buffer {
-  if (data.length % 4 !== 0) throw new Error("its base64 data is not padded");
-  const out = Buffer.allocUnsafe((data.length / 4) * 3);
-  let length = 0;
-  let runStart = 0;
-  for (let i = 0; i < data.length; i += 4) {
-    const a = base64Value(data.charCodeAt(i));
-    const b = base64Value(data.charCodeAt(i + 1));
-    const c = base64Value(data.charCodeAt(i + 2));
-    const d = base64Value(data.charCodeAt(i + 3));
-    // "xxxx", "xxx=" or "xx==", the last two with zero trailing bits.
-    const padded = d === BASE64_PADDING;
-    const valid =
-      a >= 0 &&
-      b >= 0 &&
-      (d >= 0
-        ? c >= 0
-        : padded && (c >= 0 ? (c & 0x03) === 0 : c === BASE64_PADDING && (b & 0x0f) === 0));
-    if (!valid) throw new Error(`its base64 data is invalid at "${data.slice(i, i + 4)}"`);
-    if (padded || i + 4 === data.length) {
-      length += out.write(data.slice(runStart, i + 4), length, "base64");
-      runStart = i + 4;
-    }
-  }
-  return out.subarray(0, length);
-}
-
-function base64Value(code: number): number {
-  if (code >= 0x41 && code <= 0x5a) return code - 0x41; // A-Z: 0-25
-  if (code >= 0x61 && code <= 0x7a) return code - 0x47; // a-z: 26-51
-  if (code >= 0x30 && code <= 0x39) return code + 4; // 0-9: 52-61
-  if (code === 0x2b) return 62; // +
-  if (code === 0x2f) return 63; // /
-  return code === 0x3d ? BASE64_PADDING : BASE64_INVALID;
-}
-
-// `urlencoding::decode`: `%` and two hex digits is a byte, any other `%` is
-// kept as is, and the result must be UTF-8. One pass into one buffer.
-function percentDecode(data: string): Buffer {
-  const out = Buffer.allocUnsafe(Buffer.byteLength(data));
-  let length = 0;
-  let start = 0;
-  for (let i = data.indexOf("%"); i !== -1; i = data.indexOf("%", i + 1)) {
-    const high = hexValue(data.charCodeAt(i + 1));
-    const low = high === -1 ? -1 : hexValue(data.charCodeAt(i + 2));
-    if (low === -1) continue;
-    // `%` is never half of a surrogate pair, so this never splits a character.
-    if (i > start) length += out.write(data.slice(start, i), length, "utf8");
-    out[length++] = high * 16 + low;
-    start = i + 3;
-    i += 2;
-  }
-  if (start < data.length) length += out.write(data.slice(start), length, "utf8");
-  const bytes = out.subarray(0, length);
-  if (!isUtf8(bytes)) throw new Error("its percent-decoded data is not UTF-8");
-  return bytes;
-}
-
-function hexValue(code: number): number {
-  if (code >= 0x30 && code <= 0x39) return code - 0x30;
-  if (code >= 0x41 && code <= 0x46) return code - 0x37;
-  if (code >= 0x61 && code <= 0x66) return code - 0x57;
-  return -1;
 }
