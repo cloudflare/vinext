@@ -174,14 +174,17 @@ const ANSI_ESCAPE_RE = new RegExp(
  *
  * Ported from Next.js: `errorToJSON` in `packages/next/src/server/render.tsx`,
  * which `serializeError(dev = true)` returns. The Node dev server writes the
- * same shape with `serializeDevPagesError` in `dev-server.ts`.
+ * same shape with `serializeDevPagesError` in `dev-server.ts`. `source` is
+ * what errorToJSON reads from the error (`getErrorSource`): `edge-server`
+ * for an edge-runtime page's error, which Next.js's dev sandbox tags.
  */
 export function serializePagesDevelopmentError(
   err: Error,
+  source: "server" | "edge-server",
 ): NonNullable<PagesNextDataExtras["err"]> & { digest?: unknown } {
   return {
     name: err.name,
-    source: "server",
+    source,
     message: err.message.replace(ANSI_ESCAPE_RE, ""),
     stack: err.stack,
     digest: (err as Error & { digest?: unknown }).digest,

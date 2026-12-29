@@ -1219,16 +1219,21 @@ export function createPagesPageHandler(
           // That error stays on the request for a getStaticProps /500 that
           // returns notFound, so the 404 page rendered for it has it too. A
           // prerendered status document is served as is (base-server.ts
-          // serves a string `Component`), which has none. An edge-runtime
-          // page's entry renders its error page without `renderOpts.err`
-          // (build/templates/edge-ssr.ts), so that one has none either.
+          // serves a string `Component`), which has none. In production, an
+          // edge-runtime page's entry renders its error page without
+          // `renderOpts.err` (build/templates/edge-ssr.ts), so that one has
+          // none either.
           // Development prerenders nothing, and its error is errorToJSON
-          // (render.tsx `serializeError(dev = true)`).
-          err:
-            !(err instanceof Error) || isEdgeRuntime
-              ? undefined
-              : isDev
-                ? serializePagesDevelopmentError(err)
+          // (render.tsx `serializeError(dev = true)`). There an edge page's
+          // entry rethrows (edge-ssr.ts `errRouteModule.isDev`), and the dev
+          // server renders `_error` with the error, tagged `edge-server` by
+          // the sandbox (sandbox.ts `withTaggedErrors`).
+          err: !(err instanceof Error)
+            ? undefined
+            : isDev
+              ? serializePagesDevelopmentError(err, isEdgeRuntime ? "edge-server" : "server")
+              : isEdgeRuntime
+                ? undefined
                 : servesPrerenderedPagesStatusDocument({
                       routePattern,
                       renderStatusCode,

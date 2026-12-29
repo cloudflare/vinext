@@ -499,6 +499,28 @@ describe("dev Cache-Control (Pages Router, Cloudflare dev)", () => {
     TIMEOUT,
   );
 
+  // In development, Next.js's edge entry rethrows (edge-ssr.ts), its sandbox
+  // tags the error `edge-server` (sandbox.ts `withTaggedErrors`), and the dev
+  // server renders `_error` with it.
+  it(
+    "puts the development error shape, from the edge server, in an edge page's error page",
+    async () => {
+      const { body, status } = await get("/edge-throws");
+      expect(status).toBe(500);
+      const json = /<script[^>]*id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/.exec(body)?.[1];
+      expect(json).toBeTruthy();
+      const data = JSON.parse(json!);
+      expect(data.page).toBe("/_error");
+      expect(data.err).toMatchObject({
+        name: "Error",
+        source: "edge-server",
+        message: "intentional development edge render throw",
+      });
+      expect(data.err).not.toHaveProperty("statusCode");
+    },
+    TIMEOUT,
+  );
+
   // A redirect, a notFound data response and a response user code ended leave
   // pages-handler.ts before its development `no-store`, with their own policy.
   it(
