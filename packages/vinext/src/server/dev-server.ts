@@ -973,6 +973,8 @@ export function createSSRHandler(
        * middleware's request-header override removed it.
        */
       isRscRequest?: boolean;
+      /** A rewrite resolved this /favicon.ico render (see prepareNotFoundPage). */
+      resolvedByRewrite?: boolean;
     },
   ): Promise<void> => {
     const noFallbackRoutes = renderOptions?.excludedPatterns?.length
@@ -1055,17 +1057,20 @@ export function createSSRHandler(
     // which keeps the request's basePath and locale prefix, so with a basePath
     // or i18n the request's own /favicon.ico renders the checked 404 page
     // (isPagesDevOwnFaviconRequest). A rewrite that resolved to /favicon.ico
-    // there renders it as before the css-global check, without that check:
-    // vinext's resolved URL doesn't tell a rewrite to a bare /favicon.ico,
-    // which Next.js answers with the empty 404, from one to a prefixed one.
+    // there, from any source, the request's own /favicon.ico included
+    // (`resolvedByRewrite`), renders it as before the css-global check,
+    // without that check: vinext's resolved URL doesn't tell a rewrite to a
+    // bare /favicon.ico, which Next.js answers with the empty 404, from one to
+    // a prefixed one.
     const prepareNotFoundPage = (): typeof errorPageContext | null => {
       if (!isFaviconRequest) return errorPageContext;
       if (basePath || i18nConfig) {
-        return isPagesDevOwnFaviconRequest(
-          errorPageContext.requestPathname,
-          basePath,
-          i18nConfig?.locales,
-        )
+        return renderOptions?.resolvedByRewrite !== true &&
+          isPagesDevOwnFaviconRequest(
+            errorPageContext.requestPathname,
+            basePath,
+            i18nConfig?.locales,
+          )
           ? errorPageContext
           : { ...errorPageContext, checkGlobalCssImport: undefined };
       }

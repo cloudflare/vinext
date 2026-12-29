@@ -179,6 +179,13 @@ export type PagesRenderOptions = {
    * /404 page check reads the classification made before middleware.
    */
   isRscRequest?: boolean;
+  /**
+   * Dev: whether a middleware or next.config rewrite resolved the rendered
+   * URL, even to the request's own path. `next dev`'s /favicon.ico
+   * short-circuit reads the final pathname, so the request's pathname alone
+   * doesn't tell what it sees.
+   */
+  resolvedByRewrite?: boolean;
 };
 
 export type FilesystemRoutePhase = "direct" | "beforeFiles" | "afterFiles" | "fallback";
@@ -913,13 +920,24 @@ export async function runPagesRequest(
   // methods answers its data URL with 200 to an RSC request and 404 to any
   // other, and a shared response-stage cache keys the render options, not the
   // `RSC` header.
+  // Dev: they also say when a rewrite resolved a /favicon.ico render, which
+  // `next dev`'s favicon short-circuit tells from the request's own (see
+  // `resolvedByRewrite`). Only such renders carry it, so no other render's
+  // response-stage identity changes.
   const withRscClassification = (
     options: PagesRenderOptions | undefined,
-  ): PagesRenderOptions | undefined =>
-    isRscRequest === (request.headers.get("rsc") === "1") &&
-    !(isRscRequest && (isDataReq || isDataRequest))
-      ? options
-      : { ...options, isRscRequest };
+  ): PagesRenderOptions | undefined => {
+    const withRsc =
+      isRscRequest === (request.headers.get("rsc") === "1") &&
+      !(isRscRequest && (isDataReq || isDataRequest))
+        ? options
+        : { ...options, isRscRequest };
+    return deps.isDev &&
+      !resolvedPathnameIsRequestPathname &&
+      pathnameForResolvedUrl(resolvedUrl).endsWith("/favicon.ico")
+      ? { ...withRsc, resolvedByRewrite: true }
+      : withRsc;
+  };
 
   if (deps.dataNotFoundResponse && resolvedUrl === originalResolvedUrl) {
     // Next.js reaches router-server.ts's 404 case with the request headers

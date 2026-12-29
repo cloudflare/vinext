@@ -5,7 +5,11 @@ import { NextResponse } from "next/server";
 export function middleware(request) {
   // A rewrite to a bare /favicon.ico, which `next dev` answers with an empty
   // 404 before building the 404 page, even with i18n.
-  if (request.nextUrl.pathname === "/rewrite-to-favicon") {
+  if (
+    request.nextUrl.pathname === "/rewrite-to-favicon" ||
+    (request.nextUrl.pathname === "/favicon.ico" &&
+      request.nextUrl.searchParams.has("rewrite-to-favicon"))
+  ) {
     return NextResponse.rewrite(new URL("/favicon.ico", request.url));
   }
   // Response headers that must reach the page's css-global error response.

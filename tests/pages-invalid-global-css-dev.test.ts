@@ -580,17 +580,29 @@ describe("Invalid Global CSS in an app with middleware and instrumentation (vine
 
   // With i18n, `next dev`'s favicon short-circuit reads the final pathname,
   // which a middleware rewrite to a bare /favicon.ico leaves unprefixed, so it
-  // answers with an empty 404 without building /404. vinext's resolved URL
-  // doesn't tell that rewrite from one to a prefixed /favicon.ico, so a rewrite
-  // that resolves to /favicon.ico renders the 404 page without the css-global
-  // check, as before that check.
+  // answers with an empty 404 without building /404, also when the request
+  // was /favicon.ico itself. vinext's resolved URL doesn't tell that rewrite
+  // from one to a prefixed /favicon.ico, so a rewrite that resolves to
+  // /favicon.ico renders the 404 page without the css-global check, as before
+  // that check.
   it("doesn't fail an i18n middleware rewrite to /favicon.ico", async () => {
     await withIsolatedDevServer(
       "pages-invalid-global-css-middleware",
       async (_server, baseUrl) => {
-        const favicon = await fetchPage(baseUrl, "/rewrite-to-favicon");
-        expect(favicon.html).not.toContain("Global CSS cannot be imported");
-        expect(favicon.status).toBe(404);
+        for (const rewritePath of [
+          "/rewrite-to-favicon",
+          "/favicon.ico?rewrite-to-favicon",
+          "/fr/favicon.ico?rewrite-to-favicon",
+        ]) {
+          const favicon = await fetchPage(baseUrl, rewritePath);
+          expect(favicon.html, rewritePath).not.toContain("Global CSS cannot be imported");
+          expect(favicon.status, rewritePath).toBe(404);
+        }
+
+        // The request's own /favicon.ico still builds the 404 page.
+        const ownFavicon = await fetchPage(baseUrl, "/favicon.ico");
+        expect(ownFavicon.status).toBe(500);
+        expect(ownFavicon.html).toContain("Location: pages/404.js");
 
         const page = await fetchPage(baseUrl, "/missing");
         expect(page.status).toBe(500);
@@ -869,6 +881,32 @@ export default function Home() {
         basePath: "/base",
         i18n: { locales: ["en", "fr"], defaultLocale: "en" },
       },
+    );
+  }, 180_000);
+
+  // A middleware rewrite of the request's own /favicon.ico to a bare
+  // /favicon.ico leaves `next dev`'s final pathname unprefixed, even with
+  // i18n, so it answers with the empty 404 once the catch-all rejects it. The
+  // Worker renders the 404 page there without the css-global check, as before
+  // that check, like any rewrite that resolves to /favicon.ico.
+  it("doesn't fail an i18n middleware rewrite of /favicon.ico to itself", async () => {
+    await withCloudflareDevServer(
+      "cf-pages-invalid-global-css-middleware",
+      async (_root, baseUrl) => {
+        for (const rewritePath of [
+          "/favicon.ico?rewrite-to-favicon",
+          "/fr/favicon.ico?rewrite-to-favicon",
+        ]) {
+          const favicon = await fetchPage(baseUrl, rewritePath);
+          expect(favicon.html, rewritePath).not.toContain("Global CSS cannot be imported");
+          expect(favicon.status, rewritePath).toBe(404);
+        }
+
+        const ownFavicon = await fetchPage(baseUrl, "/favicon.ico");
+        expect(ownFavicon.status).toBe(500);
+        expect(renderedErrorMessage(ownFavicon.html)).toContain("Location: pages/404.js");
+      },
+      { ...NEXT_CONFIG, i18n: { locales: ["en", "fr"], defaultLocale: "en" } },
     );
   }, 180_000);
 });
