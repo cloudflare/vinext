@@ -18,7 +18,7 @@ import os from "node:os";
 import path from "node:path";
 import { toSlash } from "pathslash";
 import { createServer, resolveConfig, type ResolvedConfig } from "vite";
-import { afterAll, describe, expect, it } from "vite-plus/test";
+import { afterAll, describe, expect, it, vi } from "vite-plus/test";
 import { checkConventions } from "../packages/vinext/src/check.js";
 import { createBabelConfigPlugin } from "../packages/vinext/src/plugins/babel.js";
 import vinext from "../packages/vinext/src/index.js";
@@ -177,6 +177,15 @@ describe("project Babel config", () => {
       const retargeted = toSlash(path.join(path.dirname(link), retarget));
       const routeFileError = (file: string) => `Can't read the exports of ${file}:`;
       await expect(ssr.transformRequest(`/${target}`)).rejects.toThrow(routeFileError(target));
+      // The watcher scans the project after the server starts: a link
+      // replaced before its directory is scanned reports no event.
+      await vi.waitFor(
+        () => {
+          const watched = server.watcher.getWatched()[path.dirname(linkPath)] ?? [];
+          expect(watched).toContain(path.basename(linkPath));
+        },
+        { timeout: 10_000, interval: 50 },
+      );
       const reported = new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error(`no watcher event for ${link}`)), 10_000);
         const onEvent = (file: string) => {
