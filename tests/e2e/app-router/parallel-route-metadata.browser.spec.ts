@@ -92,12 +92,15 @@ test.describe("experimental.parallelRouteMetadata (production)", () => {
 
   // Next.js renders a MetadataOutlet in a slot's `__DEFAULT__` segment too
   // (create-component-tree.tsx), so a default.tsx's own head error reaches
-  // the boundaries around that slot.
+  // the boundaries above that slot. The slot's own error.tsx isn't one of
+  // them: the synthetic default tree holds only its defaultPage
+  // (next-app-loader).
   test("throws a slot default.tsx's head error from its outlet", async ({ page }) => {
     await page.goto(`${app.baseUrl}/default-slot-error/inner`);
     await expect(page.locator("#default-slot-error-boundary")).toHaveText(
       "default slot error reached boundary",
     );
+    await expect(page.locator("#default-slot-own-error-boundary")).toHaveCount(0);
     await expect(page).toHaveTitle("default slot error children title");
   });
 

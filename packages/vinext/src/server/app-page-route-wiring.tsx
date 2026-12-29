@@ -2235,7 +2235,10 @@ export function buildAppPageElements<
       branchLoadings.set(entry.treePosition, components);
     }
 
-    const slotErrorComponent = getErrorBoundaryExport(slot.error);
+    // A slot's default.tsx is Next.js's `__DEFAULT__` segment, which isn't
+    // below the slot's root segment, so the slot's error.tsx doesn't catch its
+    // errors, its MetadataOutlet's included: they reach the boundaries above.
+    const slotErrorComponent = overrideOrPageComponent ? getErrorBoundaryExport(slot.error) : null;
     const branchTreePositions = Array.from(
       new Set([
         ...branchLayouts.keys(),
