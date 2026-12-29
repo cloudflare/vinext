@@ -2187,6 +2187,8 @@ describe("App Router Production server (startProdServer)", () => {
     });
     expect(res.status).toBe(307);
     expect(res.headers.get("location")).toBe("/about?_rsc");
+    // Stored, this redirect could be replayed for a document load of /about.
+    expect(res.headers.get("cache-control")).toBe("no-store");
 
     const followedRes = await fetch(`${baseUrl}${res.headers.get("location")}`, {
       headers: { Accept: "text/x-component", RSC: "1" },

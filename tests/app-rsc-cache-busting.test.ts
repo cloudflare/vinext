@@ -416,6 +416,8 @@ describe("App Router RSC cache-busting", () => {
 
     expect(response?.status).toBe(307);
     expect(response?.headers.get("Location")).toBe(`/photos/42.rsc?tab=latest&_rsc=${hash}`);
+    // A stored copy could be replayed for a document load of the same URL.
+    expect(response?.headers.get("Cache-Control")).toBe("no-store");
   });
 
   it("redirects encoded stale _rsc keys to a canonical non-looping URL", async () => {
@@ -429,6 +431,7 @@ describe("App Router RSC cache-busting", () => {
 
     expect(response?.status).toBe(307);
     expect(response?.headers.get("Location")).toBe("/photos/42.rsc?_rsc");
+    expect(response?.headers.get("Cache-Control")).toBe("no-store");
   });
 
   it("keeps the canonical URL of a // pathname on the app origin", async () => {
@@ -457,6 +460,8 @@ describe("App Router RSC cache-busting", () => {
 
     expect(response?.status).toBe(307);
     expect(response?.headers.get("Location")).toBe("/photos/42?tab=latest&_rsc");
+    // The HTML path is the one a document load would hit on Back.
+    expect(response?.headers.get("Cache-Control")).toBe("no-store");
   });
 
   it("accepts RSC requests whose cache-busting param matches the request headers", async () => {
