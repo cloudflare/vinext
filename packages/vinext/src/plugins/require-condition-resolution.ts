@@ -440,11 +440,16 @@ export function createRequireConditionResolutionPlugin(
         const { requires, hasModuleSyntax } = collectLiteralRequireSites(code, id);
         if (requires.length === 0 || !resolveImport || !resolveRequire) return null;
 
-        const toRealTarget = rewritesToRealTarget(cleanId, code, this.environment);
-        // A file with module syntax is an ES module to Node and to the
-        // converters there: no converter turns its `require()` calls into
-        // imports, so they stay as they are.
-        if (toRealTarget && hasModuleSyntax) return null;
+        let toRealTarget = rewritesToRealTarget(cleanId, code, this.environment);
+        if (toRealTarget && hasModuleSyntax) {
+          // A node_modules file with module syntax is an ES module to Node and
+          // to plugin-rsc, which leaves its `require()` calls as they are.
+          if (NODE_MODULES_PATH_RE.test(cleanId)) return null;
+          // vite-plugin-commonjs converts a linked file's `require()` calls
+          // next to module syntax too, and its synthetic targets keep the
+          // `require` branch there, as before.
+          toRealTarget = false;
+        }
         const defersErrors = !toRealTarget && defersResolutionErrors(cleanId, this.environment);
         const toleratesErrors = toRealTarget || defersErrors;
         const output = new MagicString(code);
@@ -454,7 +459,7 @@ export function createRequireConditionResolutionPlugin(
         // plugin of the environment. Where one of them (a `pre` resolveId
         // ahead of Vite's resolver) resolves the specifier itself, its
         // resolution stands and the specifier stays. A prebundled copy of the
-        // package isn't such a resolution.
+        // file Vite resolved isn't such a resolution.
         const environment = this.environment;
         const depsOptimizer =
           environment.mode === "dev" ? (environment as DevEnvironment).depsOptimizer : undefined;
@@ -490,7 +495,17 @@ export function createRequireConditionResolutionPlugin(
           ) {
             return false;
           }
-          return !depsOptimizer?.isOptimizedDepFile(resolved.id);
+          // A prebundled copy of the very file Vite resolved is still Vite's
+          // resolution; a prebundled copy of anything else (a plugin that
+          // redirects the specifier to another package) isn't.
+          if (importResolution === undefined || !depsOptimizer?.isOptimizedDepFile(resolved.id)) {
+            return true;
+          }
+          const optimizedFile = stripViteModuleQuery(resolved.id);
+          const importFile = stripViteModuleQuery(importResolution);
+          return !depsOptimizer.metadata.depInfoList.some(
+            (dep) => dep.file === optimizedFile && dep.src === importFile,
+          );
         };
         // Synthetic script modules intentionally pass through this transform
         // again so nested package require() calls retain their own conditions.

@@ -145,6 +145,16 @@ for (const router of ["pages-router", "app-router"] as const) {
         expect(readProps(html)).toEqual({ loadedFromPackage: "plugin" });
       });
 
+      // vite-plugin-commonjs converts a linked file's require() even next to
+      // an export, so its synthetic target keeps the `require` target.
+      it("keeps the require condition in a linked package's file that also has an export", async () => {
+        const res = await fetch(`${baseUrl}/linked-mixed`);
+        const html = await res.text();
+        expect(html).not.toContain("bindings:");
+        expect(res.status).toBe(200);
+        expect(readProps(html)).toEqual({ loadedFromPackage: true });
+      });
+
       // A `require` target without an extension can't be imported by its real
       // path; a linked package's `.js` file keeps the synthetic target, which
       // vite-plugin-commonjs converts.

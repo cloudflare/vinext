@@ -522,6 +522,83 @@ describe("vinext:require-condition-resolution", () => {
     expect(await getTransform(plugin)(code, "/app/node_modules/dependency/index.js")).toBeNull();
   });
 
+  // vite-plugin-commonjs converts a linked file's require() next to module
+  // syntax too, so it keeps the synthetic target it had before.
+  it("gives a linked module with module syntax a synthetic target", async () => {
+    const resolve = vi.fn(async (_specifier: string, _importer: string, isRequire: boolean) =>
+      isRequire
+        ? "/workspace/node_modules/library/index.cjs"
+        : "/workspace/node_modules/library/index.mjs",
+    );
+    const plugin = createPlugin(
+      resolve,
+      () => true,
+      () => true,
+      undefined,
+      () => true,
+    );
+    const result = await getTransform(plugin)(
+      `const library = require("library");\nexport { library };`,
+      "/workspace/linked/index.js",
+    );
+    expect(result?.code).toContain(
+      'require("/workspace/node_modules/library/index.cjs.vinext-require.js")',
+    );
+  });
+
+  // A prebundled copy is Vite's resolution only when it is the copy of the
+  // file Vite resolved; a plugin's redirect to another, prebundled package
+  // stands.
+  it("keeps a specifier a plugin redirects to another prebundled package", async () => {
+    const resolve = vi.fn(async (specifier: string, _importer: string, isRequire: boolean) =>
+      isRequire
+        ? `/app/node_modules/${specifier}/index.cjs`
+        : `/app/node_modules/${specifier}/index.mjs`,
+    );
+    const plugin = createPlugin(
+      resolve,
+      () => true,
+      () => true,
+      undefined,
+      () => true,
+    );
+    const pipeline = vi.fn(async (specifier: string) => ({
+      id:
+        specifier === "redirected"
+          ? "/app/.vite/deps/replacement.js?v=1a2b"
+          : `/app/.vite/deps/${specifier}.js?v=1a2b`,
+    }));
+    const environment = {
+      mode: "dev",
+      depsOptimizer: {
+        metadata: {
+          browserHash: "1a2b",
+          depInfoList: [
+            {
+              file: "/app/.vite/deps/prebundled.js",
+              src: "/app/node_modules/prebundled/index.mjs",
+            },
+            {
+              file: "/app/.vite/deps/replacement.js",
+              src: "/app/node_modules/replacement/index.mjs",
+            },
+          ],
+        },
+        isOptimizedDepFile: (id: string) => id.startsWith("/app/.vite/deps/"),
+      },
+    };
+    const result = await getTransform(
+      plugin,
+      pipeline,
+      environment,
+    )(
+      `const prebundled = require("prebundled");\nconst redirected = require("redirected");`,
+      "/app/node_modules/dependency/index.js",
+    );
+    expect(result?.code).toContain('require("/app/node_modules/prebundled/index.cjs")');
+    expect(result?.code).toContain('require("redirected")');
+  });
+
   // Vite's TypeScript transform erases type-only declarations before any
   // CommonJS converter sees the file, so they aren't module syntax.
   it("rewrites a TypeScript module whose only module syntax is type-only", async () => {
