@@ -93,7 +93,10 @@ export function pagesStaticPathsUsageFailsBuild(
   // `!!getServerSideProps`, `!!Comp?.getInitialProps`; `hasCustomGetInitialProps`
   // compares a custom `_app`'s `getInitialProps` with `origGetInitialProps`).
   if (pageModule.getStaticProps) return true;
-  if (isEdgeRuntime || pageModule.getServerSideProps) return false;
+  // `_error` is checked without its runtime (build/index.ts
+  // `errorPageStaticResult` passes no `pageRuntime`, and `useDefaultStatic500`
+  // ignores it), so an edge `_error` is still prerendered as the static /500.
+  if ((isEdgeRuntime && !isErrorPage) || pageModule.getServerSideProps) return false;
   const page = pageModule.default as
     | { getInitialProps?: unknown; origGetInitialProps?: unknown }
     | null

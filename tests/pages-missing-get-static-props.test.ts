@@ -500,6 +500,21 @@ describe("data-method errors on a custom _error next to a custom /404", () => {
     ]);
   }, 120_000);
 
+  it("fails the build for getStaticPaths on an edge-runtime _error without a custom /500", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const routes = await prerenderFixture(fixture("pages-error-edge-get-static-paths-404"));
+
+    expect(routeErrors(routes, "/_error")).toEqual([
+      expect.objectContaining({
+        status: "error",
+        fatal: true,
+        error: expect.stringContaining(
+          "getStaticPaths is only allowed for dynamic SSG pages and was found on '/_error'.",
+        ),
+      }),
+    ]);
+  }, 120_000);
+
   it("passes for a falsy getStaticProps export beside getStaticPaths with a custom /500", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const routes = await prerenderFixture(fixture("pages-error-falsy-get-static-props-404-500"));
