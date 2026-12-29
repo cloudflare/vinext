@@ -1105,6 +1105,45 @@ describe("createPagesPageHandler — prerender render errors", () => {
     },
   );
 
+  // Next.js clears `hasStaticProps` for a Pages edge route before it fills
+  // `ssgPages` (build/index.ts, the `isEdgeRuntime(pageRuntime)` branch), so
+  // `next build` never prerenders an edge getStaticProps page, and its render
+  // error doesn't fail the build. A static export still fails the path.
+  it.each([
+    ["an edge", false, "1", { runtime: "experimental-edge" }],
+    ["an edge", true, "page-render", { runtime: "experimental-edge" }],
+    ["a Node.js", false, "page-render", {}],
+  ])(
+    "marks %s getStaticProps page's render error as the build would (export: %s)",
+    async (_kind, isStaticExport, expected, config) => {
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const opts = makeOpts({
+          pageRoutes: [
+            makeRoute(
+              "/gsp-throws",
+              makePageModule({ config, getStaticProps: async () => ({ props: {} }) }),
+            ),
+          ],
+          renderToReadableStream: async () => {
+            throw new Error("render failure");
+          },
+        });
+        const handler = createPagesPageHandler({
+          ...opts,
+          vinextConfig: { ...opts.vinextConfig, isStaticExport },
+        });
+        const res = await handler(makeRequest("/gsp-throws"), "/gsp-throws", null, null, null);
+        await res.body?.cancel();
+        expect(res.status).toBe(500);
+        expect(res.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(expected);
+      } finally {
+        consoleError.mockRestore();
+      }
+    },
+  );
+
   it("marks the plain 500 for a rejected getStaticProps redirect", async () => {
     vi.stubEnv("VINEXT_PRERENDER", "1");
     const route = makeRoute(

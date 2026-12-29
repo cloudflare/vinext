@@ -2569,6 +2569,71 @@ describe("prerenderPages — 404 render with the generic render-error mark", () 
   });
 });
 
+// A static export writes what a rewritten path renders, so a page render a
+// rewrite reached that threw, and whose error page answers with a 2xx, fails
+// the export rather than exporting the error page. A default build leaves the
+// rewritten path to runtime. A proxied response, which carries no rewritten
+// header, never counts.
+describe("prerenderPages — rewritten page render with a page render error", () => {
+  it.each([
+    ["export", "1", "error"],
+    ["default", "1", "skipped"],
+    ["export", null, "rendered"],
+  ] as const)(
+    "in %s mode, with rewritten header %s, records the page as %s",
+    async (mode, rewritten, status) => {
+      const root = tmpDir("vinext-prerender-pages-rewritten-render-error-");
+      const outDir = path.join(root, "out");
+      const pagesDir = path.resolve(
+        import.meta.dirname,
+        "./fixtures/app-prerender-render-error/pages",
+      );
+
+      const server = createServer((req, res) => {
+        const url = new URL(req.url ?? "/", "http://127.0.0.1");
+        if (rewritten !== null) res.setHeader("x-vinext-prerender-rewritten", rewritten);
+        if (url.pathname === "/pages-throws" || url.pathname === "/404") {
+          res.setHeader("x-vinext-prerender-render-error", "page-render");
+        }
+        res.setHeader("content-type", "text/html");
+        res.end("<html><body>error page</body></html>");
+      });
+
+      const port = await listen(server);
+      try {
+        const { prerenderPages } = await import("../packages/vinext/src/build/prerender.js");
+        const { pagesRouter, apiRouter } =
+          await import("../packages/vinext/src/routing/pages-router.js");
+        const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
+        const result = await prerenderPages({
+          mode,
+          routes: await pagesRouter(pagesDir),
+          apiRoutes: await apiRouter(pagesDir),
+          pagesDir,
+          outDir,
+          config: await resolveNextConfig(mode === "export" ? { output: "export" } : {}),
+          _prodServer: { port },
+        });
+
+        const route = findRoute(result.routes, "/pages-throws");
+        expect(route).toMatchObject({ status });
+        expect(fs.existsSync(path.join(outDir, "pages-throws.html"))).toBe(status === "rendered");
+        const notFound = result.routes.filter((r) => r.route === "/404");
+        if (status === "error") {
+          expect(route).not.toHaveProperty("fatal");
+          expect(notFound).toEqual([expect.objectContaining({ status: "error" })]);
+          expect(notFound[0]).not.toHaveProperty("fatal");
+        } else {
+          expect(notFound.filter((r) => r.status === "error")).toEqual([]);
+        }
+      } finally {
+        await closeServer(server);
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+});
+
 // Next.js fails `next build` in every output mode when a getStaticPaths entry
 // has a `.` or `..` segment: normalizePagePath, applied to every prerendered
 // page, throws because posix.normalize resolves the path elsewhere. vinext

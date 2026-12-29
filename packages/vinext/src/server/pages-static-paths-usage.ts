@@ -99,6 +99,22 @@ export function pagesStaticPathsUsageFailsBuild(
   return !app || app.getInitialProps === app.origGetInitialProps;
 }
 
+/**
+ * Whether `next build` prerenders a page, so that any other error its render
+ * throws fails the build. Never for an edge runtime page, even with
+ * `getStaticProps`: Next.js clears `isStatic` and `hasStaticProps` for a Pages
+ * edge route before it fills `ssgPages` (build/index.ts, the
+ * `isEdgeRuntime(pageRuntime)` branch), so it only renders one on request.
+ * A usage error `next build` rejects goes by `pagesStaticPathsUsageFailsBuild`.
+ */
+export function pagesRenderErrorFailsBuild(
+  pageModule: PagesStaticPathsUsageModule,
+  appComponent: unknown,
+  isEdgeRuntime: boolean,
+): boolean {
+  return !isEdgeRuntime && pagesStaticPathsUsageFailsBuild(pageModule, appComponent, false);
+}
+
 // The page's `runtime` (or `config.runtime`) export. Read here rather than
 // through `pages-styled-jsx.ts`, which imports React: the prod server imports
 // this module before it sets NODE_ENV, and React must not load before that.

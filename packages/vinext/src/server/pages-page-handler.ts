@@ -37,6 +37,7 @@ import type { PagesPageModule } from "./pages-page-data.js";
 import {
   assertPagesStaticPathsUsage,
   PagesStaticPathsUsageError,
+  pagesRenderErrorFailsBuild,
   pagesStaticPathsUsageFailsBuild,
 } from "./pages-static-paths-usage.js";
 import { resolvePagesPageMethodResponse } from "./pages-page-method.js";
@@ -1658,7 +1659,7 @@ export function createPagesPageHandler(
                 __notFoundExpireSeconds: pageDataResult.expireSeconds,
                 __notFoundCachePathname: isrCachePathname,
                 __notFoundSourceHeaders: pageDataResult.responseHeaders,
-                __notFoundSourcePrerendered: pagesStaticPathsUsageFailsBuild(
+                __notFoundSourcePrerendered: pagesRenderErrorFailsBuild(
                   pageModule,
                   AppComponent,
                   isEdgeRuntime,
@@ -1907,15 +1908,19 @@ export function createPagesPageHandler(
 
         // A render error marks whatever answers it, so the prerender fails
         // the build for this page, when `next build` prerenders it (off the
-        // edge runtime, with no getServerSideProps and no getInitialProps of
-        // its own or a custom `_app`'s). A static export renders every page,
-        // and its export worker fails the path for any error the render
-        // throws (export/worker.ts). A data-method error that `next build`
-        // rejects keeps its own mark, which fails a static export too.
+        // edge runtime, with getStaticProps, or with no getServerSideProps and
+        // no getInitialProps of its own or a custom `_app`'s). A data-method
+        // usage error that `next build` rejects keeps its own mark, and fails
+        // it for an edge getStaticProps page too (build/utils.ts
+        // `isPageStatic`). A static export renders every page, and its export
+        // worker fails the path for any error the render throws
+        // (export/worker.ts).
         const prerenderedByNextBuild =
           vinextConfig.isStaticExport === true ||
           (options?.__notFoundSourcePrerendered ??
-            pagesStaticPathsUsageFailsBuild(pageModule, AppComponent, isEdgeRuntime));
+            (e instanceof PagesStaticPathsUsageError
+              ? pagesStaticPathsUsageFailsBuild(pageModule, AppComponent, isEdgeRuntime)
+              : pagesRenderErrorFailsBuild(pageModule, AppComponent, isEdgeRuntime)));
         const pageErrorKind =
           e instanceof PagesStaticPathsUsageError
             ? VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR

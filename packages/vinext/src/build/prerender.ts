@@ -1402,6 +1402,19 @@ export async function prerenderPages({
       }
     }
 
+    /**
+     * Whether a page render's error mark counts for this path. Only the page
+     * render for this exact URL counts in a default build, which leaves a
+     * rewritten path to runtime. A static export writes what a rewritten path
+     * renders too, so a page render a rewrite reached counts there as well.
+     * A proxied, filesystem or API response never carries the rewritten
+     * header, and never counts.
+     */
+    function countsPagesRenderError(response: Response): boolean {
+      const rewritten = response.headers.get(VINEXT_PRERENDER_REWRITTEN_HEADER);
+      return rewritten === "0" || (mode === "export" && rewritten === "1");
+    }
+
     // ── Spread rendering across a pool of production servers ──────────────
     // Only when we own the server (not a hybrid shared server) and there are
     // enough routes to outweigh the fork/startup cost. The main thread keeps
@@ -1451,13 +1464,13 @@ export async function prerenderPages({
           // render (an error page's 2xx or 3xx, a `/500` page's 500) is an
           // error, as a page's render error fails `next build`. It is fatal to
           // a default build; a static export fails for every error route, with
-          // its own message. Only the page render for this exact URL counts,
-          // not a proxied one.
+          // its own message. Only a page render counts, not a proxied one,
+          // and in a default build only the one for this exact URL.
           const renderError = response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER);
           if (
             (renderError === VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR ||
               renderError === VINEXT_PRERENDER_PAGE_RENDER_ERROR) &&
-            response.headers.get(VINEXT_PRERENDER_REWRITTEN_HEADER) === "0"
+            countsPagesRenderError(response)
           ) {
             void response.body?.cancel().catch(() => {});
             const message = `renderPage returned ${response.status} for ${urlPath}`;
@@ -1629,7 +1642,7 @@ export async function prerenderPages({
         if (
           (notFoundRenderError === VINEXT_PRERENDER_PAGE_RENDER_ERROR ||
             notFoundRenderError === VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR) &&
-          notFoundRes.headers.get(VINEXT_PRERENDER_REWRITTEN_HEADER) === "0"
+          countsPagesRenderError(notFoundRes)
         ) {
           void notFoundRes.body?.cancel().catch(() => {});
           results.push({
