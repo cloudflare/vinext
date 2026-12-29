@@ -2884,6 +2884,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       middlewarePath,
       instrumentationPath,
       publicFiles,
+      { devGlobalCssErrors: isServeCommand },
     );
   }
 

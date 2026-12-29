@@ -76,6 +76,7 @@ import {
   isNonHtmlSubresourceRequest,
   isPages404SubresourceRequest,
   notFoundStaticAssetResponse,
+  pagesDevGlobalCssImportErrorResponse,
 } from "./http-error-responses.js";
 import { isPrerenderNotFoundPathname, isPrerenderNotFoundRequest } from "./prerender-not-found.js";
 import { readTrustedPrerenderRouteParams } from "./prerender-route-params.js";
@@ -340,12 +341,20 @@ type VinextConfigSubset = {
   crossOrigin?: string;
 };
 
-/** Dev: the css-global error as text, when no error page shows it. */
-function devGlobalCssImportErrorResponse(message: string): Response {
-  return new Response(message, {
-    status: 500,
-    headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
-  });
+/**
+ * The development shape of a render error in `__NEXT_DATA__.err`, as the Node
+ * dev handler writes it (server/dev-server.ts).
+ *
+ * Ported from Next.js: `errorToJSON` in `packages/next/src/server/render.tsx`.
+ */
+function serializeDevPagesError(err: Error): Record<string, unknown> {
+  return {
+    name: err.name,
+    source: "server",
+    message: err.message,
+    stack: err.stack,
+    digest: (err as Error & { digest?: unknown }).digest,
+  };
 }
 
 function renderErrorResponse(body: string): Response {
@@ -495,6 +504,13 @@ type RenderPageOptions = {
    */
   __isEdgeRuntime?: boolean;
   __forcedRoute?: PageRoute;
+  /** Dev: render without the css-global check (see devFaviconNotFound). */
+  __skipDevGlobalCssImportCheck?: boolean;
+  /**
+   * Dev: serialize `err` into `__NEXT_DATA__`, as `next dev` does for the
+   * error page it renders (render.tsx `serializeError`).
+   */
+  __serializeDevError?: boolean;
   /** Source-page cache lifetime forwarded while rendering a notFound error page. */
   __notFoundRevalidateSeconds?: number | false;
   /** Source-page expire ceiling forwarded for the outgoing notFound response. */
@@ -696,6 +712,7 @@ export function createPagesPageHandler(
     const renderServerErrorPage = async (
       e: unknown,
       isEdgeRuntime?: boolean,
+      serializeDevError?: boolean,
     ): Promise<Response | null> => {
       let errorRoute: PageRoute | null = null;
       for (let i = 0; i < pageRoutes.length; i++) {
@@ -722,6 +739,7 @@ export function createPagesPageHandler(
             __isInternalErrorRender: true,
             __isEdgeRuntime: isEdgeRuntime,
             __forcedRoute: errorRoute,
+            __serializeDevError: serializeDevError,
             err: e instanceof Error ? e : new Error(String(e)),
           },
           initialResponseHeaders,
@@ -789,6 +807,23 @@ export function createPagesPageHandler(
           ? null
           : matchPageRoute(routeUrl);
     let isRouteMissErrorRender = false;
+    let skipDevGlobalCssImportCheck = options?.__skipDevGlobalCssImportCheck === true;
+    // Dev: `next dev` answers an unmatched /favicon.ico, which browsers request
+    // on every page load, with an empty 404 instead of building the 404 page
+    // (router-server.ts), also once a `fallback: false` page rejected it and
+    // routing found nothing else. Next.js reads its final pathname, which keeps
+    // the request's basePath and locale prefix but not those of a middleware
+    // rewrite to a bare /favicon.ico. The resolved URL here doesn't tell them
+    // apart, so with a basePath or i18n the 404 page renders as it did before
+    // the css-global check, without that check. Like the Node dev handler.
+    const devFaviconNotFound = (): Response | "unchecked" | null => {
+      if (!getDevGlobalCssImportError || routeUrl.split("?")[0] !== "/favicon.ico") return null;
+      if (vinextConfig.basePath || i18nConfig) return "unchecked";
+      return new Response("", {
+        status: 404,
+        headers: { "Cache-Control": ISR_NEVER_CACHE_CONTROL },
+      });
+    };
 
     let renderStatusCodeOverride = statusCode;
     let renderAsPath = asPath;
@@ -807,7 +842,7 @@ export function createPagesPageHandler(
         // css-global error answers it. With middleware, it answers `{}` first.
         if (getDevGlobalCssImportError && !hasMiddleware) {
           const message = await getDevGlobalCssImportError(findNotFoundRoute()?.filePath ?? null);
-          if (message !== null) return devGlobalCssImportErrorResponse(message);
+          if (message !== null) return pagesDevGlobalCssImportErrorResponse(message);
         }
         return buildNextDataNotFoundResponse();
       }
@@ -816,6 +851,9 @@ export function createPagesPageHandler(
       }
       const notFoundRoute = findNotFoundRoute();
       if (notFoundRoute) {
+        const faviconNotFound = devFaviconNotFound();
+        if (faviconNotFound instanceof Response) return faviconNotFound;
+        if (faviconNotFound === "unchecked") skipDevGlobalCssImportCheck = true;
         match = { route: notFoundRoute, params: {} };
         isRouteMissErrorRender = true;
         renderStatusCodeOverride = 404;
@@ -920,7 +958,7 @@ export function createPagesPageHandler(
     // cache answer it. A page or an error page that fails renders the 500
     // page with the error, as a failed render does; the 500 page that fails
     // too, or a data request, gets the error as text.
-    if (getDevGlobalCssImportError) {
+    if (getDevGlobalCssImportError && !skipDevGlobalCssImportCheck) {
       const message = await getDevGlobalCssImportError(route.filePath ?? null);
       if (message !== null) {
         const error = new Error(message);
@@ -931,8 +969,10 @@ export function createPagesPageHandler(
         // The page's 404 render never happened.
         pages404PageRenders.delete(request);
         const errorResponse =
-          !isInternalErrorRender && !isDataReq ? await renderServerErrorPage(error) : null;
-        return errorResponse ?? devGlobalCssImportErrorResponse(message);
+          !isInternalErrorRender && !isDataReq
+            ? await renderServerErrorPage(error, undefined, true)
+            : null;
+        return errorResponse ?? pagesDevGlobalCssImportErrorResponse(message);
       }
     }
     // A page or custom `_app` getInitialProps runs on every request with the
@@ -1216,6 +1256,9 @@ export function createPagesPageHandler(
         );
         const serializedPagesNextData = {
           ...pagesNextData,
+          ...(options?.__serializeDevError && err instanceof Error
+            ? { err: serializeDevPagesError(err) }
+            : {}),
           __vinext: {
             ...pagesNextData.__vinext,
             pageModuleUrl,
@@ -1628,6 +1671,11 @@ export function createPagesPageHandler(
             );
           }
           const notFoundRoute = findNotFoundRoute();
+          // A `fallback: false` rejection nothing else answered reaches
+          // router-server.ts's 404 case, as an unmatched path does.
+          const faviconNotFound =
+            pageDataResult.noFallback && notFoundRoute ? devFaviconNotFound() : null;
+          if (faviconNotFound instanceof Response) return faviconNotFound;
           let notFoundResponse: Response;
           if (notFoundRoute && routePattern !== "/404" && routePattern !== "/_error") {
             notFoundResponse = await renderPage(
@@ -1644,6 +1692,7 @@ export function createPagesPageHandler(
                 __notFoundExpireSeconds: pageDataResult.expireSeconds,
                 __notFoundCachePathname: isrCachePathname,
                 __notFoundSourceHeaders: pageDataResult.responseHeaders,
+                __skipDevGlobalCssImportCheck: faviconNotFound === "unchecked",
               },
               initialResponseHeaders,
             );

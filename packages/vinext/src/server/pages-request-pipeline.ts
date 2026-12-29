@@ -429,11 +429,12 @@ export type PagesPipelineDeps = {
   /**
    * Runs once routing has settled on `dataNotFoundResponse`'s JSON 404, before
    * it is sent: the dev server checks the 404 page's client graph there, as
-   * Next.js renders /404 for that request. A throw answers the request. It
+   * Next.js renders /404 for that request. A throw, or a response it resolves
+   * to (which keeps the staged middleware headers), answers the request. It
    * doesn't run when a config rewrite's source matches the request, which
    * Next.js would apply before rendering /404.
    */
-  beforeDataNotFoundResponse?: (() => Promise<void>) | null;
+  beforeDataNotFoundResponse?: (() => Promise<Response | void>) | null;
   /**
    * Runs before a middleware prefetch of a `getServerSideProps` page gets its
    * `x-middleware-skip` response, with the matched route's pattern. Resolves
@@ -948,7 +949,12 @@ export async function runPagesRequest(
             currentBasePathState(),
           ) !== null,
       );
-      if (!matchesConfigRewrite) await deps.beforeDataNotFoundResponse();
+      const errorResponse = matchesConfigRewrite
+        ? undefined
+        : await deps.beforeDataNotFoundResponse();
+      if (errorResponse) {
+        return { type: "response", response: mergeHeaders(errorResponse, middlewareHeaders) };
+      }
     }
     return {
       type: "response",

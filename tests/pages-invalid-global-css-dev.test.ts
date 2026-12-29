@@ -662,64 +662,103 @@ describe("Pages Router global CSS imports that Next.js accepts (vinext dev)", ()
   }, 60_000);
 });
 
-// With @cloudflare/vite-plugin, the Worker renders Pages through the
-// generated server entry instead of vinext's Node handler. The page and its
-// data request still fail on the css-global error, before getServerSideProps
-// redirects, and an edit that adds such an import is reported once it lands.
-describe("Invalid Global CSS imported from a module a page imports (Cloudflare dev)", () => {
-  it("answers the page and its data request with the error", async () => {
-    const root = await createIsolatedFixture(
-      fixturePath("cf-pages-invalid-global-css"),
-      "vinext-cf-pages-invalid-global-css-",
-      undefined,
-      fixturePath("cf-app-basic/node_modules"),
+async function withCloudflareDevServer<T>(
+  fixtureName: string,
+  run: (root: string, baseUrl: string) => Promise<T>,
+  nextConfig?: NextConfigInput,
+): Promise<T> {
+  const root = await createIsolatedFixture(
+    fixturePath(fixtureName),
+    `vinext-${fixtureName}-`,
+    undefined,
+    fixturePath("cf-app-basic/node_modules"),
+  );
+  let server: ViteDevServer | undefined;
+  try {
+    const { cloudflare } = (await import(
+      pathToFileURL(path.join(root, "node_modules/@cloudflare/vite-plugin/dist/index.mjs")).href
+    )) as {
+      cloudflare: (options: { inspectorPort: false; viteEnvironment: { name: string } }) => Plugin;
+    };
+    server = await createServer({
+      root,
+      // node_modules is a symlink to cf-app-basic's, shared with other dev
+      // servers; the default cacheDir would let them overwrite each other's
+      // optimized deps mid-request.
+      cacheDir: path.join(root, ".vite-cache"),
+      configFile: false,
+      plugins: [
+        vinext({ appDir: root, nextConfig }),
+        cloudflare({ inspectorPort: false, viteEnvironment: { name: "ssr" } }),
+        sourceVinextWorkerDeps(),
+      ],
+      server: { host: "127.0.0.1", port: 0 },
+      logLevel: "silent",
+    });
+    await server.listen();
+    const address = server.httpServer?.address();
+    return await run(
+      root,
+      `http://127.0.0.1:${typeof address === "object" && address ? address.port : 0}`,
     );
-    let server: ViteDevServer | undefined;
-    try {
-      const { cloudflare } = (await import(
-        pathToFileURL(path.join(root, "node_modules/@cloudflare/vite-plugin/dist/index.mjs")).href
-      )) as {
-        cloudflare: (options: {
-          inspectorPort: false;
-          viteEnvironment: { name: string };
-        }) => Plugin;
-      };
-      server = await createServer({
-        root,
-        // node_modules is a symlink to cf-app-basic's, shared with other dev
-        // servers; the default cacheDir would let them overwrite each other's
-        // optimized deps mid-request.
-        cacheDir: path.join(root, ".vite-cache"),
-        configFile: false,
-        plugins: [
-          vinext({ appDir: root }),
-          cloudflare({ inspectorPort: false, viteEnvironment: { name: "ssr" } }),
-          sourceVinextWorkerDeps(),
-        ],
-        server: { host: "127.0.0.1", port: 0 },
-        logLevel: "silent",
-      });
-      await server.listen();
-      const address = server.httpServer?.address();
-      const baseUrl = `http://127.0.0.1:${typeof address === "object" && address ? address.port : 0}`;
+  } finally {
+    await server?.close();
+    await removeIsolatedFixture(root);
+  }
+}
 
+async function fetchData(
+  baseUrl: string,
+  dataPath: string,
+  headers: Record<string, string> = {},
+): Promise<{ status: number; body: string; headers: Headers }> {
+  const response = await fetch(`${baseUrl}/_next/data/${dataPath}`, {
+    headers: { "x-nextjs-data": "1", ...headers },
+    redirect: "manual",
+  });
+  return { status: response.status, body: await response.text(), headers: response.headers };
+}
+
+// With @cloudflare/vite-plugin, the Worker renders Pages through the
+// generated server entry instead of vinext's Node handler. It reports the
+// same css-global errors: before getServerSideProps redirects, for the 404
+// page where Next.js renders it, and for an import an edit adds.
+describe("Invalid Global CSS (Cloudflare dev)", () => {
+  it("answers the page, its data request and the 404 page's requests with the error", async () => {
+    await withCloudflareDevServer("cf-pages-invalid-global-css", async (root, baseUrl) => {
       expect((await fetchPage(baseUrl)).status).toBe(200);
 
+      // The 500 page carries the error in `__NEXT_DATA__`, as in the Node dev
+      // handler, for the dev overlay.
       const page = await fetch(`${baseUrl}/invalid`, { redirect: "manual" });
-      await page.text();
+      const html = await page.text();
       expect(page.status).toBe(500);
       expect(page.headers.get("location")).toBeNull();
+      expect(renderedErrorMessage(html)).toContain(CSS_GLOBAL_TEXT);
+      expect(renderedErrorMessage(html)).toContain("Location: components/theme.js");
+      expect(renderedErrorMessage(html)).toContain("Import path: ../styles/global.css");
 
-      const data = await fetch(`${baseUrl}/_next/data/test-build-id/invalid.json`, {
-        headers: { "x-nextjs-data": "1" },
-        redirect: "manual",
-      });
-      const body = await data.text();
+      const data = await fetchData(baseUrl, "test-build-id/invalid.json");
       expect(data.status).toBe(500);
-      expect(body).not.toContain("__N_REDIRECT");
-      expect(body).toContain(CSS_GLOBAL_TEXT);
-      expect(body).toContain("Location: components/theme.js");
-      expect(body).toContain("Import path: ../styles/global.css");
+      expect(data.body).not.toContain("__N_REDIRECT");
+      expect(data.body).toContain(CSS_GLOBAL_TEXT);
+      expect(data.body).toContain("Location: components/theme.js");
+
+      // Without middleware, Next.js answers each of these by rendering /404.
+      const missing = await fetchPage(baseUrl, "/missing");
+      expect(missing.status).toBe(500);
+      expect(renderedErrorMessage(missing.html)).toContain("Location: pages/404.js");
+      for (const dataPath of ["test-build-id/missing.json", "stale-build-id/missing.json"]) {
+        const dataMiss = await fetchData(baseUrl, dataPath);
+        expect(dataMiss.status, dataPath).toBe(500);
+        expect(dataMiss.body, dataPath).toContain("Location: pages/404.js");
+      }
+
+      // `next dev` answers an unmatched /favicon.ico with an empty 404 without
+      // compiling /404 (router-server.ts).
+      const favicon = await fetchPage(baseUrl, "/favicon.ico");
+      expect(favicon.status).toBe(404);
+      expect(favicon.html).toBe("");
 
       // The check of a page that passed is recomputed once it imports such a
       // module.
@@ -736,9 +775,48 @@ export default function Home() {
         timeout: 15_000,
         interval: 250,
       });
-    } finally {
-      await server?.close();
-      await removeIsolatedFixture(root);
-    }
+    });
+  }, 180_000);
+
+  // With skipProxyUrlNormalize, a stale data URL routes first and gets its
+  // JSON 404 after middleware and config redirects, where Next.js renders /404.
+  it("answers a stale data URL with the 404 page's error under skipProxyUrlNormalize", async () => {
+    await withCloudflareDevServer(
+      "cf-pages-invalid-global-css",
+      async (_root, baseUrl) => {
+        const dataMiss = await fetchData(baseUrl, "stale-build-id/missing.json");
+        expect(dataMiss.status).toBe(500);
+        expect(dataMiss.body).toContain("Location: pages/404.js");
+      },
+      { ...NEXT_CONFIG, skipProxyUrlNormalize: true },
+    );
+  }, 180_000);
+
+  it("answers a middleware prefetch and keeps the empty favicon 404 past a fallback: false page", async () => {
+    await withCloudflareDevServer(
+      "cf-pages-invalid-global-css-middleware",
+      async (_root, baseUrl) => {
+        // `next dev` compiles a getServerSideProps page before a middleware
+        // prefetch's skip response (base-server.ts), so its error answers.
+        const prefetch = await fetchData(baseUrl, "test-build-id/invalid.json", {
+          "x-middleware-prefetch": "1",
+        });
+        expect(prefetch.status).toBe(500);
+        expect(prefetch.headers.get("x-middleware-skip")).toBeNull();
+        expect(prefetch.headers.get("x-from-middleware")).toBe("1");
+        expect(prefetch.body).toContain("Location: components/theme.js");
+
+        // The root catch-all rejects /favicon.ico, and routing finds nothing
+        // else: `next dev` still answers the empty 404 without /404.
+        const favicon = await fetchPage(baseUrl, "/favicon.ico");
+        expect(favicon.status).toBe(404);
+        expect(favicon.html).toBe("");
+
+        // Any other rejected path renders the failing 404 page.
+        const missing = await fetchPage(baseUrl, "/missing");
+        expect(missing.status).toBe(500);
+        expect(renderedErrorMessage(missing.html)).toContain("Location: pages/404.js");
+      },
+    );
   }, 180_000);
 });

@@ -212,3 +212,14 @@ export function internalServerErrorResponse(message?: string, init?: ErrorRespon
     headers: init?.headers,
   });
 }
+
+/**
+ * Dev: a Pages css-global error (a compilation error of the page `next dev`
+ * reports) as plain text, for a response no error page renders it in.
+ */
+export function pagesDevGlobalCssImportErrorResponse(message: string): Response {
+  return new Response(message, {
+    status: 500,
+    headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
+  });
+}
