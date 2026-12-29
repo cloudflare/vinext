@@ -15,6 +15,7 @@ import type { MetadataFileRoute } from "../server/metadata-routes.js";
 
 export type AppRootSegmentPaths = {
   layout?: string | null;
+  template?: string | null;
   error: string | null;
   loading: string | null;
   forbidden: string | null;
@@ -23,6 +24,7 @@ export type AppRootSegmentPaths = {
 
 type AppRootSegmentLoaderVars = {
   layout: string | null;
+  template: string | null;
   error: string | null;
   loading: string | null;
   forbidden: string | null;
@@ -761,6 +763,7 @@ export function buildAppRscManifestCode(
     filePath ? imports.getLazyLoaderVar(filePath) : null;
   const appRootSegmentLoaderVars: AppRootSegmentLoaderVars = {
     layout: appRootSegmentLoaderVar(options.appRootSegmentPaths?.layout),
+    template: appRootSegmentLoaderVar(options.appRootSegmentPaths?.template),
     error: appRootSegmentLoaderVar(options.appRootSegmentPaths?.error),
     loading: appRootSegmentLoaderVar(options.appRootSegmentPaths?.loading),
     forbidden: appRootSegmentLoaderVar(options.appRootSegmentPaths?.forbidden),

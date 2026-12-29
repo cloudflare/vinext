@@ -112,6 +112,12 @@ type RenderPagesFallbackDependencies = {
 type RenderPagesFallbackOptions = {
   allowRscDocumentFallback?: boolean;
   appRouteMatch?: AppRouteMatch | null;
+  /**
+   * The build's render of a path a config rewrite moved, which the build
+   * leaves to runtime: a dynamic page answers it without rendering, so its
+   * getStaticPaths runs only for its own paths, as in `next build`.
+   */
+  discardsDynamicPageRender?: boolean;
   isDataRequest?: boolean;
   isRscRequest: boolean;
   initialResponseHeaders?: Headers;
@@ -220,6 +226,7 @@ export async function renderPagesFallback(
   const {
     allowRscDocumentFallback = false,
     appRouteMatch = null,
+    discardsDynamicPageRender = false,
     isDataRequest = false,
     isRscRequest,
     initialResponseHeaders,
@@ -376,6 +383,9 @@ export async function renderPagesFallback(
         // the shared dispatch classifies it as one too.
         markRouteCacheabilityDynamic("getInitialProps render shares a cache entry across hosts");
       }
+    }
+    if (discardsDynamicPageRender && pageMatch?.route.isDynamic === true) {
+      return new Response(null, { status: 200 });
     }
     const reportsNoFallback = noFallbackRoutes !== undefined && pageMatch !== null;
     // A page that may reject the path renders on a copy, so the route that

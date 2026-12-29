@@ -180,12 +180,14 @@ const CONVENTION_ORDER: Readonly<Record<AppPageSegmentConvention, number>> = {
  * below it are checked: the route renders dynamically instead
  * (createComponentTreeInternal). Each segment that sets `dynamic`, other than
  * to "error", decides whether force-static is in effect from there down.
+ *
+ * Returns the config it bailed out at, so the render is dynamic, or null.
  */
 export function assertAppPageSegmentDefaultExports(
   pagePath: string,
   files: readonly AppPageSegmentFile[],
   options: { bailsOutOfDynamicSegments?: boolean } = {},
-): void {
+): DynamicSegmentBailout | null {
   const bailsOutOfDynamicSegments =
     options.bailsOutOfDynamicSegments ?? process.env.VINEXT_PRERENDER === "1";
   const ordered = [...files].sort(
@@ -198,12 +200,12 @@ export function assertAppPageSegmentDefaultExports(
   for (const { module, convention } of ordered) {
     if (bailsOutOfDynamicSegments && module && (convention === "layout" || convention === "page")) {
       const dynamic = module.dynamic;
-      if (dynamic === "force-dynamic") return;
+      if (dynamic === "force-dynamic") return "force-dynamic";
       // `dynamic = "error"` keeps the force-static it inherits.
       if (typeof dynamic === "string" && dynamic !== "error") {
         forceStatic = dynamic === "force-static";
       }
-      if (module.revalidate === 0 && !forceStatic) return;
+      if (module.revalidate === 0 && !forceStatic) return "revalidate";
     }
     if (!module || checked.has(module)) continue;
     checked.add(module);
@@ -211,4 +213,11 @@ export function assertAppPageSegmentDefaultExports(
       throw createMissingDefaultExportError(pagePath, convention);
     }
   }
+  return null;
 }
+
+/**
+ * The config a prerender bails out of a segment at: `dynamic =
+ * "force-dynamic"`, or `revalidate = 0` without force-static in effect.
+ */
+export type DynamicSegmentBailout = "force-dynamic" | "revalidate";

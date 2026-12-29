@@ -22,7 +22,10 @@ import os from "node:os";
 import type { Route } from "../routing/pages-router.js";
 import { appRouteLayoutStaticParamsGroups, type AppRoute } from "../routing/app-router.js";
 import type { ResolvedNextConfig } from "../config/next-config.js";
-import { buildPregeneratedConcretePathTable } from "../server/prerender-manifest.js";
+import {
+  buildPregeneratedConcretePathTable,
+  prerenderedRouteHandlerCachePathname,
+} from "../server/prerender-manifest.js";
 import {
   paramsToJson,
   staticParamsFromJson,
@@ -64,11 +67,15 @@ import {
   VINEXT_PRERENDER_PAGE_RENDER_ERROR,
   VINEXT_PRERENDER_PAGE_RENDER_ERROR_AFTER_DYNAMIC_USE,
   VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR,
+  VINEXT_PRERENDER_NOT_FOUND_DYNAMIC,
+  VINEXT_PRERENDER_NOT_FOUND_FORCE_DYNAMIC,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_SPECIAL_ERROR_HEADER,
+  VINEXT_PRERENDER_ROUTE_HANDLER_HEADER,
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
   VINEXT_PRERENDER_SECRET_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
+  VINEXT_PRERENDER_STATIC_EXPORT_HEADER,
 } from "../server/headers.js";
 import {
   encodePrerenderRouteParams,
@@ -101,6 +108,7 @@ import {
 import { enterPrerenderPhase } from "./prerender-phase.js";
 import { PRERENDER_NOT_FOUND_PATH } from "../server/prerender-not-found.js";
 import { buildAppRouteCacheValue } from "../server/app-route-handler-response.js";
+import { readPrerenderRouteHandlerEnvelope } from "../server/prerender-route-handler-marker.js";
 export { readPrerenderSecret } from "./server-manifest.js";
 
 const EXPERIMENTAL_PPR_FALLBACK_SHELLS_ENV = "__VINEXT_EXPERIMENTAL_PPR_FALLBACK_SHELLS";
@@ -229,7 +237,7 @@ export type PrerenderRouteResult =
        */
       path?: string;
       /** Which router produced this route. Used by cache seeding. */
-      router: "app" | "pages" | "metadata";
+      router: "app" | "pages" | "metadata" | "route";
       /** Response headers that must be replayed with the prerendered artifact. */
       headers?: Record<string, string | string[]>;
       /** Original HTTP status for prerendered route responses. */
@@ -774,6 +782,27 @@ function patternToNextPage(pattern: string): string {
     .join("/");
 }
 
+/**
+ * Whether a getStaticPaths `{ params }` entry names every dynamic param of the
+ * page with a valid value, as the render's fallback gate requires
+ * (`matchesPagesStaticPath`, after Next.js's build/static-paths/pages.ts): its
+ * own key, a string, or an array that only an optional catch-all may leave
+ * empty, where `null`, `undefined` and `false` stand for `[]`.
+ */
+function isListedStaticPathsParams(params: Record<string, unknown>, pattern: string): boolean {
+  return getDynamicPatternParams(pattern).every(({ name, optional, repeat }) => {
+    if (!Object.hasOwn(params, name)) return false;
+    let value = params[name];
+    if (optional && (value === null || value === undefined || value === false)) value = [];
+    if (!repeat) return typeof value === "string";
+    return (
+      Array.isArray(value) &&
+      (optional || value.length > 0) &&
+      value.every((entry) => typeof entry === "string")
+    );
+  });
+}
+
 export function validateDiscoveredParams(
   value: unknown,
   pattern: string,
@@ -1151,6 +1180,8 @@ export async function prerenderPages({
       revalidate: number | false;
       hasStaticProps: boolean;
       locale?: string;
+      /** A dynamic page's path its getStaticPaths listed, which the render admits. */
+      listed?: boolean;
     };
     const pagesToRender: PageToRender[] = [];
 
@@ -1328,7 +1359,18 @@ export async function prerenderPages({
             assertNormalizedPagePath(urlPath);
             if (!seenPaths.has(urlPath)) {
               seenPaths.add(urlPath);
-              pagesToRender.push({ route, urlPath, params, revalidate, hasStaticProps, locale });
+              pagesToRender.push({
+                route,
+                urlPath,
+                params,
+                revalidate,
+                hasStaticProps,
+                locale,
+                // A string path matched the pattern. An object entry is listed
+                // only when the render's fallback gate would find it listed.
+                listed:
+                  typeof pathEntry === "string" || isListedStaticPathsParams(params, route.pattern),
+              });
             }
           } catch (e) {
             entryError = (e as Error).message;
@@ -1384,10 +1426,27 @@ export async function prerenderPages({
     const pageResults = await runWithConcurrency(
       pagesToRender,
       concurrency,
-      async ({ route, urlPath, revalidate, hasStaticProps, locale }) => {
+      async ({ route, urlPath, revalidate, hasStaticProps, locale, listed }) => {
         let result: PrerenderRouteResult;
         try {
-          const response = await renderPage(urlPath);
+          // A dynamic page's path came from its getStaticPaths, called once
+          // above. Name the page so its render admits the path without calling
+          // getStaticPaths again, as Next.js's export worker renders the listed
+          // paths (build/utils.ts `buildPagesStaticPaths` is its only call).
+          // Only the page: its params come from this URL (the render ignores
+          // the name when a rewrite moves it, and middleware doesn't run for
+          // it), and repeating them could push a long catch-all path past the
+          // server's header limit.
+          const routeParamsHeader =
+            route.isDynamic && listed === true
+              ? serializePrerenderRouteParamsHeader({ routePattern: route.pattern, params: {} })
+              : null;
+          const response = await renderPage(
+            urlPath,
+            routeParamsHeader === null
+              ? undefined
+              : { [VINEXT_PRERENDER_ROUTE_PARAMS_HEADER]: routeParamsHeader },
+          );
           // Checked before any status handling: whatever answers a marked
           // render (an error page's 2xx or 3xx, a `/500` page's 500) is an
           // error, as a page's render error fails `next build`. It is fatal to
@@ -1875,7 +1934,8 @@ export async function prerenderApp({
 
     // ── Collect URLs to render ────────────────────────────────────────────────
     type UrlToRender = {
-      kind?: "page" | "metadata";
+      kind?: "page" | "metadata" | "route";
+      /** Raw app-tree segments of a metadata route or Route Handler, for its implicit tags. */
       metadataRouteSegments?: string[];
       urlPath: string;
       /** The file-system route pattern this URL was expanded from (e.g. `/blog/:slug`). */
@@ -1889,23 +1949,32 @@ export async function prerenderApp({
 
     for (const route of routes) {
       const renderEntryPath = getAppRouteRenderEntryPath(route);
+      // With Cache Components, Next.js's build runs every GET Route Handler,
+      // for each generateStaticParams path of a dynamic one, and keeps the
+      // response when the handler finishes within the task
+      // (export/routes/app-route.ts). The server decides that as it does at
+      // runtime, so a Route Handler is attempted like an unconfigured page.
+      const isRouteHandler = !renderEntryPath && route.routePath !== null;
+      const prerendersRouteHandler =
+        isRouteHandler && config.cacheComponents === true && mode !== "export";
 
-      if (!renderEntryPath && route.routePath) {
+      if (isRouteHandler && !prerendersRouteHandler) {
         results.push({ route: route.pattern, status: "skipped", reason: "api" });
         continue;
       }
 
-      if (!renderEntryPath) continue;
+      if (!renderEntryPath && !prerendersRouteHandler) continue;
 
       // Use static analysis classification, but note its limitations for dynamic URLs:
       // classifyAppRoute() returns 'ssr' for dynamic URLs with no explicit config,
       // meaning "unknown — could have generateStaticParams". We must check
       // generateStaticParams first before applying the ssr skip/error logic.
-      const { type, revalidate: classifiedRevalidate } = classifyAppRoute(
-        renderEntryPath,
-        route.routePath,
-        route.isDynamic,
-      );
+      const { type, revalidate: classifiedRevalidate } = prerendersRouteHandler
+        ? { type: "unknown" as const, revalidate: undefined }
+        : classifyAppRoute(renderEntryPath!, route.routePath, route.isDynamic);
+      const routeHandlerFields = prerendersRouteHandler
+        ? { kind: "route" as const, metadataRouteSegments: route.routeSegments }
+        : {};
       if (type === "api") {
         results.push({ route: route.pattern, status: "skipped", reason: "api" });
         continue;
@@ -2002,7 +2071,9 @@ export async function prerenderApp({
             // against the route before building its URL.
             if (paramSets !== null) {
               paramSets = routeStaticParamSets(route, paramSets, {
-                partialPrerender: config.cacheComponents === true,
+                // Next.js enables Cache Components PPR param validation only for
+                // App Pages; Route Handlers get the full validation.
+                partialPrerender: config.cacheComponents === true && !prerendersRouteHandler,
                 staticExport: mode === "export",
               });
             }
@@ -2017,7 +2088,9 @@ export async function prerenderApp({
               results === null
                 ? null
                 : routeStaticParamSets(route, Array.isArray(results) ? results : [], {
-                    partialPrerender: config.cacheComponents === true,
+                    // Next.js enables Cache Components PPR param validation only for
+                    // App Pages; Route Handlers get the full validation.
+                    partialPrerender: config.cacheComponents === true && !prerendersRouteHandler,
                     staticExport: mode === "export",
                   });
           }
@@ -2038,11 +2111,12 @@ export async function prerenderApp({
 
           if (paramSets.length === 0) {
             // No concrete artifact is emitted, but the route remains SSG and
-            // may be generated on demand at runtime.
+            // may be generated on demand at runtime. The pregenerated-path
+            // table this reason feeds holds App pages only.
             results.push({
               route: route.pattern,
               status: "skipped",
-              reason: "empty-static-params",
+              reason: prerendersRouteHandler ? "no-static-params" : "empty-static-params",
             });
             continue;
           }
@@ -2069,6 +2143,7 @@ export async function prerenderApp({
             if (queuedRouteUrls.has(urlPath)) continue;
             queuedRouteUrls.add(urlPath);
             urlsToRender.push({
+              ...routeHandlerFields,
               urlPath,
               routePattern: route.pattern,
               prerenderRouteParams: encodePrerenderRouteParams(route.pattern, params),
@@ -2081,6 +2156,7 @@ export async function prerenderApp({
             // implements that resume lifecycle; serving one as complete HTML
             // causes hydration to fall into the global error boundary.
             if (
+              !prerendersRouteHandler &&
               config.cacheComponents === true &&
               isExperimentalPprFallbackShellGenerationEnabled()
             ) {
@@ -2124,6 +2200,7 @@ export async function prerenderApp({
       } else if (type === "unknown") {
         // No explicit config, non-dynamic URL — attempt speculative static render
         urlsToRender.push({
+          ...routeHandlerFields,
           urlPath: route.pattern,
           routePattern: route.pattern,
           prerenderRouteParams: null,
@@ -2330,6 +2407,71 @@ export async function prerenderApp({
             responseStatus: cacheValue.status,
             routeSegments: metadataRouteSegments ?? [],
             tags: collectedTags,
+          };
+        }
+
+        if (kind === "route") {
+          // The server runs the Route Handler as it does at runtime and
+          // answers this request with what it recorded: the entry it stored,
+          // with that body, or that the handler threw within the task
+          // (prerender-route-handler-marker.ts). Any other outcome leaves the
+          // route dynamic, as Next.js's exportAppRoute does.
+          // The handler answers at the path the request pipeline normalizes
+          // its trailing slash to.
+          const routeRequestPath = prerenderedRouteHandlerCachePathname(
+            urlPath,
+            config.trailingSlash,
+          );
+          const request = new Request(
+            `http://localhost${
+              config.basePath && routeRequestPath === "/" && !config.trailingSlash
+                ? config.basePath
+                : `${config.basePath ?? ""}${routeRequestPath}`
+            }`,
+            { headers: { [VINEXT_PRERENDER_ROUTE_HANDLER_HEADER]: "1" } },
+          );
+          const response = await runWithHeadersContext(headersContextFromRequest(request), () =>
+            rscHandler(request),
+          );
+          const envelope = readPrerenderRouteHandlerEnvelope(await response.text());
+          // A handler that threw within the task fails the build, as
+          // exportAppRoute rethrows every error but a dynamic-usage one. So
+          // does a failure the prerender server itself reports.
+          if (
+            envelope?.kind === "threw" ||
+            (envelope === null &&
+              response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1")
+          ) {
+            return {
+              route: routePattern,
+              status: "error",
+              error: `Route handler for ${urlPath} threw while prerendering`,
+              fatal: true,
+            };
+          }
+          if (envelope === null || envelope.kind !== "stored") {
+            return { route: routePattern, status: "skipped", reason: "dynamic" };
+          }
+          const { entry, body } = envelope;
+          const outputPath = getAppRouteOutputPath(urlPath);
+          const fullPath = path.join(outDir, outputPath);
+          fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+          fs.writeFileSync(fullPath, body);
+          const renderedRevalidate = entry.revalidate ?? false;
+          return {
+            route: routePattern,
+            ...(urlPath === routePattern ? {} : { path: urlPath }),
+            status: "rendered",
+            outputFiles: [outputPath],
+            revalidate: renderedRevalidate,
+            ...(typeof renderedRevalidate === "number" && entry.expire !== undefined
+              ? { expire: entry.expire }
+              : {}),
+            router: "route",
+            headers: entry.headers,
+            responseStatus: entry.status,
+            routeSegments: metadataRouteSegments ?? [],
+            tags: entry.tags,
           };
         }
 
@@ -2678,7 +2820,12 @@ export async function prerenderApp({
           : PRERENDER_NOT_FOUND_PATH;
       const notFoundRequest = new Request(
         `http://localhost${config.basePath ?? ""}${notFoundPath}`,
-        { headers: { [VINEXT_PRERENDER_NOT_FOUND_HEADER]: "1" } },
+        {
+          headers: {
+            [VINEXT_PRERENDER_NOT_FOUND_HEADER]: "1",
+            ...(mode === "export" ? { [VINEXT_PRERENDER_STATIC_EXPORT_HEADER]: "1" } : {}),
+          },
+        },
       );
       const notFoundRes = await runWithHeadersContext(
         headersContextFromRequest(notFoundRequest),
@@ -2710,6 +2857,30 @@ export async function prerenderApp({
           error: `RSC handler returned ${notFoundRes.status}`,
           fatal: true,
         });
+      } else if (
+        notFoundRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) ===
+          VINEXT_PRERENDER_NOT_FOUND_DYNAMIC ||
+        notFoundRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) ===
+          VINEXT_PRERENDER_NOT_FOUND_FORCE_DYNAMIC
+      ) {
+        // A dynamic /_not-found page (its segment config has `revalidate = 0`
+        // or `dynamic = "force-dynamic"`) renders at runtime, as next build
+        // leaves it: no 404.html. A static export's render of it leaves it out
+        // the same way when it bails out at `revalidate = 0`, but fails the
+        // export at a force-dynamic segment (createComponentTreeInternal).
+        await notFoundRes.body?.cancel();
+        if (
+          mode === "export" &&
+          notFoundRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) ===
+            VINEXT_PRERENDER_NOT_FOUND_FORCE_DYNAMIC
+        ) {
+          results.push({
+            route: "/404",
+            status: "error",
+            error:
+              'Page with `dynamic = "force-dynamic"` couldn\'t be exported. `output: "export"` requires all pages be renderable statically because there is no runtime server to dynamically render routes in this output format. Learn more: https://nextjs.org/docs/app/building-your-application/deploying/static-exports',
+          });
+        }
       } else if (notFoundRes.status === 404) {
         const html404 = await notFoundRes.text();
         results.push({
