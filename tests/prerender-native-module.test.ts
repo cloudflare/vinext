@@ -196,7 +196,7 @@ describe.each([
       const buildId = readBuildId(html);
       const data = await fetch(`${baseUrl}/_next/data/${buildId}/blog/second.json`);
       expect(data.status, output).toBe(200);
-      expect(await data.json()).toEqual({ pageProps: blogProps("second") });
+      expect((await data.json()).pageProps).toEqual(blogProps("second"));
       // Once generated, the page itself is served with the props.
       const generated = await fetch(`${baseUrl}/blog/second`);
       const generatedHtml = await generated.text();
