@@ -157,7 +157,7 @@ export function createRequestContext(opts?: Partial<UnifiedRequestContext>): Uni
     serverContext: null,
     serverInsertedHTMLCallbacks: [],
     requestScopedCacheLife: null,
-    unstableCacheRevalidation: "foreground",
+    cacheRevalidationMode: null,
     _privateCache: null,
     currentRequestTags: [],
     currentFetchSoftTags: [],
@@ -167,8 +167,8 @@ export function createRequestContext(opts?: Partial<UnifiedRequestContext>): Uni
     isDraftMode: false,
     dynamicFetchUrls: new Set<string>(),
     uncachedFetchUrls: new Set<string>(),
-    refreshStaleFetchesInForeground: false,
     isFetchDedupeActive: false,
+    pendingForegroundFetchRefreshes: new Map(),
     currentFetchDedupeEntries: new Map(),
     nextFetchId: 1,
     executionContext: _getInheritedExecutionContext(), // inherits from standalone ALS if present

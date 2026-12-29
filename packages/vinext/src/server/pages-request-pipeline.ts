@@ -86,6 +86,7 @@ import {
   setFrameworkRequestRoute,
 } from "./request-tracing.js";
 import {
+  FLIGHT_HEADERS,
   VINEXT_PAGES_NO_FALLBACK_HEADER,
   VINEXT_PAGES_NOT_FOUND_RENDER_HEADER,
   VINEXT_PRERENDER_NOT_FOUND_HEADER,
@@ -98,6 +99,33 @@ import {
 } from "./pages-not-found-render.js";
 import { pagesNoFallbackHeaderValue, withoutPagesNoFallbackHeader } from "./pages-no-fallback.js";
 import { isPrerenderNotFoundPathname, isPrerenderNotFoundRequest } from "./prerender-not-found.js";
+import {
+  MIDDLEWARE_OVERRIDE_HEADERS,
+  MIDDLEWARE_REQUEST_HEADER_PREFIX,
+} from "../utils/protocol-headers.js";
+
+/**
+ * Like Next.js (`server/web/adapter.ts`: "Flight headers are not overridable /
+ * removable so they are applied at the end"), add the request's flight headers
+ * to a non-empty middleware request-header override, as App middleware does.
+ */
+function keepFlightHeadersInOverride(middlewareHeaders: HeaderRecord, request: Request): void {
+  const overrideHeaders = middlewareHeaders[MIDDLEWARE_OVERRIDE_HEADERS];
+  if (typeof overrideHeaders !== "string" || !overrideHeaders) return;
+
+  const overwrittenHeaders: string[] = [];
+  for (const name of FLIGHT_HEADERS) {
+    const value = request.headers.get(name);
+    if (value !== null) {
+      middlewareHeaders[`${MIDDLEWARE_REQUEST_HEADER_PREFIX}${name}`] = value;
+      overwrittenHeaders.push(name);
+    }
+  }
+  if (overwrittenHeaders.length > 0) {
+    middlewareHeaders[MIDDLEWARE_OVERRIDE_HEADERS] =
+      `${overrideHeaders},${overwrittenHeaders.join(",")}`;
+  }
+}
 
 function ruleUsesUnkeyedRequestCondition(rule: NextRedirect | NextRewrite): boolean {
   return [...(rule.has ?? []), ...(rule.missing ?? [])].some(
@@ -304,6 +332,11 @@ export type PagesPipelineDeps = {
   trailingSlash: boolean;
   /** next.config `skipTrailingSlashRedirect`: serve both slash forms without a 308. */
   skipTrailingSlashRedirect?: boolean;
+  /**
+   * next.config `skipProxyUrlNormalize`: middleware sees the request's flight
+   * headers, and its request-header override applies to them as given.
+   */
+  skipProxyUrlNormalize?: boolean;
   i18nConfig: NextI18nConfig | null;
   configRedirects: NextRedirect[];
   configRewrites: {
@@ -325,6 +358,12 @@ export type PagesPipelineDeps = {
    * run for it.
    */
   isBuildPrerender?: boolean;
+  /**
+   * next.config `output: "export"`. Read from the embedded config: the
+   * pipeline runs unbundled in the Node prod server, without the
+   * `process.env.__NEXT_CONFIG_OUTPUT` define.
+   */
+  isStaticExport?: boolean;
   ctx?: unknown; // Cloudflare ExecutionContext or undefined (for Node)
   /** False when routing and middleware run outside the shared response stage. */
   recordCacheability?: boolean;
@@ -832,6 +871,9 @@ export async function runPagesRequest(
   // and again on the render pass, over the request middleware's override
   // changed. So the request counts as RSC with `RSC: 1` before or after.
   const hadRscHeader = request.headers.get("rsc") === "1";
+  // The request's flight headers survive middleware's override, unless
+  // `skipProxyUrlNormalize` is set (Next.js `server/web/adapter.ts`).
+  if (!deps.skipProxyUrlNormalize) keepFlightHeadersInOverride(middlewareHeaders, request);
   const { postMwReqCtx, request: postMwReq } = applyMiddlewareRequestHeaders(
     middlewareHeaders,
     request,
@@ -1296,6 +1338,27 @@ export async function runPagesRequest(
     };
     let stagedHeaders = stageRenderHeaders(renderPageMatch);
 
+    // The build leaves a path a config rewrite moves to runtime outside
+    // `output: "export"` (below), so it never uses such a render. Next.js's
+    // export worker renders a listed path by its own page and never reaches
+    // the rewrite's destination, so the destination's getStaticPaths runs only
+    // for its own paths. Don't render a dynamic destination for the build.
+    const discardedBuildRender = (match: PageRouteMatch | null): PagesPipelineResult | null =>
+      deps.isBuildPrerender === true &&
+      resolvedUrl !== originalResolvedUrl &&
+      match?.route.isDynamic === true &&
+      deps.isStaticExport !== true
+        ? {
+            type: "response",
+            response: new Response(null, {
+              status: 200,
+              headers: { [VINEXT_PRERENDER_REWRITTEN_HEADER]: "1" },
+            }),
+          }
+        : null;
+    const discardedInitialRender = discardedBuildRender(renderPageMatch);
+    if (discardedInitialRender) return discardedInitialRender;
+
     if (renderPageMatch) {
       setFrameworkRequestRoute(matchedPathnameForRoute(renderPageMatch.route.pattern));
     }
@@ -1328,6 +1391,8 @@ export async function runPagesRequest(
         renderPageMatch = deps.matchPageRoute
           ? deps.matchPageRoute(resolvedPathname, request)
           : null;
+        const discardedFallbackRender = discardedBuildRender(renderPageMatch);
+        if (discardedFallbackRender) return discardedFallbackRender;
         if (renderPageMatch) {
           setFrameworkRequestRoute(matchedPathnameForRoute(renderPageMatch.route.pattern));
         }

@@ -1177,6 +1177,24 @@ describe("createTickBufferedTransform inline CSS", () => {
     );
   });
 
+  it("inlines a stylesheet linked with the deployment ID query", async () => {
+    // Like Next.js (`getAssetQueryString`), App Router links stylesheets with
+    // `?dpl=<id>`. The manifest keys them by their emitted path.
+    const out = await runTransform(
+      [
+        '<html><head><link rel="stylesheet" href="/_next/static/app.css?dpl=dpl_123" data-precedence="next"/></head><body></body></html>',
+      ],
+      {
+        inlineCss: {
+          "/_next/static/app.css": "p { color: yellow; }",
+        },
+      },
+    );
+
+    expect(out).not.toContain('rel="stylesheet"');
+    expect(out).toContain("p { color: yellow; }");
+  });
+
   it("replaces stylesheet links when rel contains multiple tokens", async () => {
     const out = await runTransform(
       [

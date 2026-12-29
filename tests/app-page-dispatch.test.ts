@@ -27,6 +27,7 @@ import {
 } from "../packages/vinext/src/server/cache-proof.js";
 import {
   APP_RSC_RENDER_MODE_PREFETCH_DYNAMIC_SHELL,
+  APP_RSC_RENDER_MODE_PREFETCH_EMPTY,
   APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
 } from "../packages/vinext/src/server/app-rsc-render-mode.js";
 import { after, connection } from "../packages/vinext/src/shims/server.js";
@@ -6490,6 +6491,59 @@ describe("app page dispatch", () => {
     expect(isrSet).not.toHaveBeenCalled();
   });
 
+  // A route-tree or loading-shell prefetch stops short of the page, as
+  // Next.js's walkTreeWithFlightRouterState() does, so the interception's
+  // page without a default export doesn't fail it.
+  it.each([
+    ["route-tree", APP_RSC_RENDER_MODE_PREFETCH_EMPTY],
+    ["loading-shell", APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL],
+  ] as const)(
+    "renders a %s prefetch of a sibling interception whose page has no default export",
+    async (_name, renderMode) => {
+      const buildPageElement = vi.fn(async (route: TestRoute) => route.pattern);
+      const { options } = createDispatchOptions({
+        buildPageElement,
+        cleanPathname: "/shots/123",
+        findIntercept: () => ({
+          interceptBranchSegments: ["[id]"],
+          matchedParams: { id: "123" },
+          page: {},
+          slotKey: SIBLING_PAGE_INTERCEPT_SLOT_KEY,
+          sourcePageSegments: ["shots", "(.)[id]"],
+          sourceRouteIndex: 1,
+        }),
+        getSourceRoute(sourceRouteIndex) {
+          return sourceRouteIndex === 1
+            ? createRoute({
+                layouts: [{ default: () => null }],
+                layoutTreePositions: [0],
+                params: [],
+                pattern: "/shots",
+                routeSegments: ["shots"],
+              })
+            : undefined;
+        },
+        isProduction: true,
+        isRscRequest: true,
+        renderMode,
+        renderToReadableStream(element) {
+          return createStream([typeof element === "string" ? element : "unexpected-element"]);
+        },
+        route: createRoute({
+          isDynamic: true,
+          params: ["id"],
+          pattern: "/shots/[id]",
+          routeSegments: ["shots", "[id]"],
+        }),
+      });
+      const response = await dispatchAppPage(options);
+
+      expect(response.status).toBe(200);
+      await expect(response.text()).resolves.toBe("/shots");
+      expect(buildPageElement).toHaveBeenCalledOnce();
+    },
+  );
+
   it("renders an interception from its own matched route under the interception's config", async () => {
     // app/shots/[id]/page.tsx beside app/shots/@modal/(.)[id]/page.tsx, from
     // /shots/1 to /shots/2: the interception's source is the matched route.
@@ -7747,6 +7801,82 @@ describe("app page dispatch", () => {
       expect(buildPageElement.mock.calls[0]?.[4]?.routeTreeOnlyPrefetchShell).toBe(expected);
     },
   );
+
+  // Next.js patch-fetch: "when stale and is revalidating we wait for fresh
+  // data so the revalidated entry has the updated data"
+  // (`workStore.isStaticGeneration && entry.isStale` → foreground refetch).
+  // Runtime ISR regeneration is static generation, so a stale fetch must be
+  // refreshed in the foreground, not only during `vinext build` (#2685).
+  it("runtime ISR regeneration refetches stale fetch entries in the foreground (#2685)", async () => {
+    vi.stubEnv("VINEXT_PRERENDER", "");
+    let hits = 0;
+    const server = createServer((_request, response) => {
+      hits += 1;
+      response.end(`fresh-${hits}`);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/data`;
+    const { getDataCacheHandler, setCacheHandler } =
+      await import("../packages/vinext/src/shims/cache-handler.js");
+    const previousHandler = getDataCacheHandler();
+    setCacheHandler({
+      async get(_key, ctx) {
+        if (ctx?.kind !== "FETCH") return null;
+        return {
+          lastModified: Date.now() - 120_000,
+          cacheState: "stale",
+          value: {
+            kind: "FETCH",
+            data: { headers: {}, body: Buffer.from("stale-data").toString("base64"), url },
+            revalidate: 60,
+          },
+        };
+      },
+      async set() {},
+      async revalidateTag() {},
+    });
+    try {
+      let scheduledRender: (() => Promise<void>) | null = null;
+      let fetchedInRegeneration: string | null = null;
+      const { options } = createDispatchOptions({
+        async buildPageElement() {
+          fetchedInRegeneration = await (await fetch(url, { next: { revalidate: 60 } })).text();
+          return React.createElement("main", null, fetchedInRegeneration);
+        },
+        isProduction: true,
+        isrGet: vi.fn(async () =>
+          buildISRCacheEntry(buildCachedAppPageValue("<html>stale</html>"), true),
+        ),
+        loadSsrHandler: async () => ({
+          async handleSsr(_rscStream, _navigationContext, _fontData, captureOptions) {
+            if (captureOptions?.capturedRscDataRef) {
+              captureOptions.capturedRscDataRef.value = Promise.resolve(
+                new TextEncoder().encode("fresh-flight").buffer,
+              );
+            }
+            void captureOptions?.sideStream?.cancel().catch(() => {});
+            return createStream(["<html>fresh</html>"]);
+          },
+        }),
+        revalidateSeconds: 60,
+        scheduleBackgroundRegeneration(_key, renderFn) {
+          scheduledRender = renderFn;
+        },
+      });
+
+      const response = await dispatchAppPage(options);
+      await response.text();
+      expect(response.headers.get("x-vinext-cache")).toBe("STALE");
+      expect(scheduledRender).not.toBeNull();
+      await scheduledRender!();
+
+      // The regenerated artifact must embed the fresh response, as in Next.js.
+      expect(fetchedInRegeneration).toBe("fresh-1");
+    } finally {
+      setCacheHandler(previousHandler);
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
 
   it("regenerates stale HTML cache entries with waitForAllReady so suspense fallbacks never leak into the cache", async () => {
     // Stale-while-revalidate regeneration must await React's `allReady` before

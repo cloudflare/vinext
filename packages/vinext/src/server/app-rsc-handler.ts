@@ -786,6 +786,11 @@ type RenderPagesFallbackOptions = {
     runsInitialProps?: boolean,
     noFallback?: { routes: readonly string[] },
   ) => Promise<Response>;
+  /**
+   * The build's render of a path a config rewrite moved, which the build
+   * leaves to runtime: a dynamic page answers it without rendering.
+   */
+  discardsDynamicPageRender?: boolean;
   isDataRequest?: boolean;
   isRscRequest: boolean;
   initialResponseHeaders?: Headers;
@@ -2996,6 +3001,14 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
             appRouteMatch: match ?? null,
             allowRscDocumentFallback:
               didMiddlewareRewritePathname || allowInternalRscDocumentFallback,
+            // As in the Pages pipeline: the build leaves a rewritten Pages
+            // render to runtime outside `output: "export"`, and Next.js's
+            // export worker never renders the rewrite's destination, so the
+            // destination's getStaticPaths runs only for its own paths.
+            discardsDynamicPageRender:
+              getRequestExecutionContext()?.isBuildPrerender === true &&
+              resolvedUrl !== originalResolvedUrl &&
+              process.env.__NEXT_CONFIG_OUTPUT !== "export",
             dispatchPagesResponseStage,
             isDataRequest,
             isRscRequest,
@@ -3465,6 +3478,14 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         return withUnmatchedRouteCacheControl(await composeResponseStageResponse(response));
       }
 
+      // Routing ended in a miss, so the build's 404 request is rendering its
+      // 404 page even if a rewrite took it to another unmatched path. vinext
+      // stores no partial shell for it, so its request APIs read the build
+      // request (see `preparePrerenderRequestApiBailout`).
+      if (isPrerenderNotFoundRequest(request) && isPrerenderNotFoundPathname(pathname)) {
+        const headersContext = getHeadersContext();
+        if (headersContext) headersContext.prerenderNotFound = true;
+      }
       const renderedNotFoundResponse = await traceAppPageRender("/404", "render", () =>
         options.renderNotFound({
           isRscRequest,
@@ -4182,7 +4203,7 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
       // The Node production server's request already follows its signal, so
       // it passes the signal itself.
       requestSignal: executionContext?.requestSignal ?? rawRequestSignal,
-      unstableCacheRevalidation: "background",
+      cacheRevalidationMode: "background",
     });
     let interceptionResponseUncacheable = false;
 
