@@ -232,6 +232,7 @@ export default defineConfig({
             // dirs and use per-worker optimizer caches in their own project.
             // When adding a test that calls startFixtureServer() or createServer(),
             // move it here.
+            "tests/als-registry-reload.test.ts",
             "tests/app-after-request-apis.test.ts",
             "tests/app-cache-components-segment-config.test.ts",
             "tests/app-cancelled-document-cookies.test.ts",
@@ -243,6 +244,7 @@ export default defineConfig({
             "tests/app-global-error-dynamic-root-layout.test.ts",
             "tests/app-layout-not-found-route-group.test.ts",
             "tests/app-multiple-root-layouts-not-found.test.ts",
+            "tests/app-prefetch-no-default-export.test.ts",
             "tests/app-prefetch-segment-config.test.ts",
             "tests/app-public-file-rewrite.test.ts",
             "tests/app-proxy-headers-live-view.test.ts",
@@ -347,6 +349,7 @@ export default defineConfig({
             "tests/prerender.test.ts",
             "tests/relay-compiler.test.ts",
             "tests/request-retention-worker.test.ts",
+            "tests/resolve-alias-false.test.ts",
             "tests/sass-tsconfig-paths.test.ts",
             "tests/split-react-install.test.ts",
             "tests/standalone-workspace-versions.test.ts",
@@ -354,6 +357,7 @@ export default defineConfig({
             "tests/tsconfig-path-alias-resolution.test.ts",
             "tests/use-cache-configured-timeout.test.ts",
             "tests/use-cache-hanging.test.ts",
+            "tests/use-cache-pure-annotation.test.ts",
             "tests/use-cache-private-dev.test.ts",
             "tests/vite-hmr-websocket.test.ts",
             "tests/websocket-upgrade-worker.test.ts",
@@ -387,6 +391,7 @@ export default defineConfig({
           // test needs to mock an external fetch, wire MSW per-file with
           // `setupServer` rather than reverting this exclusion.
           include: [
+            "tests/als-registry-reload.test.ts",
             "tests/app-after-request-apis.test.ts",
             "tests/app-cache-components-segment-config.test.ts",
             "tests/app-cancelled-document-cookies.test.ts",
@@ -398,6 +403,7 @@ export default defineConfig({
             "tests/app-global-error-dynamic-root-layout.test.ts",
             "tests/app-layout-not-found-route-group.test.ts",
             "tests/app-multiple-root-layouts-not-found.test.ts",
+            "tests/app-prefetch-no-default-export.test.ts",
             "tests/app-prefetch-segment-config.test.ts",
             "tests/app-public-file-rewrite.test.ts",
             "tests/app-proxy-headers-live-view.test.ts",
@@ -503,6 +509,7 @@ export default defineConfig({
             "tests/prerender.test.ts",
             "tests/relay-compiler.test.ts",
             "tests/request-retention-worker.test.ts",
+            "tests/resolve-alias-false.test.ts",
             "tests/sass-tsconfig-paths.test.ts",
             "tests/split-react-install.test.ts",
             "tests/standalone-workspace-versions.test.ts",
@@ -510,6 +517,7 @@ export default defineConfig({
             "tests/tsconfig-path-alias-resolution.test.ts",
             "tests/use-cache-configured-timeout.test.ts",
             "tests/use-cache-hanging.test.ts",
+            "tests/use-cache-pure-annotation.test.ts",
             "tests/use-cache-private-dev.test.ts",
             "tests/vite-hmr-websocket.test.ts",
             "tests/websocket-upgrade-worker.test.ts",

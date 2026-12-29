@@ -288,6 +288,12 @@ import {
 } from "./build/verify-typescript-version.js";
 import { renderVinextBuiltUrl } from "./utils/built-asset-url.js";
 import { asyncHooksStubPlugin } from "./plugins/async-hooks-stub.js";
+import {
+  createResolveAliasFalsePlugin,
+  createResolveAliasFalseWorkerPlugins,
+  EMPTY_ALIAS_TARGET,
+  falseAliasEntry,
+} from "./plugins/resolve-alias-false.js";
 import { createNitroDevDepsOptimizerGatePlugin } from "./plugins/nitro-dev-deps-optimizer-gate.js";
 import { createClientCompileHintsPlugin } from "./plugins/client-compile-hints.js";
 import { clientReferenceDedupPlugin } from "./plugins/client-reference-dedup.js";
@@ -702,6 +708,8 @@ const CLIENT_OPTIONAL_OPTIMIZE_DEPS_INCLUDE = Object.freeze([
 const USE_CACHE_TIMEOUT_REFERENCE = "process.env.__VINEXT_USE_CACHE_TIMEOUT";
 const STATIC_PAGE_GENERATION_TIMEOUT_REFERENCE =
   "process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT";
+// Server-only define naming the dev server environment a module runs in.
+const DEV_SERVER_ENVIRONMENT_REFERENCE = "process.env.__VINEXT_DEV_SERVER_ENVIRONMENT";
 
 const ANSI_ESCAPE_RE = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g");
 const RSC_ENVIRONMENTS = new Set(["rsc", "ssr", "client"]);
@@ -1813,28 +1821,39 @@ function buildResolveAliasEntries(
       })),
   ];
   const passThrough = new Set(tsconfigPassThrough);
+  const entries = Object.entries(aliasMap);
   return [
+    // A `false` alias matches only its exact key (and a query or hash after
+    // it, where Turbopack ignores one), as Turbopack's `AliasPattern::Exact`
+    // does, where a string find would also match `key/...`. Turbopack's exact
+    // keys never overlap, so these go ahead of the broader string finds: an
+    // earlier `pkg` string alias doesn't take a `pkg/sub` set to `false`.
+    ...entries
+      .filter(([, replacement]) => replacement === EMPTY_ALIAS_TARGET)
+      .map(([find]) => falseAliasEntry(find)),
     ...exactEntries,
-    ...Object.entries(aliasMap).map(([find, replacement]) =>
-      passThrough.has(find) && !Object.hasOwn(explicitAliases, find)
-        ? {
-            // A `foo/*` key keeps its `/`, so it matches `foo/...` but not bare
-            // `foo`, which a string find would also match.
-            find: new RegExp(`^${escapeRegExp(find)}/`),
-            replacement: `${find}/`,
-            customResolver: resolveTsconfigPassThrough,
-          }
-        : Object.hasOwn(tsconfigPathAliases, find) && !Object.hasOwn(explicitAliases, find)
+    ...entries
+      .filter(([, replacement]) => replacement !== EMPTY_ALIAS_TARGET)
+      .map(([find, replacement]) =>
+        passThrough.has(find) && !Object.hasOwn(explicitAliases, find)
           ? {
-              find,
-              replacement,
-              customResolver: createTsconfigAliasCustomResolver(
-                replacement,
-                tsconfigPathFallbacks[find],
-              ),
+              // A `foo/*` key keeps its `/`, so it matches `foo/...` but not bare
+              // `foo`, which a string find would also match.
+              find: new RegExp(`^${escapeRegExp(find)}/`),
+              replacement: `${find}/`,
+              customResolver: resolveTsconfigPassThrough,
             }
-          : { find, replacement },
-    ),
+          : Object.hasOwn(tsconfigPathAliases, find) && !Object.hasOwn(explicitAliases, find)
+            ? {
+                find,
+                replacement,
+                customResolver: createTsconfigAliasCustomResolver(
+                  replacement,
+                  tsconfigPathFallbacks[find],
+                ),
+              }
+            : { find, replacement },
+      ),
   ];
 }
 
@@ -4595,6 +4614,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           PRERENDER_SECRET_REFERENCE,
           USE_CACHE_TIMEOUT_REFERENCE,
           STATIC_PAGE_GENERATION_TIMEOUT_REFERENCE,
+          DEV_SERVER_ENVIRONMENT_REFERENCE,
         ]);
         for (const [key, value] of Object.entries(nextConfig.compilerDefine)) {
           if (key in defines || serverOnlyDefines.has(key) || key === "process.browser") {
@@ -5099,6 +5119,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             plugins: () => [
               createWorkerImageImportsPlugin({ deploymentId: nextConfig.deploymentId }),
               createWorkerServerOnlyImportsPlugin(),
+              ...createResolveAliasFalseWorkerPlugins(nextConfig.aliases),
               ...(rscPluginModulePromise && resolvedRscPath
                 ? [
                     createWorkerUseServerPlugins({
@@ -7585,6 +7606,8 @@ export const loadServerActionClient = ${
       () => root,
       () => nextConfig.nextIntlCatalogLoader,
     ),
+    // `false` entries of turbopack/webpack aliases resolve to an empty module.
+    createResolveAliasFalsePlugin(() => nextConfig.aliases),
     {
       name: "vinext:instrumentation-client-inject",
       enforce: "pre",
@@ -9890,6 +9913,14 @@ export const loadServerActionClient = ${
         // ordinary requests, so defer this one value to the request-scoped
         // server-global accessor instead of baking one phase into the bundle.
         serverDefines["process.env.NEXT_PHASE"] = "globalThis.__VINEXT_NEXT_PHASE";
+
+        // The dev server environment a module is evaluated in. The work-unit
+        // shim keeps one store per environment on `globalThis`, so program
+        // reloads and dev server restarts reuse it instead of enrolling a new
+        // store in the scope-exit registry every time. Builds pin it to
+        // `undefined`, so no runtime value can switch a build onto that path.
+        serverDefines[DEV_SERVER_ENVIRONMENT_REFERENCE] =
+          env.command === "serve" && !env.isPreview ? JSON.stringify(name) : "undefined";
 
         // The `"use cache"` fill timeout's inputs, in seconds, which Next.js
         // carries on its work store (`useCacheTimeout`,

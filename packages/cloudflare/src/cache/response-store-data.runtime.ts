@@ -61,7 +61,7 @@ const CACHE_MAX_AGE_SECONDS = 10 * 365 * 24 * 60 * 60;
 const DATA_ENTRY_PATH = "__vinext_data";
 const REPLAYABLE_HEADER = "X-Vinext-Response-Store-Replayable";
 /** The Store's internal header for when a response's generation started. */
-const GENERATED_AT_HEADER = "X-Workers-Response-Store-Generated-At";
+export const GENERATED_AT_HEADER = "X-Workers-Response-Store-Generated-At";
 const MAX_CACHE_TAG_HEADER_BYTES = 16 * 1024;
 /** How long past its revalidate a current Store's hit can still be marked fresh: write latency. */
 const STALE_FRESH_HIT_GRACE_MS = 5_000;

@@ -67,7 +67,7 @@ const inRequest = <T>(fn: () => Promise<T>) => runWithRequestContext(createReque
 // A dynamic App render, which would serve a stale entry and regenerate it in
 // the background.
 const inDynamicRender = <T>(fn: () => Promise<T>) =>
-  runWithRequestContext(createRequestContext({ unstableCacheRevalidation: "background" }), fn);
+  runWithRequestContext(createRequestContext({ cacheRevalidationMode: "background" }), fn);
 
 // Next.js (server/use-cache/handlers.ts): `cacheHandlers.default` is the
 // in-memory handler sized by `cacheMaxMemorySize`; only `remote` (and other
@@ -363,7 +363,7 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
             headersContext: headersContextFromRequest(
               new Request("http://localhost/", { headers: { cookie: "session=a" } }),
             ),
-            unstableCacheRevalidation: "background",
+            cacheRevalidationMode: "background",
             executionContext: { waitUntil: (promise) => void pending.push(promise) },
           }),
           fn,
@@ -501,7 +501,7 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
             headersContext: headersContextFromRequest(
               new Request("http://localhost/", { headers: { cookie } }),
             ),
-            unstableCacheRevalidation: "background",
+            cacheRevalidationMode: "background",
             executionContext: { waitUntil: (promise) => void pending.push(promise) },
           }),
           () => cached(),
