@@ -1,7 +1,13 @@
 import MagicString from "magic-string";
 import { readFile } from "node:fs/promises";
 import path from "pathslash";
-import { createIdResolver, type Environment, type ESTree, type Plugin } from "vite";
+import {
+  createIdResolver,
+  type DevEnvironment,
+  type Environment,
+  type ESTree,
+  type Plugin,
+} from "vite";
 import {
   collectBindingNames,
   forEachAstChild,
@@ -24,7 +30,7 @@ import {
 } from "./ast-scope.js";
 import { isRuntimeModuleStatement } from "./commonjs-syntax.js";
 import { magicStringTransformResult } from "./transform-result.js";
-import { stripViteModuleQuery } from "../utils/path.js";
+import { NODE_MODULES_PATH_RE, stripViteModuleQuery } from "../utils/path.js";
 
 // A call of `require`, plain, parenthesized (`(require)(x)`) or optional
 // (`require?.(x)`): the forms vinext:commonjs-module-runner converts.
@@ -98,6 +104,13 @@ function nodeResolutionErrorCode(message: string): string | undefined {
   return undefined;
 }
 
+// The intrinsic error classes, reached through syntax rather than a name a
+// local binding could shadow (`Error`, `globalThis`): reading a property of
+// `null` throws a TypeError, and Error is its constructor's prototype.
+const INTRINSIC_TYPE_ERROR =
+  "(() => { try { null.x; } catch (typeError) { return typeError.constructor; } })()";
+const INTRINSIC_ERROR = `({}).constructor.getPrototypeOf(${INTRINSIC_TYPE_ERROR})`;
+
 /**
  * Statements that create the error Node's `require` throws for a resolution
  * failure Vite reported, as `error`.
@@ -106,16 +119,15 @@ function resolutionErrorStatements(
   message: string,
   code: string | undefined,
   // Where the statements go into an existing module, whether a local binding
-  // there shadows a global, so the error class is read from `globalThis`.
+  // there shadows a global, so the intrinsic error class is used instead.
   shadows: (name: string) => boolean = () => false,
 ): string {
   // Node throws ERR_PACKAGE_IMPORT_NOT_DEFINED as a TypeError, and
   // ERR_PACKAGE_PATH_NOT_EXPORTED as a plain Error.
   const errorClassName = code === "ERR_PACKAGE_IMPORT_NOT_DEFINED" ? "TypeError" : "Error";
-  const errorClass =
-    shadows(errorClassName) && !shadows("globalThis")
-      ? `globalThis.${errorClassName}`
-      : errorClassName;
+  const errorClass = !shadows(errorClassName)
+    ? errorClassName
+    : `(${errorClassName === "TypeError" ? INTRINSIC_TYPE_ERROR : INTRINSIC_ERROR})`;
   const setCode = code ? ` error.code = ${JSON.stringify(code)};` : "";
   return `const error = new ${errorClass}(${JSON.stringify(message)});${setCode}`;
 }
@@ -420,6 +432,27 @@ export function createRequireConditionResolutionPlugin(
         const toleratesErrors = toRealTarget || defersErrors;
         const output = new MagicString(code);
         let changed = false;
+        // The resolver above runs only Vite's aliases and its own resolver,
+        // while the converter's import of the specifier goes through every
+        // plugin of the environment. Where one of them (a `pre` resolveId
+        // ahead of Vite's resolver) resolves the specifier itself, its
+        // resolution stands and the specifier stays. A prebundled copy of the
+        // package isn't such a resolution.
+        const resolvedByPlugin = async (specifier: string, importResolution?: string) => {
+          const resolved = await this.resolve(specifier, id).catch(() => null);
+          if (!resolved || resolved.external) return false;
+          if (
+            importResolution &&
+            stripViteModuleQuery(resolved.id) === stripViteModuleQuery(importResolution)
+          ) {
+            return false;
+          }
+          const environment = this.environment;
+          return !(
+            environment.mode === "dev" &&
+            (environment as DevEnvironment).depsOptimizer?.isOptimizedDepFile(resolved.id)
+          );
+        };
         // Synthetic script modules intentionally pass through this transform
         // again so nested package require() calls retain their own conditions.
         for (const { argument, call, specifier, shadows } of requires) {
@@ -444,6 +477,7 @@ export function createRequireConditionResolutionPlugin(
           // the call itself throws Node's error where it runs, and imports
           // nothing.
           if (toRealTarget && "error" in requireResult) {
+            if (await resolvedByPlugin(specifier, importResolution)) continue;
             const { error } = requireResult;
             const message = error instanceof Error ? error.message : String(error);
             const statements = resolutionErrorStatements(
@@ -482,6 +516,7 @@ export function createRequireConditionResolutionPlugin(
             ? stripViteModuleQuery(importResolution)
             : importResolution;
           if (requirePath === importPath) continue;
+          if (toRealTarget && (await resolvedByPlugin(specifier, importResolution))) continue;
           if (
             toRealTarget &&
             REAL_REQUIRE_TARGET_RE.test(requirePath) &&
@@ -496,7 +531,7 @@ export function createRequireConditionResolutionPlugin(
           // path keeps its specifier there. A linked module outside
           // node_modules is converted by vite-plugin-commonjs, which converts
           // a synthetic target too: it keeps that, as before.
-          if (toRealTarget && cleanId.includes("node_modules")) continue;
+          if (toRealTarget && NODE_MODULES_PATH_RE.test(cleanId)) continue;
 
           const moduleType = syntheticModuleType(requirePath);
           const virtualId = `${requirePath}.vinext-require.${moduleType}`;

@@ -55,6 +55,25 @@ for (const router of ["pages-router", "app-router"] as const) {
               };
             },
           },
+          {
+            // A `pre` resolveId plugin that resolves a package itself, for one
+            // importer (app-router/app/plugin-resolved).
+            name: "test:plugin-resolved-package",
+            enforce: "pre",
+            resolveId(source, importer) {
+              if (
+                source === "dual-exports-native-addon" &&
+                importer?.includes("/plugin-resolved-wrapper/")
+              ) {
+                return "\0test:plugin-resolved-package";
+              }
+            },
+            load(id) {
+              if (id === "\0test:plugin-resolved-package") {
+                return `export const LOADED_FROM_PACKAGE = "plugin";`;
+              }
+            },
+          },
         ],
       }));
     }, 60_000);
@@ -115,6 +134,15 @@ for (const router of ["pages-router", "app-router"] as const) {
         const html = await res.text();
         expect(res.status).toBe(200);
         expect(readProps(html)).toEqual({ linkedCondition: "require" });
+      });
+
+      // The converter's import of the specifier goes through the environment's
+      // plugins, so a plugin that resolves the package itself still does.
+      it("keeps a package a resolveId plugin resolves for a dependency's require()", async () => {
+        const res = await fetch(`${baseUrl}/plugin-resolved`);
+        const html = await res.text();
+        expect(res.status).toBe(200);
+        expect(readProps(html)).toEqual({ loadedFromPackage: "plugin" });
       });
 
       // A `require` target without an extension can't be imported by its real

@@ -17,6 +17,11 @@ type TestResolve = (
   isRequire: boolean,
 ) => Promise<string | undefined>;
 type TestFilter = (id: string, code: string) => boolean | undefined;
+// The plugin context's `this.resolve`: the environment's whole plugin pipeline.
+type TestPipelineResolve = (specifier: string, importer: string) => Promise<{ id: string } | null>;
+
+// Without other plugins, the pipeline resolves as Vite's import resolver does.
+const pipelineResolvers = new WeakMap<object, TestPipelineResolve>();
 
 function createPlugin(
   resolve: TestResolve,
@@ -41,16 +46,26 @@ function createPlugin(
   const configResolved = plugin.configResolved;
   if (typeof configResolved !== "function") throw new Error("missing configResolved hook");
   void configResolved.call({} as never, {} as never);
+  pipelineResolvers.set(plugin, async (specifier, importer) => {
+    const resolved = await resolve(specifier, importer, false);
+    return resolved ? { id: resolved } : null;
+  });
   return plugin;
 }
 
-function getTransform(plugin: ReturnType<typeof createPlugin>) {
+function getTransform(plugin: ReturnType<typeof createPlugin>, pipeline?: TestPipelineResolve) {
   const hook = plugin.transform;
   const handler = typeof hook === "function" ? hook : hook?.handler;
   if (!handler) throw new Error("missing transform hook");
+  const resolve = pipeline ?? pipelineResolvers.get(plugin);
   return async (code: string, id: string) => {
     const moduleType = id.endsWith(".tsx") ? "tsx" : /\.c?ts$/.test(id) ? "ts" : "js";
-    const result = await handler.call({ environment: {} } as never, code, id, {
+    const context = {
+      environment: {},
+      resolve: async (specifier: string, importer: string) =>
+        resolve ? resolve(specifier, importer) : null,
+    };
+    const result = await handler.call(context as never, code, id, {
       moduleType,
       rawId: id,
       attributes: {},
@@ -343,13 +358,64 @@ describe("vinext:require-condition-resolution", () => {
       undefined,
       () => true,
     );
-    const result = await getTransform(plugin)(
-      `module.exports = require("extensionless");`,
+    for (const importer of [
       "/workspace/linked/index.js",
+      // A directory whose name only contains `node_modules`.
+      "/workspace/packages/node_modules-helper/index.js",
+    ]) {
+      const result = await getTransform(plugin)(
+        `module.exports = require("extensionless");`,
+        importer,
+      );
+      expect(result?.code).toContain(
+        'require("/workspace/node_modules/extensionless/main.vinext-require.js")',
+      );
+    }
+  });
+
+  // The converter's import goes through every plugin of the environment,
+  // while Vite's resolvers here run only its own: a plugin's resolution of the
+  // specifier stands, whether or not the `require` resolution fails.
+  it("keeps a specifier a plugin resolves itself, in modules the caller names", async () => {
+    const resolve = vi.fn(async (specifier: string, _importer: string, isRequire: boolean) => {
+      if (isRequire && specifier === "import-only") {
+        throw new Error('Missing "." specifier in "import-only" package');
+      }
+      return isRequire
+        ? `/app/node_modules/${specifier}/index.cjs`
+        : `/app/node_modules/${specifier}/index.mjs`;
+    });
+    const plugin = createPlugin(
+      resolve,
+      () => true,
+      () => true,
+      undefined,
+      () => true,
     );
-    expect(result?.code).toContain(
-      'require("/workspace/node_modules/extensionless/main.vinext-require.js")',
+    const pipeline = vi.fn(async (specifier: string) => ({
+      id:
+        specifier === "library" ? "\0virtual:library" : `/app/node_modules/${specifier}/index.mjs`,
+    }));
+    const result = await getTransform(plugin, pipeline)(
+      [
+        `const library = require("library");`,
+        `const other = require("other");`,
+        `try { require("import-only"); } catch {}`,
+      ].join("\n"),
+      "/app/node_modules/dependency/index.js",
     );
+    expect(result?.code).toContain('require("library")');
+    expect(result?.code).toContain('require("/app/node_modules/other/index.cjs")');
+    expect(result?.code).not.toContain('require("import-only")');
+
+    pipeline.mockImplementation(async (specifier: string) => ({
+      id: specifier === "import-only" ? "\0virtual:import-only" : `/app/node_modules/x.mjs`,
+    }));
+    const overridden = await getTransform(plugin, pipeline)(
+      `try { require("import-only"); } catch {}`,
+      "/app/node_modules/dependency/index.js",
+    );
+    expect(overridden).toBeNull();
   });
 
   // Node's syntax detection, and plugin-rsc's CommonJS transform, read a file
@@ -495,8 +561,8 @@ describe("vinext:require-condition-resolution", () => {
     },
   );
 
-  // The call's own scope may bind the error class's name; the error is still
-  // the global class.
+  // The call's own scope may bind the error class's name, and `globalThis`
+  // too; the error is still the intrinsic class.
   it.each([
     { message: 'Missing "." specifier in "import-only" package', errorClass: Error },
     {
@@ -504,7 +570,7 @@ describe("vinext:require-condition-resolution", () => {
       errorClass: TypeError,
     },
   ])(
-    "throws the global $errorClass.name where the call's scope shadows it",
+    "throws the intrinsic $errorClass.name where the call's scope shadows it",
     async ({ message, errorClass }) => {
       const resolve = vi.fn(async (specifier: string, _importer: string, isRequire: boolean) => {
         if (isRequire) throw new Error(message);
@@ -519,6 +585,7 @@ describe("vinext:require-condition-resolution", () => {
       );
       const source = [
         `const Error = undefined;`,
+        `const globalThis = {};`,
         `function load(TypeError) {`,
         `  try { return require("import-only"); } catch (error) { return error; }`,
         `}`,
@@ -527,10 +594,12 @@ describe("vinext:require-condition-resolution", () => {
 
       const result = await getTransform(plugin)(source, "/app/node_modules/dependency/index.js");
       const module = { exports: undefined as unknown };
-      vm.runInNewContext(String(result?.code ?? ""), { module, Error, TypeError });
+      const context = vm.createContext({ module });
+      // The context's own intrinsic class, read before the module shadows it.
+      const intrinsic: unknown = vm.runInContext(errorClass.name, context);
+      vm.runInContext(String(result?.code ?? ""), context);
       const error = (module.exports as (value: unknown) => unknown)("not a class");
-      expect(error).toBeInstanceOf(errorClass);
-      expect((error as Error).constructor).toBe(errorClass);
+      expect(Object.getPrototypeOf(error).constructor).toBe(intrinsic);
       expect(error).toMatchObject({ message });
     },
   );
