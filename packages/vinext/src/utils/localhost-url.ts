@@ -8,22 +8,6 @@
 const REGEX_LOCALHOST_HOSTNAME =
   /^(?:127(?:\.(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)){3}|\[::1\]|localhost)$/;
 
-/** Whether NextURL reports this hostname as `localhost`. */
-export function isLocalhostHostname(hostname: string): boolean {
-  return REGEX_LOCALHOST_HOSTNAME.test(hostname);
-}
-
-/**
- * The URL's host when NextURL would report it as `localhost`. Framework-made
- * NextRequests hand it to NextURL as the requested host, so an i18n domain
- * such as `127.0.0.1` still matches, as the request's Host header does on
- * Next.js.
- */
-export function loopbackRequestHost(url: string): string | undefined {
-  const parsed = new URL(url);
-  return REGEX_LOCALHOST_HOSTNAME.test(parsed.hostname) ? parsed.host : undefined;
-}
-
 /** Parse a URL as NextURL does, with a loopback hostname as `localhost`. */
 export function parseLocalhostURL(url: string | URL, base?: string | URL): URL {
   const parsed = new URL(String(url), base && String(base));
