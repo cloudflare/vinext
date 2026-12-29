@@ -4,6 +4,7 @@ import {
   recordConfigCdnCachePolicyHeader,
   type RouteCacheabilityOutcome,
   type RouteCacheabilityState,
+  PROBE_BODY_DEADLINE_FAILURE,
 } from "vinext/shims/cacheability-classification";
 import { hasSharedCacheCredentials } from "vinext/shims/cdn-cache";
 import {
@@ -370,31 +371,55 @@ export function finalizeRequestStageCacheabilityProbe(
   );
 }
 
-async function drainProbeBody(response: Response, deadlineAt: number): Promise<string | null> {
+type ProbeBodyFailure = { kind: "deadline" | "error"; reason: string };
+
+const PROBE_BODY_GRACE_READ_LIMIT = 256;
+
+const PROBE_BODY_DEADLINE: ProbeBodyFailure = {
+  kind: "deadline",
+  reason: PROBE_BODY_DEADLINE_FAILURE,
+};
+
+async function drainProbeBody(
+  response: Response,
+  deadlineAt: number,
+): Promise<ProbeBodyFailure | null> {
   if (!response.body) return null;
   const reader = response.body.getReader();
   let timeout: ReturnType<typeof setTimeout> | undefined;
+  // Past the deadline the body gets one task, shared by every read in it, so
+  // a body that already ended or failed behind chunks it queued still
+  // reports that. The cap keeps a body that always has more from starving
+  // that task's timer.
+  let graceEnded: Promise<null> | undefined;
+  let graceReads = 0;
   try {
     while (true) {
       const remaining = deadlineAt - Date.now();
-      if (remaining <= 0) return "response body did not complete before the probe deadline";
-      const result = await Promise.race([
-        reader.read(),
-        new Promise<never>((_, reject) => {
-          timeout = setTimeout(
-            () => reject(new Error("response body did not complete before the probe deadline")),
-            remaining,
-          );
-        }),
-      ]);
-      if (timeout !== undefined) {
+      let ended: Promise<null>;
+      if (remaining <= 0) {
+        graceEnded ??= new Promise<null>((resolve) => {
+          timeout = setTimeout(() => resolve(null), 0);
+        });
+        graceReads += 1;
+        // Still unfinished, as at the deadline.
+        if (graceReads > PROBE_BODY_GRACE_READ_LIMIT) return PROBE_BODY_DEADLINE;
+        ended = graceEnded;
+      } else {
+        ended = new Promise<null>((resolve) => {
+          timeout = setTimeout(() => resolve(null), remaining);
+        });
+      }
+      const result = await Promise.race([reader.read(), ended]);
+      if (!graceEnded && timeout !== undefined) {
         clearTimeout(timeout);
         timeout = undefined;
       }
+      if (result === null) return PROBE_BODY_DEADLINE;
       if (result.done) return null;
     }
   } catch (error) {
-    return error instanceof Error ? error.message : String(error);
+    return { kind: "error", reason: error instanceof Error ? error.message : String(error) };
   } finally {
     if (timeout !== undefined) clearTimeout(timeout);
     // Cancellation is cleanup, not part of classification. A user stream may
@@ -972,6 +997,11 @@ async function finalizeWorkerCacheabilityAdmission(
   );
 }
 
+/** Read again after an await: the body's read can record it meanwhile. */
+function readProbeBailout(state: RouteCacheabilityState): RouteCacheabilityState["probeBailout"] {
+  return state.probeBailout;
+}
+
 export async function finalizeWorkerCacheabilityResponse(
   response: Response,
   ctx: ExecutionContextLike,
@@ -1008,10 +1038,14 @@ export async function finalizeWorkerCacheabilityResponse(
     );
   }
 
-  // A private-cache boundary suspends before request-private user code runs.
-  // Only that dedicated framework bailout may outrank an internal render
-  // status; ordinary dynamic usage must never hide a genuine route 5xx.
-  if (state.probeBailout?.kind === "private-cache") {
+  // A private-cache boundary, or a request API that hangs in a Cache
+  // Components prerender, suspends before request-private user code runs.
+  // Only those dedicated framework bailouts may outrank an internal render
+  // status; ordinary dynamic usage must never hide a genuine route 5xx. A
+  // request API read once the render had answered (such as a Route Handler's
+  // that caught a rejection next to it) makes the route dynamic only if the
+  // body then doesn't finish: a 5xx, a body error or a whole body decides.
+  if (state.probeBailout && state.probeBailout.kind !== "late-request-api") {
     await response.body?.cancel().catch(() => {});
     return probeResponse(state, "dynamic", state.probeBailout.outcome, response.status);
   }
@@ -1041,11 +1075,29 @@ export async function finalizeWorkerCacheabilityResponse(
   }
 
   const drainFailure = await drainProbeBody(response, state.captureDeadlineAt);
+  // A request API the body read after the render handed its response back
+  // (such as a Route Handler's past its bounded completion) stays suspended,
+  // so the body never ends, but it still makes the route dynamic.
+  // Only a body left unfinished at the deadline: a body that failed is broken.
+  // A body that ended while the route still waits on its cleanup (such as
+  // revalidations it queued) is past that: the deadline fails the probe.
+  const lateBailout =
+    drainFailure?.kind === "deadline" && !state.responseBodyEnded
+      ? readProbeBailout(state)
+      : undefined;
+  if (lateBailout) {
+    return probeResponse(state, "dynamic", lateBailout.outcome, response.status);
+  }
   if (drainFailure) {
     return probeResponse(
       state,
       "probe-failed",
-      { cacheable: false, classificationFailure: true, reason: drainFailure, retryable: true },
+      {
+        cacheable: false,
+        classificationFailure: true,
+        reason: drainFailure.reason,
+        retryable: true,
+      },
       response.status,
     );
   }

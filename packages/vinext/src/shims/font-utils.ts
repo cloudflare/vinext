@@ -1,3 +1,11 @@
+import { appendAssetDeploymentIdQuery } from "../utils/deployment-id.js";
+
+/**
+ * The precedence of the App Router's server font stylesheets (see
+ * `plugins/font-css.ts`), which `RouteFontsInsertion` links.
+ */
+export const FONT_STYLESHEET_PRECEDENCE = "vinext/fonts";
+
 export type FontStyle = {
   fontFamily: string;
   fontWeight?: number;
@@ -12,6 +20,15 @@ export type FontFaceStyleInput = {
   internalStyle?: string;
   google?: boolean;
 };
+
+/**
+ * Whether a font URL can be preloaded from any page: root-relative, or an
+ * absolute HTTP(S) URL, as Vite names assets on an absolute `assetPrefix`.
+ * A relative path would resolve against each page's URL.
+ */
+export function isPreloadableFontUrl(href: string): boolean {
+  return href.startsWith("/") || /^https?:\/\//i.test(href);
+}
 
 /**
  * Escape a string for safe interpolation inside a CSS single-quoted string.
@@ -140,12 +157,26 @@ export function formatFontClassRule(className: string, style: FontStyle): string
  * `font/${ext}` for every font preload (including `font/eot`).
  */
 export function getFontMimeType(pathOrUrl: string): string {
-  if (pathOrUrl.endsWith(".woff2")) return "font/woff2";
-  if (pathOrUrl.endsWith(".woff")) return "font/woff";
-  if (pathOrUrl.endsWith(".ttf")) return "font/ttf";
-  if (pathOrUrl.endsWith(".otf")) return "font/otf";
-  if (pathOrUrl.endsWith(".eot")) return "font/eot";
+  // A URL's query (`?dpl=`) or fragment doesn't change its file's type.
+  const file = pathOrUrl.split(/[?#]/, 1)[0] ?? pathOrUrl;
+  if (file.endsWith(".woff2")) return "font/woff2";
+  if (file.endsWith(".woff")) return "font/woff";
+  if (file.endsWith(".ttf")) return "font/ttf";
+  if (file.endsWith(".otf")) return "font/otf";
+  if (file.endsWith(".eot")) return "font/eot";
   return "font/woff2";
+}
+
+/**
+ * The URL a preload names for a font file that a font CSS module's `url()`
+ * names (see `plugins/font-css.ts`). A build renders that `url()` with the
+ * deployment query (`utils/built-asset-url.ts`), as Next.js adds `?dpl=` to
+ * next/font file URLs and to their preloads, so the preload carries it too:
+ * the two must match byte for byte, or the browser fetches the file twice.
+ * Dev serves the CSS without it.
+ */
+export function cssModuleFontPreloadUrl(href: string): string {
+  return process.env.NODE_ENV === "production" ? appendAssetDeploymentIdQuery(href) : href;
 }
 
 /**

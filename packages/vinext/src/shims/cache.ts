@@ -19,6 +19,7 @@
  */
 
 import {
+  getAfterPhaseRequestApiError,
   getHeadersAccessPhase,
   isDraftModeEnabled,
   markDynamicUsage as _markDynamic,
@@ -60,7 +61,7 @@ import {
   getRegisteredCacheContext,
   markActionRevalidation,
   runWithDetachedCacheObservations,
-  shouldServeStaleUnstableCacheEntry,
+  shouldServeStaleCacheEntry,
   type CacheLifeConfig,
 } from "./cache-request-state.js";
 
@@ -316,6 +317,9 @@ const _resolvedIOPromise: Promise<void> = Promise.resolve(undefined);
  * resolves immediately — matching the browser/client implementation.
  */
 export function io(): Promise<void> {
+  // Like Next.js, io() throws in the after() work of a page render.
+  const afterPhaseError = getAfterPhaseRequestApiError("io");
+  if (afterPhaseError) throw afterPhaseError;
   const workUnitStore = workUnitAsyncStorage.getStore();
 
   if (workUnitStore) {
@@ -438,6 +442,10 @@ function renderStageBoundary(api: RenderStageApi, caller: () => Promise<void>): 
   // vinext runs requests without a work unit when Cache Components is off.
   if (String(process.env.__NEXT_CACHE_COMPONENTS) !== "true") throw requiresCacheComponents();
   if (!workUnitStore) throw createMissingRequestStoreError(api);
+  // Like Next.js, it throws in the after() work of a page render, before the
+  // checks of its work unit.
+  const afterPhaseError = getAfterPhaseRequestApiError(api);
+  if (afterPhaseError) throw afterPhaseError;
 
   if (isInnermostUnstableCacheScope()) {
     throw createUnstableCacheStageError(api, route, purpose, reached);
@@ -1003,7 +1011,7 @@ export function unstable_cache<T extends (...args: any[]) => Promise<any>>(
         if (existing.cacheState === "stale") staleEntry = existing;
         if (cached.ok) {
           if (existing.cacheState === "stale") {
-            if (shouldServeStaleUnstableCacheEntry()) {
+            if (shouldServeStaleCacheEntry()) {
               scheduleUnstableCacheBackgroundRevalidation(cacheKey, cached.value, () =>
                 refreshUnstableCacheResult(
                   fn,

@@ -21,6 +21,8 @@ import {
   escapeCSSString,
   formatFontClassRule,
   getFontMimeType,
+  cssModuleFontPreloadUrl,
+  isPreloadableFontUrl,
   listOwnedFontEntries,
   resolveSingleFaceStyle,
   runWithFontOwner,
@@ -41,6 +43,12 @@ import {
  */
 function sanitizeCSSProperty(prop: string): string | undefined {
   if (/^(--)?[a-zA-Z][a-zA-Z0-9-]*$/.test(prop)) return prop;
+  return undefined;
+}
+
+/** The class identity `vinext:local-fonts` computed for a statically analysed call. */
+function sanitizeInternalFontId(id: unknown): string | undefined {
+  if (typeof id === "string" && /^[a-z0-9]+$/.test(id)) return id;
   return undefined;
 }
 
@@ -85,7 +93,7 @@ type LocalFontSrc = {
 
 type CssVariable = `--${string}`;
 
-type LocalFontOptions<T extends CssVariable | undefined = CssVariable | undefined> = {
+export type LocalFontOptions<T extends CssVariable | undefined = CssVariable | undefined> = {
   src: string | LocalFontSrc | LocalFontSrc[];
   display?: string;
   weight?: string;
@@ -98,6 +106,16 @@ type LocalFontOptions<T extends CssVariable | undefined = CssVariable | undefine
   _vinext?: {
     font?: {
       family?: unknown;
+      /**
+       * The class identity the App Router RSC transform gives a call whose
+       * CSS is a CSS module, so the module names the same classes.
+       */
+      id?: unknown;
+      /**
+       * Set by the App Router RSC transform when the calling server module
+       * imports this call's CSS as a CSS module.
+       */
+      cssModule?: unknown;
     };
   };
   /** The calling server module's owner key, injected by `vinext:font-owner`. */
@@ -242,6 +260,35 @@ function injectClassNameRule(className: string, fontStyle: FontStyle): void {
   document.head.appendChild(style);
 }
 
+/** The rule of a `variable` class, which only sets the CSS variable. */
+function formatVariableClassRule(
+  variableClassName: string,
+  cssVarName: string,
+  fontFamily: string,
+): string {
+  return `.${variableClassName} { ${cssVarName}: ${fontFamily}; }\n`;
+}
+
+/** The `:root` rule that sets a font's CSS variable throughout the page. */
+function formatRootVariableRule(cssVarName: string, fontFamily: string): string {
+  return `:root { ${cssVarName}: ${fontFamily}; }\n`;
+}
+
+/**
+ * Store a `:root` variable rule for SSR injection under the calling module.
+ * It is an entry of its own, emitted once per render, so a render gets the
+ * first of its own fonts that claims the variable. A call whose other rules
+ * are a CSS module registers it here too: in linked sheets the cascade would
+ * make the last claimant win instead.
+ */
+function registerRootVariableRule(
+  variableClassName: string,
+  cssVarName: string,
+  rootCss: string,
+): void {
+  addOwnedFontEntry(ssrFontStyles, `root:${variableClassName}`, rootCss, `root:${cssVarName}`);
+}
+
 /** Track which variable class CSS rules have been injected. */
 const injectedVariableRules = (_g[_INJECTED_VARIABLE_RULES_KEY] ??= new Set<string>());
 
@@ -266,19 +313,17 @@ function injectVariableClassRule(
 ): void {
   // Only set the CSS variable — do NOT set font-family.
   // This matches Next.js behavior where .variable classes only define CSS variables.
-  const variableCss = `.${variableClassName} { ${cssVarName}: ${fontFamily}; }\n`;
+  const variableCss = formatVariableClassRule(variableClassName, cssVarName, fontFamily);
   // Also inject at :root so CSS variable inheritance works throughout the page.
   // This ensures Tailwind utilities like `font-sans` that reference these
   // variables via var(--font-geist-sans) work correctly. The first font to
   // claim a variable name sets it.
-  const rootCss = `:root { ${cssVarName}: ${fontFamily}; }\n`;
+  const rootCss = formatRootVariableRule(cssVarName, fontFamily);
 
-  // On server, store the CSS for SSR injection under the calling module. The
-  // :root rule is an entry of its own, emitted once per render, so a render
-  // gets the first of its own fonts that claims the variable.
+  // On server, store the CSS for SSR injection under the calling module.
   if (typeof document === "undefined") {
     addOwnedFontEntry(ssrFontStyles, `variable:${variableClassName}`, variableCss);
-    addOwnedFontEntry(ssrFontStyles, `root:${variableClassName}`, rootCss, `root:${cssVarName}`);
+    registerRootVariableRule(variableClassName, cssVarName, rootCss);
     return;
   }
 
@@ -337,15 +382,16 @@ function createLocalFontIdentity(
  * Collect font source URLs for preload link generation.
  * Only collects on the server (SSR). Deduplicates by href.
  */
-function collectFontPreloads(sources: LocalFontSrc[]): void {
+function collectFontPreloads(sources: LocalFontSrc[], cssModule: boolean): void {
   if (typeof document !== "undefined") return; // client-side, skip
 
   for (const src of sources) {
-    const href = src.path;
-    // Only collect URLs that are absolute (start with /) — relative paths
-    // would resolve incorrectly from different page URLs. The vinext:local-fonts
-    // Vite transform should have already resolved them to absolute URLs.
-    if (href && href.startsWith("/")) {
+    // Only collect root-relative or absolute URLs — relative paths would
+    // resolve incorrectly from different page URLs. The vinext:local-fonts
+    // Vite transform should have already resolved them to asset URLs.
+    if (src.path && isPreloadableFontUrl(src.path)) {
+      // Under the URL the call's CSS names.
+      const href = cssModule ? cssModuleFontPreloadUrl(src.path) : src.path;
       addOwnedFontEntry(ssrFontPreloads, href, { href, type: getFontMimeType(href) });
     }
   }
@@ -358,21 +404,18 @@ function localFont(options: LocalFontOptions): FontResult {
   return runWithFontOwner(options._vinextOwner, () => loadLocalFont(options));
 }
 
-function loadLocalFont(options: LocalFontOptions): FontResult {
+/** What a `localFont` call with `options` resolves to. */
+function describeLocalFont(options: LocalFontOptions) {
   const sources = normalizeSources(options);
   const internalFamily = sanitizeInternalFontFamily(options._vinext?.font?.family);
-  const id = createLocalFontIdentity(options, sources, internalFamily);
+  const id =
+    sanitizeInternalFontId(options._vinext?.font?.id) ??
+    createLocalFontIdentity(options, sources, internalFamily);
   const singleSource = sources.length === 1 ? sources[0] : undefined;
   const family = internalFamily ?? `__local_font_${id}`;
-  const className = `__font_local_${id}`;
   const fallback = options.fallback ?? ["sans-serif"];
   // Sanitize each fallback name to prevent CSS injection via crafted values
   const fontFamily = `'${family}', ${fallback.map(sanitizeFallback).join(", ")}`;
-  // Validate CSS variable name — reject anything that could inject CSS
-  const cssVarName = options.variable ? sanitizeCSSVarName(options.variable) : undefined;
-  // In Next.js, `variable` returns a CLASS NAME that sets the CSS variable.
-  // Users apply this class to set the CSS variable on that element.
-  const variableClassName = `__variable_local_${id}`;
   const style = singleSource
     ? resolveSingleFaceStyle({
         fontFamily,
@@ -380,12 +423,64 @@ function loadLocalFont(options: LocalFontOptions): FontResult {
         style: singleSource.style ?? options.style,
       })
     : { fontFamily };
+  return {
+    sources,
+    family,
+    fontFamily,
+    className: `__font_local_${id}`,
+    // Validate CSS variable name — reject anything that could inject CSS
+    cssVarName: options.variable ? sanitizeCSSVarName(options.variable) : undefined,
+    // In Next.js, `variable` returns a CLASS NAME that sets the CSS variable.
+    // Users apply this class to set the CSS variable on that element.
+    variableClassName: `__variable_local_${id}`,
+    style,
+  };
+}
+
+/**
+ * The CSS a `localFont` call registers: its `@font-face` rules, and its class
+ * and variable class rules. The App Router RSC transform of
+ * `vinext:local-fonts` serves it as a CSS module of the calling server module,
+ * with the `src` paths as written, as Next.js' font loader does. The `:root`
+ * variable rule is left out: the call registers it at runtime (see
+ * registerRootVariableRule).
+ */
+export function getLocalFontCss(options: LocalFontOptions): string {
+  const font = describeLocalFont(options);
+  const css = [
+    generateFontFaceCSS(font.family, options, font.sources),
+    formatFontClassRule(font.className, font.style),
+  ];
+  if (font.cssVarName) {
+    css.push(formatVariableClassRule(font.variableClassName, font.cssVarName, font.fontFamily));
+  }
+  return css.join("\n");
+}
+
+function loadLocalFont(options: LocalFontOptions): FontResult {
+  const { sources, family, fontFamily, className, cssVarName, variableClassName, style } =
+    describeLocalFont(options);
 
   // Collect font URLs for preload <link> tags (SSR only). Like Next.js's
   // local font loader, `preload` defaults to true and a falsy value leaves
   // the files out of the preloads.
   const { preload = true } = options;
-  if (preload) collectFontPreloads(sources);
+  const cssModule = typeof document === "undefined" && Boolean(options._vinext?.font?.cssModule);
+  if (preload) collectFontPreloads(sources, cssModule);
+
+  // The calling server module's CSS module holds this call's CSS (see
+  // getLocalFontCss), so a render links it instead. The `:root` variable rule
+  // stays a runtime entry, so the first claimant of a variable still wins.
+  if (cssModule) {
+    if (cssVarName) {
+      registerRootVariableRule(
+        variableClassName,
+        cssVarName,
+        formatRootVariableRule(cssVarName, fontFamily),
+      );
+    }
+    return { className, style, ...(cssVarName ? { variable: variableClassName } : {}) };
+  }
 
   // Inject @font-face declarations
   const css = generateFontFaceCSS(family, options, sources);
