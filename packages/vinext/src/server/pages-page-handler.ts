@@ -530,9 +530,9 @@ type RenderPageOptions = {
    */
   __serializeDevError?: boolean;
   /**
-   * Answer a data request with the page's HTML document unless the page has
-   * getStaticProps or getServerSideProps, as Next.js's `isNextDataRequest`
-   * does for the error page it renders (base-server.ts, pages-handler.ts).
+   * Treat `isDataReq` as a data request only when the page has getStaticProps
+   * or getServerSideProps, as Next.js's `isNextDataRequest` does for the
+   * error page it renders (base-server.ts, pages-handler.ts).
    */
   __dataRequestNeedsDataMethods?: boolean;
   /** Source-page cache lifetime forwarded while rendering a notFound error page. */
@@ -791,6 +791,11 @@ export function createPagesPageHandler(
             __isEdgeRuntime: isEdgeRuntime,
             __forcedRoute: errorRoute,
             __serializeDevError: serializeDevError,
+            // Next.js keeps the request's `isNextDataReq` for the error page
+            // (base-server.ts `renderErrorToResponse()`); the Worker already
+            // re-pointed a data request to the page pathname, so the render
+            // can't detect it from the URL.
+            isDataReq: dataRequestNeedsDataMethods ? isDataReq : undefined,
             __dataRequestNeedsDataMethods: dataRequestNeedsDataMethods,
             err: e instanceof Error ? e : new Error(String(e)),
           },
@@ -1030,10 +1035,11 @@ export function createPagesPageHandler(
     // cache answer it. A page or an error page that fails renders `_error`
     // with the error, never a custom /500, which `next dev` doesn't use
     // (base-server.ts skips ensuring /500 in development). A data request gets
-    // that document too: `_error` has no getStaticProps or getServerSideProps,
-    // so Next.js's `isNextDataRequest` is false for it (base-server.ts
-    // `renderErrorToResponse()`). `_error` that fails too gets the error as
-    // text.
+    // that document too. Next.js's `isNextDataRequest` holds for `_error` only
+    // when it has getStaticProps or getServerSideProps, and then only for
+    // their `redirect` and `notFound` answers (base-server.ts
+    // `renderErrorToResponse()`, pages-handler.ts). `_error` that fails too
+    // gets the error as text.
     if (getDevGlobalCssImportError && !skipDevGlobalCssImportCheck) {
       const message = await getDevGlobalCssImportError(route.filePath ?? null);
       if (message !== null) {
@@ -1894,8 +1900,10 @@ export function createPagesPageHandler(
         // For client-side navigations Next.js fetches /_next/data/<buildId>/<page>.json
         // and expects the full props envelope (pageProps plus any app-level
         // props like __N_SSP, __N_SSG) as JSON instead of the full HTML page.
-        // `/500` answers its HTML document instead, as in Next.js.
-        if (isDataReq && routePattern !== "/500") {
+        // `/500` and `/_error` answer their HTML document instead, as in
+        // Next.js (pages-handler.ts), which keeps the data request's
+        // `redirect` and `notFound` answers for them.
+        if (isDataReq && routePattern !== "/500" && routePattern !== "/_error") {
           const headers = new Headers();
           let resHasCacheControl = false;
           if (gsspRes && typeof gsspRes.getHeaders === "function") {

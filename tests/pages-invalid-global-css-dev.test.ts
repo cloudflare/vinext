@@ -790,9 +790,9 @@ describe("Invalid Global CSS (Cloudflare dev)", () => {
       expect(renderedErrorMessage(html)).toContain("Location: components/theme.js");
       expect(renderedErrorMessage(html)).toContain("Import path: ../styles/global.css");
 
-      // Its data request gets the same document: `_error` has no
-      // getStaticProps or getServerSideProps, so Next.js's
-      // `isNextDataRequest` is false for it (base-server.ts).
+      // Its data request gets the same document: Next.js answers `_error`'s
+      // rendered page with HTML, even when it has getServerSideProps
+      // (pages-handler.ts).
       const data = await fetchData(baseUrl, "test-build-id/invalid.json");
       expect(data.status).toBe(500);
       expect(data.headers.get("content-type")).toContain("text/html");
@@ -800,6 +800,18 @@ describe("Invalid Global CSS (Cloudflare dev)", () => {
       expect(renderedPage(data.body)).toBe("/_error");
       expect(renderedErrorMessage(data.body)).toContain(CSS_GLOBAL_TEXT);
       expect(renderedErrorMessage(data.body)).toContain("Location: components/theme.js");
+
+      // `_error`'s own getServerSideProps keeps the data request's semantics
+      // for its redirect and notFound (base-server.ts, pages-handler.ts).
+      const errorRedirect = await fetchData(baseUrl, "test-build-id/invalid.json?error-redirect");
+      expect(errorRedirect.headers.get("location")).toBeNull();
+      expect(errorRedirect.headers.get("content-type")).toContain("application/json");
+      expect(JSON.parse(errorRedirect.body)).toMatchObject({
+        pageProps: { __N_REDIRECT: "/" },
+      });
+      const errorNotFound = await fetchData(baseUrl, "test-build-id/invalid.json?error-not-found");
+      expect(errorNotFound.status).toBe(404);
+      expect(JSON.parse(errorNotFound.body)).toEqual({ notFound: true });
 
       // Without middleware, Next.js answers each of these by rendering /404.
       const missing = await fetchPage(baseUrl, "/missing");
