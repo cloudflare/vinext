@@ -122,6 +122,8 @@ vi.mock("virtual:vinext-pages-request-entry", () => ({
     "/literal%name.js",
     "/literal%2Fname.js",
   ]),
+  getDevNotFoundPageGlobalCssImportError: null,
+  getDevPageGlobalCssImportError: null,
   hasMiddleware: false,
   hasRequestAwareDocument: false,
   isDev: false,
