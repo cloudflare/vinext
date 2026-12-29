@@ -87,6 +87,7 @@ import {
 import {
   APP_PAGE_SEGMENT_KEY,
   resolveAppPageChildSegments,
+  resolveAppPageLoadingStateKey,
   resolveAppPageSegmentStateKey,
   resolveAppPageTemplateStateKey,
   type AppPageSemanticSegment,
@@ -1506,6 +1507,10 @@ export function buildAppPageElements<
   const slotPlansByKey = new Map(segmentPlan.slots.map((slot) => [slot.key, slot]));
   const resolveRouteSegmentResetKey = (treePosition: number): string =>
     resolveAppPageSegmentStateKey(routeSegments, treePosition, options.matchedParams);
+  // A loading boundary is keyed by the segment directly below it, a route group
+  // included, so pages that share a group's layout share the boundary too.
+  const resolveRouteLoadingResetKey = (treePosition: number): string =>
+    resolveAppPageLoadingStateKey(routeSegments, treePosition, options.matchedParams);
   const metadataEntries = AppElementsWire.createMetadataEntries({
     bfcacheSegmentIdentities: segmentPlan.bfcacheSegmentIdentities,
     interception,
@@ -1727,7 +1732,7 @@ export function buildAppPageElements<
       )
     ) {
       const AncestorLoadingComponent = ancestorLoadingComponent;
-      const loadingResetKey = resolveRouteSegmentResetKey(ancestorLoadingEntry.treePosition);
+      const loadingResetKey = resolveRouteLoadingResetKey(ancestorLoadingEntry.treePosition);
       // The route's scroll target renders inside this boundary, so its fallback
       // would unmount it. Next.js wraps each segment's loading boundary in a
       // scroll handler; this one keeps a pending hash for the page.
@@ -1810,7 +1815,7 @@ export function buildAppPageElements<
       )
     ) {
       const AncestorLoadingComponent = ancestorLoadingComponent;
-      const loadingResetKey = resolveRouteSegmentResetKey(ancestorLoadingEntry.treePosition);
+      const loadingResetKey = resolveRouteLoadingResetKey(ancestorLoadingEntry.treePosition);
       // The route's scroll target renders inside this boundary, so its fallback
       // would unmount it. Next.js wraps each segment's loading boundary in a
       // scroll handler; this one keeps a pending hash for the page.
@@ -2253,7 +2258,7 @@ export function buildAppPageElements<
         : (branchLoadings.get(treePosition) ?? []);
       for (let loadingIndex = loadingComponents.length - 1; loadingIndex >= 0; loadingIndex--) {
         const LoadingComponent = loadingComponents[loadingIndex];
-        const loadingResetKey = resolveAppPageSegmentStateKey(
+        const loadingResetKey = resolveAppPageLoadingStateKey(
           branchSegments,
           treePosition,
           slotParams,
@@ -2791,7 +2796,7 @@ export function buildAppPageElements<
         const SegmentLoadingComponent = segmentLoadingComponent;
         segmentChildren = (
           <Suspense
-            key={segmentResetKey || routeResetKey}
+            key={resolveRouteLoadingResetKey(treePosition) || routeResetKey}
             fallback={
               isRetainedSourceTreePosition(treePosition) ? null : <SegmentLoadingComponent />
             }
