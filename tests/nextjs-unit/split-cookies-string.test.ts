@@ -1,6 +1,6 @@
 /**
  * Ported from Next.js: test/unit/split-cookies-string.test.ts
- * https://github.com/vercel/next.js/blob/canary/test/unit/split-cookies-string.test.ts
+ * https://github.com/vercel/next.js/blob/v16.6.0-canary.39/test/unit/split-cookies-string.test.ts
  *
  * Upstream calls `splitCookiesString` directly. vinext's splitter is private:
  * `ResponseCookies` uses it to read a joined `set-cookie` header on runtimes

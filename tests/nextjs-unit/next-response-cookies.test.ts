@@ -1,6 +1,6 @@
 /**
  * Ported from Next.js: test/unit/web-runtime/next-response-cookies.test.ts
- * https://github.com/vercel/next.js/blob/canary/test/unit/web-runtime/next-response-cookies.test.ts
+ * https://github.com/vercel/next.js/blob/v16.6.0-canary.39/test/unit/web-runtime/next-response-cookies.test.ts
  */
 import { expect, it } from "vite-plus/test";
 import { NextResponse } from "../../packages/vinext/src/shims/server.js";
@@ -103,4 +103,23 @@ it("response.cookie does not modify options", async () => {
   });
   response.cookies.set("cookieName", "cookieValue", options);
   expect(options).toEqual({ maxAge: 10000 });
+});
+
+it("keeps the original cookie snapshot while writing through to the response", () => {
+  const response = new NextResponse(null, {
+    headers: [
+      ["set-cookie", "a=1"],
+      ["set-cookie", "b=2"],
+    ],
+  });
+  response.headers.delete("set-cookie");
+  expect(response.cookies.get("a")?.value).toBe("1");
+  expect(response.cookies.get("b")?.value).toBe("2");
+
+  const empty = new NextResponse();
+  empty.headers.append("set-cookie", "coupon=50%25; Path=/");
+  expect(empty.cookies.has("coupon")).toBe(false);
+  expect(empty.headers.get("set-cookie")).toBe("coupon=50%25; Path=/");
+  empty.cookies.set("theme", "dark");
+  expect(empty.headers.get("set-cookie")).toBe("theme=dark; Path=/");
 });

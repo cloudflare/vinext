@@ -1,6 +1,6 @@
 /**
  * Ported from Next.js: test/unit/web-runtime/next-url.test.ts
- * https://github.com/vercel/next.js/blob/canary/test/unit/web-runtime/next-url.test.ts
+ * https://github.com/vercel/next.js/blob/v16.6.0-canary.39/test/unit/web-runtime/next-url.test.ts
  *
  * Not yet ported, because vinext's NextURL differs on purpose for now:
  * - The `_next/data` cases ("correctly parses a prefetch url", the three
