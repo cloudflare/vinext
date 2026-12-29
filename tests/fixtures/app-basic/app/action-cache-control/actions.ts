@@ -14,3 +14,7 @@ export async function failAction(): Promise<void> {
 export async function redirectToConfigPolicy(): Promise<void> {
   redirect("/action-cache-control/config-policy");
 }
+
+export async function redirectToRscRoute(): Promise<void> {
+  redirect("/action-cache-control/rsc-route");
+}
