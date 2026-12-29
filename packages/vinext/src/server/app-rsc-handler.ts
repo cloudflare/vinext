@@ -783,6 +783,11 @@ type RenderPagesFallbackOptions = {
     runsInitialProps?: boolean,
     noFallback?: { routes: readonly string[] },
   ) => Promise<Response>;
+  /**
+   * The build's render of a path a config rewrite moved, which the build
+   * leaves to runtime: a dynamic page answers it without rendering.
+   */
+  discardsDynamicPageRender?: boolean;
   isDataRequest?: boolean;
   isRscRequest: boolean;
   initialResponseHeaders?: Headers;
@@ -2987,6 +2992,14 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
               appRouteMatch: match ?? null,
               allowRscDocumentFallback:
                 didMiddlewareRewritePathname || allowInternalRscDocumentFallback,
+              // As in the Pages pipeline: the build leaves a rewritten Pages
+              // render to runtime outside `output: "export"`, and Next.js's
+              // export worker never renders the rewrite's destination, so the
+              // destination's getStaticPaths runs only for its own paths.
+              discardsDynamicPageRender:
+                getRequestExecutionContext()?.isBuildPrerender === true &&
+                resolvedUrl !== originalResolvedUrl &&
+                process.env.__NEXT_CONFIG_OUTPUT !== "export",
               dispatchPagesResponseStage,
               isDataRequest,
               isRscRequest,

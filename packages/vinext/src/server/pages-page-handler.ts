@@ -78,6 +78,7 @@ import {
   notFoundStaticAssetResponse,
 } from "./http-error-responses.js";
 import { isPrerenderNotFoundPathname, isPrerenderNotFoundRequest } from "./prerender-not-found.js";
+import { readTrustedPrerenderRouteParams } from "./prerender-route-params.js";
 import {
   isrGet,
   isrSet,
@@ -158,6 +159,19 @@ export async function renderTracedPagesPageResponse(
 type PagesStreamedHtmlResponse = Response & {
   __vinextStreamedHtmlResponse?: boolean;
 };
+
+function withoutTrailingSlash(pathname: string): string {
+  return pathname.length > 1 && pathname.endsWith("/") ? pathname.slice(0, -1) : pathname;
+}
+
+/** Whether `url`, the URL a page renders, has the request's own pathname. */
+function rendersRequestedPathname(request: Request, url: string): boolean {
+  const queryIndex = url.indexOf("?");
+  return (
+    withoutTrailingSlash(queryIndex === -1 ? url : url.slice(0, queryIndex)) ===
+    withoutTrailingSlash(new URL(request.url).pathname)
+  );
+}
 
 function preservePagesBodyMetadata(source: Response, target: Response): Response {
   const result = preserveFullyBufferedBodyMetadata(source, target) as PagesStreamedHtmlResponse;
@@ -1326,9 +1340,32 @@ export function createPagesPageHandler(
           return { pageProps, renderProps };
         };
 
+        // The build names the page of each getStaticPaths path it renders. The
+        // entry that verified its secret re-attached it, or a Worker's response
+        // stage carries it on its execution context. The params are this
+        // request's own: the build renders the listed URL, and middleware
+        // doesn't run for it. A config rewrite can move the render to another
+        // URL (outside `output: "export"` the build discards that render), and
+        // the name doesn't describe that URL, so it is only read for a render
+        // of the requested URL.
+        const listedPath =
+          route.isDynamic && rendersRequestedPathname(request, url)
+            ? (readTrustedPrerenderRouteParams(request) ??
+              getRequestExecutionContext()?.prerenderRouteParams ??
+              null)
+            : null;
         const pageDataResult = await resolvePagesPageData({
           isDataReq,
-          knownNoFallbackRejection: options?.noFallbackRejected === route.pattern,
+          // Next.js's export worker renders a listed path by the page that
+          // listed it, so an earlier dynamic page matching the path never runs
+          // its getStaticPaths for it. When the build names another page, this
+          // one rejects the path without the call and routing resumes past it.
+          knownNoFallbackRejection:
+            options?.noFallbackRejected === route.pattern ||
+            (options?.reportNoFallback === true &&
+              listedPath !== null &&
+              listedPath.routePattern !== route.pattern),
+          prerendersListedPath: listedPath?.routePattern === route.pattern,
           err: err instanceof Error ? err : undefined,
           applyRequestContexts: applySSRContext,
           basePath: vinextConfig.basePath,
