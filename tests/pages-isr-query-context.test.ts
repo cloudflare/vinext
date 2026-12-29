@@ -1,10 +1,9 @@
-import fs from "node:fs/promises";
 import type http from "node:http";
 import path from "node:path";
 import { build } from "vite-plus";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture } from "./helpers.js";
+import { createIsolatedFixture, removeIsolatedFixture } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/pages-isr-query-context");
 const BASE_PATH = "/app";
@@ -82,7 +81,7 @@ describe("Pages ISR request query context in production", () => {
 
   afterAll(async () => {
     if (server) await new Promise<void>((resolve) => server.close(() => resolve()));
-    if (root) await fs.rm(root, { recursive: true, force: true });
+    if (root) await removeIsolatedFixture(root);
   });
 
   // Next.js passes params only to Pages getStaticProps renders:

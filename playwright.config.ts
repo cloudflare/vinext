@@ -66,7 +66,11 @@ const projectServers = {
     // Fast Refresh specs write syntax errors into fixture pages on the shared
     // dev server. Vite broadcasts those errors and vinext sends full reloads to
     // every open page, so they must not run alongside other specs.
-    isolatedTestMatch: ["**/pages-router/hmr.spec.ts"],
+    // The back navigation spec edits a fixture page too.
+    isolatedTestMatch: [
+      "**/pages-router/hmr.spec.ts",
+      "**/pages-router/dev-back-navigation-cache.spec.ts",
+    ],
     use: { baseURL: "http://localhost:4173" },
     server: {
       command: "npx vp run vinext#build && npx vp dev --port 4173",
@@ -96,6 +100,7 @@ const projectServers = {
     // starts, so a refetch triggered by another spec's write adds an untyped
     // one and fails it.
     isolatedTestMatch: [
+      "**/app-router/dev-back-navigation-cache.spec.ts",
       "**/app-router/hmr-suspense-scroll.spec.ts",
       "**/app-router/view-transition-types.spec.ts",
     ],
@@ -143,6 +148,7 @@ const projectServers = {
       "app-router-prod/settled-prefetch-suspense.spec.ts",
       "app-router-prod/prefetch-queue-viewport.spec.ts",
       "app-router-prod/prefetched-shell-async-metadata.spec.ts",
+      "app-router-prod/metadata-streaming-head-prefetch.spec.ts",
       "app-router-prod/soft-nav-rsc-cache.spec.ts",
       "app-router-prod/rsc-miss-document.spec.ts",
       "app-router-prod/every-param-cache.spec.ts",
@@ -155,6 +161,7 @@ const projectServers = {
       "app-router/external-rewrite-host-capture.spec.ts",
       "app-router/tsconfig-exact-path.spec.ts",
       "app-router/nextjs-compat/segment-cache-dynamic-params.spec.ts",
+      "app-router/nextjs-compat/client-reference-side-effects.spec.ts",
     ],
     use: { baseURL: "http://localhost:4198" },
     server: {

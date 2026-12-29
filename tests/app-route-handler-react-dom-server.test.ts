@@ -30,6 +30,7 @@ import {
   startWorkerdWorker,
   testCacheDir,
   type WorkerdWorker,
+  removeIsolatedFixtureSync,
 } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-route-react-dom-server");
@@ -140,7 +141,7 @@ describe("App Router route handlers rendering with react-dom/server", () => {
 
     afterAll(async () => {
       await server?.close();
-      if (root) fs.rmSync(root, { recursive: true, force: true });
+      if (root) removeIsolatedFixtureSync(root);
     });
 
     it("renders HTML with react-dom/server and react-dom/static from dependencies, not app code", async () => {
@@ -185,7 +186,7 @@ describe("App Router route handlers rendering with react-dom/server", () => {
 
     afterAll(() => {
       server?.close();
-      if (root) fs.rmSync(root, { recursive: true, force: true });
+      if (root) removeIsolatedFixtureSync(root);
     });
 
     it("renders HTML with react-dom/server and react-dom/static from dependencies, not app code", async () => {
@@ -222,7 +223,7 @@ describe("App Router route handlers rendering with react-dom/server", () => {
 
     afterAll(async () => {
       await worker?.teardown();
-      if (root) fs.rmSync(root, { recursive: true, force: true });
+      if (root) removeIsolatedFixtureSync(root);
     });
 
     it("renders HTML with react-dom/server and react-dom/static from dependencies, not app code", async () => {

@@ -21,7 +21,10 @@ import { isUnknownRecord } from "../utils/record.js";
 import { escapeRegExp } from "../utils/regex.js";
 import { applyLocaleToRoutes, configSourceError, isExternalUrl } from "./config-matchers.js";
 import { loadTsconfigResolutionForRoot } from "./tsconfig-paths.js";
+import { EMPTY_ALIAS_TARGET, isSupportedFalseAliasKey } from "../plugins/resolve-alias-false.js";
+import { formatUnrecognizedNextConfigKeysWarning } from "./next-config-schema.js";
 import { loadCommonJsModule, shouldRetryAsCommonJs } from "../utils/commonjs-loader.js";
+import type { RelayLanguage, ResolvedRelayConfig } from "../plugins/relay.js";
 export const VINEXT_NEXT_CONFIG_PLUGIN_PROPERTY = "__vinextNextConfig";
 
 type ResolveFilename = (
@@ -314,6 +317,12 @@ export type NextConfig = {
    */
   skipTrailingSlashRedirect?: boolean;
   /**
+   * Generate statically typed links (`.next/types/link.d.ts`) for `next/link`,
+   * `next/navigation` and `next/form`. Replaces `experimental.typedRoutes`.
+   * @see https://nextjs.org/docs/app/api-reference/config/next-config-js/typedRoutes
+   */
+  typedRoutes?: boolean;
+  /**
    * Compress responses from the Node production server. Defaults to true.
    * @see https://nextjs.org/docs/app/api-reference/config/next-config-js/compress
    */
@@ -399,6 +408,11 @@ export type NextConfig = {
      * Defaults to 50000000.
      */
     maximumResponseBody?: number;
+    /**
+     * Most redirects of a local source the image endpoint follows before
+     * answering 508. Defaults to 3.
+     */
+    maximumRedirects?: number;
   };
   /**
    * Enable React Strict Mode. When `true`, the client root is wrapped in
@@ -428,6 +442,11 @@ export type NextConfig = {
   allowedDevOrigins?: string[];
   /** Maximum age in seconds for stale ISR entries before blocking regeneration. */
   expireTime?: number;
+  /**
+   * Seconds a page may take to prerender. vinext reads it only to clamp the
+   * `"use cache"` fill timeout during prerendering. Defaults to 60.
+   */
+  staticPageGenerationTimeout?: number;
   /**
    * Maximum total length (in characters) of the preload `Link` header emitted
    * during App Router SSR. React drops whole entries once the limit is
@@ -484,6 +503,17 @@ export type NextConfig = {
      * Mirrors Next.js `compiler.defineServer`.
      */
     defineServer?: Record<string, string | number | boolean>;
+    /**
+     * Replace Relay `graphql` tagged templates with imports of the Relay
+     * compiler's generated artifacts. Mirrors Next.js `compiler.relay`.
+     * @see https://nextjs.org/docs/architecture/nextjs-compiler#relay
+     */
+    relay?: {
+      src: string;
+      artifactDirectory?: string;
+      language?: "typescript" | "javascript" | "flow";
+      eagerEsModules?: boolean;
+    };
   };
   experimental?: {
     /** Enables hard-navigation recovery when App Router navigation rendering fails. */
@@ -506,6 +536,17 @@ export type NextConfig = {
      * Deprecated in Next.js in favour of `cacheComponents`.
      */
     useCache?: boolean;
+    /**
+     * How long a `"use cache"` fill may run, in seconds, before it fails with a
+     * timeout error. Defaults to 90% of `staticPageGenerationTimeout`. In a
+     * prerender it is clamped to that value.
+     */
+    useCacheTimeout?: number;
+    /**
+     * Subresource Integrity: production builds add `integrity` to the App
+     * Router's framework scripts.
+     */
+    sri?: { algorithm?: SubresourceIntegrityAlgorithm };
     [key: string]: unknown;
   };
   /**
@@ -578,6 +619,11 @@ export type ResolvedNextConfig = {
   assetPrefix: string;
   trailingSlash: boolean;
   skipTrailingSlashRedirect: boolean;
+  /**
+   * `typedRoutes` (or the legacy `experimental.typedRoutes`): typegen also
+   * writes `.next/types/link.d.ts`.
+   */
+  typedRoutes: boolean;
   /** Whether the Node production server compresses responses (`compress`, default true). */
   compress: boolean;
   skipProxyUrlNormalize: boolean;
@@ -620,6 +666,15 @@ export type ResolvedNextConfig = {
     afterFiles: NextRewrite[];
     fallback: NextRewrite[];
   };
+  /**
+   * `redirects` and `rewrites` as next.config returned them, before i18n
+   * locale prefixing. Typed links accept these sources: Next.js's typegen
+   * calls the config callbacks itself.
+   */
+  unprocessedCustomRoutes: {
+    redirects: NextRedirect[];
+    rewrites: ResolvedNextConfig["rewrites"];
+  };
   headers: NextHeader[];
   images: NextConfig["images"];
   i18n: NextI18nConfig | null;
@@ -627,7 +682,10 @@ export type ResolvedNextConfig = {
   mdx: MdxOptions | null;
   /** next-intl's message catalog loader rule from `createNextIntlPlugin`. */
   nextIntlCatalogLoader: NextIntlCatalogLoader | null;
-  /** Explicit module aliases preserved from wrapped next.config plugins. */
+  /**
+   * Explicit module aliases preserved from wrapped next.config plugins. An
+   * alias set to `false` maps to `EMPTY_ALIAS_TARGET`.
+   */
   aliases: Record<string, string>;
   /** Extra allowed origins for dev server access (from allowedDevOrigins). */
   allowedDevOrigins: string[];
@@ -641,18 +699,38 @@ export type ResolvedNextConfig = {
   transpilePackages: string[];
   /** Packages treated as application code by Turbopack's foreign-code condition. */
   turbopackTranspilePackages: string[];
+  /**
+   * Whether webpack lets a module outside the project root import global CSS
+   * that also lives outside it: `!!transpilePackages || !!experimental.craCompat`,
+   * like `shouldIncludeExternalCSSImports` in Next's webpack CSS rules
+   * (build/webpack/config/blocks/css/index.ts). Any `transpilePackages` value
+   * counts, even an empty array.
+   */
+  includeExternalCssImports: boolean;
   /** Inline app CSS into production HTML (from experimental.inlineCss). */
   inlineCss: boolean;
   /** Whether `experimental.nextScriptWorkers` (Partytown for next/script) is on. */
   nextScriptWorkers: boolean;
   /** Enable standalone route-miss 404 handling (from experimental.globalNotFound). */
   globalNotFound: boolean;
+  /**
+   * `experimental.authInterrupts`. Next.js loads forbidden and unauthorized
+   * files only when it is on, so only then are their default exports checked.
+   */
+  authInterrupts: boolean;
   /** Parsed body size limit for server actions in bytes (from experimental.serverActions.bodySizeLimit). Defaults to 1MB. */
   serverActionsBodySizeLimit: number;
   /** Verbatim body size limit config value (e.g. "2mb") for the "Body exceeded {limit} limit" error. Defaults to "1 MB". */
   serverActionsBodySizeLimitLabel: string;
   /** Route-level expire fallback in seconds for ISR entries with numeric revalidate. */
   expireTime: number;
+  /** `staticPageGenerationTimeout` in seconds. Defaults to 60. */
+  staticPageGenerationTimeout: number;
+  /**
+   * `experimental.useCacheTimeout` in seconds: how long a `"use cache"` fill
+   * may run. Defaults to 90% of `staticPageGenerationTimeout`.
+   */
+  useCacheTimeout: number;
   /**
    * Maximum total length (in characters) of the preload `Link` header emitted
    * during App Router SSR. `0` disables emission. Defaults to 6000.
@@ -736,6 +814,13 @@ export type ResolvedNextConfig = {
   /** Cross-origin mode applied to framework scripts and preload links. */
   crossOrigin: "anonymous" | "use-credentials" | undefined;
   /**
+   * Hash algorithm for Subresource Integrity (from `experimental.sri.algorithm`),
+   * or undefined when SRI is off. Usually one of the algorithms Next.js's
+   * config schema accepts; another one was warned about, and the build hashes
+   * with it or fails, as Next.js's webpack build does.
+   */
+  subresourceIntegrityAlgorithm: string | undefined;
+  /**
    * Resolved `reactStrictMode` from next.config, preserved as `boolean | null`
    * so each router can apply its own default (Next.js resolves `null` to OFF
    * for the Pages Router and ON for the App Router). When the effective value
@@ -772,6 +857,13 @@ export type ResolvedNextConfig = {
    * identifier (typically resolving to `undefined`).
    */
   compilerDefineServer: Record<string, string>;
+  /**
+   * Resolved `compiler.relay`, or `null` when it is not set. When set,
+   * `vinext:relay` replaces Relay `graphql` tagged templates with imports of
+   * their generated artifacts. `language` defaults to `"typescript"`, as in
+   * Turbopack (`turbopack-ecmascript-plugins/src/transform/relay.rs`).
+   */
+  relay: ResolvedRelayConfig | null;
   /**
    * Allow-list of keys, sourced from `experimental.clientTraceMetadata`,
    * to forward from the active OpenTelemetry context into the SSR HTML head
@@ -829,7 +921,34 @@ const CONFIG_FILES = [
   "next.config.cjs",
 ];
 const DEFAULT_EXPIRE_TIME = 31_536_000;
+// Next.js's `defaultConfig.staticPageGenerationTimeout`, in seconds.
+const DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT = 60;
 const DEFAULT_TRANSPILED_PACKAGES = ["geist"];
+
+function readConfiguredSeconds(value: unknown): number | undefined {
+  return value === undefined || value === null ? undefined : Number(value);
+}
+
+/**
+ * Resolve `staticPageGenerationTimeout` and `experimental.useCacheTimeout`,
+ * in seconds. Like Next.js (server/config.ts), an unset `useCacheTimeout`
+ * defaults to 90% of `staticPageGenerationTimeout`.
+ */
+function resolveUseCacheTimeouts(
+  staticPageGenerationTimeoutConfig: unknown,
+  useCacheTimeoutConfig: unknown,
+): { staticPageGenerationTimeout: number; useCacheTimeout: number } {
+  // Like Next.js, a configured value is kept, even zero, negative, `Infinity`,
+  // NaN or a non-number: its config schema only warns about those, and its
+  // defaults apply only to unset (`undefined` or `null`) values. Next.js's
+  // timer arithmetic coerces a non-number, as `Number()` does here.
+  const staticPageGenerationTimeout =
+    readConfiguredSeconds(staticPageGenerationTimeoutConfig) ??
+    DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT;
+  const useCacheTimeout =
+    readConfiguredSeconds(useCacheTimeoutConfig) ?? staticPageGenerationTimeout * 0.9;
+  return { staticPageGenerationTimeout, useCacheTimeout };
+}
 
 /**
  * Default cap for the App Router preload `Link` header length, matching the
@@ -837,6 +956,49 @@ const DEFAULT_TRANSPILED_PACKAGES = ["geist"];
  * @see https://nextjs.org/docs/app/api-reference/config/next-config-js/reactMaxHeadersLength
  */
 const DEFAULT_REACT_MAX_HEADERS_LENGTH = 6000;
+
+/** The algorithms Next.js's config schema accepts for `experimental.sri`. */
+export type SubresourceIntegrityAlgorithm = "sha256" | "sha384" | "sha512";
+
+function isSubresourceIntegrityAlgorithm(value: unknown): value is SubresourceIntegrityAlgorithm {
+  return value === "sha256" || value === "sha384" || value === "sha512";
+}
+
+/**
+ * Resolve `experimental.sri`. Next.js's config schema accepts
+ * `{ algorithm?: "sha256" | "sha384" | "sha512" }` and turns SRI on only when
+ * an algorithm is set. Anything else gets the schema warning, as Next.js only
+ * warns about an invalid config (packages/next/src/server/config.ts). Another
+ * algorithm is then still used, as webpack's SubresourceIntegrityPlugin hands
+ * it to `crypto.createHash`: the build hashes with it, or fails when Node
+ * can't (see build/subresource-integrity.ts). Without an object to read an
+ * algorithm from, or with a falsy algorithm, SRI stays off, as
+ * `config.experimental.sri?.algorithm` is then falsy in Next.js.
+ */
+function resolveSubresourceIntegrityAlgorithm(sri: unknown): string | undefined {
+  if (sri === undefined) return undefined;
+  const algorithm = isUnknownRecord(sri) ? sri.algorithm : undefined;
+  if (
+    isUnknownRecord(sri) &&
+    (algorithm === undefined || isSubresourceIntegrityAlgorithm(algorithm))
+  ) {
+    return algorithm;
+  }
+  console.warn(
+    "Invalid next.config options detected:\n" +
+      '    Invalid option at "experimental.sri": expected { algorithm: "sha256" | "sha384" | "sha512" }\n' +
+      "See more info here: https://nextjs.org/docs/messages/invalid-next-config",
+  );
+  // Webpack adds its plugin only under `!!config.experimental.sri?.algorithm`
+  // (packages/next/src/build/webpack-config.ts), so a falsy value (`false`,
+  // `0`, `""`, `null`) leaves SRI off.
+  if (!algorithm) return undefined;
+  // A truthy non-string value (a number, an object, a function, a symbol)
+  // can't name a hash, so the build fails on it, as webpack's
+  // `crypto.createHash` throws on it. Its type stands in for it, as some
+  // values (a function, a symbol, a bigint) have no JSON form.
+  return typeof algorithm === "string" ? algorithm : `[${typeof algorithm}]`;
+}
 
 /**
  * Check whether an error indicates a CJS module was loaded in an ESM context
@@ -893,7 +1055,11 @@ function warnConfigLoadFailure(filename: string, err: Error): void {
  * config that mutates it cannot leak into later loads.
  */
 function createFunctionConfigDefaults(): NextConfig {
-  return { pageExtensions: [...DEFAULT_PAGE_EXTENSIONS], compress: true };
+  return {
+    pageExtensions: [...DEFAULT_PAGE_EXTENSIONS],
+    compress: true,
+    staticPageGenerationTimeout: DEFAULT_STATIC_PAGE_GENERATION_TIMEOUT,
+  };
 }
 
 /**
@@ -1130,6 +1296,8 @@ function hasConfigProperty(config: NextConfig, propertyPath: string): boolean {
 }
 
 const emittedConfigWarnings = new Set<string>();
+/** Schema warnings already printed, by config file, phase and message. */
+const emittedSchemaWarnings = new Set<string>();
 
 function warnConfigOnce(message: string): void {
   if (emittedConfigWarnings.has(message)) return;
@@ -1200,6 +1368,7 @@ function warnDeprecatedConfigOptions(config: NextConfig, root: string): void {
   const experimental = readOptionalRecord(config.experimental);
   for (const key of [
     "skipTrailingSlashRedirect",
+    "typedRoutes",
     "cacheComponents",
     "cacheLife",
     "outputFileTracingIncludes",
@@ -1276,14 +1445,32 @@ async function loadConfigViaRequire(
  * so common CJS plugin wrappers (nextra, @next/mdx, etc.) still work, including
  * `next.config.js` files written in CJS syntax inside a `"type": "module"`
  * package (the common shape after `vinext init`).
+ *
+ * Like Next.js, warns about keys its config schema doesn't know, unless
+ * `silent` is set (for loads that only probe the config).
  */
 export async function loadNextConfig(
   root: string,
   phase: string = DEFAULT_PHASE,
+  options: { silent?: boolean } = {},
 ): Promise<NextConfig | null> {
-  return withConfigRoot(root, () =>
+  const config = await withConfigRoot(root, () =>
     withNextPackageIdentity(() => loadNextConfigWithPackageIdentity(root, phase)),
   );
+  // Like Next.js's loadConfig, validate the loaded config file unless silent.
+  // The build loads it more than once (plugin config hook, prerender), so the
+  // warning prints once per config file and phase, as Next.js's config cache
+  // (keyed by directory and phase) makes it.
+  const configPath = config && !options.silent ? findNextConfigPath(root) : null;
+  if (configPath) {
+    const warning = formatUnrecognizedNextConfigKeysWarning(config, path.basename(configPath));
+    const key = `${configPath}\0${phase}\0${warning}`;
+    if (warning && !emittedSchemaWarnings.has(key)) {
+      emittedSchemaWarnings.add(key);
+      console.warn(warning);
+    }
+  }
+  return config;
 }
 
 async function loadNextConfigWithPackageIdentity(
@@ -1470,6 +1657,30 @@ async function resolveBuildId(
  * under a basePath. An unset list stays unset; the image endpoint then applies the
  * Next.js default.
  */
+function resolveImageMaximumRedirects(maximumRedirects: unknown): number | undefined {
+  if (maximumRedirects === undefined) return undefined;
+  // Next.js's config schema (`z.number().int().min(0).max(20)`), fatal for
+  // `images`. The image endpoint counts redirects down from it, so it must be
+  // a finite count.
+  if (
+    typeof maximumRedirects !== "number" ||
+    !Number.isInteger(maximumRedirects) ||
+    maximumRedirects < 0 ||
+    maximumRedirects > 20
+  ) {
+    throw new Error(
+      `Specified images.maximumRedirects should be an integer from 0 to 20, received ${
+        typeof maximumRedirects === "number"
+          ? maximumRedirects
+          : maximumRedirects === null
+            ? "null"
+            : typeof maximumRedirects
+      }.\n` + "See more info here: https://nextjs.org/docs/messages/invalid-images-config",
+    );
+  }
+  return maximumRedirects;
+}
+
 function resolveImageLocalPatterns(
   localPatterns: unknown,
 ): Array<{ pathname?: string; search?: string }> | undefined {
@@ -1755,6 +1966,27 @@ function serializeCompilerDefine(value: unknown): Record<string, string> {
     }
   }
   return out;
+}
+
+const RELAY_LANGUAGES = new Set<unknown>(["typescript", "javascript", "flow"]);
+
+/**
+ * Resolve `compiler.relay`. Turbopack's `RelayTransformer` reads only
+ * `artifactDirectory` and `language` (defaulting to `"typescript"`); `src` is
+ * the Relay compiler's own input, and `eagerEsModules` only switches
+ * `require` to an import, which vinext always emits.
+ */
+function resolveRelayConfig(value: unknown): ResolvedRelayConfig | null {
+  if (!isUnknownRecord(value)) return null;
+  return {
+    artifactDirectory:
+      typeof value.artifactDirectory === "string" && value.artifactDirectory !== ""
+        ? value.artifactDirectory
+        : null,
+    language: RELAY_LANGUAGES.has(value.language)
+      ? (value.language as RelayLanguage)
+      : "typescript",
+  };
 }
 
 /**
@@ -2113,6 +2345,7 @@ export async function resolveNextConfig(
       assetPrefix: "",
       trailingSlash: false,
       skipTrailingSlashRedirect: false,
+      typedRoutes: false,
       compress: true,
       skipProxyUrlNormalize: false,
       typescript: {},
@@ -2128,6 +2361,10 @@ export async function resolveNextConfig(
       prefetchInlining: false,
       redirects: [],
       rewrites: { beforeFiles: [], afterFiles: [], fallback: [] },
+      unprocessedCustomRoutes: {
+        redirects: [],
+        rewrites: { beforeFiles: [], afterFiles: [], fallback: [] },
+      },
       headers: [],
       images: undefined,
       i18n: null,
@@ -2140,12 +2377,15 @@ export async function resolveNextConfig(
       optimizePackageImports: [],
       transpilePackages: [],
       turbopackTranspilePackages: [...DEFAULT_TRANSPILED_PACKAGES],
+      includeExternalCssImports: false,
       inlineCss: false,
       nextScriptWorkers: false,
       globalNotFound: false,
+      authInterrupts: false,
       serverActionsBodySizeLimit: 1 * 1024 * 1024,
       serverActionsBodySizeLimitLabel: "1 MB",
       expireTime: DEFAULT_EXPIRE_TIME,
+      ...resolveUseCacheTimeouts(undefined, undefined),
       reactMaxHeadersLength: DEFAULT_REACT_MAX_HEADERS_LENGTH,
       htmlLimitedBots: undefined,
       serverExternalPackages: [],
@@ -2162,10 +2402,12 @@ export async function resolveNextConfig(
       removeConsole: false,
       disableOptimizedLoading: false,
       crossOrigin: undefined,
+      subresourceIntegrityAlgorithm: undefined,
       reactStrictMode: null,
       scrollRestoration: false,
       compilerDefine: {},
       compilerDefineServer: {},
+      relay: null,
       instrumentationClientInject: [],
       instrumentationClientRouteManifest: undefined,
       instrumentationServerValueInjections: {},
@@ -2364,6 +2606,7 @@ export async function resolveNextConfig(
   const inlineCss = experimental?.inlineCss === true;
   const nextScriptWorkers = Boolean(experimental?.nextScriptWorkers);
   const globalNotFound = experimental?.globalNotFound === true;
+  const authInterrupts = experimental?.authInterrupts === true;
   const prefetchInlining = normalizePrefetchInliningConfig(experimental?.prefetchInlining);
 
   // Validate experimental.appShells co-flags. Next.js requires all of the
@@ -2516,6 +2759,8 @@ export async function resolveNextConfig(
   const cacheMaxMemorySize: number | undefined =
     typeof config.cacheMaxMemorySize === "number" ? config.cacheMaxMemorySize : undefined;
 
+  const unprocessedCustomRoutes = { redirects, rewrites };
+
   // Apply Next.js i18n locale-prefix transformation to redirects, rewrites,
   // and headers.
   // When i18n is configured and a rule does NOT carry `locale: false`, the
@@ -2549,6 +2794,7 @@ export async function resolveNextConfig(
             : { ...pattern },
         ),
         localPatterns: resolveImageLocalPatterns(config.images.localPatterns),
+        maximumRedirects: resolveImageMaximumRedirects(config.images.maximumRedirects),
       }
     : undefined;
 
@@ -2562,6 +2808,8 @@ export async function resolveNextConfig(
     // dropping nullish nested values, so only a set legacy value overrides it.
     skipTrailingSlashRedirect:
       (experimental?.skipTrailingSlashRedirect ?? config.skipTrailingSlashRedirect) === true,
+    // Same for the legacy `experimental.typedRoutes`.
+    typedRoutes: (experimental?.typedRoutes ?? config.typedRoutes) === true,
     // Next.js disables compression only for an explicit `compress: false`.
     compress: config.compress !== false,
     skipProxyUrlNormalize:
@@ -2589,6 +2837,7 @@ export async function resolveNextConfig(
     prefetchInlining,
     redirects,
     rewrites,
+    unprocessedCustomRoutes,
     headers,
     images,
     i18n,
@@ -2606,12 +2855,15 @@ export async function resolveNextConfig(
     optimizePackageImports,
     transpilePackages,
     turbopackTranspilePackages,
+    includeExternalCssImports: !!experimental?.craCompat || !!config.transpilePackages,
     inlineCss,
     nextScriptWorkers,
     globalNotFound,
+    authInterrupts,
     serverActionsBodySizeLimit,
     serverActionsBodySizeLimitLabel,
     expireTime,
+    ...resolveUseCacheTimeouts(config.staticPageGenerationTimeout, experimental?.useCacheTimeout),
     reactMaxHeadersLength:
       typeof config.reactMaxHeadersLength === "number"
         ? config.reactMaxHeadersLength
@@ -2641,12 +2893,14 @@ export async function resolveNextConfig(
       config.crossOrigin === "anonymous" || config.crossOrigin === "use-credentials"
         ? config.crossOrigin
         : undefined,
+    subresourceIntegrityAlgorithm: resolveSubresourceIntegrityAlgorithm(experimental?.sri),
     // Preserve `null` (unset) so each router applies its own default — Next.js
     // resolves `null` to OFF for Pages Router, ON for App Router.
     reactStrictMode: typeof config.reactStrictMode === "boolean" ? config.reactStrictMode : null,
     scrollRestoration: experimental?.scrollRestoration === true,
     compilerDefine: serializeCompilerDefine(config.compiler?.define),
     compilerDefineServer: serializeCompilerDefine(config.compiler?.defineServer),
+    relay: resolveRelayConfig(config.compiler?.relay),
     clientTraceMetadata: Array.isArray(experimental?.clientTraceMetadata)
       ? (experimental.clientTraceMetadata as unknown[]).filter(
           (value): value is string => typeof value === "string",
@@ -2723,6 +2977,13 @@ function normalizeAliasEntries(
 
   const normalized: Record<string, string> = {};
   for (const [key, value] of Object.entries(aliases)) {
+    // `false` resolves every import of the specifier to an empty module
+    // (Turbopack `ImportMapping::Empty`, webpack `resolve.alias` `false`).
+    // Only plain module and path keys are supported; other keys are ignored.
+    if (value === false) {
+      if (isSupportedFalseAliasKey(key)) normalized[key] = EMPTY_ALIAS_TARGET;
+      continue;
+    }
     if (typeof value !== "string") continue;
     if (path.isAbsolute(value)) {
       normalized[key] = value;
@@ -2735,6 +2996,28 @@ function normalizeAliasEntries(
     }
   }
   return normalized;
+}
+
+/**
+ * Webpack's `resolve.alias` is per compiler: Next.js calls the `webpack` hook
+ * for the client, Node.js server and Edge server compilers, so a config may set
+ * a key to `false` for only some of them (`isServer`, `nextRuntime`). The client
+ * probe's aliases apply in every environment, so they keep a `false` key only
+ * when every other compiler's probe sets it to `false` too. A key set to
+ * `false` for some compilers only is ignored, as before `false` aliases were
+ * supported.
+ */
+function dropPartialFalseAliases(
+  clientAliases: Record<string, string>,
+  otherAliases: Record<string, string>[],
+): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(clientAliases).filter(
+      ([key, value]) =>
+        value !== EMPTY_ALIAS_TARGET ||
+        otherAliases.every((aliases) => aliases[key] === EMPTY_ALIAS_TARGET),
+    ),
+  );
 }
 
 function extractTurboAliases(config: NextConfig, root: string): Record<string, string> {
@@ -2825,6 +3108,10 @@ async function probeWebpackConfig(
       isServer: true,
       nextRuntime: "nodejs",
     });
+    // Next.js builds the client, Node.js and Edge server webpack configs
+    // together, before any loader runs, so the Edge probe runs before loader
+    // side effects too.
+    const aliases = await resolveWebpackAliases(config, root, dev, clientProbe, serverProbe);
     // Invoke loader callbacks for any side effects on `process.env`.
     // Next.js webpack loaders sometimes mutate `process.env.X = ...` at
     // compile time (see issue #1500), and vinext otherwise never sees the
@@ -2834,7 +3121,7 @@ async function probeWebpackConfig(
     // server-side code during the same build.
     invokeLoaderSideEffects(clientProbe.rules, root);
     return {
-      aliases: normalizeAliasEntries(clientProbe.config.resolve?.alias, root),
+      aliases,
       mdx: extractMdxOptionsFromRules(clientProbe.rules),
       nextIntlCatalogLoader: extractNextIntlCatalogLoader(clientProbe.rules),
       resolveExtensions: clientProbe.resolveExtensions,
@@ -2861,6 +3148,41 @@ async function probeWebpackConfig(
       instrumentationServerValueInjections: {},
     };
   }
+}
+
+/**
+ * The client probe's aliases, less any `false` alias that the Node.js or Edge
+ * server compiler doesn't also set to `false`. The Edge server compiler is
+ * probed only when a `false` alias is left to check, so configs without one
+ * run the `webpack` hook no more often than before. If that probe throws, the
+ * `false` aliases are dropped.
+ */
+async function resolveWebpackAliases(
+  config: NextConfig,
+  root: string,
+  dev: boolean,
+  // oxlint-disable-next-line typescript/no-explicit-any
+  clientProbe: { config: any },
+  // oxlint-disable-next-line typescript/no-explicit-any
+  serverProbe: { config: any },
+): Promise<Record<string, string>> {
+  const aliases = dropPartialFalseAliases(
+    normalizeAliasEntries(clientProbe.config.resolve?.alias, root),
+    [normalizeAliasEntries(serverProbe.config.resolve?.alias, root)],
+  );
+  if (!Object.values(aliases).includes(EMPTY_ALIAS_TARGET)) return aliases;
+  let edgeAliases: Record<string, string> = {};
+  try {
+    const edgeProbe = await runWebpackConfigProbe(config, root, {
+      dev,
+      isServer: true,
+      nextRuntime: "edge",
+    });
+    edgeAliases = normalizeAliasEntries(edgeProbe.config.resolve?.alias, root);
+  } catch {
+    // Keep `edgeAliases` empty, so every `false` alias is dropped below.
+  }
+  return dropPartialFalseAliases(aliases, [edgeAliases]);
 }
 
 // Sentry's unchanged `withSentryConfig` emits its route manifest through the

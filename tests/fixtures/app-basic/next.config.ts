@@ -54,6 +54,7 @@ const nextConfig: NextConfig = {
     localPatterns: [
       { pathname: "/**", search: "" },
       { pathname: "/heart.png", search: "?v=listed" },
+      { pathname: "/heart.png", search: "?etag=staged" },
       { pathname: "/logo/logo.svg", search: "?.png" },
     ],
   },
@@ -79,6 +80,20 @@ const nextConfig: NextConfig = {
 
   async redirects() {
     return [
+      // Used by Vitest: app-router-production-server.test.ts — an image
+      // source at a build asset URL stays immutable after it redirects.
+      {
+        source: "/_next/static/media/image-source-alias.png",
+        destination: "/heart.png",
+        permanent: false,
+      },
+      // Outside the build's media output, the same redirect keeps the
+      // must-revalidate policy, as Next.js' `isStatic` covers media only.
+      {
+        source: "/_next/static/image-source-alias.png",
+        destination: "/heart.png",
+        permanent: false,
+      },
       // Used by Vitest: app-router.test.ts
       {
         source: "/old-about",
@@ -209,6 +224,12 @@ const nextConfig: NextConfig = {
     return {
       beforeFiles: [
         externalHeadersRewrite("before-files"),
+        // Used by Vitest: app-router-next-config-dev.test.ts — a
+        // rewritten Route Handler keeps its own Cache-Control.
+        {
+          source: "/rewrite-cache-control/before",
+          destination: "/api/rewrite-cache-control",
+        },
         // Used by E2E: app-router-prod/image-middleware.spec.ts — a config
         // rewrite to the image endpoint serves the destination's query.
         {
@@ -353,6 +374,11 @@ const nextConfig: NextConfig = {
       ],
       afterFiles: [
         externalHeadersRewrite("after-files"),
+        // Used by Vitest: app-router-next-config-dev.test.ts (see beforeFiles).
+        {
+          source: "/rewrite-cache-control/after",
+          destination: "/api/rewrite-cache-control",
+        },
         // Used by E2E: app-router-encoded-basepath-i18n (see beforeFiles).
         {
           source: process.env.VINEXT_ENCODED_PATH_BASEPATH_I18N
@@ -504,6 +530,29 @@ const nextConfig: NextConfig = {
       {
         source: "/image-source-cache-policy.png",
         headers: [{ key: "Cache-Control", value: "public, max-age=86400" }],
+      },
+      // Used by Vitest: dev-cache-control.test.ts. Development sends no-store
+      // on this hybrid Pages page's document and data over this rule.
+      {
+        source: "/dev-cache-control-config",
+        headers: [
+          { key: "Cache-Control", value: "public, max-age=3600" },
+          { key: "X-Dev-Cache-Control-Config", value: "1" },
+        ],
+      },
+      {
+        source: "/_next/data/:buildId/dev-cache-control-config.json",
+        headers: [
+          { key: "Cache-Control", value: "public, max-age=3600" },
+          { key: "X-Dev-Cache-Control-Config", value: "1" },
+        ],
+      },
+      // Used by Vitest: app-router-production-server.test.ts. The image
+      // endpoint encodes a public file's staged ETag.
+      {
+        source: "/heart.png",
+        has: [{ type: "query", key: "etag", value: "staged" }],
+        headers: [{ key: "ETag", value: '"staged-source-etag"' }],
       },
       // Used by Vitest: app-router-dev-server.test.ts, app-router-production-server.test.ts.
       // An unmatched path's 404 keeps its never-cache policy over this rule.

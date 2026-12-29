@@ -3,7 +3,9 @@ import {
   getDraftModeCookieHeader,
   headersContextFromRequest,
   restoreDraftModeTransition,
+  setRequestRoutePattern,
 } from "vinext/shims/headers";
+import { UNDERSCORE_NOT_FOUND_ROUTE } from "vinext/shims/constants";
 import { ensureFetchPatch, setCurrentFetchSoftTags } from "vinext/shims/fetch-cache";
 import {
   getRequestExecutionContext,
@@ -40,6 +42,7 @@ import {
   PRERENDER_REVALIDATE_HEADER,
 } from "./revalidation-request.js";
 import { buildPageCacheTags } from "./implicit-tags.js";
+import { markRouteMissResponse } from "./route-miss-response.js";
 import { traceAppPageRender } from "./app-page-tracing.js";
 import { getRenderedConcreteUrlPathsForRoute } from "./pregenerated-concrete-paths.js";
 import { runWithPrerenderWorkUnit } from "./prerender-work-unit-setup.js";
@@ -114,6 +117,9 @@ function rematchAppWorkerResponseStageRoute<TRoute extends AppRscHandlerRoute>(
   props: AppMatchedWorkerResponseStageProps,
 ): { params: AppPageParams; route: TRoute } | null {
   let match: { params: AppPageParams; route: TRoute } | null = null;
+  const excluded = props.excludedRoutePatterns?.length
+    ? new Set(props.excludedRoutePatterns)
+    : undefined;
   if (props.matchKind === "interception") {
     if (normalized.interceptionContextHeader !== null) {
       match =
@@ -124,15 +130,24 @@ function rematchAppWorkerResponseStageRoute<TRoute extends AppRscHandlerRoute>(
         ) ?? null;
     }
   } else if (props.matchKind === "raw-request") {
-    match = options.matchRawRequestRoute?.(props.routePathname) ?? null;
+    match =
+      (excluded
+        ? options.matchRawRequestRoute?.(props.routePathname, excluded)
+        : options.matchRawRequestRoute?.(props.routePathname)) ?? null;
   } else if (props.matchKind === "request") {
-    match = options.matchRequestRoute?.(props.routePathname) ?? null;
+    match =
+      (excluded
+        ? options.matchRequestRoute?.(props.routePathname, excluded)
+        : options.matchRequestRoute?.(props.routePathname)) ?? null;
   } else {
-    match = options.matchRoute(props.routePathname);
+    match = excluded
+      ? options.matchRoute(props.routePathname, excluded)
+      : options.matchRoute(props.routePathname);
   }
   if (!match) return null;
   if (
     match.route.pattern !== props.routePattern ||
+    excluded?.has(props.routePattern) ||
     !haveSamePageParams(match.params, props.params)
   ) {
     return null;
@@ -240,7 +255,13 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
       request.headers.get(PRERENDER_REVALIDATE_HEADER),
     ),
     requestSignal: executionContext?.requestSignal ?? rawRequestSignal,
-    unstableCacheRevalidation: "background",
+    // An adapter's regeneration of an entry it stores is an ISR regeneration:
+    // like the direct App page, route handler and metadata route ones, it
+    // refreshes stale data before reading it. A Pages render keeps its own.
+    cacheRevalidationMode:
+      props.kind !== "hybrid-pages" && stageOptions?.regeneratesStoredEntry === true
+        ? "foreground"
+        : "background",
   });
   const middlewareContext: AppMiddlewareContext = {
     headers: null,
@@ -255,6 +276,8 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
       params: {},
     });
     setRootParams({});
+    // Next.js renders it as its `/_not-found` page.
+    setRequestRoutePattern(UNDERSCORE_NOT_FOUND_ROUTE);
     return (
       (await traceAppPageRender("/404", "render", () =>
         options.renderNotFound({
@@ -372,6 +395,22 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
         if (!route) {
           return new Response("Invalid vinext App response stage", { status: 400 });
         }
+        // Next.js rejects a dynamicParams = false miss while routing, so a
+        // request another route answers renders no not-found page. When the
+        // request stage says routing resumes past a rejection, the rejection
+        // is a bare marked miss (`isAppRouteMissRejection`) it routes on past.
+        let rejectedForRouting = false;
+        const resumeRoutingAfterMiss = props.reportRouteMiss
+          ? () => {
+              rejectedForRouting = true;
+              return true;
+            }
+          : undefined;
+        const answerRouteMiss = async (response: Response): Promise<Response> => {
+          if (!rejectedForRouting) return response;
+          await response.body?.cancel();
+          return markRouteMissResponse(new Response(null, { status: 404 }));
+        };
         const searchParams = new URL(props.resolvedUrl, request.url).searchParams;
         const renderParams = props.params;
         options.setNavigationContext({
@@ -381,6 +420,7 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
         });
         const rootParams = pickRootParams(renderParams, route.rootParamNames);
         setRootParams(rootParams);
+        setRequestRoutePattern(route.pattern);
 
         if (props.kind === "app-route-handler") {
           setCurrentFetchSoftTags(
@@ -401,17 +441,20 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
               internalRscValue,
             );
           }
-          return options.dispatchMatchedRouteHandler({
-            bypassInterceptionContextCache: props.bypassInterceptionContextCache,
-            cachePathname: props.cachePathname,
-            cleanPathname: props.cleanPathname,
-            middlewareContext,
-            params: route.isDynamic ? renderParams : null,
-            renderNotFound,
-            request: cloneRequestWithUrl(routeHandlerRequest, routeHandlerUrl.toString()),
-            route,
-            searchParams,
-          });
+          return options
+            .dispatchMatchedRouteHandler({
+              bypassInterceptionContextCache: props.bypassInterceptionContextCache,
+              cachePathname: props.cachePathname,
+              cleanPathname: props.cleanPathname,
+              middlewareContext,
+              params: route.isDynamic ? renderParams : null,
+              renderNotFound,
+              request: cloneRequestWithUrl(routeHandlerRequest, routeHandlerUrl.toString()),
+              route,
+              resumeRoutingAfterMiss,
+              searchParams,
+            })
+            .then(answerRouteMiss);
         }
 
         let pprFallbackCacheShells: AppPagePprFallbackCacheShell[] = [];
@@ -431,33 +474,36 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
           );
         }
 
-        return options.dispatchMatchedPage({
-          bypassInterceptionContextCache: props.bypassInterceptionContextCache,
-          cachePathname: props.cachePathname,
-          cleanPathname: props.cleanPathname,
-          displayPathname: props.canonicalPathname,
-          formState: null,
-          handlerStart: process.env.NODE_ENV !== "production" ? performance.now() : 0,
-          interceptionContext: normalized.interceptionContextHeader,
-          interceptionId: normalized.interceptionIdHeader,
-          interceptionPathname:
-            props.matchKind === "resolved" ? props.cleanPathname : normalized.requestPathname,
-          isProgressiveActionRender: false,
-          isRscRequest: normalized.isRscRequest,
-          middlewareContext,
-          mountedSlotsHeader: normalized.mountedSlotsHeader,
-          params: renderParams,
-          pprFallbackCacheShells,
-          renderedConcreteUrlPaths: getRenderedConcreteUrlPathsForRoute(route.pattern),
-          rootParams,
-          request,
-          renderedPathAndSearch: props.resolvedUrl,
-          route,
-          searchParams,
-          scriptNonce: props.scriptNonce ?? undefined,
-          renderMode: normalized.renderMode,
-          renderWholeDocument: stageOptions?.renderWholeDocument === true,
-        });
+        return options
+          .dispatchMatchedPage({
+            bypassInterceptionContextCache: props.bypassInterceptionContextCache,
+            cachePathname: props.cachePathname,
+            cleanPathname: props.cleanPathname,
+            displayPathname: props.canonicalPathname,
+            formState: null,
+            handlerStart: process.env.NODE_ENV !== "production" ? performance.now() : 0,
+            interceptionContext: normalized.interceptionContextHeader,
+            interceptionId: normalized.interceptionIdHeader,
+            interceptionPathname:
+              props.matchKind === "resolved" ? props.cleanPathname : normalized.requestPathname,
+            isProgressiveActionRender: false,
+            isRscRequest: normalized.isRscRequest,
+            middlewareContext,
+            mountedSlotsHeader: normalized.mountedSlotsHeader,
+            params: renderParams,
+            pprFallbackCacheShells,
+            renderedConcreteUrlPaths: getRenderedConcreteUrlPathsForRoute(route.pattern),
+            rootParams,
+            request,
+            renderedPathAndSearch: props.resolvedUrl,
+            route,
+            searchParams,
+            scriptNonce: props.scriptNonce ?? undefined,
+            renderMode: normalized.renderMode,
+            renderWholeDocument: stageOptions?.renderWholeDocument === true,
+            resumeRoutingAfterMiss,
+          })
+          .then(answerRouteMiss);
       },
       {
         cacheComponents: options.createPprFallbackShells !== undefined,

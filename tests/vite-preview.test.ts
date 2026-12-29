@@ -1,10 +1,9 @@
-import fs from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { createBuilder, preview, type InlineConfig, type PreviewServer } from "vite";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, PAGES_FIXTURE_DIR } from "./helpers.js";
+import { createIsolatedFixture, PAGES_FIXTURE_DIR, removeIsolatedFixture } from "./helpers.js";
 
 async function startPreview(
   root: string,
@@ -52,7 +51,7 @@ describe("vite preview (Pages Router, Node)", () => {
 
   afterAll(async () => {
     await server?.close();
-    if (tmpDir) await fs.rm(tmpDir, { recursive: true, force: true });
+    if (tmpDir) await removeIsolatedFixture(tmpDir);
   });
 
   it("renders pages and API routes", async () => {

@@ -1,0 +1,9 @@
+import { someExport as namedImport } from "some-lib";
+import defaultImport from "some-lib";
+
+export const values = {
+  namedImportIsUndefined: namedImport === undefined,
+  defaultImportIsUndefined: defaultImport === undefined,
+};
+
+# Values

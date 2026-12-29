@@ -23,12 +23,21 @@ import {
   isInsideUnifiedScope,
   runWithUnifiedStateMutation,
 } from "./unified-request-context.js";
-import { createPprFallbackShellSuspensePromise } from "./ppr-fallback-shell.js";
+import {
+  createPprFallbackShellSuspensePromise,
+  getPprFallbackShellState,
+} from "./ppr-fallback-shell.js";
+import { getMiddlewareRequestHeaders } from "./internal/middleware-request-headers-scope.js";
+import { workUnitAsyncStorage } from "./internal/work-unit-async-storage.js";
+import { suppressHangingPromiseAbortRejections } from "./internal/make-hanging-promise.js";
+import { trackPromiseUse } from "./internal/track-promise-use.js";
+import { recordRouteCacheabilityProbeBailout } from "./cacheability-classification.js";
 import type { RenderRequestApiKind } from "../server/cache-proof.js";
 import type { ReadonlyRequestCookies } from "@vinext/types/next/upstream/dist/server/web/spec-extension/adapters/request-cookies";
 import type { ResponseCookie } from "@vinext/types/next/upstream/dist/compiled/@edge-runtime/cookies/index";
 import {
   createRenderDynamicLatch,
+  getAfterPhaseRequestApiError,
   getHeadersShimState as _getState,
   headersShimAls as _als,
   isInsideAnyCacheScope,
@@ -45,12 +54,15 @@ import {
 
 export {
   createRenderDynamicLatch,
+  getAfterPhaseRequestApiError,
   getHeadersAccessPhase,
+  getRequestRoutePattern,
   isInsideAnyCacheScope,
   isRenderDynamicLatched,
   markDynamicUsage,
   markRenderRequestApiUsage,
   onRenderDynamicLatched,
+  setRequestRoutePattern,
   throwIfInsideCacheScope,
   throwIfStaticGenerationAccessError,
   type HeadersAccessPhase,
@@ -74,6 +86,11 @@ export type HeadersContext = {
   staticParamsRoute?: string;
   draftModeEnabled?: boolean;
   forceStatic?: boolean;
+  /**
+   * Set once routing finds the build's own request for the 404 page a miss:
+   * its render reads the build request instead of suspending on it.
+   */
+  prerenderNotFound?: boolean;
   mutableCookies?: RequestCookies;
   readonlyCookies?: RequestCookies;
   readonlyHeaders?: Headers;
@@ -310,6 +327,88 @@ export function suspendConnectionProbe(): Promise<never> | null {
   return new Promise<never>(() => {});
 }
 
+/**
+ * In a Cache Components prerender, Next.js's `cookies()`, `headers()` and
+ * `connection()` return a promise that never resolves (`makeHangingCookies`,
+ * `makeHangingHeaders`, `makeDynamicHangingPromise`), so the prerender never
+ * runs the code after them and the route is dynamic, without an error.
+ * Sources: packages/next/src/server/request/{cookies,headers,connection}.ts
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/request/cookies.ts
+ *
+ * vinext doesn't store a partial shell for such a route, so like a
+ * `"use cache: private"` boundary, reading the promise ends the whole
+ * prerender as dynamic before any code after it runs. The returned function
+ * does that; callers run it once the promise is read (`trackPromiseUse`), so a
+ * render that only calls the API and then fails still fails. Middleware runs
+ * with a request store of its own in Next.js, so its calls never hang. A
+ * fallback shell's render keeps its own handling: `cookies()`, `headers()` and
+ * `connection()` suspend into its Suspense fallbacks before this runs.
+ */
+export function preparePrerenderRequestApiBailout(
+  kind: "connection" | "cookies" | "headers",
+): (() => void) | null {
+  const workUnit = workUnitAsyncStorage.getStore();
+  if (workUnit === undefined) return null;
+  // `cookies()` and `headers()` hang only in a `prerender`, `connection()` in
+  // each prerender kind.
+  const hangs =
+    workUnit.type === "prerender" ||
+    (kind === "connection" &&
+      (workUnit.type === "prerender-client" || workUnit.type === "prerender-runtime"));
+  const headersContext = _getState().headersContext;
+  // A force-static route reads an empty request instead (as in Next.js,
+  // before it looks at the work unit), and its render stays static. The
+  // build's request for the 404 page, once routing found it a miss, reads its
+  // own empty request too: vinext stores no partial shell, so a hang would
+  // leave the build without `404.html`, or waiting on a Suspense boundary
+  // that never completes. The marker header alone doesn't count, as a
+  // subrequest can forward it to a route that matches.
+  if (
+    !hangs ||
+    headersContext?.forceStatic ||
+    headersContext?.prerenderNotFound ||
+    getMiddlewareRequestHeaders() !== undefined ||
+    getPprFallbackShellState() !== null
+  ) {
+    return null;
+  }
+  const expression = `\`${kind}()\``;
+  return () => {
+    suppressHangingPromiseAbortRejections(workUnit.renderSignal);
+    // A probe classifies the route dynamic only if the bailout ends the
+    // prerender: a render error that wins instead must still fail the probe.
+    workUnit.signalPrerenderBailout?.(expression, (ended) =>
+      recordRouteCacheabilityProbeBailout(ended ? "request-api" : "late-request-api", {
+        cacheable: false,
+        dynamicUsage: true,
+        reason: `${expression} requires request-time execution`,
+      }),
+    );
+  };
+}
+
+// One hanging promise per prerender and API, as Next.js caches them by
+// prerender store: React needs a stable thenable for the same read.
+const prerenderRequestApiPromises = new WeakMap<object, Map<string, unknown>>();
+
+function suspendPrerenderRequestApi<T extends object>(
+  kind: "cookies" | "headers",
+): (Promise<T> & T) | null {
+  const bailout = preparePrerenderRequestApiBailout(kind);
+  const workUnit = workUnitAsyncStorage.getStore();
+  if (!bailout || !workUnit) return null;
+  let promises = prerenderRequestApiPromises.get(workUnit);
+  if (!promises) prerenderRequestApiPromises.set(workUnit, (promises = new Map()));
+  const cached = promises.get(kind) as (Promise<T> & T) | undefined;
+  if (cached) return cached;
+  const promise = _decorateSuspendingRequestApiPromise(
+    trackPromiseUse(new Promise<T>(() => {}), bailout),
+    bailout,
+  );
+  promises.set(kind, promise);
+  return promise;
+}
+
 export function peekRenderRequestApiUsage(): RenderRequestApiKind[] {
   return [..._getState().renderRequestApiUsage].sort();
 }
@@ -534,6 +633,7 @@ export function runWithHeadersContext<T>(
     pendingSetCookies: [],
     draftModeCookieHeader: null,
     phase: "render",
+    routePattern: null,
   };
 
   return _als.run(state, fn);
@@ -692,7 +792,13 @@ function _decorateRejectedRequestApiPromise<T extends object>(error: unknown): P
 
 function _decorateSuspendingRequestApiPromise<T extends object>(
   promise: Promise<T>,
+  onSyncAccess?: () => void,
 ): Promise<T> & T {
+  // A synchronous read uses the request API as much as `await` does.
+  const suspend = (): never => {
+    onSyncAccess?.();
+    throw promise;
+  };
   return new Proxy(promise as Promise<T> & T, {
     get(promiseTarget, prop) {
       if (prop === "then" || prop === "catch" || prop === "finally") {
@@ -700,31 +806,115 @@ function _decorateSuspendingRequestApiPromise<T extends object>(
         return typeof value === "function" ? value.bind(promiseTarget) : value;
       }
 
-      throw promise;
+      return suspend();
     },
-    getOwnPropertyDescriptor() {
-      throw promise;
-    },
-    has() {
-      throw promise;
-    },
-    ownKeys() {
-      throw promise;
-    },
+    getOwnPropertyDescriptor: suspend,
+    has: suspend,
+    ownKeys: suspend,
   });
 }
 
-function _sealHeaders(headers: Headers): Headers {
-  return new Proxy(headers, {
+/**
+ * Internal request headers that userland `headers()` must not expose. They stay
+ * on the request headers for framework plumbing, and the sealed view omits
+ * them on read. Lowercase, as `_sealHeaders` matches them.
+ * Ported from Next.js `HIDDEN_REQUEST_HEADERS`:
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/async-storage/request-store.ts
+ */
+const HIDDEN_REQUEST_HEADERS: ReadonlySet<string> = new Set(
+  [...FLIGHT_HEADERS, NEXT_REQUEST_ID_HEADER, NEXT_HTML_REQUEST_ID_HEADER].map((header) =>
+    header.toLowerCase(),
+  ),
+);
+
+/** The read methods a sealed view provides itself instead of forwarding. */
+type SealedHeaderMethods = Pick<
+  Headers,
+  | "get"
+  | "has"
+  | "getSetCookie"
+  | "keys"
+  | "values"
+  | "entries"
+  | "forEach"
+  | typeof Symbol.iterator
+>;
+
+const _SEALED_HEADER_METHODS = new Set<PropertyKey>([
+  "get",
+  "has",
+  "getSetCookie",
+  "keys",
+  "values",
+  "entries",
+  "forEach",
+  Symbol.iterator,
+]);
+
+/**
+ * A read-only view of `headers` that omits the `hidden` header names from
+ * every read (`get`, `has`, `getSetCookie`, `forEach` and iteration).
+ *
+ * The view stays live: it neither copies nor mutates `headers`, so later
+ * writes to them show through it, and hidden headers stay available to the
+ * framework. The methods call into `headers` on every read rather than binding
+ * once, because the headers context's lazy proxy switches to a copy on its
+ * first write.
+ * Ported from Next.js `HeadersAdapter.seal`:
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/web/spec-extension/adapters/headers.ts
+ */
+function _sealHeaders(headers: Headers, hidden: ReadonlySet<string>): Headers {
+  const isHidden = (name: string): boolean => hidden.has(name.toLowerCase());
+
+  function* entries(): HeadersIterator<[string, string]> {
+    for (const entry of headers.entries()) {
+      if (!isHidden(entry[0])) yield entry;
+    }
+  }
+
+  // Built once per view so repeated access returns the same function. They are
+  // assigned after the proxy exists because `forEach` hands the proxy to its
+  // callback; creating the proxy runs no trap, so nothing reads them before.
+  let methods: SealedHeaderMethods;
+
+  const sealed = new Proxy(headers, {
     get(target, prop) {
       if (typeof prop === "string" && _HEADERS_MUTATING_METHODS.has(prop)) {
         throw new ReadonlyHeadersError();
+      }
+      if (_SEALED_HEADER_METHODS.has(prop)) {
+        return methods[prop as keyof SealedHeaderMethods];
       }
 
       const value = Reflect.get(target, prop, target);
       return typeof value === "function" ? value.bind(target) : value;
     },
   }) as Headers;
+
+  methods = {
+    entries,
+    [Symbol.iterator]: entries,
+    get: (name) => (isHidden(name) ? null : headers.get(name)),
+    has: (name) => (isHidden(name) ? false : headers.has(name)),
+    getSetCookie: () => (isHidden("set-cookie") ? [] : headers.getSetCookie()),
+    *keys(): HeadersIterator<string> {
+      for (const name of headers.keys()) {
+        if (!isHidden(name)) yield name;
+      }
+    },
+    *values(): HeadersIterator<string> {
+      for (const [, value] of entries()) yield value;
+    },
+    // The native method passes the unsealed headers as the callback's `parent`
+    // argument, a mutable handle on them. Pass the sealed view instead.
+    forEach(callbackfn, thisArg) {
+      for (const [name, value] of entries()) {
+        callbackfn.call(thisArg, value, name, sealed);
+      }
+    },
+  };
+
+  return sealed;
 }
 
 function _wrapMutableCookies(cookies: RequestCookies): RequestCookies {
@@ -812,24 +1002,32 @@ const _privateScopeHeaders = new WeakMap<PrivateUseCacheScope, Headers>();
 function _getPrivateScopeHeaders(ctx: HeadersContext | null, scope: PrivateUseCacheScope): Headers {
   let headers = _privateScopeHeaders.get(scope);
   if (!headers) {
-    headers = _sealHeaders(new Headers(scope.requestHeaders ?? _getReadonlyHeaders(ctx!)));
+    headers = _sealHeaders(
+      new Headers(scope.requestHeaders ?? _getReadonlyHeaders(ctx!)),
+      HIDDEN_REQUEST_HEADERS,
+    );
     _privateScopeHeaders.set(scope, headers);
   }
   return headers;
 }
 
 function _getReadonlyHeaders(ctx: HeadersContext): Headers {
-  if (!ctx.readonlyHeaders) {
-    const cleaned = new Headers(ctx.headers);
-    for (const header of FLIGHT_HEADERS) {
-      cleaned.delete(header);
-    }
-    cleaned.delete(NEXT_REQUEST_ID_HEADER);
-    cleaned.delete(NEXT_HTML_REQUEST_ID_HEADER);
-    ctx.readonlyHeaders = _sealHeaders(cleaned);
-  }
-
+  // A live view of the request headers, not a copy: writes to `ctx.headers`
+  // stay visible through it, and internal headers are hidden on read.
+  ctx.readonlyHeaders ??= _sealHeaders(ctx.headers, HIDDEN_REQUEST_HEADERS);
   return ctx.readonlyHeaders;
+}
+
+// The `headers()` views of middleware requests, by the NextRequest's headers.
+const _middlewareReadonlyHeaders = new WeakMap<Headers, Headers>();
+
+function _getMiddlewareReadonlyHeaders(requestHeaders: Headers): Headers {
+  let view = _middlewareReadonlyHeaders.get(requestHeaders);
+  if (!view) {
+    view = _sealHeaders(requestHeaders, HIDDEN_REQUEST_HEADERS);
+    _middlewareReadonlyHeaders.set(requestHeaders, view);
+  }
+  return view;
 }
 
 /**
@@ -923,19 +1121,30 @@ export function headersContextFromRequest(
  * the context is already available).
  */
 export function headers(): Promise<Headers> & Headers {
-  markRenderRequestApiUsage("headers");
+  // Thrown before returning, as Next.js does.
+  const afterPhaseError = getAfterPhaseRequestApiError("headers");
+  if (afterPhaseError) throw afterPhaseError;
+  // A cache scope's error is thrown before the read is tracked, as Next.js
+  // throws it before its dynamic tracking.
   try {
     throwIfInsideCacheScope("headers()");
   } catch (error) {
     return _decorateRejectedRequestApiPromise<Headers>(error);
   }
+  markRenderRequestApiUsage("headers");
 
   const state = _getState();
   // A "use cache: private" scope reads the headers taken when its invocation
   // began, like the cookies below.
   const privateScope = getPrivateUseCacheScope();
   const headersContext = state.headersContext;
-  if (!headersContext && !privateScope?.requestHeaders) {
+  // Inside middleware, Next.js builds the request store from the NextRequest,
+  // whichever router the app uses, so `headers()` reads through to the headers
+  // middleware itself receives, even without a request headers context.
+  const middlewareRequestHeaders = getMiddlewareRequestHeaders();
+  const readsPrivateScope =
+    privateScope !== null && (privateScope.requestHeaders !== undefined || headersContext !== null);
+  if (!headersContext && !readsPrivateScope && !middlewareRequestHeaders) {
     return _decorateRejectedRequestApiPromise<Headers>(
       new Error(
         "headers() can only be called from a Server Component, Route Handler, " +
@@ -953,10 +1162,14 @@ export function headers(): Promise<Headers> & Headers {
   if (fallbackShellPromise) {
     return _decorateSuspendingRequestApiPromise(fallbackShellPromise);
   }
+  const prerenderPromise = suspendPrerenderRequestApi<Headers>("headers");
+  if (prerenderPromise) return prerenderPromise;
 
-  const readonlyHeaders = privateScope
-    ? _getPrivateScopeHeaders(headersContext, privateScope)
-    : _getReadonlyHeaders(headersContext!);
+  const readonlyHeaders = readsPrivateScope
+    ? _getPrivateScopeHeaders(headersContext, privateScope!)
+    : middlewareRequestHeaders
+      ? _getMiddlewareReadonlyHeaders(middlewareRequestHeaders)
+      : _getReadonlyHeaders(headersContext!);
   return _getOrCreateDecoratedRequestApiPromise(_decoratedHeadersPromises, readonlyHeaders);
 }
 
@@ -965,12 +1178,17 @@ export function headers(): Promise<Headers> & Headers {
  * Returns a ReadonlyRequestCookies-like object.
  */
 function cookiesImpl(): Promise<RequestCookies> & RequestCookies {
-  markRenderRequestApiUsage("cookies");
+  // Thrown before returning, as Next.js does.
+  const afterPhaseError = getAfterPhaseRequestApiError("cookies");
+  if (afterPhaseError) throw afterPhaseError;
+  // A cache scope's error is thrown before the read is tracked, as Next.js
+  // throws it before its dynamic tracking.
   try {
     throwIfInsideCacheScope("cookies()");
   } catch (error) {
     return _decorateRejectedRequestApiPromise<RequestCookies>(error);
   }
+  markRenderRequestApiUsage("cookies");
 
   const state = _getState();
   const privateScope = getPrivateUseCacheScope();
@@ -992,6 +1210,8 @@ function cookiesImpl(): Promise<RequestCookies> & RequestCookies {
   if (fallbackShellPromise) {
     return _decorateSuspendingRequestApiPromise(fallbackShellPromise);
   }
+  const prerenderPromise = suspendPrerenderRequestApi<RequestCookies>("cookies");
+  if (prerenderPromise) return prerenderPromise;
 
   // Like Next.js, a "use cache: private" scope reads the request's cookies
   // read-only, even in a Server Action or Route Handler: development's

@@ -1,14 +1,20 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { appIsrCacheKey, appIsrFallbackShellKey } from "vinext/internal/server/isr-cache";
+import {
+  appIsrCacheKey,
+  appIsrFallbackShellKey,
+  appIsrRouteKey,
+} from "vinext/internal/server/isr-cache";
 import {
   prerenderedCacheControl,
   prerenderedPagesCacheKey,
   readPrerenderedPagesValue,
 } from "vinext/internal/server/prerendered-pages";
 import {
+  getRenderedAppPageCachePathname,
   isFallbackShellArtifactPath,
+  prerenderedRouteHandlerCachePathname,
   readPrerenderManifest,
   type PrerenderManifestRoute,
 } from "vinext/internal/server/prerender-manifest";
@@ -91,14 +97,15 @@ export function finalizeStaticAssetsPrerenderOutput(
     const pathname = route.path ?? route.route;
     const cachePathname = normalizePregeneratedPathname(pathname);
     if (route.router === "app") {
-      const appKey = isFallbackShellArtifactPath(pathname, route)
-        ? appIsrFallbackShellKey
-        : appIsrCacheKey;
+      const isFallbackShell = isFallbackShellArtifactPath(pathname, route);
+      const appKey = isFallbackShell ? appIsrFallbackShellKey : appIsrCacheKey;
+      // A page rendered past a route that rejected the path has its own entry.
+      const keyPathname = isFallbackShell ? cachePathname : getRenderedAppPageCachePathname(route);
       count += Number(
         writeCacheAsset(
           outputDir,
           index,
-          appKey(cachePathname, "html", manifest.buildId),
+          appKey(keyPathname, "html", manifest.buildId),
           "html",
           path.join(prerenderDir, getOutputPath(pathname, manifest.trailingSlash ?? false)),
           route,
@@ -108,7 +115,7 @@ export function finalizeStaticAssetsPrerenderOutput(
         writeCacheAsset(
           outputDir,
           index,
-          appKey(cachePathname, "rsc", manifest.buildId),
+          appKey(keyPathname, "rsc", manifest.buildId),
           "rsc",
           path.join(prerenderDir, getRscOutputPath(pathname)),
           route,
@@ -158,12 +165,21 @@ export function finalizeStaticAssetsPrerenderOutput(
                 ),
         );
       }
-    } else if (route.router === "metadata") {
+    } else if (route.router === "metadata" || route.router === "route") {
       count += Number(
         writeCacheAsset(
           outputDir,
           index,
-          appIsrCacheKey(cachePathname, "route", manifest.buildId),
+          route.router === "route"
+            ? // A Route Handler is served, and keyed, at its slash form under trailingSlash.
+              appIsrRouteKey(
+                prerenderedRouteHandlerCachePathname(
+                  cachePathname,
+                  manifest.trailingSlash ?? false,
+                ),
+                manifest.buildId,
+              )
+            : appIsrCacheKey(cachePathname, "route", manifest.buildId),
           "route",
           path.join(prerenderDir, getAppRouteOutputPath(pathname)),
           route,

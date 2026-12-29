@@ -13,6 +13,7 @@ import {
 } from "vinext/shims/request-context";
 import { NextFetchEvent, NextRequest } from "vinext/shims/server";
 import { runInWorkStoreScope } from "vinext/shims/internal/work-store-scope";
+import { runWithMiddlewareRequestHeaders } from "vinext/shims/internal/middleware-request-headers-scope";
 import { normalizePath } from "./normalize-path.js";
 import {
   MIDDLEWARE_HEADER_PREFIX,
@@ -658,7 +659,12 @@ async function executeMiddlewareModule(
             name: `middleware ${tracedMethod}`,
             type: "Middleware.execute",
           },
-          () => middlewareFn(nextRequest, fetchEvent),
+          // `headers()` inside middleware reads through to the NextRequest's
+          // own headers, so it observes the writes middleware makes to them.
+          () =>
+            runWithMiddlewareRequestHeaders(nextRequest.headers, () =>
+              middlewareFn(nextRequest, fetchEvent),
+            ),
         ),
       ),
     );

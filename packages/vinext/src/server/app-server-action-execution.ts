@@ -6,6 +6,7 @@ import {
 import {
   isDraftModeRequest,
   setHeadersContext,
+  setRequestRoutePattern,
   type HeadersAccessPhase,
 } from "vinext/shims/headers";
 import {
@@ -17,6 +18,12 @@ import {
 } from "vinext/shims/fetch-cache";
 import type { ReactFormState } from "react-dom/client";
 import { runOutsideRequestScopes } from "vinext/shims/internal/als-registry";
+import {
+  createPageRenderScope,
+  NOT_FOUND_PAGE_ROUTE,
+  runInPageRenderScope,
+  type PageRenderScope,
+} from "vinext/shims/internal/request-api-phase";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
 import {
   createRootParamsUsageController,
@@ -24,6 +31,7 @@ import {
   setRootParams,
 } from "vinext/shims/root-params";
 import { isExternalUrl } from "../utils/external-url.js";
+import { patternToNextRoute } from "../routing/route-pattern.js";
 import { addBasePathToPathname, hasBasePath } from "../utils/base-path.js";
 import { applyCdnResponseHeaders, SERVER_ACTION_CACHE_CONTROL } from "./cache-control.js";
 import {
@@ -52,6 +60,8 @@ import {
 } from "./app-page-request.js";
 import { resolveAppPageNavigationParams } from "./app-page-navigation-params.js";
 import {
+  appPageInterceptRouteName,
+  appPageInterceptRoutePattern,
   resolveAppPageInterceptSegmentConfig,
   type AppPageInterceptSegmentConfigOptions,
   type AppPageInterceptSegmentConfigRoute,
@@ -75,8 +85,11 @@ import { readStreamAsTextWithLimit } from "../utils/text-stream.js";
 import { buildRequestHeadersFromMiddlewareResponse } from "../utils/middleware-request-headers.js";
 import { parseEdgeRequestCookieHeader } from "../utils/parse-cookie.js";
 import {
+  isPluginRscServerActionId,
   isServerActionNotFoundError,
+  mightBeServerActionId,
   respondServerActionNotFound,
+  type UnrecognizedServerActionStatus,
 } from "./server-action-not-found.js";
 import { internalServerErrorResponse, payloadTooLargeResponse } from "./http-error-responses.js";
 import { hasDigest } from "./app-rsc-errors.js";
@@ -286,6 +299,11 @@ export type HandleProgressiveServerActionRequestOptions = {
   getAndClearPendingCookies: () => string[];
   getDraftModeCookieHeader: () => string | null | undefined;
   forwardAction?: (actionId: string) => Promise<Response | null>;
+  /**
+   * plugin-rsc's action loader, given when there is no action-owner manifest
+   * (dev), so the action the form runs is checked before decoding.
+   */
+  loadServerAction?: (actionId: string) => Promise<unknown>;
   /** Whether these Server Actions belong to the current route. */
   validateActionReferences: (actionIds: readonly string[]) => boolean;
   /**
@@ -312,21 +330,24 @@ export type HandleProgressiveServerActionRequestOptions = {
  * Read the action a bound `$ACTION_REF_` submission names, which Next.js checks
  * before decoding (`areAllActionIdsValid()`). The bound arguments are left to
  * React, which resolves their references through the route-scoped manifest.
+ *
+ * Like Next.js' isInvalidStringActionDescriptor(), the descriptor must start
+ * with the literal `{"id":"` React writes, and only that leading id is read:
+ * the rest of the descriptor is left to React. The id is read as a JSON string
+ * token rather than up to the next quote, because plugin-rsc's dev ids are Vite
+ * module URLs, which React's JSON serialization may escape.
  */
 function readBoundProgressiveActionId(body: FormData, referencePrefix: string): string | null {
   const descriptors = body.getAll(`$ACTION_${referencePrefix}:0`);
   if (descriptors.length !== 1 || typeof descriptors[0] !== "string") return null;
-  let descriptor: unknown;
+  const idToken = /^\{"id":("(?:[^"\\]|\\.)*")/.exec(descriptors[0])?.[1];
+  if (idToken === undefined) return null;
   try {
-    descriptor = JSON.parse(descriptors[0]);
+    const actionId: unknown = JSON.parse(idToken);
+    return typeof actionId === "string" ? actionId : null;
   } catch {
     return null;
   }
-  const actionId =
-    typeof descriptor === "object" && descriptor !== null
-      ? Reflect.get(descriptor, "id")
-      : undefined;
-  return typeof actionId === "string" ? actionId : null;
 }
 
 /**
@@ -336,17 +357,23 @@ function readBoundProgressiveActionId(body: FormData, referencePrefix: string): 
  * carries it, so that module never loads. A denied lookup throws because React
  * retries a missing `module#a#b` as module `module#a` with export `b`, which
  * would reach a non-action export of an owned module.
+ *
+ * `onResolve` hears every id React resolves, which it does right before it
+ * imports that id's module.
  */
 function createRouteServerManifest(
   manifest: object,
   validateActionReferences: (actionIds: readonly string[]) => boolean,
+  onResolve?: (id: string) => void,
 ): object {
   return new Proxy(manifest, {
     get(target, id, receiver) {
       if (typeof id === "string" && !validateActionReferences([id])) {
         throw new Error(`Server reference "${id}" is not a Server Action of this route.`);
       }
-      return Reflect.get(target, id, receiver);
+      const entry = Reflect.get(target, id, receiver);
+      if (typeof id === "string" && entry) onResolve?.(id);
+      return entry;
     },
   });
 }
@@ -904,6 +931,28 @@ function normalizeDevServerReferenceId(id: string): string {
   return (cacheTag === -1 ? moduleId : moduleId.slice(0, cacheTag)) + id.slice(exportSeparator);
 }
 
+/**
+ * Whether `actionId` loads to a registered Server Action, as the fetch path
+ * checks before running one. False for an id plugin-rsc can't find.
+ */
+async function isServerActionAvailable(
+  actionId: string,
+  loadServerAction: (actionId: string) => Promise<unknown>,
+): Promise<boolean> {
+  let action: unknown;
+  try {
+    action = await loadOutsideRequestScopes(() => loadServerAction(actionId));
+  } catch (error) {
+    if (isServerActionNotFoundError(error, actionId)) return false;
+    throw error;
+  }
+  return (
+    isAppServerActionFunction(action) &&
+    (!requiresRegisteredServerReferenceMatch(actionId) ||
+      matchesRegisteredServerReference(action, actionId))
+  );
+}
+
 function requiresRegisteredServerReferenceMatch(actionId: string): boolean {
   const exportSeparator = actionId.indexOf("#");
   if (exportSeparator === -1) return true;
@@ -1162,9 +1211,10 @@ function createActionNotFoundResponse(
     clearRequestContext: () => void;
     getAndClearPendingCookies: () => string[];
   },
+  status?: UnrecognizedServerActionStatus,
 ): Response {
   options.getAndClearPendingCookies();
-  return respondServerActionNotFound(actionId, options.clearRequestContext);
+  return respondServerActionNotFound(actionId, options.clearRequestContext, status);
 }
 
 export function isProgressiveServerActionRequest(
@@ -1201,6 +1251,9 @@ export async function handleProgressiveServerActionRequest(
     return payloadTooLargeResponse();
   }
 
+  // The action id the form references, once read, so a decode failure below
+  // can classify it.
+  let directActionId: string | null = null;
   try {
     let body: FormData;
     try {
@@ -1226,51 +1279,136 @@ export async function handleProgressiveServerActionRequest(
       return payloadResponse;
     }
 
-    let actionKey: string | null = null;
+    // Like Next.js' areAllActionIdsValid(), check every action field before
+    // decoding: React's decodeAction() loads each one and runs the last.
+    const actionIds: string[] = [];
+    let seenActionRefs = 0;
+    // The first field whose id is malformed, or plausible but not plugin-rsc's,
+    // decides the answer. Route ownership is checked after the loop.
+    let rejectedActionField: {
+      actionId: string | null;
+      status: UnrecognizedServerActionStatus;
+    } | null = null;
+    // Whether the field React runs is a bound `$ACTION_REF_`, whose descriptor
+    // React decodes before it loads the action.
+    let directActionIsBound = false;
     for (const key of body.keys()) {
-      if (key.startsWith("$ACTION_ID_") || key.startsWith("$ACTION_REF_")) actionKey = key;
+      let fieldActionId: string | null = null;
+      if (key.startsWith("$ACTION_ID_")) {
+        fieldActionId = key.slice("$ACTION_ID_".length);
+      } else if (key.startsWith("$ACTION_REF_")) {
+        // At most one from the <form> and one from its submitter.
+        if (++seenActionRefs > 2) {
+          rejectedActionField = { actionId: null, status: 400 };
+          break;
+        }
+        fieldActionId = readBoundProgressiveActionId(body, key.slice("$ACTION_REF_".length));
+        if (fieldActionId === null) {
+          rejectedActionField = { actionId: null, status: 400 };
+          break;
+        }
+      } else {
+        continue;
+      }
+      if (!isPluginRscServerActionId(fieldActionId)) {
+        // A malformed id is an invalid request (400). A plausible id
+        // plugin-rsc never produces (Next.js' own format) can't be in this
+        // deployment, so it is unavailable (409) without loading it.
+        rejectedActionField = mightBeServerActionId(fieldActionId)
+          ? { actionId: fieldActionId, status: 409 }
+          : { actionId: null, status: 400 };
+        break;
+      }
+      actionIds.push(fieldActionId);
+      directActionId = fieldActionId;
+      directActionIsBound = key.startsWith("$ACTION_REF_");
     }
-    let directActionId: string | null = null;
-    let invalidDirectActionReference = false;
-    if (actionKey?.startsWith("$ACTION_ID_")) {
-      directActionId = actionKey.slice("$ACTION_ID_".length);
-    } else if (actionKey?.startsWith("$ACTION_REF_")) {
-      directActionId = readBoundProgressiveActionId(body, actionKey.slice("$ACTION_REF_".length));
-      invalidDirectActionReference = directActionId === null;
-    }
-    if (invalidDirectActionReference) {
-      return createActionNotFoundResponse(null, {
-        clearRequestContext: options.clearRequestContext,
-        getAndClearPendingCookies: options.getAndClearPendingCookies,
-      });
+    if (rejectedActionField) {
+      // A bound action descriptor that can't be read, too many of them, or a
+      // malformed action id is an invalid request (400), and an unavailable
+      // action id a 409, both before decoding.
+      return createActionNotFoundResponse(
+        rejectedActionField.actionId,
+        {
+          clearRequestContext: options.clearRequestContext,
+          getAndClearPendingCookies: options.getAndClearPendingCookies,
+        },
+        rejectedActionField.status,
+      );
     }
     if (directActionId !== null && options.forwardAction) {
       const forwardResponse = await options.forwardAction(directActionId);
       if (forwardResponse) return forwardResponse;
     }
-    if (directActionId !== null && !options.validateActionReferences([directActionId])) {
+    if (actionIds.length > 0 && !options.validateActionReferences(actionIds)) {
       return createActionNotFoundResponse(directActionId, {
         clearRequestContext: options.clearRequestContext,
         getAndClearPendingCookies: options.getAndClearPendingCookies,
       });
     }
-
-    const serverManifest = createRouteServerManifest(
-      options.createServerManifest(),
-      options.validateActionReferences,
-    );
-    const action = await loadOutsideRequestScopes(() => options.decodeAction(body, serverManifest));
-    if (!isAppServerActionFunction(action)) {
-      // A multipart POST to a *page* is always a server-action attempt; a body
-      // that decodes to no action means the referenced action doesn't exist
-      // (e.g. the build has no server actions). Mirror Next.js' 404 +
-      // action-not-found rather than rendering the page. Unmatched routes
-      // fall through. See issue #1340.
-      if (options.hasPageRoute) {
-        return createActionNotFoundResponse(null, {
+    if (directActionId !== null && !directActionIsBound && options.loadServerAction) {
+      // Without an action-owner manifest (dev), the action React's
+      // decodeAction() will run (the last field) is checked the way the fetch
+      // path checks its id: by loading it. Earlier fields are left unloaded,
+      // as React leaves them. A bound action is checked after decoding below,
+      // as React loads it only once its descriptor decodes.
+      const available = await isServerActionAvailable(directActionId, options.loadServerAction);
+      if (!available) {
+        return createActionNotFoundResponse(directActionId, {
           clearRequestContext: options.clearRequestContext,
           getAndClearPendingCookies: options.getAndClearPendingCookies,
         });
+      }
+    }
+
+    // Whether React resolved the bound action's id, which it does only once
+    // the descriptor has decoded, right before it imports the module.
+    let boundActionResolved = false;
+    const serverManifest = createRouteServerManifest(
+      options.createServerManifest(),
+      options.validateActionReferences,
+      directActionIsBound
+        ? (id) => {
+            if (id === directActionId) boundActionResolved = true;
+          }
+        : undefined,
+    );
+    let action: unknown;
+    try {
+      action = await loadOutsideRequestScopes(() => options.decodeAction(body, serverManifest));
+    } catch (error) {
+      // Dev checks a bound action only after React has decoded its
+      // descriptor and loaded it, so a malformed descriptor never imports a
+      // module. React fails to bind an export the module doesn't have, which
+      // Next.js' areAllActionIdsValid() answers as unavailable.
+      if (
+        boundActionResolved &&
+        directActionId !== null &&
+        options.loadServerAction &&
+        !(await isServerActionAvailable(directActionId, options.loadServerAction))
+      ) {
+        return createActionNotFoundResponse(directActionId, {
+          clearRequestContext: options.clearRequestContext,
+          getAndClearPendingCookies: options.getAndClearPendingCookies,
+        });
+      }
+      throw error;
+    }
+    if (!isAppServerActionFunction(action)) {
+      // A multipart POST to a *page* is always a server-action attempt; a body
+      // that decodes to no action carries no action reference. Next.js'
+      // areAllActionIdsValid() rejects it as an invalid request (400 +
+      // action-not-found) rather than rendering the page. Unmatched routes
+      // fall through. See issue #1340.
+      if (options.hasPageRoute) {
+        return createActionNotFoundResponse(
+          null,
+          {
+            clearRequestContext: options.clearRequestContext,
+            getAndClearPendingCookies: options.getAndClearPendingCookies,
+          },
+          400,
+        );
       }
       return null;
     }
@@ -1446,7 +1584,7 @@ export async function handleProgressiveServerActionRequest(
     });
   } catch (error) {
     if (isServerActionNotFoundError(error, null)) {
-      return createActionNotFoundResponse(null, {
+      return createActionNotFoundResponse(directActionId, {
         clearRequestContext: options.clearRequestContext,
         getAndClearPendingCookies: options.getAndClearPendingCookies,
       });
@@ -1544,6 +1682,48 @@ async function renderFetchActionBodyExceededResponse<
   );
 }
 
+/**
+ * The page an action's re-render renders, with the interception's segment
+ * config when it renders one: an intercepted re-render takes its config from
+ * the interception's own loader tree, as on an intercepted navigation.
+ */
+async function resolveActionRerender<
+  TElement,
+  TRoute extends AppServerActionRoute,
+  TInterceptOpts,
+  TTemporaryReferences,
+  TPage,
+>(
+  options: HandleServerActionRscRequestOptions<
+    TElement,
+    TRoute,
+    TInterceptOpts,
+    TTemporaryReferences,
+    TPage
+  >,
+  match: AppServerActionMatch<TRoute>,
+) {
+  const target = await resolveAppPageActionRerenderTarget({
+    cleanPathname: options.currentRoutePathname,
+    currentParams: match.params,
+    currentRoute: match.route,
+    findIntercept: options.findIntercept,
+    getRouteParamNames: options.getRouteParamNames,
+    getSourceRoute: options.getSourceRoute,
+    isRscRequest: true,
+    toInterceptOpts: options.toInterceptOpts,
+  });
+  // Hydrate the re-render target before reading its page module.
+  await options.ensureRouteLoaded?.(target.route, target.interceptOpts);
+  const interceptConfig = target.interceptOpts
+    ? resolveAppPageInterceptSegmentConfig(
+        target.route as AppPageInterceptSegmentConfigRoute,
+        target.interceptOpts as unknown as AppPageInterceptSegmentConfigOptions,
+      )
+    : null;
+  return { interceptConfig, target };
+}
+
 export async function handleServerActionRscRequest<
   TElement,
   TRoute extends AppServerActionRoute,
@@ -1567,6 +1747,16 @@ export async function handleServerActionRscRequest<
 
   const csrfResponse = validateCsrfOrigin(options.request, options.allowedOrigins);
   if (csrfResponse) return csrfResponse;
+
+  // Like Next.js' getActionModIdOrError(), reject an id this deployment can't
+  // have produced before loading anything for it: 400 when it is malformed,
+  // 409 when it is plausible but not plugin-rsc's (Next.js' own format).
+  if (!isPluginRscServerActionId(actionId)) {
+    return createActionNotFoundResponse(actionId, {
+      clearRequestContext: options.clearRequestContext,
+      getAndClearPendingCookies: options.getAndClearPendingCookies,
+    });
+  }
 
   const contentLength = parseInt(options.request.headers.get("content-length") || "0", 10);
   if (contentLength > options.maxActionBodySize) {
@@ -1879,18 +2069,21 @@ export async function handleServerActionRscRequest<
     let renderedPathAndSearch: string | null = null;
     let actionRerenderIsEdgeRuntime = options.isEdgeRuntime;
     const actionRerenderIsRscRequest = true;
+    // The re-render is a page render: its after() work can't call request
+    // APIs, unlike the action's.
+    let rerenderScope: PageRenderScope | null = null;
+    const runInRerenderScope = <T>(fn: () => T): T =>
+      rerenderScope ? runInPageRenderScope(rerenderScope, fn) : fn();
     if (match) {
-      const { route: actionRoute, params: actionParams } = match;
-      const actionRerenderTarget = await resolveAppPageActionRerenderTarget({
-        cleanPathname: options.currentRoutePathname,
-        currentParams: actionParams,
-        currentRoute: actionRoute,
-        findIntercept: options.findIntercept,
-        getRouteParamNames: options.getRouteParamNames,
-        getSourceRoute: options.getSourceRoute,
-        isRscRequest: actionRerenderIsRscRequest,
-        toInterceptOpts: options.toInterceptOpts,
-      });
+      // Resolved only here, so actions that redirect or skip the re-render
+      // never load its page modules.
+      const { target: actionRerenderTarget, interceptConfig: actionInterceptConfig } =
+        await resolveActionRerender(options, match);
+      // An intercepted re-render names the intercepting route in cache-scope
+      // errors, as Next.js' work store for that page does.
+      if (actionInterceptConfig) {
+        setRequestRoutePattern(appPageInterceptRoutePattern(actionInterceptConfig));
+      }
 
       // Use the full navigationParams (not narrowed params) as the merge base so
       // interception-specific extras from a source-route intercept survive the
@@ -1904,20 +2097,18 @@ export async function handleServerActionRscRequest<
         options.cleanPathname,
         actionRerenderTarget.interceptOpts as Parameters<typeof resolveAppPageNavigationParams>[3],
       );
-      // Hydrate the re-render target before reading its page module.
-      await options.ensureRouteLoaded?.(
-        actionRerenderTarget.route,
-        actionRerenderTarget.interceptOpts,
-      );
-      // An intercepted re-render renders the interception, which takes its
-      // config from its own loader tree, as on an intercepted navigation.
-      const actionInterceptConfig = actionRerenderTarget.interceptOpts
-        ? resolveAppPageInterceptSegmentConfig(
-            actionRerenderTarget.route as AppPageInterceptSegmentConfigRoute,
-            actionRerenderTarget.interceptOpts as unknown as AppPageInterceptSegmentConfigOptions,
-          )
-        : null;
       if (actionInterceptConfig) actionRerenderIsEdgeRuntime = actionInterceptConfig.isEdgeRuntime;
+      // An intercepted re-render renders the interception, not its source route.
+      rerenderScope = createPageRenderScope(
+        appPageInterceptRouteName(
+          (
+            actionRerenderTarget.interceptOpts as
+              | Pick<AppPageInterceptSegmentConfigOptions, "interceptSourcePageSegments">
+              | null
+              | undefined
+          )?.interceptSourcePageSegments,
+        ) ?? patternToNextRoute(actionRerenderTarget.route.pattern),
+      );
       const actionRerenderDynamicConfig = actionInterceptConfig
         ? actionInterceptConfig.dynamicConfig
         : options.resolveRouteDynamicConfig?.(actionRerenderTarget.route);
@@ -1976,13 +2167,17 @@ export async function handleServerActionRscRequest<
       element =
         actionWasForwarded && isHttpFallback
           ? await runWithRootParamsUsage({ kind: "route" }, async () =>
-              buildActionRerenderElement(),
+              runInRerenderScope(buildActionRerenderElement),
             )
-          : buildActionRerenderElement();
+          : runInRerenderScope(buildActionRerenderElement);
       errorPattern = actionRerenderTarget.route.pattern;
     } else {
       const actionRouteId = options.createPayloadRouteId(options.cleanPathname, null);
-      element = options.createNotFoundElement(actionRouteId);
+      // Without a route, the re-render is Next.js's /_not-found page, and
+      // its cache-scope errors name that route.
+      setRequestRoutePattern(NOT_FOUND_PAGE_ROUTE);
+      rerenderScope = createPageRenderScope(NOT_FOUND_PAGE_ROUTE);
+      element = runInRerenderScope(() => options.createNotFoundElement(actionRouteId));
     }
 
     const onRenderError = options.createRscOnErrorHandler(
@@ -1992,9 +2187,11 @@ export async function handleServerActionRscRequest<
       { renderSource: "react-server-components-payload", routeType: "action" },
     );
     const renderActionRerender = () =>
-      options.renderToReadableStream(
-        { root: element, returnValue },
-        { temporaryReferences, onError: onRenderError },
+      runInRerenderScope(() =>
+        options.renderToReadableStream(
+          { root: element, returnValue },
+          { temporaryReferences, onError: onRenderError },
+        ),
       );
     const rscStream = await (actionWasForwarded && isHttpFallback
       ? runWithRootParamsUsage({ kind: "route" }, renderActionRerender)

@@ -145,6 +145,7 @@ export async function generatePagesRequestEntry(
     trailingSlash: nextConfig?.trailingSlash ?? false,
     skipTrailingSlashRedirect: nextConfig?.skipTrailingSlashRedirect ?? false,
     skipProxyUrlNormalize: nextConfig?.skipProxyUrlNormalize ?? false,
+    output: nextConfig?.output ?? "",
     redirects: nextConfig?.redirects ?? [],
     rewrites: nextConfig?.rewrites ?? { beforeFiles: [], afterFiles: [], fallback: [] },
     headers: nextConfig?.headers ?? [],
@@ -167,6 +168,7 @@ export async function generatePagesRequestEntry(
       contentSecurityPolicy: nextConfig?.images?.contentSecurityPolicy,
       minimumCacheTTL: nextConfig?.images?.minimumCacheTTL,
       maximumResponseBody: nextConfig?.images?.maximumResponseBody,
+      maximumRedirects: nextConfig?.images?.maximumRedirects,
     },
   });
   const instrumentationImportCode = instrumentationPath
@@ -230,6 +232,9 @@ ${middlewareImportCode}
 export const authorizeOnDemandRevalidate = __isOnDemandRevalidateRequest;
 export const buildId = ${BUILD_ID_REFERENCE} ?? null;
 export const prerenderSecret = ${PRERENDER_SECRET_REFERENCE} ?? null;
+// The development server's request stage sends its page responses with the
+// development Cache-Control.
+export const isDev = process.env.NODE_ENV !== "production";
 const i18nConfig = ${i18nConfigJson};
 export const hasMiddleware = ${JSON.stringify(Boolean(middlewarePath))};
 export const hasRequestAwareDocument = ${JSON.stringify(hasRequestAwareDocument)};
@@ -430,6 +435,7 @@ export async function generateServerEntry(
     trailingSlash: nextConfig?.trailingSlash ?? false,
     skipTrailingSlashRedirect: nextConfig?.skipTrailingSlashRedirect ?? false,
     skipProxyUrlNormalize: nextConfig?.skipProxyUrlNormalize ?? false,
+    output: nextConfig?.output ?? "",
     redirects: nextConfig?.redirects ?? [],
     rewrites: nextConfig?.rewrites ?? { beforeFiles: [], afterFiles: [], fallback: [] },
     headers: nextConfig?.headers ?? [],
@@ -455,6 +461,7 @@ export async function generateServerEntry(
       contentSecurityPolicy: nextConfig?.images?.contentSecurityPolicy,
       minimumCacheTTL: nextConfig?.images?.minimumCacheTTL,
       maximumResponseBody: nextConfig?.images?.maximumResponseBody,
+      maximumRedirects: nextConfig?.images?.maximumRedirects,
     },
   });
 
@@ -565,6 +572,7 @@ import { resetSSRHead, getSSRHeadHTML, setDocumentInitialHead } from "next/head"
 import { flushPreloads } from "next/dynamic";
 import Router, { setSSRContext, wrapWithRouterContext, getPagesNavigationIsReadyFromSerializedState } from "next/router";
 import __DefaultPagesApp from "next/app";
+import { StyledJsxCollectorContext as __StyledJsxCollectorContext } from "vinext/shims/styled-jsx-registry";
 import "vinext/shims/cache-request-state";
 import { configureMemoryCacheHandler as __configureMemoryCacheHandler } from "vinext/shims/cache-handler";
 import { registerConfiguredCacheAdapters as __registerConfiguredCacheAdapters } from "virtual:vinext-cache-adapters";
@@ -629,6 +637,9 @@ export const buildId = ${BUILD_ID_REFERENCE} ?? null;
 // Per-build capability used by Worker entries to authorize remote path
 // discovery. It is never included in responses or exposed to user modules.
 export const prerenderSecret = ${PRERENDER_SECRET_REFERENCE} ?? null;
+// The development server's request stage sends its page responses with the
+// development Cache-Control.
+export const isDev = process.env.NODE_ENV !== "production";
 // The Worker request stage strips basePath before calling this, so the data
 // path must not lose it again: with basePath "/docs", "/docs/docs/_next/data/..."
 // is the page path "/docs/_next/data/...", not a data request.
@@ -670,6 +681,16 @@ ${errorImportCode}
 export const pageRoutes = [
 ${pageRouteEntries.join(",\n")}
 ];
+// The custom _app component (null without one), for the prerender's
+// static-paths endpoint, which decides whether next build prerenders a page.
+export function getPagesAppComponent() {
+  return AppComponent;
+}
+// The _error page, which the build renders as the static 404 when there is no
+// custom /404. The prerender's static-paths endpoint checks its data methods.
+export function getPagesErrorPageRoute() {
+  return _errorPageRoute;
+}
 export const publicFiles = new Set(${JSON.stringify(publicFiles)});
 export const clientBuildFiles = new Set(__pagesClientAssets.clientBuildFiles ?? []);
 const _pageRouteTrie = _buildRouteTrie(pageRoutes);
@@ -746,6 +767,7 @@ __setPagesClientAssets(__pagesClientAssets);
 function __createRenderPage() {
   return __createPagesPageHandler({
   pageRoutes,
+  isDev: process.env.NODE_ENV !== "production",
   errorPageRoute: _errorPageRoute,
   matchRoute: (url) => matchRoute(url, pageRoutes),
   i18nConfig,
@@ -837,6 +859,7 @@ function __createRenderPage() {
   },
   AppComponent,
   DocumentComponent,
+  styledJsx: __StyledJsxCollectorContext,
   });
 }
 ${instrumentationPath ? "let _renderPage;" : "const _renderPage = __createRenderPage();"}

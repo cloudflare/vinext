@@ -20,7 +20,7 @@ import { createBuilder } from "vite";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
 import { pathToFileURL } from "node:url";
-import { createIsolatedFixture } from "./helpers.js";
+import { createIsolatedFixture, removeIsolatedFixtureSync } from "./helpers.js";
 import { sendSignal, signalSelf, spawnNode } from "./signals.js";
 
 const CLI_PATH = path.resolve(import.meta.dirname, "../packages/vinext/dist/cli.js");
@@ -66,7 +66,7 @@ afterEach(() => {
 
 afterAll(() => {
   for (const fixtureDir of fixtureDirs.splice(0)) {
-    fs.rmSync(fixtureDir, { recursive: true, force: true });
+    removeIsolatedFixtureSync(fixtureDir);
   }
 });
 

@@ -4,13 +4,12 @@
 // the built-in `next/app` default when the app defines none:
 // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/load-components.ts
 // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/render.tsx (enhanceComponents)
-import fs from "node:fs/promises";
 import type http from "node:http";
 import path from "node:path";
 import { build } from "vite-plus";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, startFixtureServer } from "./helpers.js";
+import { createIsolatedFixture, startFixtureServer, removeIsolatedFixture } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/pages-document-style-sheet");
 
@@ -64,7 +63,7 @@ const targets: Array<[string, () => Promise<Target>]> = [
         baseUrl: `http://127.0.0.1:${address.port}`,
         async close() {
           await new Promise<void>((resolve) => server.close(() => resolve()));
-          await fs.rm(root, { recursive: true, force: true });
+          await removeIsolatedFixture(root);
         },
       };
     },
@@ -106,6 +105,19 @@ describe.each(targets)(
       expect(status).toBe(200);
       expect(html).toContain("hello from getInitialProps");
       expect(head).toContain('<style data-styled="active">.styled-gip{color:teal}</style>');
+    });
+
+    // Next.js's `defaultGetInitialProps` returns the render's styled-jsx
+    // styles, so `Document.getInitialProps(ctx)` hands them to the document
+    // next to the collected sheet:
+    // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/render.tsx (defaultGetInitialProps)
+    it("returns the styled-jsx styles from Document.getInitialProps", async () => {
+      const { status, html, head } = await render("/styled-jsx");
+      expect(status).toBe(200);
+      expect(html).toMatch(/<p class="jsx-[\w-]+">styled-jsx under getInitialProps<\/p>/);
+      expect(head).toMatch(
+        /<style id="__jsx-[\w-]+">p\.jsx-[\w-]+\{color:(?:blue|#00f)\}<\/style>/,
+      );
     });
 
     it("collects the styles of the _error page render", async () => {

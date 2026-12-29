@@ -1,19 +1,23 @@
 import {
   RestorableClientStateController,
+  areActiveSlotPathsEqual,
   clearHistoryStateTreeSnapshotId,
   createAppOwnedHistoryState,
   createExternalHistoryStatePreservingMetadata,
   createHistoryStateWithNavigationMetadata,
+  createHistoryStateWithRenderedTreeUrl,
   createHistoryStateWithTreeSnapshotClaim,
   createHistoryStateWithTreeSnapshotId,
   isExternalHistoryState,
+  isHistoryStateRenderedTreeUrlInSync,
   isHistoryStateTreeSnapshotClaimed,
-  readHistoryStateActiveRoutePaths,
+  readHistoryStateActiveSlotPaths,
   readHistoryStateBfcacheIds,
   readHistoryStatePreviousNextUrl,
   readHistoryStateTraversalIndex,
   readHistoryStateTreeSnapshotId,
   resolveHistoryTraversalIntent,
+  type ActiveSlotPath,
   type BfcacheIdMap,
   type HistoryTraversalIntent,
 } from "./app-history-state.js";
@@ -27,7 +31,7 @@ import type { HistoryUpdateMode } from "./app-browser-navigation-controller.js";
  * falls back to reading the same facts off the live history entry.
  */
 type VisibleNavigationMetadata = {
-  activeRoutePaths: readonly string[] | null;
+  activeSlotPaths: readonly ActiveSlotPath[] | null;
   bfcacheIds: BfcacheIdMap | null;
   previousNextUrl: string | null;
 };
@@ -66,7 +70,7 @@ type RestoreHistorySnapshotOptions = {
 };
 
 type CommitNavigationHistoryOptions = {
-  activeRoutePaths: readonly string[];
+  activeSlotPaths: readonly ActiveSlotPath[];
   bfcacheIds: BfcacheIdMap;
   href: string;
   historyUpdateMode: HistoryUpdateMode | undefined;
@@ -239,7 +243,14 @@ export class AppBrowserHistoryController {
         : null;
   }
 
-  rememberHistoryStateSnapshot(state: AppRouterState): void {
+  /**
+   * `writeHistoryState: false` keeps the tree snapshot id off the current
+   * history entry, for a render whose history write is skipped.
+   */
+  rememberHistoryStateSnapshot(
+    state: AppRouterState,
+    options: { writeHistoryState?: boolean } = {},
+  ): void {
     // An authoritative render completes the optimistic shell its navigation
     // committed first. In Next.js both share one tree whose data fills in, so
     // every entry that remembered the shell (including the shell's own entry
@@ -300,6 +311,7 @@ export class AppBrowserHistoryController {
     ) {
       this.#treeSnapshots.delete(previousTreeSnapshotId);
     }
+    if (options.writeHistoryState === false) return;
     if (claimsTree) {
       this.#replaceHistoryState(
         createHistoryStateWithTreeSnapshotClaim(
@@ -468,14 +480,14 @@ export class AppBrowserHistoryController {
     const bfcacheIds = visible
       ? visible.bfcacheIds
       : this.#restorableClientState.readCurrentBfcacheVersionHistoryIds(historyState);
-    const activeRoutePaths = visible
-      ? visible.activeRoutePaths
-      : readHistoryStateActiveRoutePaths(historyState);
+    const activeSlotPaths = visible
+      ? visible.activeSlotPaths
+      : readHistoryStateActiveSlotPaths(historyState);
     const nextHistoryState = createHistoryStateWithTreeSnapshotClaim(
       createHistoryStateWithNavigationMetadata(
         this.#createHashOnlyNavigationBaseHistoryState(historyUpdateMode, scroll),
         {
-          activeRoutePaths,
+          activeSlotPaths,
           bfcacheIds,
           bfcacheVersion:
             bfcacheIds === null ? undefined : this.#restorableClientState.currentBfcacheVersion,
@@ -628,7 +640,7 @@ export class AppBrowserHistoryController {
         createHistoryStateWithNavigationMetadata(
           preserveExistingState ? currentHistoryState : null,
           {
-            activeRoutePaths: options.activeRoutePaths,
+            activeSlotPaths: options.activeSlotPaths,
             bfcacheIds: options.bfcacheIds,
             bfcacheVersion: this.#restorableClientState.currentBfcacheVersion,
             previousNextUrl: options.previousNextUrl,
@@ -671,7 +683,8 @@ export class AppBrowserHistoryController {
       this.syncCurrentHistoryStatePreviousNextUrl(
         options.previousNextUrl,
         options.bfcacheIds,
-        options.activeRoutePaths,
+        options.activeSlotPaths,
+        options.href,
       );
       options.stageClientParams();
       if (options.targetHistoryIndex !== undefined) {
@@ -680,29 +693,43 @@ export class AppBrowserHistoryController {
     }
   }
 
+  /**
+   * `renderedHref` is set when a render commits on the current entry: the URL
+   * its page rendered its own slots at, which a raw-write entry then records
+   * as the URL of the tree it shows (createHistoryStateWithRenderedTreeUrl).
+   */
   syncCurrentHistoryStatePreviousNextUrl(
     previousNextUrl: string | null,
     bfcacheIds?: BfcacheIdMap | null,
-    activeRoutePaths?: readonly string[] | null,
+    activeSlotPaths?: readonly ActiveSlotPath[] | null,
+    renderedHref?: string,
   ): void {
     if (
       this.#isHistoryStateNavigationMetadataInSync(
         this.#readHistoryState(),
         previousNextUrl,
         bfcacheIds,
-        activeRoutePaths,
+        activeSlotPaths,
+        renderedHref,
       )
     ) {
       return;
     }
 
-    const nextHistoryState = createHistoryStateWithNavigationMetadata(this.#readHistoryState(), {
-      activeRoutePaths,
-      bfcacheIds,
-      bfcacheVersion:
-        bfcacheIds === undefined ? undefined : this.#restorableClientState.currentBfcacheVersion,
-      previousNextUrl,
-    });
+    const historyStateWithMetadata = createHistoryStateWithNavigationMetadata(
+      this.#readHistoryState(),
+      {
+        activeSlotPaths,
+        bfcacheIds,
+        bfcacheVersion:
+          bfcacheIds === undefined ? undefined : this.#restorableClientState.currentBfcacheVersion,
+        previousNextUrl,
+      },
+    );
+    const nextHistoryState =
+      renderedHref === undefined
+        ? historyStateWithMetadata
+        : createHistoryStateWithRenderedTreeUrl(historyStateWithMetadata, renderedHref);
     // First attempt: a notify-suppressing replaceState fires no popstate or
     // hashchange. If the browser accepted it (re-read below), we're done. The
     // double-read covers Safari silently coalescing back-to-back replaceState
@@ -721,7 +748,8 @@ export class AppBrowserHistoryController {
         this.#readHistoryState(),
         previousNextUrl,
         bfcacheIds,
-        activeRoutePaths,
+        activeSlotPaths,
+        renderedHref,
       )
     ) {
       return;
@@ -733,12 +761,14 @@ export class AppBrowserHistoryController {
     state: unknown,
     previousNextUrl: string | null,
     bfcacheIds?: BfcacheIdMap | null,
-    activeRoutePaths?: readonly string[] | null,
+    activeSlotPaths?: readonly ActiveSlotPath[] | null,
+    renderedHref?: string,
   ): boolean {
     return (
       readHistoryStatePreviousNextUrl(state) === previousNextUrl &&
-      (activeRoutePaths === undefined ||
-        areStringArraysEqual(readHistoryStateActiveRoutePaths(state), activeRoutePaths)) &&
+      (renderedHref === undefined || isHistoryStateRenderedTreeUrlInSync(state, renderedHref)) &&
+      (activeSlotPaths === undefined ||
+        areActiveSlotPathsEqual(readHistoryStateActiveSlotPaths(state), activeSlotPaths)) &&
       (bfcacheIds === undefined ||
         (areBfcacheIdMapsEqual(readHistoryStateBfcacheIds(state), bfcacheIds) &&
           this.#restorableClientState.isCurrentBfcacheVersion(state)))
@@ -760,22 +790,29 @@ export class AppBrowserHistoryController {
     );
   }
 
-  /** History write performed on the first committed (hydrated) render. */
+  /**
+   * History write performed on the first committed (hydrated) render. The
+   * bootstrap write already made the entry app-owned, so an external marker
+   * here comes from a raw history write in a child's layout effect, which runs
+   * before this root effect. That entry stays external: like any raw-write
+   * entry, it moved the URL without a render, and records the URL its tree was
+   * rendered at, the hydrated document's, so a traversal back to it refetches
+   * the slots the hydrated page rendered at the entry's own URL
+   * (readHistoryStateTraversalSlotPaths).
+   */
   writeHydratedHistoryMetadata(options: {
-    activeRoutePaths: readonly string[];
+    activeSlotPaths: readonly ActiveSlotPath[];
     bfcacheIds: BfcacheIdMap;
     previousNextUrl: string | null;
   }): void {
     this.#replaceHistoryState(
-      createAppOwnedHistoryState(
-        createHistoryStateWithNavigationMetadata(this.#readHistoryState(), {
-          activeRoutePaths: options.activeRoutePaths,
-          bfcacheIds: options.bfcacheIds,
-          bfcacheVersion: this.#restorableClientState.currentBfcacheVersion,
-          previousNextUrl: options.previousNextUrl,
-          traversalIndex: this.#currentHistoryTraversalIndex,
-        }),
-      ),
+      createHistoryStateWithNavigationMetadata(this.#readHistoryState(), {
+        activeSlotPaths: options.activeSlotPaths,
+        bfcacheIds: options.bfcacheIds,
+        bfcacheVersion: this.#restorableClientState.currentBfcacheVersion,
+        previousNextUrl: options.previousNextUrl,
+        traversalIndex: this.#currentHistoryTraversalIndex,
+      }),
     );
   }
 
@@ -831,12 +868,6 @@ export class AppBrowserHistoryController {
 function createDocumentTreeSnapshotIdPrefix(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(8));
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
-}
-
-function areStringArraysEqual(a: readonly string[] | null, b: readonly string[] | null): boolean {
-  if (a === b) return true;
-  if (a === null || b === null || a.length !== b.length) return false;
-  return a.every((value, index) => b[index] === value);
 }
 
 function areBfcacheIdMapsEqual(a: BfcacheIdMap | null, b: BfcacheIdMap | null): boolean {

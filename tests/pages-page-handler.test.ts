@@ -32,6 +32,7 @@ import {
   pagesIsrCacheKey,
   isrSet,
   PRERENDER_REVALIDATE_HEADER,
+  PRERENDER_REVALIDATE_ONLY_GENERATED_HEADER,
 } from "../packages/vinext/src/server/isr-cache.js";
 import { after } from "../packages/vinext/src/shims/server.js";
 import { Main, NextScript } from "../packages/vinext/src/shims/document.js";
@@ -512,6 +513,158 @@ describe("createPagesPageHandler — route miss", () => {
     }
   });
 
+  // The request pipeline makes Next.js's `is404Page` check on a notFound 404
+  // past any response-stage cache, by the page handler's marker.
+  it.each(["document", "image"])(
+    "marks a getStaticProps notFound 404 for a %s request",
+    async (dest) => {
+      const sourceRoute = makeRoute(
+        "/source",
+        makePageModule({ getStaticProps: async () => ({ notFound: true, revalidate: 7 }) }),
+      );
+      const handler = createPagesPageHandler(
+        makeOpts({ pageRoutes: [sourceRoute, makeRoute("/404")] }),
+      );
+      const request = new Request("http://localhost/source", {
+        headers: { "Sec-Fetch-Dest": dest },
+      });
+
+      const response = await handler(request, "/source", null, null, null);
+      expect(response.status).toBe(404);
+      expect(response.headers.get("x-vinext-pages-not-found-render")).toBe(
+        dest === "image" ? "plain-text" : "page",
+      );
+      expect(response.headers.get("content-type")).toContain(
+        dest === "image" ? "text/plain" : "text/html",
+      );
+    },
+  );
+
+  // Next.js's `is404Page` check applies to every top-level /404 render but a
+  // page data request, which the handler tells from the loaded module, so
+  // the request pipeline can make it again past a response-stage cache.
+  it.each([
+    ["a document request", "document", false, makePageModule(), "page"],
+    ["an image request", "image", false, makePageModule(), "plain-text"],
+    [
+      "a data request for a getStaticProps /404",
+      "image",
+      true,
+      makePageModule({ getStaticProps: async () => ({ props: {} }) }),
+      null,
+    ],
+    ["a data request for a /404 without data methods", "document", true, makePageModule(), "page"],
+    [
+      "an image data request for a /404 without data methods",
+      "image",
+      true,
+      makePageModule(),
+      "plain-text",
+    ],
+  ])("marks a top-level /404 render for %s", async (_name, dest, isDataReq, pageModule, marker) => {
+    const handler = createPagesPageHandler(
+      makeOpts({ pageRoutes: [makeRoute("/", makePageModule()), makeRoute("/404", pageModule)] }),
+    );
+    const request = new Request("http://localhost/404", { headers: { "Sec-Fetch-Dest": dest } });
+
+    const response = await handler(request, "/404", null, null, isDataReq ? { isDataReq } : null);
+    // As in Next.js base-server.ts, a /404 render gets 404 unless it is a page
+    // data request, which `isNextDataRequest` limits to a page with
+    // getStaticProps or getServerSideProps.
+    expect(response.status).toBe(marker === null ? 200 : 404);
+    expect(response.headers.get("x-vinext-pages-not-found-render")).toBe(marker);
+    if (marker === null) await expect(response.json()).resolves.toMatchObject({ pageProps: {} });
+    // Another render of the same request, for another route, isn't marked.
+    const other = await handler(request, "/", null, null, null);
+    expect(other.headers.has("x-vinext-pages-not-found-render")).toBe(false);
+  });
+
+  // Next.js sets a direct /404 render's status under `!isRSCRequest`
+  // (base-server.ts), so an RSC data request for a /404 without data methods
+  // keeps 200.
+  it("keeps 200 on an RSC data request for a /404 without data methods", async () => {
+    const handler = createPagesPageHandler(
+      makeOpts({ pageRoutes: [makeRoute("/", makePageModule()), makeRoute("/404")] }),
+    );
+    const request = new Request("http://localhost/404", { headers: { RSC: "1" } });
+
+    const response = await handler(request, "/404", null, null, { isDataReq: true });
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({ pageProps: {} });
+
+    const classified = await handler(new Request("http://localhost/404"), "/404", null, null, {
+      isDataReq: true,
+      isRscRequest: true,
+    });
+    expect(classified.status).toBe(200);
+  });
+
+  // Next.js's `is404Page` branch only overwrites the status, Cache-Control
+  // and Content-Type, so the headers getServerSideProps set before returning
+  // `notFound` stay on the plain-text 404.
+  it("keeps getServerSideProps headers on a subresource notFound 404", async () => {
+    const handler = createPagesPageHandler(
+      makeOpts({
+        pageRoutes: [
+          makeRoute(
+            "/source",
+            makePageModule({
+              getServerSideProps: async ({
+                res,
+              }: {
+                res: { setHeader(name: string, value: string): void };
+              }) => {
+                res.setHeader("Last-Modified", "Wed, 16 Dec 2026 00:00:00 GMT");
+                return { notFound: true };
+              },
+            }),
+          ),
+          makeRoute("/404"),
+        ],
+      }),
+    );
+    const request = new Request("http://localhost/source", {
+      headers: { "Sec-Fetch-Dest": "image" },
+    });
+
+    const response = await handler(request, "/source", null, null, null);
+
+    expect(response.status).toBe(404);
+    expect(response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(response.headers.get("last-modified")).toBe("Wed, 16 Dec 2026 00:00:00 GMT");
+    expect(response.headers.get("x-vinext-pages-not-found-render")).toBe("plain-text");
+  });
+
+  it("strips a notFound marker that page code sets on an ordinary 404 render", async () => {
+    // getServerSideProps returns props, so no `notFound` 404 occurred: the
+    // request pipeline must not answer an image request with the plain-text 404.
+    const handler = createPagesPageHandler(
+      makeOpts({
+        pageRoutes: [
+          makeRoute(
+            "/",
+            makePageModule({
+              getServerSideProps: async ({
+                res,
+              }: {
+                res: { statusCode: number; setHeader(name: string, value: string): void };
+              }) => {
+                res.statusCode = 404;
+                res.setHeader("x-vinext-pages-not-found-render", "page");
+                return { props: {} };
+              },
+            }),
+          ),
+        ],
+      }),
+    );
+
+    const response = await handler(makeRequest(), "/", null, null, null);
+
+    expect(response.status).toBe(404);
+    expect(response.headers.has("x-vinext-pages-not-found-render")).toBe(false);
+  });
+
   it("preserves an explicit no-store policy from a dynamic error page", async () => {
     const sourceRoute = makeRoute(
       "/source",
@@ -595,6 +748,157 @@ describe("createPagesPageHandler — on-demand terminal responses", () => {
       encodeURIComponent("_N_T_/redirect"),
     );
   });
+
+  // Next.js's pages-handler.ts ends an unstable_onlyGenerated miss before its
+  // development `no-store`, so the response keeps the policy it had.
+  it("keeps an unstable_onlyGenerated miss's own policy in development", async () => {
+    const route = makeRoute(
+      "/only-generated-dev-miss",
+      makePageModule({ getStaticProps: async () => ({ props: {}, revalidate: 60 }) }),
+    );
+    const handler = createPagesPageHandler(makeOpts({ pageRoutes: [route], isDev: true }));
+    const request = new Request("http://localhost/only-generated-dev-miss", {
+      headers: {
+        [PRERENDER_REVALIDATE_HEADER]: getRevalidateSecret(),
+        [PRERENDER_REVALIDATE_ONLY_GENERATED_HEADER]: "1",
+      },
+    });
+
+    const response = await handler(request, "/only-generated-dev-miss", null, null, null);
+
+    expect(response.status).toBe(404);
+    expect(await response.text()).toBe("This page could not be found");
+    expect(response.headers.get("x-nextjs-cache")).toBe("REVALIDATED");
+    expect(response.headers.get("cache-control")).toBeNull();
+  });
+
+  // A cached page reaches pages-handler.ts's development `no-store` like a
+  // rendered one; a cached redirect result leaves before it.
+  it("sends no-store for a cached page and keeps a cached redirect's policy in development", async () => {
+    setCdnCacheAdapter(new DefaultCdnCacheAdapter());
+    await isrSet(
+      pagesIsrCacheKey("/dev-cached-page", "test-build-id"),
+      {
+        kind: "PAGES",
+        html: "<p>cached</p>",
+        pageData: { pageProps: {} },
+        headers: undefined,
+        status: 200,
+      },
+      { cacheControl: { revalidate: 3600 } },
+    );
+    await isrSet(
+      pagesIsrCacheKey("/dev-cached-redirect", "test-build-id"),
+      {
+        kind: "REDIRECT",
+        props: { pageProps: { __N_REDIRECT: "/elsewhere", __N_REDIRECT_STATUS: 307 } },
+      },
+      { cacheControl: { revalidate: 3600 } },
+    );
+    const getStaticProps = async () => ({ props: {}, revalidate: 3600 });
+    const handler = createPagesPageHandler(
+      makeOpts({
+        isDev: true,
+        pageRoutes: [
+          makeRoute("/dev-cached-page", makePageModule({ getStaticProps })),
+          makeRoute("/dev-cached-redirect", makePageModule({ getStaticProps })),
+        ],
+      }),
+    );
+
+    const page = await handler(
+      new Request("http://localhost/dev-cached-page"),
+      "/dev-cached-page",
+      null,
+      null,
+      null,
+    );
+    expect(page.headers.get("x-vinext-cache")).toBe("HIT");
+    expect(await page.text()).toBe("<p>cached</p>");
+    expect(page.headers.get("cache-control")).toBe("no-store");
+
+    const redirect = await handler(
+      new Request("http://localhost/dev-cached-redirect"),
+      "/dev-cached-redirect",
+      null,
+      null,
+      null,
+    );
+    expect(redirect.status).toBe(307);
+    expect(redirect.headers.get("location")).toBe("/elsewhere");
+    expect(redirect.headers.get("cache-control")).toBe("s-maxage=3600, stale-while-revalidate");
+  });
+
+  // The 404 a getServerSideProps `notFound` result renders gets the
+  // development `no-store`, unless the 404 page's own hook ended the response:
+  // that one keeps the policy the handler gave it before (a known limitation).
+  it("leaves a 404 the 404 page's hook ended without the development no-store", async () => {
+    const notFoundPage = Object.assign(() => null, {
+      getInitialProps: ({ res }: { res: { end(body: string): void } }) => {
+        res.end("ended by the 404 page");
+        return {};
+      },
+    });
+    const source = makeRoute(
+      "/dev-gssp-not-found",
+      makePageModule({ getServerSideProps: async () => ({ notFound: true }) }),
+    );
+    const render = (notFoundRoute: PageRoute) =>
+      createPagesPageHandler(makeOpts({ isDev: true, pageRoutes: [source, notFoundRoute] }))(
+        new Request("http://localhost/dev-gssp-not-found"),
+        "/dev-gssp-not-found",
+        null,
+        null,
+        null,
+      );
+
+    const ended = await render(makeRoute("/404", { default: notFoundPage }));
+    expect(await ended.text()).toBe("ended by the 404 page");
+    expect(ended.status).toBe(404);
+    expect(ended.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+
+    const rendered = await render(makeRoute("/404"));
+    await rendered.text();
+    expect(rendered.status).toBe(404);
+    expect(rendered.headers.get("cache-control")).toBe("no-store");
+  });
+
+  // A custom /404 whose getStaticProps returns a redirect leaves
+  // pages-handler.ts before its development `no-store`, whether a route miss
+  // or a source page's `notFound` result rendered it.
+  it("keeps a custom 404 redirect's own policy in development", async () => {
+    const notFoundRoute = makeRoute(
+      "/404",
+      makePageModule({
+        getStaticProps: async () => ({ redirect: { destination: "/target", permanent: false } }),
+      }),
+    );
+    const source = makeRoute(
+      "/dev-gssp-not-found",
+      makePageModule({ getServerSideProps: async () => ({ notFound: true }) }),
+    );
+    const handler = createPagesPageHandler(
+      makeOpts({ isDev: true, pageRoutes: [source, notFoundRoute] }),
+    );
+
+    for (const pathname of ["/dev-route-miss", "/dev-gssp-not-found"]) {
+      const response = await handler(
+        new Request(`http://localhost${pathname}`),
+        pathname,
+        null,
+        null,
+        null,
+      );
+      await response.text();
+      expect(response.status).toBe(307);
+      expect(response.headers.get("location")).toBe("/target");
+      expect(response.headers.get("cache-control")).toBe(
+        "private, no-cache, no-store, max-age=0, must-revalidate",
+      );
+    }
+  });
 });
 
 describe("createPagesPageHandler — percent-encoded pathname cache tags", () => {
@@ -620,7 +924,14 @@ describe("createPagesPageHandler — percent-encoded pathname cache tags", () =>
 
   function makeUsersHandler(getStaticProps: () => Promise<Record<string, unknown>>) {
     const usersRoute: PageRoute = {
-      ...makeRoute("/users/:handle", makePageModule({ getStaticProps })),
+      ...makeRoute(
+        "/users/:handle",
+        makePageModule({
+          getStaticProps,
+          // A dynamic getStaticProps page needs getStaticPaths.
+          getStaticPaths: async () => ({ paths: [], fallback: "blocking" }),
+        }),
+      ),
       params: ["handle"],
     };
     const notFoundRoute = makeRoute(
@@ -764,6 +1075,27 @@ describe("createPagesPageHandler — status pages", () => {
     const res = await handler(makeRequest(pattern), pattern, null, null, null);
     expect(res.status).toBe(status);
   });
+
+  // The request pipeline passes the RSC classification made before middleware
+  // when middleware's override removed `RSC`, as Next.js's /404 check reads
+  // the `isRSCRequest` metadata stored before middleware.
+  it.each([
+    [undefined, "text/plain; charset=utf-8"],
+    [true, "text/html"],
+  ])(
+    "classifies a /404 subresource request with isRscRequest %s",
+    async (isRscRequest, contentType) => {
+      const handler = createPagesPageHandler(makeOpts({ pageRoutes: [makeRoute("/404")] }));
+      const request = new Request("http://localhost/404", {
+        headers: { "Sec-Fetch-Dest": "image" },
+      });
+      const res = await handler(request, "/404", null, null, { isRscRequest });
+      // Canary sets 404 on a direct /404 only under `!isRSCRequest`
+      // (base-server.ts), so only the plain-text case pins the status.
+      if (!isRscRequest) expect(res.status).toBe(404);
+      expect(res.headers.get("content-type")).toContain(contentType);
+    },
+  );
 
   // Next.js only seeds the status page's res, so a status `_app` sets wins.
   it.each(["/404", "/500"])("keeps a status _app sets on a direct %s request", async (pattern) => {
@@ -970,6 +1302,44 @@ describe("createPagesPageHandler — _next/data", () => {
 
     expect(response.headers.getSetCookie()).toEqual(stagedHeaders.getSetCookie());
   });
+
+  // The hybrid App/Pages bridge returns this response as is when no middleware
+  // ran, so a payload dropped for a bodyless status must not keep the framing
+  // headers getServerSideProps set, or a Node client waits for those bytes.
+  it.each([
+    ["props", {}],
+    ["redirect", { redirect: { destination: "/", permanent: false } }],
+  ])(
+    "drops gSSP framing headers with the body of a bodyless %s data response",
+    async (_kind, result) => {
+      const route = makeRoute(
+        "/about",
+        makePageModule({
+          getServerSideProps: async ({
+            res,
+          }: {
+            res: { statusCode: number; setHeader(name: string, value: string): void };
+          }) => {
+            res.statusCode = 205;
+            res.setHeader("Content-Length", "7");
+            res.setHeader("Content-Encoding", "gzip");
+            res.setHeader("Transfer-Encoding", "chunked");
+            return "redirect" in result ? result : { props: {} };
+          },
+        }),
+      );
+      const handler = createPagesPageHandler(makeOpts({ pageRoutes: [route] }));
+      const dataUrl = "/_next/data/test-build-id/about.json";
+      const response = await handler(makeRequest(dataUrl), dataUrl, null, null, null);
+
+      expect(response.status).toBe(205);
+      expect(response.body).toBeNull();
+      expect(response.headers.get("content-type")).toContain("application/json");
+      expect(response.headers.get("content-length")).toBeNull();
+      expect(response.headers.get("content-encoding")).toBeNull();
+      expect(response.headers.get("transfer-encoding")).toBeNull();
+    },
+  );
 
   it("returns 404 JSON for _next/data with wrong buildId", async () => {
     const handler = createPagesPageHandler(makeOpts());
@@ -1628,6 +1998,89 @@ describe("createPagesPageHandler — 405 method check", () => {
     expect(res.status).not.toBe(405);
     // Must not be 405 Allow header either
     expect(res.headers.get("Allow")).toBeNull();
+  });
+
+  // Next.js answers 405 only for a getStaticProps page (base-server.ts
+  // `isSSG`); render.tsx throws the usage error of any other page first.
+  it("throws the getStaticPaths usage error before the 405 for a page without getStaticProps", async () => {
+    const routes = [
+      makeRoute(
+        "/:slug",
+        makePageModule({ getStaticPaths: async () => ({ paths: [], fallback: false }) }),
+      ),
+    ];
+    const handler = createPagesPageHandler(
+      makeOpts({
+        pageRoutes: routes,
+        matchRoute: (_url, r) => ({ route: r[0], params: { slug: "hello" } }),
+      }),
+    );
+    const res = await handler(makeRequest("/hello", "POST"), "/hello", null, null, null);
+    expect(res.status).toBe(500);
+    expect(res.headers.get("Allow")).toBeNull();
+  });
+
+  // Next.js's edge SSR template passes neither getStaticProps nor
+  // getStaticPaths to the render (build/templates/edge-ssr.ts), so an edge
+  // page never throws the usage errors on request.
+  it("renders an edge page whose data methods the render would reject", async () => {
+    const edgeConfig = { runtime: "experimental-edge" };
+    const routes = [
+      makeRoute(
+        "/:slug",
+        makePageModule({
+          config: edgeConfig,
+          getStaticPaths: async () => ({ paths: ["/hello"], fallback: false }),
+        }),
+      ),
+      makeRoute(
+        "/edge-ssg",
+        makePageModule({
+          config: edgeConfig,
+          getStaticPaths: async () => ({ paths: [], fallback: false }),
+          getStaticProps: async () => ({ props: {} }),
+        }),
+      ),
+    ];
+    const handler = createPagesPageHandler(
+      makeOpts({
+        pageRoutes: routes,
+        matchRoute: (url, r) => {
+          const pathname = url.split("?")[0];
+          const route = r.find((rt) => rt.pattern === pathname);
+          const params: Record<string, string> = route ? {} : { slug: pathname.slice(1) };
+          return { route: route ?? r[0], params };
+        },
+      }),
+    );
+    for (const pathname of ["/hello", "/edge-ssg"]) {
+      const res = await handler(makeRequest(pathname), pathname, null, null, null);
+      expect(res.status).toBe(200);
+      expect(await res.text()).not.toContain("getStaticPaths");
+    }
+  });
+
+  it("returns 405 before the getStaticPaths usage error for a getStaticProps page", async () => {
+    const routes = [
+      makeRoute(
+        "/about",
+        makePageModule({
+          getStaticPaths: async () => ({ paths: [], fallback: false }),
+          getStaticProps: async () => ({ props: {} }),
+        }),
+      ),
+    ];
+    const handler = createPagesPageHandler(
+      makeOpts({
+        pageRoutes: routes,
+        matchRoute: (url, r) => {
+          const route = r.find((rt) => rt.pattern === url.split("?")[0]);
+          return route ? { route, params: {} } : null;
+        },
+      }),
+    );
+    const res = await handler(makeRequest("/about", "POST"), "/about", null, null, null);
+    expect(res.status).toBe(405);
   });
 
   it("does not 405 on /404 pattern (error pages are exempt)", async () => {

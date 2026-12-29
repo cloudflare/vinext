@@ -9,14 +9,18 @@
  * generators return after the deploy.
  * Runs the built Worker in workerd (wrangler's unstable_startWorker).
  */
-import fs from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { createBuilder } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { runPrerender } from "../packages/vinext/src/build/run-prerender.js";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, startWorkerdWorker, type WorkerdWorker } from "./helpers.js";
+import {
+  createIsolatedFixture,
+  startWorkerdWorker,
+  type WorkerdWorker,
+  removeIsolatedFixture,
+} from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/cf-static-export");
 const TRAILING_SLASH_FIXTURE_DIR = path.resolve(
@@ -71,7 +75,7 @@ describe("static export on Workers: unmatched URLs", () => {
 
   afterAll(async () => {
     await worker?.teardown();
-    if (root) await fs.rm(root, { recursive: true, force: true });
+    if (root) await removeIsolatedFixture(root);
   });
 
   it("serves the exported pages", async () => {
@@ -135,7 +139,7 @@ describe("static export on Workers: trailingSlash", () => {
 
   afterAll(async () => {
     await worker?.teardown();
-    if (root) await fs.rm(root, { recursive: true, force: true });
+    if (root) await removeIsolatedFixture(root);
   });
 
   it("serves an exported dynamic page at its trailing-slash URL", async () => {

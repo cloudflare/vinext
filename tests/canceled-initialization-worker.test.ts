@@ -16,7 +16,12 @@ import { pathToFileURL } from "node:url";
 import { createBuilder } from "vite";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, startWorkerdWorker, type WorkerdWorker } from "./helpers.js";
+import {
+  createIsolatedFixture,
+  startWorkerdWorker,
+  type WorkerdWorker,
+  removeIsolatedFixture,
+} from "./helpers.js";
 
 const CF_APP_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/cf-app-basic");
 const CLOUDFLARE_NODE_MODULES = path.join(CF_APP_FIXTURE_DIR, "node_modules");
@@ -153,7 +158,7 @@ function describeCanceledSharedWork(
     });
 
     afterAll(async () => {
-      if (root) await fs.rm(root, { recursive: true, force: true });
+      if (root) await removeIsolatedFixture(root);
     });
 
     it("serves the next request after the one that started the shared work is canceled", async () => {

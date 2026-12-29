@@ -354,7 +354,7 @@ export default function Page() {
       }),
     );
     expect(responses.some((response) => response.status === 200)).toBe(true);
-    expect(responses.every((response) => response.status === 200 || response.status === 404)).toBe(
+    expect(responses.every((response) => response.status === 200 || response.status === 409)).toBe(
       true,
     );
     for (const response of responses) {
@@ -386,7 +386,9 @@ export default function Page() {
 
   it("fails closed for unknown action ids", async () => {
     const response = await handler(actionRequest("/", "000000000000#missing", []));
-    expect(response.status).toBe(404);
+    // A well-formed id that isn't in this build is unavailable: 409.
+    expect(response.status).toBe(409);
+    expect(response.headers.get("x-nextjs-action-not-found")).toBe("1");
   });
 
   it("forwards dynamic-route owners through middleware using a concrete pathname", async () => {
@@ -408,7 +410,7 @@ export default function Page() {
   it("stops recursive forwarding after an owner-route middleware rewrite", async () => {
     const loopActionId = findActionId(builtSource, "$$hoist_0_loopAction");
     const response = await handler(actionRequest("/", loopActionId, []));
-    expect([200, 404]).toContain(response.status);
+    expect([200, 409]).toContain(response.status);
     expect(await response.text()).not.toContain("LOOP_ACTION_EXECUTED");
   });
 });

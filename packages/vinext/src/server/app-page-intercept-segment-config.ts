@@ -10,7 +10,11 @@ import {
   resolveAppPageStaticGenerationRuntime,
 } from "./app-segment-config.js";
 import { SIBLING_PAGE_INTERCEPT_SLOT_KEY } from "./app-rsc-route-matching.js";
-import { withoutInterceptionMarker } from "../routing/route-pattern.js";
+import {
+  routePattern as filesystemRoutePattern,
+  withoutInterceptionMarker,
+} from "../routing/route-pattern.js";
+import { isInvisibleSegment } from "../routing/utils.js";
 import { compareFolderNames } from "../utils/compare.js";
 import {
   resolveAppPageGenerateStaticParamsSources,
@@ -81,6 +85,39 @@ export type AppPageInterceptSegmentConfig = {
   /** The `revalidate` of the interception's own tree, which its params check reads. */
   staticParamsRevalidateSeconds: number | null;
 };
+
+/**
+ * The interception's route as Next.js names it in errors, or null without its
+ * page's directories. Next.js renders an interception as its own page, named
+ * by normalizeAppPath from that page's path: without groups and slots, with
+ * the marker (`app/feed/@modal/(.)photos/[id]/page` is `/feed/(.)photos/[id]`).
+ * The route graph's branch segments drop the marker, so this reads the page's
+ * own directories, with escaped underscores restored as Next.js's
+ * normalizeAppPageEntryPathname restores them (`%5Fsites` is `_sites`), and
+ * nothing else decoded.
+ */
+export function appPageInterceptRouteName(
+  sourcePageSegments: readonly string[] | null | undefined,
+): string | null {
+  if (!sourcePageSegments) return null;
+  const visible = sourcePageSegments.filter((segment) => !isInvisibleSegment(segment));
+  return `/${visible.join("/")}`.replace(/%5F/g, "_");
+}
+
+/**
+ * The route Next.js names an interception's work store, and so its errors:
+ * its page's path as normalizeAppPath gives it, without groups and slots,
+ * with the interception marker (`/feed/(.)photos/[id]`). Next.js's
+ * createWorkStore() names it `normalizeAppPath(page)`, which keeps an escaped
+ * underscore as written (`/%5Ffeed/(.)photos/[id]`).
+ */
+export function appPageInterceptRoutePattern(
+  config: Pick<AppPageInterceptSegmentConfig, "routeSegments">,
+): string {
+  return filesystemRoutePattern(
+    config.routeSegments.filter((segment) => !isInvisibleSegment(segment)).join("/"),
+  );
+}
 
 /**
  * Next.js renders an interception as its own route, whose loader tree holds

@@ -27,10 +27,14 @@ import {
 } from "../packages/vinext/src/server/cache-proof.js";
 import {
   APP_RSC_RENDER_MODE_PREFETCH_DYNAMIC_SHELL,
+  APP_RSC_RENDER_MODE_PREFETCH_EMPTY,
   APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
 } from "../packages/vinext/src/server/app-rsc-render-mode.js";
-import { after } from "../packages/vinext/src/shims/server.js";
+import { after, connection } from "../packages/vinext/src/shims/server.js";
+import { registerCachedFunction } from "../packages/vinext/src/shims/cache-runtime.js";
 import { getRootParam } from "../packages/vinext/src/shims/root-params.js";
+import { getCacheScopeRoute } from "../packages/vinext/src/shims/internal/headers-state.js";
+import { AppRouterScrollLeaf } from "../packages/vinext/src/shims/app-router-scroll.js";
 import { validateAppPageRouteDynamicParams } from "../packages/vinext/src/server/app-page-request.js";
 import type { AppPageMiddlewareContext } from "../packages/vinext/src/server/app-page-response.js";
 import type { AppPagePreparedRouteHead } from "../packages/vinext/src/server/app-page-head.js";
@@ -76,9 +80,11 @@ import {
   VINEXT_DYNAMIC_STALE_TIME_HEADER,
   VINEXT_INTERCEPTION_ID_HEADER,
   VINEXT_MOUNTED_LAYOUTS_HEADER,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_ROUTE_MISS_HEADER,
   VINEXT_RSC_REDIRECT_HEADER,
 } from "../packages/vinext/src/server/headers.js";
+import { createMissingDefaultExportError } from "../packages/vinext/src/server/app-segment-default-export.js";
 import {
   hasFrameworkLinkHeaders,
   markFrameworkLinkHeaders,
@@ -285,6 +291,9 @@ async function renderReactNodeText(node: unknown): Promise<string> {
   if (
     node.type === React.Fragment ||
     node.type === React.Suspense ||
+    // A "use client" wrapper: Flight serializes it as a client reference and
+    // renders its server children, never the component itself.
+    node.type === AppRouterScrollLeaf ||
     typeof node.type === "string"
   ) {
     return renderReactNodeText(node.props.children);
@@ -1343,6 +1352,57 @@ describe("app page dispatch", () => {
     expect(buildPageElement.mock.calls[0]?.[4]).toMatchObject({
       serveStreamingMetadata: true,
     });
+  });
+
+  // A production render checks segment default exports only when it may be
+  // stored (buildAppPageElements), so the page's tree gets the cache decision
+  // itself: isUncacheableRender is false for every production PPR render.
+  it.each([
+    { name: "a production static route", overrides: { isProduction: true }, expected: true },
+    {
+      name: "a production PPR progressive action's rerender",
+      overrides: {
+        isProduction: true,
+        isProgressiveActionRender: true,
+        pprRuntime: appPagePprRuntime,
+      },
+      expected: false,
+    },
+    {
+      name: "a production progressive action's rerender",
+      overrides: { isProduction: true, isProgressiveActionRender: true },
+      expected: false,
+    },
+    {
+      name: "a dynamic route without generateStaticParams",
+      overrides: { isProduction: true, route: createRoute({ isDynamic: true }) },
+      expected: false,
+    },
+    // A mounted-slots RSC variant is never read or stored.
+    {
+      name: "a production mounted-slot navigation",
+      overrides: { isProduction: true, isRscRequest: true, mountedSlotsHeader: "slot:modal:/" },
+      expected: false,
+    },
+    {
+      name: "a production RSC navigation",
+      overrides: { isProduction: true, isRscRequest: true },
+      expected: true,
+    },
+  ])("tells $name's tree whether it may be stored: $expected", async ({ overrides, expected }) => {
+    const buildPageElement = vi.fn<DispatchOptions["buildPageElement"]>(async () =>
+      React.createElement("main", null, "page"),
+    );
+    const { options } = createDispatchOptions({
+      ...overrides,
+      buildPageElement,
+      revalidateSeconds: 60,
+    });
+
+    const response = await dispatchAppPage(options);
+    await response.text();
+
+    expect(buildPageElement.mock.calls[0]?.[4]?.isStorableRender).toBe(expected);
   });
 
   // Only a render that can never be stored may skip the layouts a navigation's
@@ -3643,6 +3703,9 @@ describe("app page dispatch", () => {
     let renderState: unknown = null;
     const renderHttpAccessFallbackPage = vi.fn(async () => {
       renderState = {
+        // Cache-scope errors in the root not-found name Next.js's `/_not-found`
+        // page, not the rejected one.
+        cacheScopeRoute: getCacheScopeRoute(),
         navigationParams: navigationContext.params,
         lang: await getRootParam("lang"),
       };
@@ -3673,7 +3736,11 @@ describe("app page dispatch", () => {
     });
     options.renderHttpAccessFallbackPage = renderHttpAccessFallbackPage;
 
-    const requestContext = createRequestContext({ rootParams: { lang: "fr" } });
+    // The handler records the matched route before dispatch.
+    const requestContext = createRequestContext({
+      rootParams: { lang: "fr" },
+      routePattern: "/posts/:slug",
+    });
     const response = await runWithRequestContext(requestContext, () =>
       dispatchAppPage({ ...options, dynamicParamsConfig: false }),
     );
@@ -3687,7 +3754,11 @@ describe("app page dispatch", () => {
       { matchedParams: {}, routeMiss: true },
       options.middlewareContext,
     );
-    expect(renderState).toEqual({ navigationParams: {}, lang: undefined });
+    expect(renderState).toEqual({
+      cacheScopeRoute: "/_not-found",
+      navigationParams: {},
+      lang: undefined,
+    });
     expect(response.headers.get("cache-control")).toBe(
       "private, no-cache, no-store, max-age=0, must-revalidate",
     );
@@ -4432,6 +4503,175 @@ describe("app page dispatch", () => {
       pathname: "/photos/123",
       searchParams: new URLSearchParams("from=feed"),
     });
+  });
+
+  it("names the intercepting route in cache-scope errors of an intercepted render", async () => {
+    // Next.js renders app/feed/@modal/(.)photos/[id]/page.tsx as its own page,
+    // and its work store names it as normalizeAppPath does.
+    let renderCacheScopeRoute: string | undefined;
+    const { options } = createDispatchOptions({
+      async buildPageElement(route) {
+        renderCacheScopeRoute = getCacheScopeRoute();
+        return route.pattern;
+      },
+      cleanPathname: "/photos/123",
+      findIntercept: () => ({
+        interceptBranchSegments: ["(.)photos", "[id]"],
+        matchedParams: { id: "123" },
+        page: { default: "modal-page" },
+        slotKey: "modal@app/feed/@modal",
+        sourceRouteIndex: 1,
+      }),
+      getSourceRoute: (sourceRouteIndex) =>
+        sourceRouteIndex === 1
+          ? createRoute({ params: [], pattern: "/feed", routeSegments: ["feed"] })
+          : undefined,
+      isRscRequest: true,
+      renderToReadableStream(element) {
+        return createStream([typeof element === "string" ? element : "unexpected-element"]);
+      },
+      route: createRoute({
+        isDynamic: true,
+        params: ["id"],
+        pattern: "/photos/[id]",
+        routeSegments: ["photos", "[id]"],
+      }),
+    });
+
+    // The handler records the matched target before dispatch.
+    const response = await runWithRequestContext(
+      createRequestContext({ routePattern: "/photos/:id" }),
+      () => dispatchAppPage(options),
+    );
+
+    await expect(response.text()).resolves.toBe("/feed");
+    expect(renderCacheScopeRoute).toBe("/feed/(.)photos/[id]");
+  });
+
+  it("keeps escaped underscores in the intercepting route cache-scope errors name", async () => {
+    // app/%5Ffeed/@modal/(.)photos/[id%41]/page.tsx: Next.js names the work
+    // store normalizeAppPath(page) (work-store.ts), which decodes nothing.
+    let renderCacheScopeRoute: string | undefined;
+    const { options } = createDispatchOptions({
+      async buildPageElement(route) {
+        renderCacheScopeRoute = getCacheScopeRoute();
+        return route.pattern;
+      },
+      cleanPathname: "/photos/123",
+      findIntercept: () => ({
+        interceptBranchSegments: ["(.)photos", "[id%41]"],
+        matchedParams: { "id%41": "123" },
+        page: { default: "modal-page" },
+        slotKey: "modal@app/%5Ffeed/@modal",
+        sourceRouteIndex: 1,
+      }),
+      getSourceRoute: (sourceRouteIndex) =>
+        sourceRouteIndex === 1
+          ? createRoute({ params: [], pattern: "/_feed", routeSegments: ["%5Ffeed"] })
+          : undefined,
+      isRscRequest: true,
+      renderToReadableStream(element) {
+        return createStream([typeof element === "string" ? element : "unexpected-element"]);
+      },
+      route: createRoute({
+        isDynamic: true,
+        params: ["id"],
+        pattern: "/photos/[id]",
+        routeSegments: ["photos", "[id]"],
+      }),
+    });
+
+    const response = await runWithRequestContext(
+      createRequestContext({ routePattern: "/photos/:id" }),
+      () => dispatchAppPage(options),
+    );
+
+    await expect(response.text()).resolves.toBe("/_feed");
+    expect(renderCacheScopeRoute).toBe("/%5Ffeed/(.)photos/[id%41]");
+  });
+
+  it("names the intercepting route in cache-scope errors of an interception of the matched route and its regeneration", async () => {
+    // app/shots/[id] beside app/shots/@modal/(.)[id], from /shots/1 to /shots/2:
+    // Next.js renders the interception as its own page, /shots/(.)[id].
+    const route = createRoute({
+      isDynamic: true,
+      layouts: [{ default: () => null }],
+      layoutTreePositions: [1],
+      params: ["id"],
+      pattern: "/shots/[id]",
+      routeSegments: ["shots", "[id]"],
+      slots: {
+        "modal@app/shots/@modal": { layoutIndex: 0, name: "modal", ownerTreePosition: 1 },
+      },
+    });
+    const renderCacheScopeRoutes: (string | undefined)[] = [];
+    let scheduledRender: unknown = null;
+    const { options } = createDispatchOptions({
+      async buildPageElement(renderedRoute) {
+        renderCacheScopeRoutes.push(getCacheScopeRoute());
+        return renderedRoute.pattern;
+      },
+      cleanPathname: "/shots/2",
+      findIntercept: () => ({
+        interceptBranchSegments: ["(.)[id]"],
+        matchedParams: { id: "2" },
+        page: { default: "modal-page", generateStaticParams: async () => [{ id: "2" }] },
+        slotKey: "modal@app/shots/@modal",
+        sourceRouteIndex: 0,
+      }),
+      getSourceRoute: (sourceRouteIndex) => (sourceRouteIndex === 0 ? route : undefined),
+      interceptionContext: "/shots/1",
+      isRscRequest: true,
+      params: { id: "2" },
+      renderToReadableStream(element) {
+        return createStream([typeof element === "string" ? element : "unexpected-element"]);
+      },
+      route,
+    });
+
+    // The handler records the matched route before dispatch.
+    const live = await runWithRequestContext(
+      createRequestContext({ routePattern: "/shots/:id" }),
+      () => dispatchAppPage(options),
+    );
+    await expect(live.text()).resolves.toBe("/shots/[id]");
+    expect(renderCacheScopeRoutes).toEqual(["/shots/(.)[id]"]);
+
+    // A stale entry regenerates in a context of its own.
+    renderCacheScopeRoutes.length = 0;
+    const stale = await dispatchAppPage({
+      ...options,
+      hasGenerateStaticParams: true,
+      isProduction: true,
+      isrGet: vi.fn(async () =>
+        buildISRCacheEntry(
+          buildCachedAppPageValue("", new TextEncoder().encode("stale-flight").buffer),
+          true,
+        ),
+      ),
+      loadSsrHandler: async () => ({
+        async handleSsr(_rscStream, _navigationContext, _fontData, captureOptions) {
+          if (captureOptions?.capturedRscDataRef) {
+            captureOptions.capturedRscDataRef.value = Promise.resolve(
+              new TextEncoder().encode("fresh-flight").buffer,
+            );
+          }
+          void captureOptions?.sideStream?.cancel().catch(() => {});
+          return createStream(["<html>fresh</html>"]);
+        },
+      }),
+      revalidateSeconds: 60,
+      scheduleBackgroundRegeneration(_key, renderFn) {
+        scheduledRender = renderFn;
+      },
+    });
+    await stale.text();
+    if (typeof scheduledRender !== "function") {
+      throw new Error("expected the stale entry to schedule regeneration");
+    }
+    expect(renderCacheScopeRoutes).toEqual([]);
+    await scheduledRender();
+    expect(renderCacheScopeRoutes).toEqual(["/shots/(.)[id]"]);
   });
 
   it("sends the never-cache header on intercepted RSC of an interception that can't be static", async () => {
@@ -6251,6 +6491,59 @@ describe("app page dispatch", () => {
     expect(isrSet).not.toHaveBeenCalled();
   });
 
+  // A route-tree or loading-shell prefetch stops short of the page, as
+  // Next.js's walkTreeWithFlightRouterState() does, so the interception's
+  // page without a default export doesn't fail it.
+  it.each([
+    ["route-tree", APP_RSC_RENDER_MODE_PREFETCH_EMPTY],
+    ["loading-shell", APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL],
+  ] as const)(
+    "renders a %s prefetch of a sibling interception whose page has no default export",
+    async (_name, renderMode) => {
+      const buildPageElement = vi.fn(async (route: TestRoute) => route.pattern);
+      const { options } = createDispatchOptions({
+        buildPageElement,
+        cleanPathname: "/shots/123",
+        findIntercept: () => ({
+          interceptBranchSegments: ["[id]"],
+          matchedParams: { id: "123" },
+          page: {},
+          slotKey: SIBLING_PAGE_INTERCEPT_SLOT_KEY,
+          sourcePageSegments: ["shots", "(.)[id]"],
+          sourceRouteIndex: 1,
+        }),
+        getSourceRoute(sourceRouteIndex) {
+          return sourceRouteIndex === 1
+            ? createRoute({
+                layouts: [{ default: () => null }],
+                layoutTreePositions: [0],
+                params: [],
+                pattern: "/shots",
+                routeSegments: ["shots"],
+              })
+            : undefined;
+        },
+        isProduction: true,
+        isRscRequest: true,
+        renderMode,
+        renderToReadableStream(element) {
+          return createStream([typeof element === "string" ? element : "unexpected-element"]);
+        },
+        route: createRoute({
+          isDynamic: true,
+          params: ["id"],
+          pattern: "/shots/[id]",
+          routeSegments: ["shots", "[id]"],
+        }),
+      });
+      const response = await dispatchAppPage(options);
+
+      expect(response.status).toBe(200);
+      await expect(response.text()).resolves.toBe("/shots");
+      expect(buildPageElement).toHaveBeenCalledOnce();
+    },
+  );
+
   it("renders an interception from its own matched route under the interception's config", async () => {
     // app/shots/[id]/page.tsx beside app/shots/@modal/(.)[id]/page.tsx, from
     // /shots/1 to /shots/2: the interception's source is the matched route.
@@ -6460,6 +6753,64 @@ describe("app page dispatch", () => {
         ),
       ).toBe(true);
     }
+  });
+
+  it("names the route in cache-scope errors during stale regeneration, as Next.js does", async () => {
+    // Next.js restores the route's work store for the regeneration, so its
+    // cache-scope errors name the route: use-cache-messages.ts.
+    const connectInCache = registerCachedFunction(async () => {
+      await connection();
+      return "connected";
+    }, "test:page-regeneration-connection");
+    const messages: string[] = [];
+    let scheduledRender: unknown = null;
+    const { options } = createDispatchOptions({
+      buildPageElement: async () => {
+        messages.push(
+          await connectInCache().then(
+            () => "stored",
+            (error: Error) => error.message,
+          ),
+        );
+        return React.createElement("main", null, "page");
+      },
+      isProduction: true,
+      isrGet: vi.fn(async () =>
+        buildISRCacheEntry(
+          buildCachedAppPageValue(
+            "<html>stale</html>",
+            new TextEncoder().encode("stale-flight").buffer,
+          ),
+          true,
+        ),
+      ),
+      loadSsrHandler: async () => ({
+        async handleSsr(_rscStream, _navigationContext, _fontData, captureOptions) {
+          if (captureOptions?.capturedRscDataRef) {
+            captureOptions.capturedRscDataRef.value = Promise.resolve(
+              new TextEncoder().encode("fresh-flight").buffer,
+            );
+          }
+          void captureOptions?.sideStream?.cancel().catch(() => {});
+          return createStream(["<html>fresh</html>"]);
+        },
+      }),
+      revalidateSeconds: 60,
+      scheduleBackgroundRegeneration(_key, renderFn) {
+        scheduledRender = renderFn;
+      },
+    });
+
+    const response = await dispatchAppPage(options);
+    await response.text();
+    if (typeof scheduledRender !== "function") {
+      throw new Error("expected the stale entry to schedule regeneration");
+    }
+    expect(messages).toEqual([]);
+    await scheduledRender();
+    expect(messages).toEqual([
+      'Route "/posts/[slug]": `connection()` can\'t be called inside `"use cache"` because cached functions may run during prerendering, without an incoming request. Call it outside the cached function.\nLearn more: https://nextjs.org/docs/messages/next-request-in-use-cache',
+    ]);
   });
 
   // app/shots/[id]/page.tsx is force-static with revalidate = 3600;
@@ -7317,6 +7668,8 @@ describe("app page dispatch", () => {
       {
         isForceStatic: false,
         isUncacheableRender: true,
+        // A direct interception response is never stored.
+        isStorableRender: false,
         routeTreeOnlyPrefetchShell: true,
         observeMetadataSearchParamsAccess: true,
         observePageSearchParamsAccess: true,
@@ -7448,6 +7801,82 @@ describe("app page dispatch", () => {
       expect(buildPageElement.mock.calls[0]?.[4]?.routeTreeOnlyPrefetchShell).toBe(expected);
     },
   );
+
+  // Next.js patch-fetch: "when stale and is revalidating we wait for fresh
+  // data so the revalidated entry has the updated data"
+  // (`workStore.isStaticGeneration && entry.isStale` → foreground refetch).
+  // Runtime ISR regeneration is static generation, so a stale fetch must be
+  // refreshed in the foreground, not only during `vinext build` (#2685).
+  it("runtime ISR regeneration refetches stale fetch entries in the foreground (#2685)", async () => {
+    vi.stubEnv("VINEXT_PRERENDER", "");
+    let hits = 0;
+    const server = createServer((_request, response) => {
+      hits += 1;
+      response.end(`fresh-${hits}`);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/data`;
+    const { getDataCacheHandler, setCacheHandler } =
+      await import("../packages/vinext/src/shims/cache-handler.js");
+    const previousHandler = getDataCacheHandler();
+    setCacheHandler({
+      async get(_key, ctx) {
+        if (ctx?.kind !== "FETCH") return null;
+        return {
+          lastModified: Date.now() - 120_000,
+          cacheState: "stale",
+          value: {
+            kind: "FETCH",
+            data: { headers: {}, body: Buffer.from("stale-data").toString("base64"), url },
+            revalidate: 60,
+          },
+        };
+      },
+      async set() {},
+      async revalidateTag() {},
+    });
+    try {
+      let scheduledRender: (() => Promise<void>) | null = null;
+      let fetchedInRegeneration: string | null = null;
+      const { options } = createDispatchOptions({
+        async buildPageElement() {
+          fetchedInRegeneration = await (await fetch(url, { next: { revalidate: 60 } })).text();
+          return React.createElement("main", null, fetchedInRegeneration);
+        },
+        isProduction: true,
+        isrGet: vi.fn(async () =>
+          buildISRCacheEntry(buildCachedAppPageValue("<html>stale</html>"), true),
+        ),
+        loadSsrHandler: async () => ({
+          async handleSsr(_rscStream, _navigationContext, _fontData, captureOptions) {
+            if (captureOptions?.capturedRscDataRef) {
+              captureOptions.capturedRscDataRef.value = Promise.resolve(
+                new TextEncoder().encode("fresh-flight").buffer,
+              );
+            }
+            void captureOptions?.sideStream?.cancel().catch(() => {});
+            return createStream(["<html>fresh</html>"]);
+          },
+        }),
+        revalidateSeconds: 60,
+        scheduleBackgroundRegeneration(_key, renderFn) {
+          scheduledRender = renderFn;
+        },
+      });
+
+      const response = await dispatchAppPage(options);
+      await response.text();
+      expect(response.headers.get("x-vinext-cache")).toBe("STALE");
+      expect(scheduledRender).not.toBeNull();
+      await scheduledRender!();
+
+      // The regenerated artifact must embed the fresh response, as in Next.js.
+      expect(fetchedInRegeneration).toBe("fresh-1");
+    } finally {
+      setCacheHandler(previousHandler);
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
 
   it("regenerates stale HTML cache entries with waitForAllReady so suspense fallbacks never leak into the cache", async () => {
     // Stale-while-revalidate regeneration must await React's `allReady` before
@@ -7775,6 +8204,72 @@ describe("app page dispatch", () => {
           null,
         );
       }
+    },
+  );
+
+  // The fallback's own RSC error handler reports an ordinary error, so the
+  // background reporter skips it, but not a value that handler skips.
+  it.each([
+    {
+      name: "an Error its handler reported",
+      fallbackError: new Error("not-found.tsx failed after its shell"),
+      reportedByFallback: true,
+    },
+    { name: "a thrown string", fallbackError: "not-found.tsx failed", reportedByFallback: false },
+    {
+      name: "a malformed navigation digest",
+      fallbackError: Object.assign(new Error("broken"), { digest: "NEXT_REDIRECT;broken" }),
+      reportedByFallback: false,
+    },
+  ])(
+    "keeps the previous entry when a stale 404 regeneration's fallback fails with $name",
+    async ({ fallbackError, reportedByFallback }) => {
+      let scheduledRender: unknown = null;
+      let scheduledErrorContext:
+        | Parameters<DispatchOptions["scheduleBackgroundRegeneration"]>[2]
+        | undefined;
+      const isrSet = vi.fn<DispatchOptions["isrSet"]>(async () => {});
+      const { options } = createDispatchOptions({
+        isProduction: true,
+        isrGet: vi.fn(async () =>
+          buildISRCacheEntry(buildCachedAppPageValue("<html>stale</html>"), true),
+        ),
+        isrSet,
+        loadSsrHandler: async () => ({
+          async handleSsr(_rscStream, _navigationContext, _fontData, captureOptions) {
+            if (captureOptions?.capturedRscDataRef && captureOptions.sideStream) {
+              captureOptions.capturedRscDataRef.value = new Response(
+                captureOptions.sideStream,
+              ).arrayBuffer();
+            }
+            const digest = "NEXT_HTTP_ERROR_FALLBACK;404";
+            throw Object.assign(new Error(digest), { digest });
+          },
+        }),
+        renderToReadableStream: () => createStream(["page-flight-with-digest"]),
+        revalidateSeconds: 60,
+        scheduleBackgroundRegeneration(_key, renderFn, errorContext) {
+          scheduledRender = renderFn;
+          scheduledErrorContext = errorContext;
+        },
+      });
+      // The fallback's own RSC error handler reports the failure as it calls
+      // onRenderFailure, then the document's shell still resolves as a 404.
+      options.renderHttpAccessFallbackPage = vi.fn(async (statusCode: number, fallbackOptions) => {
+        fallbackOptions?.onRenderFailure?.(fallbackError);
+        return new Response("<html>not found</html>", { status: statusCode });
+      });
+
+      const response = await dispatchAppPage(options);
+      await expect(response.text()).resolves.toBe("<html>stale</html>");
+      if (typeof scheduledRender !== "function") {
+        throw new Error("expected stale HTML response to schedule regeneration");
+      }
+
+      await expect(scheduledRender()).rejects.toBe(fallbackError);
+      expect(isrSet).not.toHaveBeenCalled();
+      expect(scheduledErrorContext?.shouldReport?.(fallbackError)).toBe(!reportedByFallback);
+      expect(scheduledErrorContext?.shouldReport?.(new Error("different failure"))).toBe(true);
     },
   );
 
@@ -9298,13 +9793,132 @@ describe("app page dispatch", () => {
       const staticResponse = await dispatch({});
       expect(staticResponse.status).toBe(500);
       expect(staticResponse.headers.get("cache-control")).toBe(NEVER_CACHE_CONTROL);
+    });
 
-      // The build's prerender reads no-store as a dynamic render, so it gets
-      // no pending policy.
+    // Ported from Next.js: test/e2e/app-dir/undefined-default-export/undefined-default-export.test.ts
+    // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/undefined-default-export/undefined-default-export.test.ts
+    it("fails the prerender of a page whose tree has a segment file without a component default export", async () => {
       vi.stubEnv("VINEXT_PRERENDER", "1");
-      const prerenderResponse = await dispatch({});
-      expect(prerenderResponse.status).toBe(500);
-      expect(prerenderResponse.headers.get("cache-control")).toBeNull();
+      const buildPageElement = vi.fn(async () => {
+        throw createMissingDefaultExportError("/posts/[slug]", "page");
+      });
+      const { options } = createDispatchOptions({ buildPageElement, isProduction: true });
+      const response = await dispatchAppPage({ ...options, hasPageDefaultExport: false });
+
+      // The page's tree is built, rather than answered with a plain 500.
+      expect(buildPageElement).toHaveBeenCalledOnce();
+      expect(response.status).toBe(500);
+      expect(response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("1");
+      await expect(response.text()).resolves.toBe(
+        'Error: The default export is not a React Component in "/posts/[slug]/page"',
+      );
+      expect(options.renderErrorBoundaryPage).not.toHaveBeenCalled();
+    });
+
+    // A production render checks segment default exports only when it may be
+    // stored (buildPageElements). A direct interception's response returns
+    // before the cache finalizer, so it is never stored, whatever its config.
+    it.each(["force-static", "error", "force-dynamic"] as const)(
+      "tells a production %s interception's tree it isn't stored",
+      async (dynamic) => {
+        const sourceRoute = createRoute({ pattern: "/feed", routeSegments: ["feed"] });
+        const buildPageElement = vi.fn(async () => React.createElement("main", null, "modal"));
+        const { options } = createDispatchOptions({
+          buildPageElement,
+          cleanPathname: "/photos/1",
+          findIntercept: () => ({
+            matchedParams: { id: "1" },
+            page: { default: "photo-modal", dynamic },
+            slotKey: "modal@app/feed/@modal",
+            sourceRouteIndex: 1,
+          }),
+          getSourceRoute: (sourceRouteIndex) => (sourceRouteIndex === 1 ? sourceRoute : undefined),
+          interceptionContext: "/feed",
+          isProduction: true,
+          isRscRequest: true,
+          params: { id: "1" },
+          route: createRoute({ isDynamic: true, params: ["id"], pattern: "/photos/[id]" }),
+        });
+
+        await dispatchAppPage(options);
+        expect(buildPageElement).toHaveBeenCalledWith(
+          expect.anything(),
+          expect.anything(),
+          expect.anything(),
+          expect.anything(),
+          expect.objectContaining({ isStorableRender: false }),
+        );
+      },
+    );
+
+    // A loading-shell prefetch checks its segments too (buildPageElements).
+    it.each([
+      ["a navigation", undefined],
+      ["a loading-shell prefetch", APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL],
+    ] as const)(
+      "renders a source-route interception's segment file without a component default export as the page's error, for %s",
+      async (_name, renderMode) => {
+        vi.stubEnv("NODE_ENV", "development");
+        const error = createMissingDefaultExportError("/feed/(.)photos/[id]", "page");
+        const sourceRoute = createRoute({ pattern: "/feed", routeSegments: ["feed"] });
+        const renderErrorBoundaryPage = vi.fn(
+          async () => new Response("error page", { status: 500 }),
+        );
+        const { options } = createDispatchOptions({
+          buildPageElement: vi.fn(async () => {
+            throw error;
+          }),
+          cleanPathname: "/photos/1",
+          findIntercept: () => ({
+            matchedParams: { id: "1" },
+            // An edge interception over a target on the Node.js runtime.
+            page: { default: "photo-modal", runtime: "edge" },
+            slotKey: "modal@app/feed/@modal",
+            sourceRouteIndex: 1,
+          }),
+          getSourceRoute: (sourceRouteIndex) => (sourceRouteIndex === 1 ? sourceRoute : undefined),
+          interceptionContext: "/feed",
+          isRscRequest: true,
+          params: { id: "1" },
+          renderMode,
+          route: createRoute({ isDynamic: true, params: ["id"], pattern: "/photos/[id]" }),
+        });
+        options.renderErrorBoundaryPage = renderErrorBoundaryPage;
+
+        const response = await dispatchAppPage(options);
+        expect(response.status).toBe(500);
+        await expect(response.text()).resolves.toBe("error page");
+        expect(renderErrorBoundaryPage).toHaveBeenCalledWith(
+          error,
+          undefined,
+          {},
+          sourceRoute,
+          // The intercepting tree's runtime, not the matched target's.
+          true,
+        );
+
+        // The build's prerender fails the page instead.
+        vi.stubEnv("VINEXT_PRERENDER", "1");
+        renderErrorBoundaryPage.mockClear();
+        const prerenderResponse = await dispatchAppPage(options);
+        expect(prerenderResponse.status).toBe(500);
+        expect(prerenderResponse.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("1");
+        await expect(prerenderResponse.text()).resolves.toBe(String(error));
+        expect(renderErrorBoundaryPage).not.toHaveBeenCalled();
+      },
+    );
+
+    it("leaves other errors of a prerendered page's tree to its error boundary", async () => {
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      const { options } = createDispatchOptions({
+        buildPageElement: vi.fn(async () => {
+          throw new Error("boom");
+        }),
+        isProduction: true,
+      });
+      // The test's error boundary renders nothing, so the error is rethrown.
+      await expect(dispatchAppPage(options)).rejects.toThrow("boom");
+      expect(options.renderErrorBoundaryPage).toHaveBeenCalledOnce();
     });
 
     it("renders non-GET requests to a dynamic-segment route without generateStaticParams", async () => {

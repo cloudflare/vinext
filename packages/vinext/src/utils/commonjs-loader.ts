@@ -151,7 +151,11 @@ function statementReadsGlobal(source: string, offset: number, name: string): boo
   return found;
 }
 
-function compileCommonJsModule(resolvedPath: string, parent?: Module): unknown {
+function compileCommonJsModule(
+  resolvedPath: string,
+  parent?: Module,
+  onFallback?: (dependencyPath: string) => void,
+): unknown {
   resolvedPath = canonicalPath(resolvedPath);
   const req = createRequire(resolvedPath);
   const cached = req.cache[resolvedPath];
@@ -176,14 +180,15 @@ function compileCommonJsModule(resolvedPath: string, parent?: Module): unknown {
       // calls retain the same `.js` fallback and share Node's module cache.
       // This deliberately bypasses third-party `require.extensions[".cjs"]`
       // hooks; the supported config/plugin paths are raw JavaScript modules.
-      return compileCommonJsModule(dependencyPath, mod);
+      return compileCommonJsModule(dependencyPath, mod, onFallback);
     }
 
     try {
       return originalRequire(specifier);
     } catch (error) {
       if (!shouldRetryAsCommonJs(error, dependencyPath)) throw error;
-      return compileCommonJsModule(dependencyPath, mod);
+      onFallback?.(dependencyPath);
+      return compileCommonJsModule(dependencyPath, mod, onFallback);
     }
   }) as Module["require"];
 
@@ -202,9 +207,15 @@ function compileCommonJsModule(resolvedPath: string, parent?: Module): unknown {
  * declares `"type": "module"`. Nested misclassified `.js` dependencies are
  * compiled the same way, while Node keeps handling builtins, JSON, native
  * addons, and correctly classified modules through its normal loader.
+ *
+ * `onFallback` is called for each dependency Node failed to load because it
+ * classified CommonJS source as ESM, before it is compiled as CommonJS.
  */
-export function loadCommonJsModule(resolvedPath: string): unknown {
-  return compileCommonJsModule(resolvedPath);
+export function loadCommonJsModule(
+  resolvedPath: string,
+  onFallback?: (dependencyPath: string) => void,
+): unknown {
+  return compileCommonJsModule(resolvedPath, undefined, onFallback);
 }
 
 /**

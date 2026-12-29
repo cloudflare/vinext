@@ -14,7 +14,7 @@ import path from "node:path";
 import { createBuilder } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, fetchHtml } from "./helpers.js";
+import { createIsolatedFixture, fetchHtml, removeIsolatedFixtureSync } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/next-shim-default-imports");
 
@@ -58,7 +58,7 @@ describe("default imports of next/* shims (production)", () => {
 
   afterAll(() => {
     server?.close();
-    if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
+    if (fixtureDir) removeIsolatedFixtureSync(fixtureDir);
   });
 
   it("exposes each entry's API on the default export in the App Router", async () => {

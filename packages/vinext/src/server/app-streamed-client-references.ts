@@ -77,7 +77,10 @@ export type StreamedClientReferences = {
   payloadElements: Set<string>;
   /** The keys of the elements the render has reached. */
   renderedElements: Set<string>;
-  /** Whether the shell's `<head>` has its stylesheets. */
+  /**
+   * Whether the shell's `<head>` has its stylesheets: set as React is about to
+   * write it (see `renderStreamedStylesheets`).
+   */
   headLinked: boolean;
 };
 
@@ -364,6 +367,11 @@ export function runWithStreamedClientReferences<R>(
  * of streamed and linked references after every reference it rendered. Those
  * of linked references it hasn't reached stay unlinked, for the elements that
  * reach them later (see `renderElementStylesheets`).
+ *
+ * Call it just before React writes the shell's head, which happens as the
+ * HTML stream is first read. A stylesheet a reference links after that is
+ * only preloaded, so if this ran later (as the head is spliced), it would
+ * count one the Flight client linked in between as linked, and leave it out.
  */
 export function renderStreamedStylesheets(render: StreamedClientReferences): string {
   render.headLinked = true;

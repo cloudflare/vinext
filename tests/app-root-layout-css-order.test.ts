@@ -3,7 +3,7 @@ import path from "node:path";
 import { createBuilder, type InlineConfig } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture } from "./helpers.js";
+import { createIsolatedFixture, removeIsolatedFixtureSync } from "./helpers.js";
 
 const FIXTURE_SOURCE_DIR = path.resolve(
   import.meta.dirname,
@@ -71,7 +71,7 @@ describe.each([
 
   afterAll(() => {
     server?.close();
-    if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
+    if (fixtureDir) removeIsolatedFixtureSync(fixtureDir);
   });
 
   // Client CSS file names are hash-only, so find files by content.

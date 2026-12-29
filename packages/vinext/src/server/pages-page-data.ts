@@ -44,6 +44,11 @@ import { isUnknownRecord } from "../utils/record.js";
 import { isDangerousScheme } from "vinext/shims/url-safety";
 import { pagesPathCacheTag } from "./pages-cache-tag.js";
 import { tracePagesData, tracePagesDocument } from "./pages-execution-tracing.js";
+import {
+  assertPagesStaticPathsUsage,
+  callPagesStaticPaths,
+  rendersPagesStaticPathsUsageCheck,
+} from "./pages-static-paths-usage.js";
 
 export type PagesRedirectResult = {
   destination: string;
@@ -192,10 +197,9 @@ export function mergePagesDataProps(
 
 export type PagesPageModule = {
   default?: unknown;
-  getStaticPaths?: (context: {
-    locales: string[];
-    defaultLocale: string;
-  }) => Promise<PagesStaticPathsResult> | PagesStaticPathsResult;
+  // Any value: a truthy export that isn't a function fails the request
+  // (`callPagesStaticPaths`), as Next.js does.
+  getStaticPaths?: unknown;
   /**
    * Pages Router data-fetching context.
    *
@@ -284,6 +288,8 @@ export type ResolvePagesPageDataOptions = {
    * `.nextjs-ref/packages/next/src/server/render.tsx`.
    */
   isBuildTimePrerendering?: boolean;
+  /** Whether the page renders on the edge runtime (`isEdgeRuntimePage`). */
+  isEdgeRuntime?: boolean;
   validatePropsSerialization?: boolean;
   /**
    * When true, this dispatch was triggered by an on-demand revalidation
@@ -319,6 +325,14 @@ export type ResolvePagesPageDataOptions = {
    * skipped as it is for an entry read through `isrGet`.
    */
   regeneratesStoredEntry?: boolean;
+  /**
+   * Set for the build prerender's render of a path this page's
+   * `getStaticPaths()` listed when the build collected its paths. The path is
+   * admitted, so `getStaticPaths()` is not called again: Next.js calls it once
+   * per page in the build (`build/utils.ts` `buildPagesStaticPaths`) and its
+   * export worker renders the listed paths.
+   */
+  prerendersListedPath?: boolean;
   previewData?: PagesPreviewData | false;
   /**
    * The deployment ID used for deployment-skew protection. When set, it is
@@ -423,6 +437,12 @@ type ResolvePagesPageDataResponseResult = {
   onDemandRevalidateSuccess?: boolean;
   /** See {@link ResolvePagesPageDataNotFoundResult.noFallback}. */
   noFallback?: true;
+  /**
+   * A cached page, its document or its data payload. Next.js's pages-handler.ts
+   * sends it with its development `no-store`, while a redirect result, a
+   * `notFound` data response and a response user code sent leave before that.
+   */
+  cachedPage?: true;
 };
 
 type ResolvePagesPageDataNotFoundResult = {
@@ -811,6 +831,7 @@ function buildPagesRedirectResponse(
   props: PagesRenderProps = { pageProps: {} },
   method: "getStaticProps" | "getServerSideProps" = "getStaticProps",
   responseHeaders?: Headers,
+  dataStatus?: number,
 ): Response {
   const resolved = resolvePagesRedirect(redirect, {
     method,
@@ -841,7 +862,10 @@ function buildPagesRedirectResponse(
     if (options.deploymentId) {
       headers.set(NEXTJS_DEPLOYMENT_ID_HEADER, options.deploymentId);
     }
-    return buildNextDataPropsJsonResponse(redirectProps, options.safeJsonStringify, { headers });
+    return buildNextDataPropsJsonResponse(redirectProps, options.safeJsonStringify, {
+      headers,
+      status: dataStatus,
+    });
   }
 
   const location = resolvePagesRedirectLocation(resolved, options.basePath);
@@ -1155,9 +1179,28 @@ function finalizeCachedPagesResponse(
   return { kind: "response", response };
 }
 
+/** {@link finalizeCachedPagesResponse} for a cached page's document or data. */
+function finalizeCachedPageResponse(
+  response: Response,
+  options: Parameters<typeof finalizeCachedPagesResponse>[1],
+  html?: string,
+): ResolvePagesPageDataResponseResult {
+  return { ...finalizeCachedPagesResponse(response, options, html), cachedPage: true };
+}
+
 export async function resolvePagesPageData(
   options: ResolvePagesPageDataOptions,
 ): Promise<ResolvePagesPageDataResult> {
+  if (
+    rendersPagesStaticPathsUsageCheck(
+      options.pageModule,
+      options.isEdgeRuntime === true,
+      options.isBuildTimePrerendering === true,
+    )
+  ) {
+    assertPagesStaticPathsUsage(options.pageModule, options.routePattern, options.route.isDynamic);
+  }
+
   // Next.js passes `params: null` (effectively) to gSSP/gSP context for
   // non-dynamic routes — see render.tsx's `...(pageIsDynamic ? { params } : undefined)`.
   // Internal bookkeeping (route param hydration, ISR HTML, getStaticPaths
@@ -1221,7 +1264,7 @@ export async function resolvePagesPageData(
             options.statusCode ?? value.status,
             value.headers,
           );
-      return finalizeCachedPagesResponse(
+      return finalizeCachedPageResponse(
         response,
         options,
         sendsPagePropsJson ? undefined : value.html,
@@ -1261,12 +1304,22 @@ export async function resolvePagesPageData(
   }
 
   // Draft mode bypasses the fallback gate entirely, as Next.js does
-  // (`hasStaticPaths && !isDraftMode` in pages-handler.ts).
+  // (`hasStaticPaths && !isDraftMode` in pages-handler.ts, where
+  // `hasStaticPaths = Boolean(getStaticPaths)`). Any truthy export is called,
+  // so one that isn't a function fails the request, as `next build` fails.
+  // An edge page keeps its previous behaviour (only a function is called):
+  // Next.js never calls the export for one on request (next-server.ts runs it
+  // as an edge function, and build/templates/edge-ssr.ts passes only
+  // getServerSideProps to the render).
+  // A path the build prerender collected from getStaticPaths is listed, which
+  // is what the gate would find, so it renders without the call.
   if (
     !hasStoredEntry &&
+    options.prerendersListedPath !== true &&
     previewData === false &&
-    typeof options.pageModule.getStaticPaths === "function" &&
-    options.route.isDynamic
+    options.pageModule.getStaticPaths &&
+    options.route.isDynamic &&
+    (options.isEdgeRuntime !== true || typeof options.pageModule.getStaticPaths === "function")
   ) {
     const staticPathsI18n = {
       ...options.i18n,
@@ -1274,7 +1327,7 @@ export async function resolvePagesPageData(
     };
     const pathsResult = options.knownNoFallbackRejection
       ? { paths: [], fallback: false as const }
-      : await options.pageModule.getStaticPaths({
+      : await callPagesStaticPaths<PagesStaticPathsResult>(options.pageModule.getStaticPaths, {
           locales: options.i18n.locales ?? [],
           defaultLocale: staticPathsI18n.defaultLocale ?? "",
         });
@@ -1449,6 +1502,9 @@ export async function resolvePagesPageData(
           renderProps,
           "getServerSideProps",
           responseHeaders,
+          // Next.js ends a data redirect on the same res getServerSideProps
+          // wrote, so a status it set there is kept.
+          res.statusCode,
         ),
       };
     }
@@ -1634,7 +1690,7 @@ export async function resolvePagesPageData(
             ? { headers: { [NEXTJS_DEPLOYMENT_ID_HEADER]: options.deploymentId } }
             : undefined,
         );
-        return finalizeCachedPagesResponse(
+        return finalizeCachedPageResponse(
           applyCachedPagesRepresentationHeaders(response, "HIT", cached.value, options),
           options,
         );
@@ -1668,7 +1724,7 @@ export async function resolvePagesPageData(
         options.statusCode ?? cachedValue.status,
         cachedValue.headers,
       );
-      return finalizeCachedPagesResponse(hitResponse, options, cachedValue.html);
+      return finalizeCachedPageResponse(hitResponse, options, cachedValue.html);
     }
 
     if (
@@ -1708,7 +1764,7 @@ export async function resolvePagesPageData(
             ? { headers: { [NEXTJS_DEPLOYMENT_ID_HEADER]: options.deploymentId } }
             : undefined,
         );
-        return finalizeCachedPagesResponse(
+        return finalizeCachedPageResponse(
           applyCachedPagesRepresentationHeaders(response, "STALE", cached.value, options),
           options,
         );
@@ -1738,7 +1794,7 @@ export async function resolvePagesPageData(
         options.statusCode ?? cachedValue.status,
         cachedValue.headers,
       );
-      return finalizeCachedPagesResponse(staleResponse, options, cachedValue.html);
+      return finalizeCachedPageResponse(staleResponse, options, cachedValue.html);
     }
 
     const generatedPageData =

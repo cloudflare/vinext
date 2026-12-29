@@ -1,4 +1,9 @@
 import fs from "node:fs";
+import { normalizeTrailingSlashPathname } from "./request-pipeline.js";
+import {
+  normalizePregeneratedPathname,
+  resumedRouteCachePathname,
+} from "./pregenerated-concrete-paths.js";
 
 export type PrerenderManifestRoute = {
   route: string;
@@ -25,6 +30,11 @@ export type PrerenderManifestRoute = {
   locale?: string;
   routeSegments?: string[];
   tags?: string[];
+  /**
+   * An App page `route` rendered past a `dynamicParams = false` route that
+   * rejected `path`, stored under `route`'s own cache entry for the path.
+   */
+  resumed?: true;
 };
 
 export type PrerenderManifest = {
@@ -54,10 +64,42 @@ export function getRenderedAppRoutes(routes: PrerenderManifestRoute[]): Prerende
   return routes.filter((r) => r.status === "rendered" && r.router === "app");
 }
 
+/**
+ * The pathname a rendered App page's cache keys are built from, as the request
+ * handler builds them: the normalized path, or for a page rendered past a
+ * `dynamicParams = false` route that rejected the path, its own entry for it.
+ * Tags still come from the normalized path.
+ */
+export function getRenderedAppPageCachePathname(route: PrerenderManifestRoute): string {
+  const pathname = normalizePregeneratedPathname(route.path ?? route.route);
+  return route.resumed ? resumedRouteCachePathname(pathname, route.route) : pathname;
+}
+
 export function getRenderedMetadataRoutes(
   routes: PrerenderManifestRoute[],
 ): PrerenderManifestRoute[] {
   return routes.filter((route) => route.status === "rendered" && route.router === "metadata");
+}
+
+/**
+ * The pathname a prerendered Route Handler is served, and cached, under: the
+ * form the request pipeline's trailing-slash redirect normalizes it to. With
+ * `trailingSlash`, that is the slash form, which keeps a cache key of its own
+ * (`appIsrRouteKey`), except for `/.well-known/*` and file-shaped paths.
+ */
+export function prerenderedRouteHandlerCachePathname(
+  pathname: string,
+  trailingSlash: boolean,
+): string {
+  if (!trailingSlash) return pathname;
+  return normalizeTrailingSlashPathname(pathname, true) ?? pathname;
+}
+
+/** Prerendered Route Handler responses (Cache Components), stored as APP_ROUTE entries. */
+export function getRenderedRouteHandlerRoutes(
+  routes: PrerenderManifestRoute[],
+): PrerenderManifestRoute[] {
+  return routes.filter((route) => route.status === "rendered" && route.router === "route");
 }
 
 function groupRoutesByPattern(routes: PrerenderManifestRoute[]): Map<string, string[]> {

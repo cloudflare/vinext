@@ -3445,6 +3445,167 @@ describe("Link prefetch scheduling", () => {
     }
   });
 
+  // #2718: Link's prefetch setup cancellation should match router.prefetch()'s
+  // (#2707 / #2709): invalidation cancels everything, a navigation cancels
+  // only setup for its own destination.
+  function prefetchFetchCalls(fetch: { mock: { calls: unknown[][] } }, pathname: string) {
+    return fetch.mock.calls.filter((call) => {
+      const input = call[0];
+      if (typeof input !== "string") return false;
+      if (new URL(input, "https://example.com").pathname !== pathname) return false;
+      const init = call[1] as RequestInit | undefined;
+      return new Headers(init?.headers).get("next-router-prefetch") === "1";
+    });
+  }
+
+  it("does not repopulate the prefetch cache across an invalidation (#2718)", async () => {
+    const result = await renderIsolatedLink({
+      href: "/intent-prefetch-target",
+      nodeEnv: "production",
+    });
+    const { getPrefetchCache, invalidatePrefetchCache } =
+      await import("../packages/vinext/src/shims/app-router-navigation.js");
+
+    try {
+      // router.refresh() reaches invalidatePrefetchCache() while the hover
+      // prefetch is still awaiting its lazily imported modules.
+      result.capturedAnchorProps.onMouseEnter?.({ currentTarget: result.anchor });
+      invalidatePrefetchCache();
+      await flushPrefetchTasks();
+
+      expect(prefetchFetchCalls(result.fetch, "/intent-prefetch-target")).toHaveLength(0);
+      expect(getPrefetchCache().size).toBe(0);
+    } finally {
+      result.restoreNodeEnv();
+    }
+  });
+
+  it("does not repopulate a loading shell from an explicit full prefetch across an invalidation (#2718)", async () => {
+    const observer = stubIntersectionObserver();
+    const result = await renderIsolatedLink({
+      href: "/blog/hello",
+      nodeEnv: "production",
+      props: { prefetch: true },
+    });
+    const { getPrefetchCache, invalidatePrefetchCache } =
+      await import("../packages/vinext/src/shims/app-router-navigation.js");
+    const isLoadingShellRequest = (init: RequestInit | undefined) =>
+      new Headers(init?.headers).get(VINEXT_RSC_RENDER_MODE_HEADER) ===
+      APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL;
+    let invalidated = false;
+    const respond = result.fetch.getMockImplementation();
+    result.fetch.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      // The full payload request starts once the main setup has registered
+      // its entry, while the loading shell beside it is still hashing its
+      // request URL. Invalidate right after, as router.refresh() would.
+      if (!invalidated && !isLoadingShellRequest(init)) {
+        invalidated = true;
+        queueMicrotask(() => invalidatePrefetchCache({ pingVisibleLinks: false }));
+      }
+      return respond!(input, init);
+    });
+
+    try {
+      observer.dispatchIntersectingEntry(result.anchor);
+      await waitForFetchCalls(result.fetch, 1);
+      await flushPrefetchTasks();
+
+      expect(invalidated).toBe(true);
+      expect(
+        result.fetch.mock.calls.filter((call) =>
+          isLoadingShellRequest(call[1] as RequestInit | undefined),
+        ),
+      ).toHaveLength(0);
+      expect(getPrefetchCache().size).toBe(0);
+    } finally {
+      result.restoreNodeEnv();
+    }
+  });
+
+  it("does not repopulate a route-tree entry across an invalidation (#2718)", async () => {
+    vi.stubEnv("__VINEXT_PREFETCH_INLINING", "true");
+    const observer = stubIntersectionObserver();
+    const result = await renderIsolatedLink({
+      href: "/viewport-prefetch-target",
+      nodeEnv: "production",
+    });
+    const { getPrefetchCache, invalidatePrefetchCache } =
+      await import("../packages/vinext/src/shims/app-router-navigation.js");
+    const cache = getPrefetchCache();
+    const set = cache.set.bind(cache);
+    let invalidated = false;
+    // The main entry is registered while the route-tree request beside it is
+    // still hashing its URL. Invalidate right after, as router.refresh() would.
+    cache.set = (key, entry) => {
+      set(key, entry);
+      if (!invalidated) {
+        invalidated = true;
+        queueMicrotask(() => invalidatePrefetchCache({ pingVisibleLinks: false }));
+      }
+      return cache;
+    };
+
+    try {
+      observer.dispatchIntersectingEntry(result.anchor);
+      await flushPrefetchTasks(() => invalidated);
+      await flushPrefetchTasks();
+
+      expect(
+        result.fetch.mock.calls.filter(
+          (call) =>
+            new Headers((call[1] as RequestInit | undefined)?.headers).get(
+              NEXT_ROUTER_SEGMENT_PREFETCH_HEADER,
+            ) === "/_tree",
+        ),
+      ).toHaveLength(0);
+      expect(getPrefetchCache().size).toBe(0);
+    } finally {
+      Reflect.deleteProperty(cache, "set");
+      await flushPrefetchTasks();
+      result.restoreNodeEnv();
+    }
+  });
+
+  it("cancels Link prefetch setup superseded by a navigation to the same route (#2718)", async () => {
+    const result = await renderIsolatedLink({
+      href: "/intent-prefetch-target",
+      nodeEnv: "production",
+    });
+    const { navigateClientSide } =
+      await import("../packages/vinext/src/shims/app-router-navigation.js");
+
+    try {
+      result.capturedAnchorProps.onMouseEnter?.({ currentTarget: result.anchor });
+      navigateClientSide("/intent-prefetch-target", "push", false).catch(() => {});
+      await flushPrefetchTasks();
+
+      expect(prefetchFetchCalls(result.fetch, "/intent-prefetch-target")).toHaveLength(0);
+    } finally {
+      result.restoreNodeEnv();
+    }
+  });
+
+  it("leaves Link prefetch setup alone when the navigation goes elsewhere (#2718)", async () => {
+    const result = await renderIsolatedLink({
+      href: "/intent-prefetch-target",
+      nodeEnv: "production",
+    });
+    const { navigateClientSide } =
+      await import("../packages/vinext/src/shims/app-router-navigation.js");
+
+    try {
+      result.capturedAnchorProps.onMouseEnter?.({ currentTarget: result.anchor });
+      navigateClientSide("/viewport-prefetch-target", "push", false).catch(() => {});
+      await flushPrefetchTasks();
+
+      // Nothing else is going to fetch /intent-prefetch-target, so the hover
+      // prefetch must not depend on an unrelated navigation's timing.
+      expect(prefetchFetchCalls(result.fetch, "/intent-prefetch-target")).toHaveLength(1);
+    } finally {
+      result.restoreNodeEnv();
+    }
+  });
+
   it("does not reprefetch a visible link after navigation makes it the current URL", async () => {
     const observer = stubIntersectionObserver();
     const result = await renderIsolatedLink({

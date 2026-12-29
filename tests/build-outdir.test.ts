@@ -27,7 +27,7 @@ import { VINEXT_BUILD_LIFECYCLE_CONFIG } from "../packages/vinext/src/build/life
 import { emitPrerenderPathManifest } from "../packages/vinext/src/build/prerender-paths.js";
 import { runPrerender } from "../packages/vinext/src/build/run-prerender.js";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture } from "./helpers.js";
+import { createIsolatedFixture, removeIsolatedFixtureSync } from "./helpers.js";
 
 const APP_FIXTURE_SOURCE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-build-outdir");
 const PAGES_FIXTURE_SOURCE_DIR = path.resolve(import.meta.dirname, "./fixtures/pages-build-outdir");
@@ -47,7 +47,7 @@ const NITRO_PAGES_FIXTURE_SOURCE_DIR = path.resolve(
 const temporaryDirs: string[] = [];
 
 afterAll(() => {
-  for (const dir of temporaryDirs) fs.rmSync(dir, { recursive: true, force: true });
+  for (const dir of temporaryDirs) removeIsolatedFixtureSync(dir);
 });
 
 function tmpTellsCaseApart(): boolean {

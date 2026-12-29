@@ -18,7 +18,7 @@ import {
   VINEXT_CACHEABILITY_PROBE_HEADER,
   VINEXT_PRERENDER_SECRET_HEADER,
 } from "../packages/vinext/src/server/headers.js";
-import { buildCloudflareAppFixture } from "./helpers.js";
+import { buildCloudflareAppFixture, removeIsolatedFixtureSync } from "./helpers.js";
 
 const CF_FIXTURE = path.resolve(import.meta.dirname, "./fixtures/cf-app-basic");
 
@@ -62,7 +62,7 @@ describe("Cloudflare Workers build with the Workers Cache CDN adapter (cf-app-ba
   }, 180_000);
 
   afterAll(() => {
-    if (root) fs.rmSync(root, { recursive: true, force: true });
+    if (root) removeIsolatedFixtureSync(root);
   });
 
   it("renders generateStaticParams paths that middleware redirects, like next build", () => {
