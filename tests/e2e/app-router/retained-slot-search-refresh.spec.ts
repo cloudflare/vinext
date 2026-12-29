@@ -151,6 +151,46 @@ test("renders a shallow history entry's own slots at its URL on a cache-miss tra
   await expect(page.locator("#retained-value")).toHaveText("shallow");
 });
 
+// A refresh on a shallow entry renders its page at the entry's URL. A raw write
+// on top of it copies that render, so a cache-miss traversal back to the new
+// entry fills the page's slots from the request for that entry's URL, never
+// from the URL the refresh rendered at.
+test("renders the page's slots at a shallow entry's URL after a refresh on another shallow entry", async ({
+  page,
+}) => {
+  await page.goto(`${BASE}${PREFIX}/one?value=first`);
+  await waitForAppRouterHydration(page);
+  await page.evaluate(
+    (href) => window.history.pushState(null, "", href),
+    `${PREFIX}/one?value=shallow`,
+  );
+  await page.locator("#refresh-button").click();
+  await expect(page.locator("#retained-value")).toHaveText("shallow");
+  await page.evaluate(
+    (href) => window.history.pushState(null, "", href),
+    `${PREFIX}/one?value=newer`,
+  );
+  await expect(page).toHaveURL(`${BASE}${PREFIX}/one?value=newer`);
+
+  await page.locator(`a[href="${PREFIX}/two?value=second"]`).click();
+  await expect(page.locator("#active-page")).toHaveText("two");
+  await page.reload();
+  await waitForAppRouterHydration(page);
+
+  const traversalRequests: string[] = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.searchParams.has("_rsc")) traversalRequests.push(`${url.pathname}${url.search}`);
+  });
+  await page.goBack();
+  await expect(page).toHaveURL(`${BASE}${PREFIX}/one?value=newer`);
+  await expect(page.locator("#active-page")).toHaveText("one");
+  await expect(page.locator("#retained-value")).toHaveText("newer");
+  expect(traversalRequests.some((url) => url.startsWith(`${PREFIX}/one?value=shallow&`))).toBe(
+    false,
+  );
+});
+
 // A refresh the server redirects to another search of the same page renders
 // the page's own slots from the redirected response, as Next.js fills the
 // segments with no refresh URL of their own from its primary request and

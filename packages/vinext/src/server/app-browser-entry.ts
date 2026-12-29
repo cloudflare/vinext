@@ -147,7 +147,7 @@ import {
   hydrateRootInTransition,
   resolveFetchedHydrationLocation,
 } from "./app-browser-hydration.js";
-import { stripBasePath } from "../utils/base-path.js";
+import { restoreBasePath, stripBasePath } from "../utils/base-path.js";
 import { isUnknownRecord } from "../utils/record.js";
 import {
   AppElementsWire,
@@ -425,11 +425,16 @@ const browserNavigationController = createAppBrowserNavigationController({
     }
     navigateDocumentDirectly(href, mode);
   },
+  // A visible state is a render committing on the current entry: its page
+  // rendered its own slots at its snapshot's URL.
   syncHistoryStatePreviousNextUrl: (previousNextUrl, bfcacheIds, visibleState) =>
     historyController.syncCurrentHistoryStatePreviousNextUrl(
       previousNextUrl,
       bfcacheIds,
       visibleState === undefined ? undefined : resolveActiveSlotPaths(visibleState.slotBindings),
+      visibleState === undefined
+        ? undefined
+        : `${restoreBasePath(visibleState.navigationSnapshot.pathname, __basePath)}${visibleState.navigationSnapshot.search}`,
     ),
   onNavigationPayloadDispatched: (navId) => serverActionQueue.markNavigationDispatched(navId),
 });

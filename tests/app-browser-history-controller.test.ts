@@ -872,6 +872,75 @@ describe("AppBrowserHistoryController raw pushes from entries without a live tre
     });
   });
 
+  // A refresh or traversal that commits on a raw-write entry keeps it external,
+  // but the entry now shows that render: a raw write on top of it copies the
+  // render's URL, so a traversal to the new entry fills the page's slots from
+  // its own request, not from the URL the refresh rendered at.
+  it("records the URL of a render that commits on a raw-write entry", () => {
+    const { controller, store } = createController({
+      initialHref: "https://example.com/one?value=first",
+      initialState: createHistoryStateWithNavigationMetadata(null, {
+        activeSlotPaths: [sideSlotPath("/one?value=first")],
+        previousNextUrl: null,
+        traversalIndex: 0,
+      }),
+    });
+    const pushRaw = (href: string) =>
+      store.pushHistoryState(
+        createExternalHistoryStatePreservingMetadata({}, store.state, store.readCurrentHref()),
+        href,
+      );
+    pushRaw("/one?value=shallow");
+    // A metadata-only sync, such as the one a refresh makes when it starts,
+    // renders nothing and keeps the copied URL.
+    controller.syncCurrentHistoryStatePreviousNextUrl(null, undefined, [
+      sideSlotPath("/one?value=first"),
+    ]);
+    expect(readHistoryStateTraversalSlotPaths(store.state)?.renderedAt).toBe("/one?value=first");
+
+    // The refresh commits without an update mode: the entry keeps its URL.
+    controller.commitNavigationHistory({
+      activeSlotPaths: [sideSlotPath("/one?value=shallow")],
+      bfcacheIds: {},
+      href: "https://example.com/one?value=shallow",
+      historyUpdateMode: undefined,
+      previousNextUrl: null,
+      stageClientParams: vi.fn(),
+    });
+    expect(isExternalHistoryState(store.state)).toBe(true);
+    expect(readHistoryStateTraversalSlotPaths(store.state)).toEqual({
+      renderedAt: "/one?value=shallow",
+      slotPaths: [sideSlotPath("/one?value=shallow")],
+    });
+
+    pushRaw("/one?value=newer");
+    const entryUrl = new URL("https://example.com/one?value=newer");
+    expect(
+      resolveHistoryTraversalSlotPaths({
+        basePath: "",
+        entryUrl,
+        historyState: store.state,
+        requestedUrl: entryUrl,
+      }),
+    ).toEqual([sideSlotPath("/one?value=newer")]);
+
+    // An app-owned entry's render is at its own URL: it records none.
+    const appOwned = createController({
+      initialHref: "https://example.com/one?value=first",
+      initialState: createHistoryStateWithNavigationMetadata(null, {
+        previousNextUrl: null,
+        traversalIndex: 0,
+      }),
+    });
+    appOwned.controller.syncCurrentHistoryStatePreviousNextUrl(
+      null,
+      undefined,
+      [sideSlotPath("/one?value=first")],
+      "https://example.com/one?value=first",
+    );
+    expect(appOwned.store.state).not.toHaveProperty("__vinext_copiedTreeUrl");
+  });
+
   it("does not give a later navigation's tree to an entry whose tree was released", () => {
     const { controller, store } = createController({
       initialState: createHistoryStateWithNavigationMetadata(null, {

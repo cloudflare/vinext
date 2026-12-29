@@ -425,6 +425,37 @@ function toHistoryPathAndSearch(href: string): string | null {
   }
 }
 
+/**
+ * A render that commits on a raw-write entry without making it app-owned (a
+ * refresh, a traversal or a same-URL server action, which keep the entry's
+ * URL) replaces the tree the write copied: the entry now shows the render's
+ * tree, whose page rendered its own slots at `renderedHref`. Next.js likewise
+ * writes the committed tree onto the current entry. Other entries are
+ * returned unchanged.
+ * Ref: packages/next/src/client/components/app-router.tsx (HistoryUpdater)
+ */
+export function createHistoryStateWithRenderedTreeUrl(
+  state: unknown,
+  renderedHref: string,
+): unknown {
+  if (!isExternalHistoryState(state)) return state;
+  const renderedTreeUrl = toHistoryPathAndSearch(renderedHref);
+  const nextState = cloneHistoryState(state);
+  if (renderedTreeUrl === null) {
+    delete nextState[VINEXT_COPIED_TREE_URL_HISTORY_STATE_KEY];
+  } else {
+    nextState[VINEXT_COPIED_TREE_URL_HISTORY_STATE_KEY] = renderedTreeUrl;
+  }
+  return nextState;
+}
+
+export function isHistoryStateRenderedTreeUrlInSync(state: unknown, renderedHref: string): boolean {
+  return (
+    !isExternalHistoryState(state) ||
+    readHistoryStateCopiedTreeUrl(state) === toHistoryPathAndSearch(renderedHref)
+  );
+}
+
 function readHistoryStateCopiedTreeUrl(state: unknown): string | null {
   const value = readHistoryStateRecord(state)?.[VINEXT_COPIED_TREE_URL_HISTORY_STATE_KEY];
   // History state is page-writable: it must be a path and search on the
