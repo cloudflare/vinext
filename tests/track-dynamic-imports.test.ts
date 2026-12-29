@@ -5,6 +5,7 @@
  * environment, where its client prerender runs.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
+import vm from "node:vm";
 import { describe, expect, it, vi } from "vite-plus/test";
 import {
   createTrackDynamicImportsPlugin,
@@ -170,11 +171,11 @@ describe("the client prerender's import tracking", () => {
     const mod = await freshAppSsrWorkUnitModule();
     const output = trackDynamicImports('import("./a");', "/app/a.js")!.code;
     const declaration = output.slice(output.indexOf("function __vinext_trackDynamicImport("));
-    const trackDynamicImport = new Function(
-      `${declaration}\nreturn __vinext_trackDynamicImport;`,
-    )() as (load: Promise<unknown>) => Promise<unknown>;
+    const trackDynamicImport = vm.runInThisContext(
+      `(() => {${declaration}\nreturn __vinext_trackDynamicImport;})()`,
+    ) as (load: Promise<unknown>) => Promise<unknown>;
     const load = deferred();
-    trackDynamicImport(load.promise);
+    void trackDynamicImport(load.promise);
     const signal = await startClientPrerender(mod, () => {});
     await waitTasks(10);
     expect(signal.aborted).toBe(false);
