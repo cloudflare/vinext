@@ -14563,6 +14563,31 @@ describe("NextURL basePath and locale properties", () => {
     expect(cloned.href).toBe("http://localhost/en/contact");
   });
 
+  // Next.js formats through addLocale, which leaves a pathname that already
+  // has the locale prefix alone (case-insensitive, whole segment):
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/shared/lib/router/utils/add-locale.ts
+  it("does not prefix a pathname that already starts with the locale", async () => {
+    const { NextURL } = await import("../packages/vinext/src/shims/server.js");
+    const forced = new NextURL("http://localhost/about", {
+      forceLocale: true,
+      nextConfig: i18nConfig.nextConfig,
+    });
+    forced.pathname = "/en/bar";
+    expect(forced.href).toBe("http://localhost/en/bar");
+    forced.pathname = "/EN";
+    expect(forced.href).toBe("http://localhost/EN");
+    forced.pathname = "/english";
+    expect(forced.href).toBe("http://localhost/en/english");
+
+    const french = new NextURL("http://localhost/fr/about", {
+      nextConfig: i18nConfig.nextConfig,
+    });
+    french.pathname = "/fr/bar";
+    expect(french.href).toBe("http://localhost/fr/bar");
+    french.pathname = "/bar";
+    expect(french.href).toBe("http://localhost/fr/bar");
+  });
+
   it("matches domain locale from the detected pathname locale", async () => {
     // Ported from Next.js: packages/next/src/shared/lib/i18n/detect-domain-locale.ts
     const { NextURL } = await import("../packages/vinext/src/shims/server.js");

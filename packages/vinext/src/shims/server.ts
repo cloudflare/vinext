@@ -704,9 +704,15 @@ export class NextURL {
     const inner = this._formatDataPathLocale(this._url.pathname);
     const innerLower = inner.toLowerCase();
     const isApiPath = innerLower === "/api" || innerLower.startsWith("/api/");
+    // As in Next.js's addLocale, a pathname that already starts with the
+    // locale segment (compared case-insensitively) is not prefixed again.
+    const localePrefix = this._locale ? "/" + this._locale.toLowerCase() : "";
+    const hasLocalePrefix =
+      !!localePrefix && (innerLower === localePrefix || innerLower.startsWith(localePrefix + "/"));
     // A raw data pathname already contains its locale.
     if (
       !isApiPath &&
+      !hasLocalePrefix &&
       !isRawDataPathname(inner) &&
       this._locale &&
       (this._forceLocale || this._locale !== this._defaultLocale)
