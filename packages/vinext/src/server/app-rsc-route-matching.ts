@@ -379,13 +379,18 @@ export function createAppRscRouteMatcher<Route extends AppRscRouteForMatching>(
     excludedPatterns?: ReadonlySet<string>,
   ): { route: Route; params: AppRscRouteParams } | null {
     const result = matchRawRequestParts(rawParts, excludedPatterns);
-    if (!result) return null;
+    // During prerender, Request percent-encodes the build's own static URL
+    // (e.g. /日本語). It must reach the page even without a dynamic sibling.
+    // At runtime a raw miss still stays a 404.
+    if (!result && (typeof process === "undefined" || process.env?.VINEXT_PRERENDER !== "1")) {
+      return null;
+    }
     // Next.js matches the raw pathname, so `/%61` reaches `/[slug]`, but that
     // page then answers from the response cached under the decoded pathname:
     // the prerendered static `/a`. Render the static page itself instead, so
     // the response and the cache entry it shares belong to one route. Encoded
-    // path delimiters (`%2F`) stay inside their segment, and a raw path that
-    // matches nothing or a Route Handler keeps that outcome, as in Next.js.
+    // path delimiters (`%2F`) stay inside their segment, and a Route Handler
+    // keeps its raw match, as in Next.js.
     // Draft mode and server actions skip that cache, so the handler renders
     // their `matchRawRequestRoute` instead.
     //
@@ -398,8 +403,9 @@ export function createAppRscRouteMatcher<Route extends AppRscRouteForMatching>(
     // renders the page without one.
     if (
       decodedPathnameRoutes.size > 0 &&
-      result.route.patternParts.some((part) => part.startsWith(":")) &&
-      !isAppRouteHandlerRoute(result.route) &&
+      (!result ||
+        (result.route.patternParts.some((part) => part.startsWith(":")) &&
+          !isAppRouteHandlerRoute(result.route))) &&
       rawParts.some((part) => part.includes("%"))
     ) {
       const decodedParts = rawParts.map(decodeRouteSegment);
@@ -407,10 +413,11 @@ export function createAppRscRouteMatcher<Route extends AppRscRouteForMatching>(
       const route = decodedPathnameRoutes.get(decodedPathname);
       if (
         route &&
-        route !== result.route &&
+        route !== result?.route &&
         excludedPatterns?.has(route.pattern) !== true &&
         (isCanonicalPathEncoding(rawParts, decodedParts) ||
-          getRenderedConcreteUrlPathsForRoute(route.pattern)?.has(`/${decodedPathname}`) === true)
+          (result &&
+            getRenderedConcreteUrlPathsForRoute(route.pattern)?.has(`/${decodedPathname}`)))
       ) {
         return { route, params: createRouteParams() };
       }
