@@ -286,8 +286,10 @@ describe.each([false, true])(
     // of the merged walk's result (walkAppPageHead).
     const parallelMetadataBundleMarker = "Expected at least one metadata branch";
     const legacyMetadataBundleMarker = "deferredErrors";
-    // The slot metadata outlet's display name, which minifying keeps.
-    const slotOutletBundleMarker = "Vinext.SlotMetadataOutlet";
+    // A property only the flag's code reads, which minifying keeps: the
+    // shared element builder and boundary render leave the flag's branch
+    // selection to the parallel resolver's module.
+    const parallelOnlyBundleMarker = "selectedParallelRouteIndex";
 
     function directoryContains(directory: string, expected: string): boolean {
       return fs
@@ -311,8 +313,7 @@ describe.each([false, true])(
         expect(directoryContains(serverDirectory, legacyMetadataBundleMarker)).toBe(
           !parallelRouteMetadata,
         );
-        // The slots' metadata outlets load with the parallel resolver.
-        expect(directoryContains(serverDirectory, slotOutletBundleMarker)).toBe(
+        expect(directoryContains(serverDirectory, parallelOnlyBundleMarker)).toBe(
           parallelRouteMetadata,
         );
       } finally {
