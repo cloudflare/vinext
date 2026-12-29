@@ -946,7 +946,8 @@ export type HttpAccessFallbackConventionAt<TModule> = { module: TModule; treePos
  * (`resolveConventionAtOrAbove`). The selected slot's branch keeps the
  * route's layouts down to its fork. A sibling intercept's branch, which
  * replaces `children` (`primaryParallelBranch`), is `children` below its fork,
- * its leaf its own not-found or the route's.
+ * and is planned as a selected slot's is: the route's layouts and nearest
+ * convention down to its fork, its leaf its own not-found or that convention.
  *
  * Branches without their place in the tree are left as they are.
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata-parallel.ts
@@ -963,7 +964,7 @@ export function selectHttpAccessFallbackHeadBranch<TModule extends AppPageHeadMo
   const branches = options.parallelBranches ?? [];
   const primary = options.primaryParallelBranch ?? null;
   if (
-    branches.length === 0 ||
+    (branches.length === 0 && !primary) ||
     [...branches, ...(primary ? [primary] : [])].some((branch) => !branch.head.slotSegments)
   ) {
     return options;
@@ -1005,7 +1006,6 @@ export function selectHttpAccessFallbackHeadBranch<TModule extends AppPageHeadMo
         context.metadataRoutes,
       );
     }
-    if (index === childrenIndex) return boundaryDefinesHead();
     const route = routeConventionAt(slotSegments.length - 1);
     return appPageConventionDefinesHead(
       route.module,
@@ -1033,20 +1033,12 @@ export function selectHttpAccessFallbackHeadBranch<TModule extends AppPageHeadMo
       : { ...slots[childrenIndex].branch, isBuiltinFallback: false, index: -1 },
     slots.filter((_, index) => index !== childrenIndex),
   );
-  if (selected.index === -1) {
-    if (!primary) return { ...options, parallelBranches: [] };
-    // The sibling intercept's branch takes only the route's layouts down to its fork.
-    const primaryForkDepth = (primary.head.slotSegments ?? []).length - 1;
-    return {
-      ...options,
-      layoutModules: options.layoutModules.map((layoutModule, index) =>
-        (options.layoutTreePositions?.[index] ?? 0) <= primaryForkDepth ? layoutModule : null,
-      ),
-      parallelBranches: [],
-    };
-  }
+  if (selected.index === -1 && !primary) return { ...options, parallelBranches: [] };
 
-  const branch = forkBranches[selected.index];
+  // A selected branch below a fork, a sibling intercept's as `children`
+  // included, keeps the route's layouts down to that fork and the nearest
+  // convention at or above it, as Next.js's walk carries its error layer.
+  const branch = selected.index === -1 && primary ? primary : forkBranches[selected.index];
   const forkDepth = (branch.head.slotSegments ?? []).length - 1;
   const route = ownConvention(branch) ? null : routeConventionAt(forkDepth);
   return {

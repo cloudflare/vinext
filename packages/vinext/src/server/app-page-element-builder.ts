@@ -915,13 +915,17 @@ export async function buildPageElements<
     const preparedHead = prepareHead(headOptions);
     // With parallelRouteMetadata, the not-found head recovers from the branch
     // heading the route, as Next.js resolves the convention along its key path:
-    // `null` for `children`, a sibling intercept's included.
+    // `null` for the route's own `children`.
     const selectedParallelRouteIndex = preparedHead.selectedParallelRouteIndex;
     const selectedParallelBranch =
       selectedParallelRouteIndex === undefined
         ? undefined
         : selectedParallelRouteIndex === -1
-          ? null
+          ? // `children`: a sibling intercept's branch recovers along it, down
+            // from its fork, as a selected slot's does.
+            headOptions.childrenParallelRouteIndex == null
+            ? null
+            : (headBranchInputs[headOptions.childrenParallelRouteIndex] ?? null)
           : (headBranchInputs[selectedParallelRouteIndex] ?? null);
     // Errors from the not-found fallback are suppressed because the original
     // digest is still rethrown by the paired outlet.

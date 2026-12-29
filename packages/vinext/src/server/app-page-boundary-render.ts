@@ -1155,14 +1155,16 @@ export async function renderAppPageHttpAccessFallback<TModule extends AppPageMod
           };
           const preparedRouteHead = headResolvers.prepareAppPageHead(headOptions);
           // With the flag, the not-found head recovers from the branch heading
-          // the route, as the route's own render does: `null` for `children`,
-          // a sibling intercept's included.
+          // the route, as the route's own render does: `null` for the route's
+          // own `children`.
           const selectedParallelRouteIndex = preparedRouteHead.selectedParallelRouteIndex;
           const selectedParallelBranch =
             selectedParallelRouteIndex === undefined
               ? undefined
               : selectedParallelRouteIndex === -1
-                ? null
+                ? // A sibling intercept's `children` recovers along its branch,
+                  // down from its fork, as a selected slot's does.
+                  routePrimaryParallelBranch
                 : ([
                     ...(routePrimaryParallelBranch ? [routePrimaryParallelBranch] : []),
                     ...routeParallelBranches,

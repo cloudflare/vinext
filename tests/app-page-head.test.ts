@@ -3900,39 +3900,56 @@ describe("experimental.parallelRouteMetadata convention head leaves", () => {
     expect(select([icon]).parallelBranches).toEqual([]);
   });
 
-  it("keeps only the route's layouts down to a selected sibling intercept's fork", () => {
-    const listLayout: Module = { metadata: { title: "list layout" } };
-    const primary = {
-      head: {
-        layoutModules: [],
-        pageModule: { metadata: { title: "intercepting page" } },
-        params: {},
-        routeSegments: ["feed", "(.)photo"],
-        slotSegments: ["feed", "(.)photo"],
-      },
-      ownerTreePosition: 2,
-    };
-    const side = slotAt(["feed", "@side"], []);
-    const selected = selectHttpAccessFallbackHeadBranch<Module>(
+  // A sibling intercept from `feed/list` at `feed/(.)photo`: its fork is `feed`.
+  const listLayout: Module = { metadata: { title: "list layout" } };
+  const primary = {
+    head: {
+      layoutModules: [],
+      pageModule: { metadata: { title: "intercepting page" } },
+      params: {},
+      routeSegments: ["feed", "(.)photo"],
+      slotSegments: ["feed", "(.)photo"],
+    },
+    ownerTreePosition: 2,
+  };
+  const feedNotFound: Module = { metadata: { title: "feed not found" } };
+  const selectSibling = (parallelBranches: ReturnType<typeof slotAt>[]) =>
+    selectHttpAccessFallbackHeadBranch<Module>(
       {
-        boundaryModule: {},
+        // app/feed/list/not-found.tsx, below the fork.
+        boundaryModule: { metadata: { title: "list not found" } },
         boundaryParams: {},
-        boundaryRouteSegments: [],
+        boundaryRouteSegments: ["feed", "list"],
         errorConvention: "not-found",
         layoutModules: [{}, {}, listLayout],
         layoutTreePositions: [0, 1, 2],
-        parallelBranches: [side],
+        parallelBranches,
         params: {},
         primaryParallelBranch: primary,
         routeSegments: ["feed", "list"],
       },
-      { metadataRoutes: [], resolveConventionAtOrAbove: () => null },
+      {
+        metadataRoutes: [],
+        resolveConventionAtOrAbove: (depth) =>
+          depth >= 1 ? { module: feedNotFound, treePosition: 1 } : null,
+      },
     );
 
-    expect(selected.primaryParallelBranch).toBe(primary);
-    expect(selected.parallelBranches).toEqual([]);
-    expect(selected.layoutModules[2]).toBeNull();
-  });
+  for (const [name, branches] of [
+    ["beside a named slot", [slotAt(["feed", "@side"], [])]],
+    ["without named slots", []],
+  ] as const) {
+    it(`keeps a selected sibling intercept to its fork's layouts and convention, ${name}`, () => {
+      const selected = selectSibling([...branches]);
+
+      expect(selected.parallelBranches).toEqual([primary]);
+      expect(selected.primaryParallelBranch).toBeNull();
+      expect(selected.childrenLeaf).toBe(false);
+      expect(selected.layoutModules[2]).toBeNull();
+      expect(selected.boundaryModule).toBe(feedNotFound);
+      expect(selected.boundaryRouteSegments).toEqual(["feed"]);
+    });
+  }
 });
 
 // Next.js's hasStaticMetadataFiles counts the root folder's favicon.ico among

@@ -2740,3 +2740,58 @@ describe("experimental.parallelRouteMetadata route head", () => {
     }
   });
 });
+
+describe("experimental.parallelRouteMetadata sibling intercept route head", () => {
+  it("recovers a sibling intercept's notFound() along its branch, down from its fork", async () => {
+    vi.stubEnv("__NEXT_PARALLEL_ROUTE_METADATA", "true");
+    try {
+      const response = await renderAppPageHttpAccessFallback<TestModule>({
+        ...createCommonOptions(),
+        // app/feed/(.)photo/page.tsx, intercepting from /feed/list.
+        intercept: {
+          interceptLayouts: [],
+          interceptPage: {
+            default: () => null,
+            generateMetadata() {
+              throw Object.assign(new Error("NEXT_NOT_FOUND"), {
+                digest: "NEXT_HTTP_ERROR_FALLBACK;404",
+              });
+            },
+          },
+          interceptParams: {},
+          interceptSlotKey: SIBLING_PAGE_INTERCEPT_SLOT_KEY,
+          interceptSourcePageSegments: ["feed", "(.)photo"],
+        },
+        matchedParams: {},
+        rootNotFoundModule: {
+          default: NotFoundBoundary,
+          metadata: { title: "root not found title" },
+        },
+        route: {
+          layoutTreePositions: [0, 1, 2],
+          layouts: [
+            rootLayoutModule,
+            { default: RootLayout },
+            // Below the intercept's fork, so off its branch.
+            { default: RootLayout, metadata: { description: "list layout description" } },
+          ],
+          notFound: { default: NotFoundBoundary, metadata: { title: "list not found title" } },
+          notFoundTreePosition: 2,
+          page: { default: () => null },
+          pattern: "/feed/list",
+          routeSegments: ["feed", "list"],
+        },
+        routeHead: UNPREPARED_ROUTE_HEAD,
+        statusCode: 404,
+      });
+
+      expect(response?.status).toBe(404);
+      const html = await response?.text();
+      expect(html).toContain("<title>root not found title</title>");
+      expect(html).not.toContain("list not found title");
+      expect(html).not.toContain("list layout description");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
