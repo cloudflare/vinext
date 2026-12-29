@@ -157,7 +157,16 @@ export function serializePagesProductionError(): NonNullable<PagesNextDataExtras
   };
 }
 
-const ANSI_ESCAPE_RE = new RegExp(`${String.fromCharCode(27)}\\[[0-?]*[ -/]*[@-~]`, "g");
+// The pattern Next.js's errorToJSON strips with `strip-ansi` (its compiled
+// strip-ansi 6, ansi-regex 5): CSI sequences and BEL-terminated OSC sequences
+// such as hyperlinks.
+const ANSI_ESCAPE_RE = new RegExp(
+  [
+    "[\\u001B\\u009B][[\\]()#;?]*(?:(?:(?:(?:;[-a-zA-Z\\d\\/#&.:=?%@~_]+)*|[a-zA-Z\\d]+(?:;[-a-zA-Z\\d\\/#&.:=?%@~_]*)*)?\\u0007)",
+    "(?:(?:\\d{1,4}(?:;\\d{0,4})*)?[\\dA-PR-TZcf-ntqry=><~]))",
+  ].join("|"),
+  "g",
+);
 
 /**
  * The development shape of a render error in `__NEXT_DATA__.err`, for the

@@ -490,9 +490,10 @@ describe("dev Cache-Control (Pages Router, Cloudflare dev)", () => {
       expect(data.err).toMatchObject({
         name: "Error",
         source: "server",
-        message: "intentional development gSSP throw",
+        // The thrown message's color and hyperlink escapes are stripped.
+        message: "intentional development gSSP throw, see docs",
       });
-      expect(data.err.stack).toContain("intentional development gSSP throw");
+      expect(data.err.stack).toContain("development gSSP throw");
       expect(data.err).not.toHaveProperty("statusCode");
     },
     TIMEOUT,
