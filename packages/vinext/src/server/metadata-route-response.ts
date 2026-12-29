@@ -75,6 +75,7 @@ import {
   hasDraftModeCookieHeader,
   getHeadersContext,
   replaceHeadersContext,
+  setRequestRoutePattern,
 } from "vinext/shims/headers";
 import { completeAppRouteHandlerResponse } from "./app-route-handler-execution.js";
 import { buildAppRouteMissIsrCacheControl } from "./isr-decision.js";
@@ -249,6 +250,13 @@ function beginMetadataRouteCacheability(route: MetadataRuntimeRoute): void {
     replaceHeadersContext(staticContext);
   }
   beginRouteCacheability("app-route", metadataRouteCacheabilityPattern(route));
+  // The route cache-scope errors name, as Next.js names the route's work store.
+  const functions = getMetadataRouteFunctions(route);
+  const generatesIds =
+    route.type === "sitemap"
+      ? functions.generateSitemaps !== null
+      : functions.generateImageMetadata !== null;
+  setRequestRoutePattern(metadataRouteGeneratorPattern(route, generatesIds));
 }
 
 /**
@@ -417,7 +425,8 @@ function runMetadataRouteGenerator<T>(
 }
 
 /**
- * The route a metadata route's generators run as. Next.js serves a route whose
+ * The route a metadata route's generators and requests run as, which Next.js
+ * names its work store, and so its errors. Next.js serves a route whose
  * generateSitemaps or generateImageMetadata makes ids as a route handler below
  * the metadata route's page, which its errors name: /sitemap.xml as
  * /sitemap/[__metadata_id__]

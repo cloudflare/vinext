@@ -152,6 +152,7 @@ export function createRequestContext(opts?: Partial<UnifiedRequestContext>): Uni
     pendingSetCookies: [],
     draftModeCookieHeader: null,
     phase: "render",
+    routePattern: null,
     i18nContext: null,
     serverContext: null,
     serverInsertedHTMLCallbacks: [],

@@ -3,8 +3,10 @@ import {
   getDraftModeCookieHeader,
   headersContextFromRequest,
   restoreDraftModeTransition,
+  setRequestRoutePattern,
 } from "vinext/shims/headers";
 import { patternToNextRoute } from "../routing/route-pattern.js";
+import { UNDERSCORE_NOT_FOUND_ROUTE } from "vinext/shims/constants";
 import {
   ensureFetchPatch,
   setCurrentFetchRoute,
@@ -279,6 +281,8 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
       params: {},
     });
     setRootParams({});
+    // Next.js renders it as its `/_not-found` page.
+    setRequestRoutePattern(UNDERSCORE_NOT_FOUND_ROUTE);
     return (
       (await traceAppPageRender("/404", "render", () =>
         options.renderNotFound({
@@ -421,6 +425,7 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
         });
         const rootParams = pickRootParams(renderParams, route.rootParamNames);
         setRootParams(rootParams);
+        setRequestRoutePattern(route.pattern);
 
         if (props.kind === "app-route-handler") {
           setCurrentFetchSoftTags(

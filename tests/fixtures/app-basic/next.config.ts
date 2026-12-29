@@ -531,6 +531,22 @@ const nextConfig: NextConfig = {
         source: "/image-source-cache-policy.png",
         headers: [{ key: "Cache-Control", value: "public, max-age=86400" }],
       },
+      // Used by Vitest: dev-cache-control.test.ts. Development sends no-store
+      // on this hybrid Pages page's document and data over this rule.
+      {
+        source: "/dev-cache-control-config",
+        headers: [
+          { key: "Cache-Control", value: "public, max-age=3600" },
+          { key: "X-Dev-Cache-Control-Config", value: "1" },
+        ],
+      },
+      {
+        source: "/_next/data/:buildId/dev-cache-control-config.json",
+        headers: [
+          { key: "Cache-Control", value: "public, max-age=3600" },
+          { key: "X-Dev-Cache-Control-Config", value: "1" },
+        ],
+      },
       // Used by Vitest: app-router-production-server.test.ts. The image
       // endpoint encodes a public file's staged ETag.
       {
