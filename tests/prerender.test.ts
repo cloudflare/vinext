@@ -2408,6 +2408,62 @@ describe("prerender — generateStaticParams/getStaticPaths errors (#1982)", () 
   });
 });
 
+// A static export fails for a page's own render error. When the page's HTML
+// carries no embedded RSC payload (middleware's HTML, a special error's
+// document), the build makes an RSC request, and a page-render mark there
+// fails the export too, even for a speculative route.
+describe("prerenderApp — export mode RSC fallback with a page render error", () => {
+  it("records the speculative route as an error instead of skipping it", async () => {
+    const root = tmpDir("vinext-prerender-export-rsc-fallback-");
+    const outDir = path.join(root, "out");
+    const appDir = path.resolve(
+      import.meta.dirname,
+      "./fixtures/app-prerender-render-error-export/app",
+    );
+
+    const server = createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (req.headers.rsc === "1") {
+        if (url.pathname === "/speculative-throws") {
+          res.statusCode = 500;
+          res.setHeader("x-vinext-prerender-render-error", "page-render");
+          res.end("Internal Server Error");
+          return;
+        }
+        res.setHeader("content-type", "text/x-component");
+        res.end('0:["$","div",null,{}]\n');
+        return;
+      }
+      // HTML without embedded RSC chunks, as middleware's own response.
+      res.setHeader("content-type", "text/html");
+      res.end("<html><body>ok</body></html>");
+    });
+
+    const port = await listen(server);
+    try {
+      const { prerenderApp } = await import("../packages/vinext/src/build/prerender.js");
+      const { appRouter } = await import("../packages/vinext/src/routing/app-router.js");
+      const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
+      const result = await prerenderApp({
+        mode: "export",
+        rscBundlePath: path.join(root, "dist", "server", "index.js"),
+        routes: await appRouter(appDir),
+        outDir,
+        config: await resolveNextConfig({ output: "export" }),
+        _prodServer: { port },
+      });
+
+      const route = result.routes.find((r) => r.route === "/speculative-throws");
+      expect(route).toMatchObject({ status: "error" });
+      expect(route).not.toHaveProperty("fatal");
+      expect(result.routes.find((r) => r.route === "/")).toMatchObject({ status: "rendered" });
+    } finally {
+      await closeServer(server);
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
 // The generic render-error mark on the Pages Router's 404 render also answers
 // a `javascript:` getStaticProps redirect, which vinext rejects but Next.js
 // builds. As in the page loop, it doesn't fail the build: only the 404 page's

@@ -85,6 +85,10 @@ it("fails `vinext build` when a prerendered page throws while it renders (defaul
   // generateStaticParams: in Next.js the read leaves the route dynamic.
   expect(output).not.toMatch(/\n\s+\/speculative-dynamic-throws: /);
   expect(output).not.toMatch(/\n\s+\/listed-dynamic\/:slug: /);
+  // A Worker runtime call (`waitUntil()`) in a page without segment config
+  // leaves it to runtime, like a binding read.
+  expect(output).toContain("Cloudflare waitUntil is unavailable during build-time prerendering.");
+  expect(output).not.toMatch(/\n\s+\/speculative-wait-until: /);
 }, 120_000);
 
 it("fails a static export when a page without segment config throws while it renders", async () => {

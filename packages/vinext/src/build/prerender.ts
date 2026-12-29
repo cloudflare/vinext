@@ -2718,6 +2718,11 @@ export async function prerenderApp({
             if (isDynamicAppRenderError(rscRes)) {
               return { route: routePattern, status: "skipped", reason: "dynamic" };
             }
+            // A static export fails for it, even for a speculative render,
+            // which a thrown error would leave out as dynamic.
+            if (isAppPageRenderError(rscRes)) {
+              return { route: routePattern, status: "error", error };
+            }
             throw new Error(error);
           }
           rscData = new Uint8Array(await rscRes.arrayBuffer());

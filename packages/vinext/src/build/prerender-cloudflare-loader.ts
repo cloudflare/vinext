@@ -11,8 +11,9 @@ let registered = false;
 const BINDING_READ_HOOK = Symbol.for("vinext.prerender.cloudflareBindingRead");
 
 /**
- * A page that reads a Cloudflare binding while it is prerendered depends on
- * the Worker at runtime, so its read counts as dynamic API use: the build
+ * A page that reads a Cloudflare binding, or calls another Worker runtime API
+ * such as `waitUntil()`, while it is prerendered depends on the Worker at
+ * runtime, so the call counts as dynamic API use: the build
  * leaves a page without segment config to runtime and cache warming, instead
  * of failing for the error the read throws. The request state lives on
  * globalThis, so this copy of the shim marks the render that made the read.
@@ -61,6 +62,7 @@ export function registerPrerenderCloudflareLoader(): void {
     export function withExports() { unavailable(); }
     export function withEnvAndExports() { unavailable(); }
     export function waitUntil() {
+      globalThis[Symbol.for("vinext.prerender.cloudflareBindingRead")]?.();
       throw new Error("Cloudflare waitUntil is unavailable during build-time prerendering.");
     }
   `;
