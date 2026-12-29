@@ -52,7 +52,11 @@ import {
 import { getInlineCss } from "./app-ssr-stream.js";
 import { escapeHtmlAttr } from "./html.js";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
-import { shareIsolatePromise, tagPromiseWithRequest } from "./isolate-shared-promise.js";
+import {
+  runForCreatingRequest,
+  shareIsolatePromise,
+  tagPromiseWithRequest,
+} from "./isolate-shared-promise.js";
 import type { AssetCrossOrigin } from "./pages-client-assets.js";
 
 type AssetDeps = { js: string[]; css: string[] };
@@ -270,7 +274,12 @@ function trackClientPrerenderLoads() {
     start<T>(id: string, run: () => Promise<T>): Promise<T> {
       // The creating request's, read before the load leaves its scope.
       const ctx = getRequestExecutionContext();
-      const loading = shareIsolatePromise(runOutsideRequests(run), ctx);
+      // The imports its module starts as it evaluates are shared too, and may
+      // still be pending when it settles, so they are that request's as well.
+      const loading = shareIsolatePromise(
+        runOutsideRequests(() => runForCreatingRequest(ctx, run)),
+        ctx,
+      );
       const markSettled = (): void => {
         settled.add(id);
       };
