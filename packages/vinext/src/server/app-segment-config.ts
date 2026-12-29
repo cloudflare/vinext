@@ -516,6 +516,29 @@ export function lastDynamicSegmentHasGenerateStaticParams(
   return hasGenerateStaticParams;
 }
 
+/**
+ * The modules whose `generateStaticParams` Next.js's build calls for an App
+ * page, in the order it calls them: every distinct segment of the loader tree,
+ * the main tree's and the parallel slots' alike, breadth-first
+ * (collectAppPageSegments), each generator receiving the params composed by
+ * the ones before it (generateRouteStaticParams).
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/build/segment-config/app/app-segments.ts
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/build/static-paths/app.ts
+ */
+export function appPageStaticParamsTreeModules<TModule>(
+  segments: readonly AppPageStaticParamsWalkSegment[],
+): TModule[] {
+  const visited: AppPageStaticParamsWalkSegment["identity"][] = [];
+  const modules: TModule[] = [];
+  for (const segment of [...segments].sort((a, b) => compareTreePaths(a.treePath, b.treePath))) {
+    const [name, file] = segment.identity;
+    if (visited.some(([seenName, seenFile]) => seenName === name && seenFile === file)) continue;
+    visited.push(segment.identity);
+    if (segment.generateStaticParams) modules.push(file as TModule);
+  }
+  return modules;
+}
+
 const PAGE_SEGMENT_NAME = "__PAGE__";
 
 function hasGenerateStaticParamsExport(

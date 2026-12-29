@@ -92,6 +92,7 @@ import {
   resolveAppPageInterceptionSourceRootParams,
   type ValidateAppPageDynamicParamsOptions,
 } from "./app-page-request.js";
+import { assertAppPageRootParams } from "./app-page-root-params.js";
 import { applyIneligibleRouteCachePolicy, renderAppPageLifecycle } from "./app-page-render.js";
 import {
   consumeAppPageRenderObservationState,
@@ -515,6 +516,14 @@ export type DispatchAppPageOptions<TRoute extends AppPageDispatchRoute> = {
   skipStaticParamsValidation?: boolean;
   staticParamsValidationParams?: AppPageParams;
   /**
+   * In dev under Cache Components: the route's generateStaticParams functions
+   * in the order Next.js's build calls them (appPageStaticParamsTreeModules),
+   * for the root param check `next dev` runs on each request.
+   */
+  devRootParamsGenerators?: () => readonly ((input: {
+    params: Record<string, unknown>;
+  }) => unknown)[];
+  /**
    * An interception's own `dynamicParams` check, which replaces the matched
    * route's (see withResolvedIntercept).
    */
@@ -916,6 +925,23 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   if (isRouteCacheabilityIdentityProbe()) {
     options.clearRequestContext();
     return new Response(null, { status: 204 });
+  }
+  // `next dev` collects a dynamic page's static paths before it renders, and
+  // fails the request when they give no root param a value, as the build does.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/dev/static-paths-worker.ts
+  if (
+    options.devRootParamsGenerators &&
+    !options.isProduction &&
+    route.isDynamic &&
+    route.rootParamNames?.length &&
+    options.interceptStaticParams === undefined &&
+    options.skipStaticParamsValidation !== true
+  ) {
+    const generators = options.devRootParamsGenerators();
+    const rootParamNames = route.rootParamNames;
+    await runStaticParamsCheckDetached(() =>
+      assertAppPageRootParams({ generators, rootParamNames, routePattern: route.pattern }),
+    );
   }
   const dynamicConfig = options.dynamicConfig;
   const interceptionId = options.isRscRequest

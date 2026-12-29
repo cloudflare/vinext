@@ -1136,6 +1136,7 @@ import {
 } from ${JSON.stringify(appPageRequestPath)};
 import {
   collectAppPageStaticGenerationRuntimes as __collectAppPageStaticGenerationRuntimes,
+  appPageStaticParamsTreeModules as __appPageStaticParamsTreeModules,
   collectAppPageStaticParamsWalkSegments as __collectAppPageStaticParamsWalkSegments,
   isAppPageStaticEligible as __isAppPageStaticEligible,
   isEdgeRuntime as __isEdgeRuntime,
@@ -1861,6 +1862,23 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       resumeRoutingAfterMiss,
       skipStaticParamsValidation,
       staticParamsValidationParams,
+      ${
+        cacheComponents
+          ? `devRootParamsGenerators: process.env.NODE_ENV === "production"
+        ? undefined
+        : () =>
+            __appPageStaticParamsTreeModules(
+              __collectAppPageStaticParamsWalkSegments({
+                childrenSlot: route.childrenSlot,
+                layouts: route.layouts,
+                layoutTreePositions: route.layoutTreePositions,
+                page: route.page,
+                parallelBranches: __segmentConfigBranches,
+                routeSegments: route.routeSegments,
+              }),
+            ).map((module) => module.generateStaticParams),`
+          : ""
+      }
       rootParams,
       probeLayoutAt(li) {
         return __probeAppPageLayout({

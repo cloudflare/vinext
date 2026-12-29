@@ -8,6 +8,7 @@ import {
 } from "../config/next-config.js";
 import {
   appRouteHasMainTreeLoadingBoundary,
+  appRouteTreeStaticParamsKey,
   appRouter,
   matchAppRoute,
   type AppRoute,
@@ -31,6 +32,7 @@ import {
   mayHaveRuntimeExportedName,
 } from "./report.js";
 import { classifyAppPageRouteStaticEligibility } from "./app-page-static-eligibility.js";
+import { EMPTY_CACHE_COMPONENTS_STATIC_PARAMS_MESSAGE } from "../server/app-page-root-params.js";
 import {
   assertRootParamsProvided,
   buildUrlFromParams,
@@ -909,34 +911,39 @@ function appPageListingKey(routePattern: string, pathname: string): string {
  * An App page under a dynamic root layout, which Cache Components requires to
  * give its root params a value. Next.js checks only App pages, not route
  * handlers (isRoutePPREnabled).
- *
- * Next.js also composes the generateStaticParams of parallel slot segments
- * (collectAppPageSegments), which path discovery doesn't run. A route where a
- * slot may export one (by name, or through an `export *`) isn't checked, as
- * before: its root values may come from the slot.
  */
 function hasRootParamsToValidate(route: AppRoute): boolean {
   // Every App page, including a layout-only one rendered from a slot's page or
   // default, but not a route handler or a route with nothing to render.
-  if (
-    getAppRouteRenderEntryPath(route) === null ||
-    !route.isDynamic ||
-    !route.rootParamNames?.length
-  ) {
-    return false;
-  }
-  const slotFiles = route.parallelSlots.flatMap((slot) => [
-    slot.layoutPath,
-    ...(slot.configLayoutPaths ?? []),
-    slot.pagePath ?? slot.defaultPath,
-  ]);
-  return !slotFiles.some(
-    (filePath) =>
-      typeof filePath === "string" &&
-      // An MDX source's exports can't be read without its parser.
-      (filePath.toLowerCase().endsWith(".mdx") ||
-        mayHaveRuntimeExportedName(fs.readFileSync(filePath, "utf8"), "generateStaticParams")),
+  return (
+    getAppRouteRenderEntryPath(route) !== null &&
+    route.isDynamic &&
+    (route.rootParamNames?.length ?? 0) > 0
   );
+}
+
+/**
+ * Whether a parallel slot of the route may export generateStaticParams: by
+ * name, through a value `export *` (whose names can't be read without
+ * resolving the re-exported module), or from an `.mdx` file, whose exports
+ * can't be read without its parser. Next.js chains slot generators with the
+ * main tree's (collectAppPageSegments), which path discovery's own
+ * composition leaves out, so such a route's root params are checked on its
+ * whole loader tree (appRouteTreeStaticParamsKey) instead.
+ */
+function slotsMayGenerateStaticParams(route: AppRoute): boolean {
+  return route.parallelSlots
+    .flatMap((slot) => [
+      slot.layoutPath,
+      ...(slot.configLayoutPaths ?? []),
+      slot.pagePath ?? slot.defaultPath,
+    ])
+    .some(
+      (filePath) =>
+        typeof filePath === "string" &&
+        (filePath.toLowerCase().endsWith(".mdx") ||
+          mayHaveRuntimeExportedName(fs.readFileSync(filePath, "utf8"), "generateStaticParams")),
+    );
 }
 
 async function collectAppPaths(options: {
@@ -1033,11 +1040,7 @@ async function collectAppPaths(options: {
         }
         const value = await request;
         if (rejectEmptyResults && value?.length === 0) {
-          throw new Error(
-            "When using Cache Components, all `generateStaticParams` functions must return at least one result. " +
-              "This is to ensure that we can perform build-time validation that there is no other dynamic accesses that would cause a runtime error.\n\n" +
-              "Learn more: https://nextjs.org/docs/messages/empty-generate-static-params",
-          );
+          throw new Error(EMPTY_CACHE_COMPONENTS_STATIC_PARAMS_MESSAGE);
         }
         return value;
       };
@@ -1103,8 +1106,21 @@ async function collectAppPaths(options: {
       // before anything else checks them, as in Next.js's validateParams.
       const validateRootParams =
         partialPrerender && options.baseUrl !== null && hasRootParamsToValidate(route);
+      // Where a slot's generator may give the values, the whole tree's sets
+      // decide, and the main tree's below don't.
+      const validateTreeRootParams = validateRootParams && slotsMayGenerateStaticParams(route);
+      if (validateTreeRootParams) {
+        const treeSets = await staticParamsMap[appRouteTreeStaticParamsKey(route.pattern)]!({
+          params: {},
+          route: route.pattern,
+        });
+        assertRootParamsProvided(
+          route,
+          Array.isArray(treeSets) ? (treeSets as Record<string, unknown>[]) : [],
+        );
+      }
       const checkRootParams = (sets: readonly Record<string, string | string[]>[]): void => {
-        if (validateRootParams) assertRootParamsProvided(route, sets);
+        if (validateRootParams && !validateTreeRootParams) assertRootParamsProvided(route, sets);
       };
       const parentParamSets = await resolveParentParams(route, staticParamsMap);
       let paramSets: Record<string, string | string[]>[] | null;

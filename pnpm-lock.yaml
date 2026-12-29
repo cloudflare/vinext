@@ -1611,6 +1611,8 @@ importers:
 
   tests/fixtures/app-ppr-missing-root-params-single: {}
 
+  tests/fixtures/app-ppr-missing-root-params-slot-generator: {}
+
   tests/fixtures/app-ppr-missing-root-params-slot-only: {}
 
   tests/fixtures/app-ppr-root-params-cloudflare-bindings: {}

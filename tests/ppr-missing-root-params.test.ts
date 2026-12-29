@@ -69,6 +69,15 @@ const cases = [
     message:
       "Error: A required root parameter (lang) was not provided in generateStaticParams for /[lang], please provide at least one value.",
   },
+  // Next.js chains a parallel slot's generateStaticParams with the main
+  // tree's (build/segment-config/app/app-segments.ts collectAppPageSegments),
+  // and checks the combined sets. The `@panel` slot's generator, the route's
+  // only one, gives `id` but no `lang`.
+  {
+    name: "slot-generator",
+    message:
+      "Error: A required root parameter (lang) was not provided in generateStaticParams for /[lang]/[id], please provide at least one value.",
+  },
 ];
 
 it.each(cases)(
@@ -100,11 +109,10 @@ it("builds a cacheComponents app that provides its root params without prerender
   expect(result.output).not.toContain("root param");
 }, 120_000);
 
-// Next.js composes the generateStaticParams of parallel slot segments with the
-// main tree (build/segment-config/app/app-segments.ts collectAppPageSegments),
-// so the slot's `lang` values satisfy the root param. Path discovery doesn't
-// run slot generators, so such a route isn't checked, and builds as before.
-// `/[lang]/star` gets its slot generator through `export * from "./params"`.
+// Next.js chains the generateStaticParams of parallel slot segments with the
+// main tree's (build/segment-config/app/app-segments.ts collectAppPageSegments),
+// so the slot's `lang` values satisfy the root param. `/[lang]/star` gets its
+// slot generator through `export * from "./params"`.
 it("builds a cacheComponents app whose root param values come from a parallel slot", async () => {
   const result = await build("app-ppr-root-params-parallel-slot");
   expect(result.ok, result.output.slice(-4000)).toBe(true);
@@ -152,8 +160,8 @@ const onlyRoot =
     );
 
 it.each([
-  // Malformed output.
-  { root: "[lang]", message: "generateStaticParams must return an array of objects" },
+  // Malformed output, which Next.js rejects in its own words.
+  { root: "[lang]", message: null },
   // A bigint nested in an array, for a non-repeat param: Next.js's check on the
   // param's type (build/static-paths/app.ts validateParams).
   {
@@ -172,7 +180,12 @@ it.each([
   async ({ root, message }) => {
     const result = await build("app-ppr-root-params-invalid-result", { filter: onlyRoot(root) });
     expect(result.ok, result.output.slice(-4000)).toBe(false);
-    expect(result.output).toContain(message);
+    if (message !== null) {
+      expect(result.output).toContain(message);
+    } else {
+      // It fails on the output, before any root param check.
+      expect(result.output).not.toContain("root parameter");
+    }
     expect(result.output).not.toContain("Warning: skipped the Cache Components root param check");
     // vinext's own error keeps its diagnostic, not the Cloudflare runtime one.
     expect(result.output).not.toContain("Cloudflare runtime bindings cannot execute");

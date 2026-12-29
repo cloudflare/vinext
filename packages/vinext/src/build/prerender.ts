@@ -44,9 +44,9 @@ import {
   interceptionMarkerPatternParam,
   normalizeStaticPathname,
   normalizeStaticPathsEntry,
-  patternToNextRoute,
   type StaticPathsEntry,
 } from "../routing/route-pattern.js";
+import { missingRootParamsMessage } from "../server/app-page-root-params.js";
 import { extractLocaleFromUrl } from "../server/pages-i18n.js";
 import { logCollectPageDataError } from "../server/prerender-error-log.js";
 import { isUnknownRecord } from "../utils/record.js";
@@ -882,32 +882,16 @@ export function routeStaticParamSets(
 }
 
 /**
- * Under partial prerendering (Cache Components), Next.js fails the build for an
- * App page under a dynamic root layout unless its composed generateStaticParams
- * sets give at least one value for every root param. It drops each set missing
- * a root param (build/static-paths/app.ts generateAllParamCombinations), then
- * throws when none is left (validateParams). The error names the route in
- * Next.js's page form (`/[lang]/blog/[slug]`).
+ * Fails the build as Next.js does under partial prerendering (Cache
+ * Components) when no composed generateStaticParams set gives every root param
+ * of the route a value (missingRootParamsMessage).
  */
 export function assertRootParamsProvided(
   route: Pick<AppRoute, "pattern" | "rootParamNames">,
   paramSets: readonly Record<string, unknown>[],
 ): void {
-  const rootParamNames = route.rootParamNames ?? [];
-  if (rootParamNames.length === 0) return;
-  const provided = paramSets.some((params) =>
-    rootParamNames.every((name) => Object.hasOwn(params, name) && params[name] !== undefined),
-  );
-  if (provided) return;
-  const page = patternToNextRoute(route.pattern);
-  if (rootParamNames.length === 1) {
-    throw new InvalidStaticParamsError(
-      `A required root parameter (${rootParamNames[0]}) was not provided in generateStaticParams for ${page}, please provide at least one value.`,
-    );
-  }
-  throw new InvalidStaticParamsError(
-    `Required root params (${rootParamNames.join(", ")}) were not provided in generateStaticParams for ${page}, please provide at least one value for each.`,
-  );
+  const message = missingRootParamsMessage(route, paramSets);
+  if (message) throw new InvalidStaticParamsError(message);
 }
 
 /**

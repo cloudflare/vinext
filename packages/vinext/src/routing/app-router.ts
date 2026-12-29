@@ -126,6 +126,15 @@ export function appRouteLayoutStaticParamsGroups(
   return groups;
 }
 
+/**
+ * The generateStaticParams map key of an App page's whole loader tree,
+ * parallel slots included, chained in Next.js's order. The build checks Cache
+ * Components root params on it for a route whose slots export a generator.
+ */
+export function appRouteTreeStaticParamsKey(pattern: string): string {
+  return `tree:${pattern}`;
+}
+
 // Trie cache — keyed by route array identity (same array = same trie)
 const appTrieCache = createRouteTrieCache<AppRoute>();
 
