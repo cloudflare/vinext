@@ -1459,7 +1459,7 @@ export async function prerenderPages({
               renderError === VINEXT_PRERENDER_PAGE_RENDER_ERROR) &&
             response.headers.get(VINEXT_PRERENDER_REWRITTEN_HEADER) === "0"
           ) {
-            await response.body?.cancel();
+            void response.body?.cancel().catch(() => {});
             const message = `renderPage returned ${response.status} for ${urlPath}`;
             throw renderError === VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR || mode === "default"
               ? new PrerenderPagesRenderError(message)
@@ -2571,7 +2571,7 @@ export async function prerenderApp({
                 fatal && !ok && response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1"
                   ? await response.text()
                   : null;
-              if (errorText === null) await response.body?.cancel();
+              if (errorText === null) void response.body?.cancel().catch(() => {});
               return {
                 cacheControl,
                 leftToRuntime,
@@ -2723,7 +2723,7 @@ export async function prerenderApp({
             // Same rule as the HTML render: a render error the page can't hide
             // (a timed-out "use cache" fill) fails the build, even for a
             // speculative render.
-            await rscRes.body?.cancel();
+            void rscRes.body?.cancel().catch(() => {});
             return {
               route: routePattern,
               status: "error",
@@ -2732,7 +2732,7 @@ export async function prerenderApp({
             };
           }
           if (!rscRes.ok) {
-            await rscRes.body?.cancel();
+            void rscRes.body?.cancel().catch(() => {});
             const error = `[vinext] prerenderApp: RSC fallback returned ${rscRes.status} for ${urlPath}`;
             // The page's own render error fails the build here too, unless
             // it followed a dynamic API read, as in the HTML render.

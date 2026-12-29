@@ -1073,6 +1073,38 @@ describe("createPagesPageHandler — prerender render errors", () => {
     expect(res.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("page-render");
   });
 
+  // `next build` doesn't prerender a page with its own getInitialProps, but a
+  // static export renders every page, and its export worker fails the path
+  // for any error the render throws (export/worker.ts).
+  it.each([
+    // The plain 500's generic mark, which the build's page loop ignores.
+    [false, "1"],
+    [true, "page-render"],
+  ])(
+    "marks a getInitialProps page's render error only in a static export (export: %s)",
+    async (isStaticExport, expected) => {
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const page = Object.assign(() => null, {
+          getInitialProps: async () => {
+            throw new Error("getInitialProps failed");
+          },
+        });
+        const opts = makeOpts({ pageRoutes: [makeRoute("/gip", { default: page })] });
+        const handler = createPagesPageHandler({
+          ...opts,
+          vinextConfig: { ...opts.vinextConfig, isStaticExport },
+        });
+        const res = await handler(makeRequest("/gip"), "/gip", null, null, null);
+        expect(res.status).toBe(500);
+        expect(res.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(expected);
+      } finally {
+        consoleError.mockRestore();
+      }
+    },
+  );
+
   it("marks the plain 500 for a rejected getStaticProps redirect", async () => {
     vi.stubEnv("VINEXT_PRERENDER", "1");
     const route = makeRoute(
