@@ -1702,7 +1702,10 @@ export async function prerenderPages({
     // checked `_error`.
     if (errorPageFile !== null && hasCustom404) {
       const hasCustom500 = findRouteFileWithExts(pagesDir, "500", fileMatcher) !== null;
-      if (!hasCustom500 || classifyPagesRoute(errorPageFile).hasStaticProps) {
+      // isPageStatic checks the exports before it runs getStaticProps, so a
+      // `revalidate: 0` getStaticProps still counts. `hasStaticPaths` is set
+      // only beside a getStaticProps export, whatever its revalidate.
+      if (!hasCustom500 || classifyPagesRoute(errorPageFile).hasStaticPaths) {
         try {
           await assertShadowedPageDataMethods("/_error");
         } catch (e) {

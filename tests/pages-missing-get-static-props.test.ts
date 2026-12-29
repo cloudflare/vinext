@@ -453,6 +453,23 @@ describe("data-method errors on a custom _error next to a custom /404", () => {
     expect(() => assertNoFatalPrerenderRoutes(routes)).toThrow(error);
   }, 120_000);
 
+  it("fails the build for getStaticProps with revalidate: 0 and getStaticPaths", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const routes = await prerenderFixture(
+      fixture("pages-error-get-static-paths-revalidate-0-404-500"),
+    );
+
+    expect(routeErrors(routes, "/_error")).toEqual([
+      expect.objectContaining({
+        status: "error",
+        fatal: true,
+        error: expect.stringContaining(
+          "getStaticPaths can only be used with dynamic pages, not '/_error'.",
+        ),
+      }),
+    ]);
+  }, 120_000);
+
   it("fails the build for getStaticPaths alone without a custom /500", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const routes = await prerenderFixture(fixture("pages-error-get-static-paths-only-404"));
