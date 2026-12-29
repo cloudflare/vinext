@@ -407,6 +407,34 @@ describe("Invalid Global CSS in the custom 404 page (vinext dev)", () => {
     });
   }, 60_000);
 
+  // `next dev`'s favicon short-circuit reads the final pathname
+  // (router-server.ts), which keeps the request's basePath and, with i18n, the
+  // locale it was given or inferred (resolve-routes.ts), so the request's own
+  // /favicon.ico compiles /404 there.
+  it("checks the 404 page for /favicon.ico with a basePath or i18n", async () => {
+    await withIsolatedDevServer(
+      "pages-invalid-global-css-404",
+      async (_server, baseUrl) => {
+        expect((await fetchPage(baseUrl, "/base/")).status).toBe(200);
+        const favicon = await fetchPage(baseUrl, "/base/favicon.ico");
+        expect(favicon.status).toBe(500);
+        expect(favicon.html).toContain("Location: pages/404.js");
+      },
+      { ...NEXT_CONFIG, basePath: "/base" },
+    );
+    await withIsolatedDevServer(
+      "pages-invalid-global-css-404",
+      async (_server, baseUrl) => {
+        for (const faviconPath of ["/favicon.ico", "/fr/favicon.ico"]) {
+          const favicon = await fetchPage(baseUrl, faviconPath);
+          expect(favicon.status, faviconPath).toBe(500);
+          expect(favicon.html, faviconPath).toContain("Location: pages/404.js");
+        }
+      },
+      { ...NEXT_CONFIG, i18n: { locales: ["en", "fr"], defaultLocale: "en" } },
+    );
+  }, 90_000);
+
   // A `fallback: false` page that rejects a path routes the request on
   // (router-server.ts retries after `NoFallbackError`); when nothing else
   // matches, `next dev` answers /favicon.ico with an empty 404 without
@@ -552,9 +580,10 @@ describe("Invalid Global CSS in an app with middleware and instrumentation (vine
 
   // With i18n, `next dev`'s favicon short-circuit reads the final pathname,
   // which a middleware rewrite to a bare /favicon.ico leaves unprefixed, so it
-  // answers with an empty 404 without building /404. vinext can't tell that
-  // rewrite from a locale-inferred /favicon.ico, so it renders the 404 page
-  // for it without the css-global check, as before that check.
+  // answers with an empty 404 without building /404. vinext's resolved URL
+  // doesn't tell that rewrite from one to a prefixed /favicon.ico, so a rewrite
+  // that resolves to /favicon.ico renders the 404 page without the css-global
+  // check, as before that check.
   it("doesn't fail an i18n middleware rewrite to /favicon.ico", async () => {
     await withIsolatedDevServer(
       "pages-invalid-global-css-middleware",
@@ -816,6 +845,29 @@ export default function Home() {
         const missing = await fetchPage(baseUrl, "/missing");
         expect(missing.status).toBe(500);
         expect(renderedErrorMessage(missing.html)).toContain("Location: pages/404.js");
+      },
+    );
+  }, 180_000);
+
+  // With a basePath and i18n, the final pathname `next dev` reads keeps both
+  // prefixes (resolve-routes.ts), so the request's own /favicon.ico compiles
+  // /404 once the catch-all rejects it (router-server.ts).
+  it("checks the 404 page for /favicon.ico with a basePath and i18n", async () => {
+    await withCloudflareDevServer(
+      "cf-pages-invalid-global-css-middleware",
+      async (_root, baseUrl) => {
+        for (const faviconPath of ["/base/favicon.ico", "/base/fr/favicon.ico"]) {
+          const favicon = await fetchPage(baseUrl, faviconPath);
+          expect(favicon.status, faviconPath).toBe(500);
+          expect(renderedErrorMessage(favicon.html), faviconPath).toContain(
+            "Location: pages/404.js",
+          );
+        }
+      },
+      {
+        ...NEXT_CONFIG,
+        basePath: "/base",
+        i18n: { locales: ["en", "fr"], defaultLocale: "en" },
       },
     );
   }, 180_000);

@@ -137,6 +137,7 @@ import {
 import { logRequestError } from "./request-error-log.js";
 import type { FontOwners } from "vinext/shims/font-utils";
 import type { PagesDevGlobalCssImportCheck } from "../plugins/pages-global-css-imports.js";
+import { isPagesDevOwnFaviconRequest } from "./pages-dev-favicon.js";
 import {
   createPagesStyleRegistry,
   isEdgeRuntimePage,
@@ -1051,14 +1052,23 @@ export function createSSRHandler(
     // (router-server.ts), also once a `fallback: false` page rejected it and
     // routing found nothing else. Returns the context to render the 404 page
     // with, or null once that 404 is sent. Next.js reads its final pathname,
-    // which keeps the basePath and the locale prefix of the request but not
-    // those of a middleware rewrite to a bare /favicon.ico. vinext's resolved
-    // URL doesn't tell them apart, so with a basePath or i18n it renders the
-    // 404 page for /favicon.ico as it did before the css-global check, without
-    // that check.
+    // which keeps the request's basePath and locale prefix, so with a basePath
+    // or i18n the request's own /favicon.ico renders the checked 404 page
+    // (isPagesDevOwnFaviconRequest). A rewrite that resolved to /favicon.ico
+    // there renders it as before the css-global check, without that check:
+    // vinext's resolved URL doesn't tell a rewrite to a bare /favicon.ico,
+    // which Next.js answers with the empty 404, from one to a prefixed one.
     const prepareNotFoundPage = (): typeof errorPageContext | null => {
       if (!isFaviconRequest) return errorPageContext;
-      if (basePath || i18nConfig) return { ...errorPageContext, checkGlobalCssImport: undefined };
+      if (basePath || i18nConfig) {
+        return isPagesDevOwnFaviconRequest(
+          errorPageContext.requestPathname,
+          basePath,
+          i18nConfig?.locales,
+        )
+          ? errorPageContext
+          : { ...errorPageContext, checkGlobalCssImport: undefined };
+      }
       res.setHeader("Cache-Control", ISR_NEVER_CACHE_CONTROL);
       res.statusCode = 404;
       res.end("");

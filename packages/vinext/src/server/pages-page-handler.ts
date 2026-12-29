@@ -41,6 +41,7 @@ import {
 } from "./pages-static-paths-usage.js";
 import { resolvePagesPageMethodResponse } from "./pages-page-method.js";
 import { pagesNoFallbackHeaderValue, withoutPagesNoFallbackHeader } from "./pages-no-fallback.js";
+import { isPagesDevOwnFaviconRequest } from "./pages-dev-favicon.js";
 import { pagesDevCacheControl } from "./pages-dev-cache-control.js";
 import {
   applyPagesPrerenderRevalidateHeader,
@@ -848,13 +849,24 @@ export function createPagesPageHandler(
     // on every page load, with an empty 404 instead of building the 404 page
     // (router-server.ts), also once a `fallback: false` page rejected it and
     // routing found nothing else. Next.js reads its final pathname, which keeps
-    // the request's basePath and locale prefix but not those of a middleware
-    // rewrite to a bare /favicon.ico. The resolved URL here doesn't tell them
-    // apart, so with a basePath or i18n the 404 page renders as it did before
-    // the css-global check, without that check. Like the Node dev handler.
+    // the request's basePath and locale prefix, so with a basePath or i18n the
+    // request's own /favicon.ico renders the checked 404 page
+    // (isPagesDevOwnFaviconRequest). A rewrite that resolved to /favicon.ico
+    // there renders it as before the css-global check, without that check:
+    // the resolved URL doesn't tell a rewrite to a bare /favicon.ico, which
+    // Next.js answers with the empty 404, from one to a prefixed one. Like the
+    // Node dev handler.
     const devFaviconNotFound = (): Response | "unchecked" | null => {
       if (!getDevGlobalCssImportError || routeUrl.split("?")[0] !== "/favicon.ico") return null;
-      if (vinextConfig.basePath || i18nConfig) return "unchecked";
+      if (vinextConfig.basePath || i18nConfig) {
+        return isPagesDevOwnFaviconRequest(
+          requestUrl.pathname,
+          vinextConfig.basePath,
+          i18nConfig?.locales,
+        )
+          ? null
+          : "unchecked";
+      }
       return new Response("", {
         status: 404,
         headers: { "Cache-Control": ISR_NEVER_CACHE_CONTROL },
