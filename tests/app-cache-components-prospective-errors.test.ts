@@ -86,10 +86,14 @@ describe("cacheComponents prospective render errors (standard build)", () => {
     },
   );
 
-  // vinext skips non-metadata route handlers at build ("api"), whatever they
-  // do, so only the log assertions below cover the fixture's route handlers.
-  // Its metadata routes are prerendered: Next.js prerenders them as App
-  // Routes, after the same prospective pass.
+  // Next.js prerenders a Route Handler, and a metadata route, as an App
+  // Route, after the same prospective pass (route-modules/app-route/module.ts).
+  it.each(["/routes/error", "/routes/string", "/routes/object", "/routes/undefined"])(
+    "prerenders the route handler %s whose first call throws",
+    (route) => {
+      expect(routes.find((r) => r.route === route)).toMatchObject({ status: "rendered" });
+    },
+  );
 
   it("prerenders a metadata route whose first call throws", () => {
     expect(routes.find((r) => r.route === "/sitemap.xml")).toMatchObject({ status: "rendered" });

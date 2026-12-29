@@ -2,6 +2,7 @@ import { isFullyBufferedBody } from "./fully-buffered-response.js";
 import type { NextI18nConfig } from "../config/next-config.js";
 import { patternToNextFormat } from "../routing/route-validation.js";
 import {
+  captureRenderAttemptState,
   isDraftModeRequest,
   setHeadersContext,
   type HeadersAccessPhase,
@@ -12,7 +13,9 @@ import type { NextRequest } from "vinext/shims/server";
 import {
   _consumeRequestScopedCacheLife,
   _drainPendingRevalidations,
+  _isOnDemandRevalidate,
 } from "vinext/shims/cache-request-state";
+import { discardCollectedFetchTags, discardFetchDedupeEntries } from "vinext/shims/fetch-cache";
 import { runWithRootParamsUsage } from "vinext/shims/root-params";
 import { workUnitAsyncStorage } from "vinext/shims/internal/work-unit-async-storage";
 import {
@@ -146,6 +149,8 @@ type RunAppRouteHandlerOptions = {
    * build. Its run counts as dynamic.
    */
   abandonAtTaskDeadline?: boolean;
+  /** For a background regeneration, which prerenders the handler as the build does. */
+  isRegeneration?: boolean;
 };
 
 type RunAppRouteHandlerResult = {
@@ -343,7 +348,44 @@ function configureAppRouteStaticGenerationContext(options: RunAppRouteHandlerOpt
   }
 }
 
+/**
+ * Under Cache Components, Next.js prerenders a Route Handler after a
+ * prospective pass whose errors it ignores, so a handler that throws only on
+ * its first call neither fails the prerender nor logs. That prerender runs at
+ * build and when the route regenerates, in the background or on demand
+ * (`prerenderToResponse` in route-modules/app-route/module.ts). Here the
+ * handler runs once more only when its first call throws, as a metadata route
+ * does, so a handler that doesn't throw still runs once. A live request runs
+ * it once, as before.
+ */
 export async function runAppRouteHandler(
+  options: RunAppRouteHandlerOptions,
+): Promise<RunAppRouteHandlerResult> {
+  if (
+    options.requiresTaskCompletion !== true ||
+    (options.isRegeneration !== true &&
+      process.env.VINEXT_PRERENDER !== "1" &&
+      !_isOnDemandRevalidate())
+  ) {
+    return runAppRouteHandlerOnce(options);
+  }
+  const { renderWithPrerenderRetry } = await import("./app-page-prerender-retry.js");
+  const restoreRenderState = captureRenderAttemptState();
+  return renderWithPrerenderRetry({
+    render: () => runAppRouteHandlerOnce(options),
+    resetRenderState() {
+      restoreRenderState();
+      // The route's tags and cache life are the kept call's alone, and it
+      // fetches anew rather than reusing the discarded call's fetches.
+      _consumeRequestScopedCacheLife();
+      discardCollectedFetchTags();
+      discardFetchDedupeEntries();
+    },
+    routePattern: options.routePattern ?? new URL(options.request.url).pathname,
+  });
+}
+
+async function runAppRouteHandlerOnce(
   options: RunAppRouteHandlerOptions,
 ): Promise<RunAppRouteHandlerResult> {
   options.consumeDynamicUsage();
