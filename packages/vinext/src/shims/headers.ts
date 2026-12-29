@@ -41,6 +41,7 @@ import {
   getHeadersShimState as _getState,
   headersShimAls as _als,
   isInsideAnyCacheScope,
+  isRenderDynamicLatched,
   getPrivateUseCacheScope,
   markDynamicUsage,
   markRenderRequestApiUsage,
@@ -573,6 +574,37 @@ export function copyHeadersContext(ctx: HeadersContext): HeadersContext {
     cookies: new Map(ctx.cookies),
     mutableCookies: undefined,
     readonlyCookies: undefined,
+  };
+}
+
+/**
+ * Takes the request state a render attempt may change: the headers context
+ * (as a copy), dynamic usage, request API usage, pending cookies and the
+ * draft mode cookie. Returns a function that puts it back as it was, so the
+ * render after a discarded attempt starts from what the request had before
+ * it, including what an earlier stage, such as draft mode restored for the
+ * request, set.
+ */
+export function captureRenderAttemptState(): () => void {
+  const state = _getState();
+  const saved = {
+    headersContext: state.headersContext && copyHeadersContext(state.headersContext),
+    dynamicUsageDetected: state.dynamicUsageDetected,
+    dynamicLatched: isRenderDynamicLatched(),
+    renderRequestApiUsage: new Set(state.renderRequestApiUsage),
+    invalidDynamicUsageError: state.invalidDynamicUsageError,
+    pendingSetCookies: [...state.pendingSetCookies],
+    draftModeCookieHeader: state.draftModeCookieHeader,
+  };
+  return () => {
+    const current = _getState();
+    current.headersContext = saved.headersContext && copyHeadersContext(saved.headersContext);
+    current.dynamicUsageDetected = saved.dynamicUsageDetected;
+    current.renderDynamicLatch = { dynamic: saved.dynamicLatched, listeners: new Set() };
+    current.renderRequestApiUsage = new Set(saved.renderRequestApiUsage);
+    current.invalidDynamicUsageError = saved.invalidDynamicUsageError;
+    current.pendingSetCookies = [...saved.pendingSetCookies];
+    current.draftModeCookieHeader = saved.draftModeCookieHeader;
   };
 }
 

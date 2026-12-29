@@ -41,6 +41,7 @@ describe("cacheComponents prospective render errors (standard build)", () => {
     const { prerenderApp } = await import("../packages/vinext/src/build/prerender.js");
     const { appRouter } = await import("../packages/vinext/src/routing/app-router.js");
     const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
+    const { scanMetadataFiles } = await import("../packages/vinext/src/server/metadata-routes.js");
 
     const capture = (...args: unknown[]) => {
       logged += args.map((a) => (typeof a === "string" ? a : inspect(a))).join(" ") + "\n";
@@ -52,6 +53,7 @@ describe("cacheComponents prospective render errors (standard build)", () => {
         mode: "default",
         rscBundlePath,
         routes: await appRouter(path.join(FIXTURE_DIR, "app")),
+        metadataRoutes: scanMetadataFiles(path.join(FIXTURE_DIR, "app")),
         outDir,
         config: await resolveNextConfig({ cacheComponents: true }),
       });
@@ -86,6 +88,22 @@ describe("cacheComponents prospective render errors (standard build)", () => {
 
   // vinext skips non-metadata route handlers at build ("api"), whatever they
   // do, so only the log assertions below cover the fixture's route handlers.
+  // Its metadata routes are prerendered: Next.js prerenders them as App
+  // Routes, after the same prospective pass.
+
+  it("prerenders a metadata route whose first call throws", () => {
+    expect(routes.find((r) => r.route === "/sitemap.xml")).toMatchObject({ status: "rendered" });
+    expect(fs.readFileSync(path.join(outDir, "sitemap.xml.route"), "utf8")).toContain(
+      "https://example.com/sitemap-call-2",
+    );
+  });
+
+  it("calls a metadata route that doesn't throw once", () => {
+    expect(routes.find((r) => r.route === "/robots.txt")).toMatchObject({ status: "rendered" });
+    expect(fs.readFileSync(path.join(outDir, "robots.txt.route"), "utf8")).toContain(
+      "/robots-call-1",
+    );
+  });
 
   it("does not log the prospective render errors", () => {
     expect(logged).not.toContain("BOOM (Error)");
@@ -95,6 +113,7 @@ describe("cacheComponents prospective render errors (standard build)", () => {
     expect(logged).not.toContain("BOOM (Error route)");
     expect(logged).not.toContain("BOOM (string route)");
     expect(logged).not.toContain("{ boom: '(Object route)' }");
+    expect(logged).not.toContain("BOOM (Error sitemap)");
     for (const route of [
       "/ok",
       "/count",

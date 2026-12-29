@@ -13,6 +13,13 @@ export type PrerenderAttemptErrors = {
    * logged and reported at once, as a single render's would be.
    */
   kept?: boolean;
+  /**
+   * Set once the attempt is discarded while its render still runs, as one a
+   * request API read holds does. What it reports afterwards is dropped like
+   * the rest of its errors: passed here, for build debugging, and neither
+   * logged, reported nor given a digest.
+   */
+  discarded?: (error: unknown) => void;
   deferredLogs: Array<{
     error: unknown;
     log: () => void;
@@ -54,6 +61,10 @@ export function notePrerenderAttemptRenderError(): void {
 export function deferPrerenderAttemptDebugError(error: unknown, source: "rsc" | "ssr"): void {
   const state = prerenderAttemptErrorsAls.getStore();
   if (!state || state.kept) return;
+  if (state.discarded) {
+    state.discarded(error);
+    return;
+  }
   if (state.deferredLogs.some((entry) => entry.error === error)) return;
   if (source === "ssr") {
     const digest = getStringDigest(error);
@@ -85,6 +96,11 @@ function getStringDigest(error: unknown): string | undefined {
  */
 export function logOrDeferRenderError(error: unknown, log: () => void, release?: () => void): void {
   const state = prerenderAttemptErrorsAls.getStore();
+  if (state?.discarded) {
+    release?.();
+    state.discarded(error);
+    return;
+  }
   if (state && !state.kept) {
     state.deferredLogs.push({ error, log, release });
     return;
@@ -99,6 +115,7 @@ export function logOrDeferRenderError(error: unknown, log: () => void, release?:
  */
 export function runWhenPrerenderAttemptKept(effect: () => void): void {
   const state = prerenderAttemptErrorsAls.getStore();
+  if (state?.discarded) return;
   if (state && !state.kept) {
     state.keptEffects.push(effect);
     return;

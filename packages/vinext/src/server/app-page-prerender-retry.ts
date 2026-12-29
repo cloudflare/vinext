@@ -90,6 +90,32 @@ async function readResponse(
 }
 
 /**
+ * The owner's prerender store, recording the attempt's `"use cache"` reads in
+ * `work` as they still reach the owner. Once a discarded attempt is detached,
+ * its `"use cache"` calls neither keep the owner's prerender open nor fail it.
+ */
+function createAttemptCacheStore(
+  store: PrerenderStore,
+  work: PrerenderAttemptWork,
+): PrerenderStore {
+  return {
+    ...store,
+    trackPrerenderCacheRead(settled) {
+      if (work.detached) return;
+      work.cacheReads.add(settled);
+      void settled.then(() => work.cacheReads.delete(settled));
+      store.trackPrerenderCacheRead?.(settled);
+    },
+    trackPrerenderCacheLookup(settled) {
+      if (!work.detached) store.trackPrerenderCacheLookup?.(settled);
+    },
+    signalPrerenderError(error) {
+      if (!work.detached) store.signalPrerenderError?.(error);
+    },
+  };
+}
+
+/**
  * Runs an attempt the way the prerender's work unit owner runs a render: its
  * dynamic APIs hang until the response is ready, then reject, so reading its
  * whole body never waits on them. A request API read in the attempt ends the
@@ -111,7 +137,7 @@ async function readAttempt(
     endAttempt = () => resolve("bailout");
   });
   const attemptStore: PrerenderStore = {
-    ...store,
+    ...createAttemptCacheStore(store, work),
     renderSignal: controller.signal,
     signalPrerenderBailout(expression, onBailout) {
       if (work.bailout) return;
@@ -119,18 +145,6 @@ async function readAttempt(
       // A task later, as the owner ends its prerender, so an error the render
       // already has under way still counts.
       setTimeout(endAttempt, 0);
-    },
-    trackPrerenderCacheRead(settled) {
-      if (work.detached) return;
-      work.cacheReads.add(settled);
-      void settled.then(() => work.cacheReads.delete(settled));
-      store.trackPrerenderCacheRead?.(settled);
-    },
-    trackPrerenderCacheLookup(settled) {
-      if (!work.detached) store.trackPrerenderCacheLookup?.(settled);
-    },
-    signalPrerenderError(error) {
-      if (!work.detached) store.signalPrerenderError?.(error);
     },
   };
   const read = workUnitAsyncStorage.run(attemptStore, () =>
@@ -179,6 +193,56 @@ function rebuildResponse(result: Extract<PrerenderAttemptRead, { kind: "response
   return preserveFullyBufferedBodyMetadata(response, rebuilt);
 }
 
+function createAttempt(): PrerenderAttemptErrors {
+  return { deferredLogs: [], hasRenderError: false, keptEffects: [] };
+}
+
+/**
+ * Keeps an attempt: runs what it does only once kept, such as its request
+ * error reports, and prints its held-back logs. What it reports from here on
+ * is logged and reported at once.
+ */
+function keepAttempt(attempt: PrerenderAttemptErrors): void {
+  attempt.kept = true;
+  for (const effect of attempt.keptEffects) effect();
+  for (const entry of attempt.deferredLogs) entry.log();
+}
+
+/**
+ * Discards an attempt: drops its held-back logs and effects, forgetting its
+ * errors so the next attempt logs them again, and drops what it reports from
+ * here on too. With build debugging on, its errors are printed as Next.js
+ * prints a prospective render's.
+ */
+function discardAttempt(
+  attempt: PrerenderAttemptErrors,
+  routePattern: string,
+  failure?: { error: unknown },
+): void {
+  const printsDiscardedErrors = isBuildDebugLoggingEnabled();
+  const printDiscarded = (error: unknown) => {
+    // Like Next.js's prospective render, React's large-document warning is
+    // printed in any build.
+    if (isReactLargeShellError(error)) {
+      console.error(error);
+    } else if (printsDiscardedErrors) {
+      printDebugThrownValueForProspectiveRender(error, routePattern);
+    }
+  };
+  attempt.discarded = printDiscarded;
+  for (const entry of attempt.deferredLogs) {
+    entry.release?.();
+    printDiscarded(entry.error);
+  }
+  if (
+    failure &&
+    printsDiscardedErrors &&
+    !attempt.deferredLogs.some((entry) => entry.error === failure.error)
+  ) {
+    printDebugThrownValueForProspectiveRender(failure.error, routePattern);
+  }
+}
+
 /**
  * Prerenders a Cache Components page, rendering it again when its first RSC
  * render reports an error. Next.js prerenders such a page after a prospective
@@ -192,11 +256,7 @@ function rebuildResponse(result: Extract<PrerenderAttemptRead, { kind: "response
 export async function renderAppPagePrerenderWithRetry(
   options: RenderAppPagePrerenderWithRetryOptions,
 ): Promise<Response> {
-  const attempt: PrerenderAttemptErrors = {
-    deferredLogs: [],
-    hasRenderError: false,
-    keptEffects: [],
-  };
+  const attempt = createAttempt();
   const workUnit = workUnitAsyncStorage.getStore();
   const store = workUnit?.type === "prerender" ? workUnit : undefined;
   const work: PrerenderAttemptWork = { cacheReads: new Set() };
@@ -218,15 +278,10 @@ export async function renderAppPagePrerenderWithRetry(
   // Next.js ignores a prospective render's rejected result.
   const failure =
     result.kind === "error" ? result : result.kind === "response" ? result.bodyError : undefined;
-  // Only an attempt that settled is rendered again. One a request API read
-  // still holds can't be cancelled (React's render takes no signal), so it is
-  // kept rather than left to change the request's state under the next render.
-  if (result.kind === "bailout" || (!attempt.hasRenderError && !failure)) {
+  if (!attempt.hasRenderError && !failure) {
     // What the attempt reports from here on, such as a sibling's error after
     // a request API read ended it, is logged and reported at once.
-    attempt.kept = true;
-    for (const effect of attempt.keptEffects) effect();
-    for (const entry of attempt.deferredLogs) entry.log();
+    keepAttempt(attempt);
     // The kept attempt's request API read ends the prerender, as a single
     // render's read would.
     const { bailout } = work;
@@ -240,27 +295,65 @@ export async function renderAppPagePrerenderWithRetry(
   // prerender stores. What the discarded attempt's work still does from here
   // on, such as a late `fetch()`, request API read or `"use cache"` call,
   // leaves the request's state, which the next render starts from, alone.
+  // An attempt a request API read still holds goes on running beside the
+  // next render (React's render takes no signal), with its read held back
+  // from the owner, as Next.js ignores its prospective render's dynamic usage.
   detachAttempt();
-  const printsDiscardedErrors = isBuildDebugLoggingEnabled();
-  for (const entry of attempt.deferredLogs) {
-    entry.release?.();
-    // Like Next.js's prospective render, React's large-document warning is
-    // printed in any build.
-    if (isReactLargeShellError(entry.error)) {
-      console.error(entry.error);
-    } else if (printsDiscardedErrors) {
-      printDebugThrownValueForProspectiveRender(entry.error, options.routePattern);
-    }
-  }
-  if (
-    failure &&
-    printsDiscardedErrors &&
-    !attempt.deferredLogs.some((entry) => entry.error === failure.error)
-  ) {
-    printDebugThrownValueForProspectiveRender(failure.error, options.routePattern);
-  }
+  discardAttempt(attempt, options.routePattern, failure);
   await waitForAttemptCacheReads(work.cacheReads);
   // Its `"use cache"` calls from here on stay apart from the next render's.
+  work.detached = true;
+  options.resetRenderState();
+  return options.render();
+}
+
+/**
+ * Renders once more when a render's first attempt rejects or reports a render
+ * error, for a render that returns a whole result rather than a streamed
+ * document: a Cache Components page's regeneration, and a metadata route,
+ * which Next.js prerenders as an App Route. Under Cache Components, Next.js
+ * runs a prospective pass before either's final pass and ignores its errors
+ * (`prerenderToStream` in app-render.tsx, `prerenderToResponse` in
+ * route-modules/app-route/module.ts). An attempt that succeeds is kept, so a
+ * render that doesn't error runs once.
+ *
+ * As for a page prerender's attempt, a discarded attempt's late work leaves
+ * the request's state alone, and its `"use cache"` reads are waited for
+ * before the next render. A request API read in the attempt still reaches
+ * the owner: Next.js treats a route whose prospective pass used one as
+ * dynamic, without a final pass.
+ */
+export async function renderWithPrerenderRetry<T>(options: {
+  render: () => Promise<T>;
+  /** Puts back the request state a discarded attempt changed. */
+  resetRenderState: () => void;
+  routePattern: string;
+}): Promise<T> {
+  const attempt = createAttempt();
+  const workUnit = workUnitAsyncStorage.getStore();
+  const store = workUnit?.type === "prerender" ? workUnit : undefined;
+  const work: PrerenderAttemptWork = { cacheReads: new Set() };
+  const runRender = store
+    ? () => workUnitAsyncStorage.run(createAttemptCacheStore(store, work), options.render)
+    : options.render;
+  const attemptRun = runWithDetachableRequestContext(
+    async (): Promise<{ value: T } | { error: unknown }> => {
+      try {
+        return { value: await runWithPrerenderAttemptErrors(attempt, runRender) };
+      } catch (error) {
+        return { error };
+      }
+    },
+  );
+  const result = await attemptRun.result;
+  if ("value" in result && !attempt.hasRenderError) {
+    keepAttempt(attempt);
+    return result.value;
+  }
+
+  attemptRun.detach();
+  discardAttempt(attempt, options.routePattern, "error" in result ? result : undefined);
+  await waitForAttemptCacheReads(work.cacheReads);
   work.detached = true;
   options.resetRenderState();
   return options.render();

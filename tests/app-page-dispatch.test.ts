@@ -3875,9 +3875,9 @@ describe("app page dispatch", () => {
       expect(result.body).toBe("<html>page</html>");
     });
 
-    it("keeps an attempt that errored while a request API read still holds it", async () => {
-      // The held attempt can't be cancelled, so rendering again would run
-      // beside it. It ends the prerender as dynamic, as a single render did.
+    it("renders a page again when its first attempt errored while a request API read still holds it", async () => {
+      // Next.js's prospective render ignores its errors and its dynamic usage,
+      // and the final render decides the output.
       const result = await prerender({
         failingRenders: (render) => render === 1,
         hangingStreams: (render) => render === 1,
@@ -3887,10 +3887,104 @@ describe("app page dispatch", () => {
         },
       });
 
-      expect(result.renders).toBe(1);
-      expect(result.body).toBe("");
+      expect(result.renders).toBe(2);
+      expect(result.status).toBe(200);
+      expect(result.body).toBe("<html>page</html>");
+      expect(result.loggedErrors).toEqual([]);
+      expect(result.reportedErrors).toEqual([]);
+    });
+
+    it("ends the prerender as dynamic when the render after a held attempt reads a request API", async () => {
+      const result = await prerender({
+        failingRenders: (render) => render === 1,
+        hangingStreams: (render) => render === 1,
+        inPrerenderWorkUnit: true,
+        onRender() {
+          void headers().then(() => {});
+        },
+      });
+
+      expect(result.renders).toBe(2);
       expect(result.headers.get("cache-control")).toBe("no-store, must-revalidate");
-      expect(result.loggedErrors).toEqual([result.renderedErrors[0]]);
+      expect(result.loggedErrors).toEqual([]);
+    });
+
+    it("drops what a held attempt reports once it is discarded, and its request API read", async () => {
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      const { renderAppPagePrerenderWithRetry } =
+        await import("../packages/vinext/src/server/app-page-prerender-retry.js");
+      const reportedErrors: unknown[] = [];
+      const onError = createRscOnErrorHandler({
+        errorContext: {
+          routerKind: "App Router",
+          routePath: "/held",
+          routeType: "render",
+          revalidateReason: undefined,
+        },
+        reportRequestError(error) {
+          reportedErrors.push(error);
+        },
+        requestInfo: { path: "/held", method: "GET", headers: {} },
+      });
+      const ownerBailouts: string[] = [];
+      const store: PrerenderStore = {
+        type: "prerender",
+        renderSignal: new AbortController().signal,
+        route: "/held",
+        signalPrerenderBailout(expression) {
+          ownerBailouts.push(expression);
+        },
+      };
+      let startSecondRender!: () => void;
+      const secondRenderStarted = new Promise<void>((resolve) => {
+        startSecondRender = resolve;
+      });
+      const first = new Error("first render");
+      const late = new Error("late sibling of a discarded attempt");
+      let renders = 0;
+      try {
+        const response = await workUnitAsyncStorage.run(store, () =>
+          renderAppPagePrerenderWithRetry({
+            async render() {
+              renders += 1;
+              if (renders === 2) {
+                startSecondRender();
+                return new Response("<html>page</html>");
+              }
+              onError(first);
+              const workUnit = workUnitAsyncStorage.getStore();
+              if (workUnit?.type === "prerender") workUnit.signalPrerenderBailout?.("headers()");
+              return new Response(
+                new ReadableStream<Uint8Array>({
+                  async start(controller) {
+                    // The read still holds the attempt when it is discarded.
+                    await secondRenderStarted;
+                    onError(late);
+                    controller.close();
+                  },
+                }),
+              );
+            },
+            resetRenderState() {},
+            routePattern: "/held",
+          }),
+        );
+
+        expect(renders).toBe(2);
+        await expect(response.text()).resolves.toBe("<html>page</html>");
+        // Let the held attempt report its late error.
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(ownerBailouts).toEqual([]);
+        expect(
+          consoleError.mock.calls.map((call) => call[0]).filter((value) => value instanceof Error),
+        ).toEqual([]);
+        expect(reportedErrors).toEqual([]);
+        expect(first).not.toHaveProperty("digest");
+        expect(late).not.toHaveProperty("digest");
+      } finally {
+        consoleError.mockRestore();
+      }
     });
 
     it("renders a page again when its first document fails without reporting an error", async () => {
@@ -4743,6 +4837,185 @@ describe("app page dispatch", () => {
 
       expect(result.renders).toBe(2);
       expect(result.loggedErrors).toEqual([]);
+    });
+  });
+
+  // Next.js regenerates a Cache Components page at runtime through the same
+  // prerender, with a prospective render whose errors it ignores.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/app-render.tsx
+  describe("Cache Components regeneration errors", () => {
+    function createRegenerationOptions(options: {
+      failingRenders: (render: number) => boolean;
+      pprRuntime?: CreateDispatchOptionsOverrides["pprRuntime"];
+      isrGet?: CreateDispatchOptionsOverrides["isrGet"];
+    }) {
+      const state = {
+        renderedErrors: [] as Error[],
+        renders: 0,
+        reportedErrors: [] as unknown[],
+        scheduled: null as (() => Promise<void>) | null,
+      };
+      const isrSet = vi.fn<DispatchOptions["isrSet"]>(async () => {});
+      const { options: dispatchOptions } = createDispatchOptions({
+        createRscOnErrorHandler: (pathname, routePath, overrides) =>
+          createRscOnErrorHandler({
+            errorContext: {
+              routerKind: "App Router",
+              routePath,
+              routeType: "render",
+              renderSource: overrides?.renderSource,
+              revalidateReason: overrides?.revalidateReason,
+            },
+            reportRequestError(error) {
+              state.reportedErrors.push(error);
+            },
+            requestInfo: { path: pathname, method: "GET", headers: {} },
+          }),
+        isProduction: true,
+        isrGet: options.isrGet,
+        isrSet,
+        loadSsrHandler: async () => ({
+          async handleSsr(_rscStream, _navigationContext, _fontData, captureOptions) {
+            if (captureOptions?.capturedRscDataRef) {
+              captureOptions.capturedRscDataRef.value = Promise.resolve(
+                new TextEncoder().encode("fresh-flight").buffer,
+              );
+            }
+            void captureOptions?.sideStream?.cancel().catch(() => {});
+            return createStream(["<html>fresh</html>"]);
+          },
+        }),
+        pprRuntime: "pprRuntime" in options ? options.pprRuntime : appPagePprRuntime,
+        renderToReadableStream(_element, renderOptions) {
+          state.renders += 1;
+          if (options.failingRenders(state.renders)) {
+            const error = new Error(`render ${state.renders} failed`);
+            state.renderedErrors.push(error);
+            renderOptions?.onError?.(error, undefined, undefined);
+          }
+          return createStream(["fresh-flight"]);
+        },
+        revalidateSeconds: 60,
+        scheduleBackgroundRegeneration(_key, renderFn) {
+          state.scheduled = renderFn;
+        },
+      });
+      return { isrSet, options: dispatchOptions, state };
+    }
+
+    const staleEntry = () =>
+      vi.fn(async () => buildISRCacheEntry(buildCachedAppPageValue("<html>stale</html>"), true));
+
+    async function regenerateStale(options: Parameters<typeof createRegenerationOptions>[0]) {
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      const regeneration = createRegenerationOptions({ isrGet: staleEntry(), ...options });
+      try {
+        const response = await dispatchAppPage(regeneration.options);
+        await response.text();
+        expect(response.headers.get("x-vinext-cache")).toBe("STALE");
+        const scheduled = regeneration.state.scheduled;
+        if (!scheduled) throw new Error("expected the stale entry to schedule regeneration");
+        const outcome = await scheduled().then(
+          () => ({ error: null }),
+          (error: unknown) => ({ error }),
+        );
+        return {
+          ...regeneration,
+          outcome,
+          loggedErrors: consoleError.mock.calls
+            .map((call) => call[0])
+            .filter((value) => value instanceof Error),
+        };
+      } finally {
+        consoleError.mockRestore();
+      }
+    }
+
+    async function revalidateOnDemand(options: Parameters<typeof createRegenerationOptions>[0]) {
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const regeneration = createRegenerationOptions({
+          isrGet: vi.fn(async () => null),
+          ...options,
+        });
+        const response = await runWithRequestContext(
+          createRequestContext({ isOnDemandRevalidate: true }),
+          () => dispatchAppPage(regeneration.options),
+        );
+        await response.text();
+        return {
+          ...regeneration,
+          response,
+          loggedErrors: consoleError.mock.calls
+            .map((call) => call[0])
+            .filter((value) => value instanceof Error),
+        };
+      } finally {
+        consoleError.mockRestore();
+      }
+    }
+
+    it("regenerates a stale page again when its first render errors, without logging that error", async () => {
+      const result = await regenerateStale({ failingRenders: (render) => render === 1 });
+
+      expect(result.state.renders).toBe(2);
+      expect(result.outcome.error).toBeNull();
+      expect(result.isrSet.mock.calls.map(([key]) => key)).toContain("html:/posts/hello");
+      expect(result.loggedErrors).toEqual([]);
+      expect(result.state.reportedErrors).toEqual([]);
+    });
+
+    it("regenerates a stale page once when its first render succeeds", async () => {
+      const result = await regenerateStale({ failingRenders: () => false });
+
+      expect(result.state.renders).toBe(1);
+      expect(result.outcome.error).toBeNull();
+    });
+
+    it("fails a stale regeneration with only the kept render's error when every render errors", async () => {
+      const result = await regenerateStale({ failingRenders: () => true });
+
+      expect(result.state.renders).toBe(2);
+      expect(result.outcome.error).toBe(result.state.renderedErrors[1]);
+      expect(result.isrSet).not.toHaveBeenCalled();
+      expect(result.state.reportedErrors).toEqual([result.state.renderedErrors[1]]);
+    });
+
+    it("regenerates a stale page once without Cache Components", async () => {
+      const result = await regenerateStale({
+        failingRenders: (render) => render === 1,
+        pprRuntime: undefined,
+      });
+
+      expect(result.state.renders).toBe(1);
+      expect(result.outcome.error).toBe(result.state.renderedErrors[0]);
+    });
+
+    it("renders an on-demand revalidation again when its first render errors", async () => {
+      const result = await revalidateOnDemand({ failingRenders: (render) => render === 1 });
+
+      expect(result.state.renders).toBe(2);
+      expect(result.response.status).toBe(200);
+      expect(result.isrSet.mock.calls.map(([key]) => key)).toContain("html:/posts/hello");
+      expect(result.loggedErrors).toEqual([]);
+      expect(result.state.reportedErrors).toEqual([]);
+    });
+
+    it("renders an on-demand revalidation once when its first render succeeds", async () => {
+      const result = await revalidateOnDemand({ failingRenders: () => false });
+
+      expect(result.state.renders).toBe(1);
+      expect(result.response.status).toBe(200);
+    });
+
+    it("renders an on-demand revalidation once without Cache Components", async () => {
+      const result = await revalidateOnDemand({
+        failingRenders: (render) => render === 1,
+        pprRuntime: undefined,
+      });
+
+      expect(result.state.renders).toBe(1);
+      expect(result.state.reportedErrors).toEqual([result.state.renderedErrors[0]]);
     });
   });
 
