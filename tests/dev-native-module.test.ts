@@ -72,7 +72,7 @@ for (const router of ["pages-router", "app-router"] as const) {
     });
 
     if (router === "app-router") {
-      it("selects a \"type\": \"module\" package's .cjs require target for a dependency's require()", async () => {
+      it("selects the .cjs require target of a type: module package for a dependency's require()", async () => {
         const res = await fetch(`${baseUrl}/dual-exports-module-scope`);
         const html = await res.text();
         expect(res.status).toBe(200);

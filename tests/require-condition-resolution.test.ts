@@ -22,6 +22,7 @@ function createPlugin(
   filter: TestFilter = (id) => (isConditionalRequireScriptModuleId(id) ? true : undefined),
   defersResolutionErrors?: (id: string) => boolean,
   onRewrite?: Parameters<typeof createRequireConditionResolutionPlugin>[4],
+  rewritesToRealTarget?: (id: string) => boolean,
 ) {
   const createResolver = vi.fn(
     (_config: unknown, options?: { isRequire?: boolean }) =>
@@ -34,6 +35,7 @@ function createPlugin(
     undefined,
     defersResolutionErrors,
     onRewrite,
+    rewritesToRealTarget,
   );
   const configResolved = plugin.configResolved;
   if (typeof configResolved !== "function") throw new Error("missing configResolved hook");
@@ -281,6 +283,46 @@ describe("vinext:require-condition-resolution", () => {
       });
     },
   );
+
+  // In App Router dev, plugin-rsc turns a dependency's require() into an
+  // import of whatever specifier it holds and converts the file it loads as
+  // any other dependency file, so the call points at the real target file.
+  it("points a require at its real target file in modules the caller names", async () => {
+    const targets: Record<string, string> = {
+      library: "/app/node_modules/library/index.cjs",
+      data: "/app/node_modules/data/data.json",
+      extensionless: "/app/node_modules/extensionless/main",
+    };
+    const resolve = vi.fn(async (specifier: string, _importer: string, isRequire: boolean) => {
+      if (specifier === "import-only") {
+        if (isRequire) throw new Error(`Missing "." specifier in "${specifier}" package`);
+        return "/app/node_modules/import-only/index.js";
+      }
+      return isRequire ? targets[specifier] : `/app/node_modules/${specifier}/index.mjs`;
+    });
+    const plugin = createPlugin(
+      resolve,
+      () => true,
+      () => true,
+      undefined,
+      (id) => id.startsWith("/app/node_modules/dependency/"),
+    );
+    const code = [
+      `const library = require("library");`,
+      `const data = require("data");`,
+      `const extensionless = require("extensionless");`,
+      `try { require("import-only"); } catch {}`,
+    ].join("\n");
+
+    const result = await getTransform(plugin)(code, "/app/node_modules/dependency/index.js");
+    expect(result?.code).toContain('require("/app/node_modules/library/index.cjs")');
+    expect(result?.code).toContain('require("/app/node_modules/data/data.json")');
+    // A target Vite wouldn't load as Node does, and a require that fails
+    // under the `require` conditions, keep the import resolution, as before.
+    expect(result?.code).toContain('require("extensionless")');
+    expect(result?.code).toContain('require("import-only")');
+    expect(result?.code).not.toContain("vinext-require");
+  });
 
   it("leaves packages with the same import and require entry untouched", async () => {
     const resolve = vi.fn(async () => "/app/node_modules/library/index.js");
