@@ -1865,7 +1865,7 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       staticParamsValidationParams,
       ${
         cacheComponents
-          ? `devRootParamsGenerators: process.env.NODE_ENV === "production"
+          ? `devRootParamsModules: process.env.NODE_ENV === "production"
         ? undefined
         : () =>
             __appPageStaticParamsTreeModules(
@@ -1874,10 +1874,14 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
                 layouts: route.layouts,
                 layoutTreePositions: route.layoutTreePositions,
                 page: route.page,
-                parallelBranches: __segmentConfigBranches,
+                // Route groups inside a slot are loader-tree levels too.
+                parallelBranches: Object.values(route.slots ?? {}).map((slot, index) => ({
+                  ...__segmentConfigBranches[index],
+                  directorySegments: slot.pageDirectorySegments,
+                })),
                 routeSegments: route.routeSegments,
               }),
-            ).map((module) => module.generateStaticParams),`
+            ),`
           : ""
       }
       rootParams,

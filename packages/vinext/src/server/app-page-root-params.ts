@@ -1,5 +1,7 @@
+import { setCurrentFetchCacheMode } from "vinext/shims/fetch-cache";
 import { patternToNextRoute } from "../routing/route-pattern.js";
 import { createAppPrerenderStaticParamsResolver } from "./app-prerender-static-params.js";
+import { isRouteSegmentFetchCache } from "./app-segment-config.js";
 
 /** Next.js's error for a Cache Components generateStaticParams that returns no params. */
 export const EMPTY_CACHE_COMPONENTS_STATIC_PARAMS_MESSAGE =
@@ -39,26 +41,37 @@ export function missingRootParamsMessage(
  * Components, so the request fails with the build's error when no
  * generateStaticParams set gives every root param a value.
  *
- * `generators` are the route's generateStaticParams functions in the order
- * Next.js's build calls them (appPageStaticParamsTreeModules), chained as in
- * its generateRouteStaticParams, where an empty result fails.
+ * `segments` are the route's modules that export generateStaticParams, in the
+ * order Next.js's build calls them (appPageStaticParamsTreeModules), chained
+ * as in its generateRouteStaticParams: each segment's `fetchCache` becomes the
+ * mode for its generator and the ones after it, and an empty result fails.
+ * Callers run this in a static params generation scope
+ * (runStaticParamsGeneration), where request APIs throw.
  */
 export async function assertAppPageRootParams(options: {
-  generators: readonly ((input: { params: Record<string, unknown> }) => unknown)[];
+  segments: readonly {
+    fetchCache?: unknown;
+    generateStaticParams: (input: { params: Record<string, unknown> }) => unknown;
+  }[];
   rootParamNames: readonly string[];
   routePattern: string;
 }): Promise<void> {
   const route = { pattern: options.routePattern, rootParamNames: options.rootParamNames };
-  const resolve = createAppPrerenderStaticParamsResolver(
-    options.generators,
-    options.rootParamNames,
+  const generators = options.segments.map(
+    (segment) => (input: { params: Record<string, unknown> }) => {
+      if (isRouteSegmentFetchCache(segment.fetchCache)) {
+        setCurrentFetchCacheMode(segment.fetchCache);
+      }
+      return segment.generateStaticParams(input);
+    },
   );
+  const resolve = createAppPrerenderStaticParamsResolver(generators, options.rootParamNames);
   const result = resolve
     ? await resolve({ params: {}, rejectEmptyResults: true, route: options.routePattern })
     : null;
   const paramSets = Array.isArray(result) ? (result as Record<string, unknown>[]) : [];
   // The resolver returns no sets only when a generator returned none.
-  if (options.generators.length > 0 && paramSets.length === 0) {
+  if (generators.length > 0 && paramSets.length === 0) {
     throw new Error(EMPTY_CACHE_COMPONENTS_STATIC_PARAMS_MESSAGE);
   }
   const message = missingRootParamsMessage(route, paramSets);

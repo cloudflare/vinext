@@ -93,6 +93,7 @@ import {
   type ValidateAppPageDynamicParamsOptions,
 } from "./app-page-request.js";
 import { assertAppPageRootParams } from "./app-page-root-params.js";
+import { runStaticParamsGeneration } from "./static-params-generation.js";
 import { applyIneligibleRouteCachePolicy, renderAppPageLifecycle } from "./app-page-render.js";
 import {
   consumeAppPageRenderObservationState,
@@ -516,13 +517,15 @@ export type DispatchAppPageOptions<TRoute extends AppPageDispatchRoute> = {
   skipStaticParamsValidation?: boolean;
   staticParamsValidationParams?: AppPageParams;
   /**
-   * In dev under Cache Components: the route's generateStaticParams functions
-   * in the order Next.js's build calls them (appPageStaticParamsTreeModules),
-   * for the root param check `next dev` runs on each request.
+   * In dev under Cache Components: the route's modules that export
+   * generateStaticParams, in the order Next.js's build calls them
+   * (appPageStaticParamsTreeModules), for the root param check `next dev`
+   * runs on each request.
    */
-  devRootParamsGenerators?: () => readonly ((input: {
-    params: Record<string, unknown>;
-  }) => unknown)[];
+  devRootParamsModules?: () => readonly {
+    fetchCache?: unknown;
+    generateStaticParams: (input: { params: Record<string, unknown> }) => unknown;
+  }[];
   /**
    * An interception's own `dynamicParams` check, which replaces the matched
    * route's (see withResolvedIntercept).
@@ -930,17 +933,19 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   // fails the request when they give no root param a value, as the build does.
   // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/dev/static-paths-worker.ts
   if (
-    options.devRootParamsGenerators &&
+    options.devRootParamsModules &&
     !options.isProduction &&
     route.isDynamic &&
     route.rootParamNames?.length &&
     options.interceptStaticParams === undefined &&
     options.skipStaticParamsValidation !== true
   ) {
-    const generators = options.devRootParamsGenerators();
+    const segments = options.devRootParamsModules();
     const rootParamNames = route.rootParamNames;
-    await runStaticParamsCheckDetached(() =>
-      assertAppPageRootParams({ generators, rootParamNames, routePattern: route.pattern }),
+    // As in Next.js's build-time generator store: no request, so request APIs
+    // throw, and the generators' fetches stay out of the request's state.
+    await runStaticParamsGeneration({}, route.pattern, route.routeSegments ?? [], () =>
+      assertAppPageRootParams({ segments, rootParamNames, routePattern: route.pattern }),
     );
   }
   const dynamicConfig = options.dynamicConfig;

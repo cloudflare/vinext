@@ -776,6 +776,7 @@ function appRouteTreeStaticParamsFiles(route: AppRoute): string[] {
       ownerTreePosition: slot.ownerTreePosition ?? null,
       page: moduleFor(slot.pagePath ?? slot.defaultPath),
       routeSegments: slot.routeSegments,
+      directorySegments: findSlotPageDirectorySegments(slot),
     })),
     routeSegments: route.routeSegments,
   });

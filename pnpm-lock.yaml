@@ -1621,6 +1621,8 @@ importers:
 
   tests/fixtures/app-ppr-root-params-parallel-slot: {}
 
+  tests/fixtures/app-ppr-root-params-request-api: {}
+
   tests/fixtures/app-prefetch-no-default-export: {}
 
   tests/fixtures/app-prerender-404-forged-cache-life: {}

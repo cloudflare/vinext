@@ -35,6 +35,13 @@ type ParallelAppPageSegmentConfigBranch = {
   ownerTreePosition?: number | null;
   page?: AppRouteSegmentConfigModule | null;
   routeSegments?: readonly string[] | null;
+  /**
+   * The folders from the slot's root to its active page as named on disk,
+   * route groups included (findSlotPageDirectorySegments). Each is a level of
+   * the loader tree, which `routeSegments` drops for a group. When given, the
+   * walk places the slot's segments by them.
+   */
+  directorySegments?: readonly string[] | null;
 };
 
 /**
@@ -650,7 +657,7 @@ function collectActiveSlotSegments(
   branch: ParallelAppPageSegmentConfigBranch,
   slotPath: readonly number[],
 ): AppPageStaticParamsWalkSegment[] {
-  const branchSegments = branch.routeSegments ?? [];
+  const branchSegments = branch.directorySegments ?? branch.routeSegments ?? [];
   const configLayoutsByPosition = new Map<number, AppRouteSegmentConfigModule>();
   branch.configLayouts?.forEach((layout, index) => {
     if (layout) configLayoutsByPosition.set(branch.configLayoutTreePositions?.[index] ?? 0, layout);

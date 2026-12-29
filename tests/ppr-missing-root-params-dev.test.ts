@@ -73,6 +73,21 @@ it("renders a page whose root param values come from a parallel slot in dev", as
   }
 }, 60_000);
 
+// Next.js runs generateStaticParams in a build-time generator store, where
+// request APIs throw: the root layout's generator can't take `lang` from the
+// request's cookie.
+it("runs the generators without the request in dev", async () => {
+  const { server, baseUrl } = await startFixtureServer(fixture("app-ppr-root-params-request-api"));
+  try {
+    const res = await fetch(`${baseUrl}/en`, { headers: { cookie: "lang=en" } });
+    const body = await res.text();
+    expect(res.status, body.slice(0, 2000)).toBe(500);
+    expect(body).toContain("inside `generateStaticParams`");
+  } finally {
+    await server.close();
+  }
+}, 60_000);
+
 // Without cacheComponents, Next.js doesn't check root params.
 it("renders the page without cacheComponents in dev", async () => {
   const { server, baseUrl } = await startFixtureServer(
