@@ -861,7 +861,7 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
    * keeps serving them while it refetches. Tombstones are purged, as are stale entries the Store
    * cannot regenerate, so their next read reaches R2 and sees `BLOB-STALE`.
    */
-  private async purgeR2TombstoneEdges(entries: PurgedEntry[]): Promise<PurgedEntry[]> {
+  async purgeR2TombstoneEdges(entries: PurgedEntry[]): Promise<PurgedEntry[]> {
     const accepted = await Promise.all([
       this.updateEntryEdges(entries.filter((entry) => !entry.edgeInvalidate)),
       this.updateEntryEdges(
