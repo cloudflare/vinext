@@ -51,7 +51,8 @@ import {
 } from "./app-client-reference-preloader.js";
 import { getInlineCss } from "./app-ssr-stream.js";
 import { escapeHtmlAttr } from "./html.js";
-import { tagPromiseWithRequest } from "./isolate-shared-promise.js";
+import { getRequestExecutionContext } from "vinext/shims/request-context";
+import { shareIsolatePromise, tagPromiseWithRequest } from "./isolate-shared-promise.js";
 import type { AssetCrossOrigin } from "./pages-client-assets.js";
 
 type AssetDeps = { js: string[]; css: string[] };
@@ -253,6 +254,10 @@ export function wrapClientReferenceRequire(
  * which carry neither the nonce nor the configured crossOrigin, reach no
  * render: the render links them itself.
  *
+ * Every request in the isolate awaits the load, so it is registered with the
+ * creating request's `waitUntil()`, which keeps workerd from dropping its
+ * continuations should that request be cancelled (see `shareIsolatePromise`).
+ *
  * A client prerender waits for the modules its payload names, and only those,
  * before it aborts what is still pending, as Next.js tracks the module loads
  * its Flight client starts (`trackPendingModules`).
@@ -263,7 +268,9 @@ function trackClientPrerenderLoads() {
   const runOutsideRequests = runOutsideRequestScopes(() => AsyncLocalStorage.snapshot());
   return {
     start<T>(id: string, run: () => Promise<T>): Promise<T> {
-      const loading = runOutsideRequests(run);
+      // The creating request's, read before the load leaves its scope.
+      const ctx = getRequestExecutionContext();
+      const loading = shareIsolatePromise(runOutsideRequests(run), ctx);
       const markSettled = (): void => {
         settled.add(id);
       };

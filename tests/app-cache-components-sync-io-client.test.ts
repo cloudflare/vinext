@@ -157,3 +157,49 @@ it("leaves a Client Component that reads the time or waits on io() out of the pr
     removeIsolatedFixtureSync(root);
   }
 }, 120_000);
+
+it("loads client references on demand in a client prerender without a route plan (rsc: false)", async () => {
+  // Without a plan, a request render (the 404 page's, say) still loads every
+  // client reference first, so the cases whose referenced modules never
+  // finish evaluating are left out.
+  const neverLoading = ["unused-async-module", "unused-async-import"].map((name) =>
+    path.join(FIXTURE_DIR, "app", "cases", name),
+  );
+  const root = await createIsolatedFixture(
+    FIXTURE_DIR,
+    "vinext-cc-sync-io-client-rsc-false-",
+    (src) => !neverLoading.some((dir) => src === dir || src.startsWith(dir + path.sep)),
+    NODE_MODULES_DIR,
+  );
+  try {
+    await execFileAsync(
+      process.execPath,
+      [CLI_PATH, "build", "--config", "vite.rsc-false.config.ts"],
+      {
+        cwd: root,
+        env: { ...process.env, NODE_ENV: "production", NO_COLOR: "1" },
+        timeout: 90_000,
+        maxBuffer: 4 * 1024 * 1024,
+      },
+    );
+    const files = fs.readdirSync(root, { recursive: true }).map(String);
+
+    // The time read still aborts the Client Component to its fallback.
+    const html = readPrerenderedHtml(root, files, "static-rsc-dynamic-client");
+    expect(html).toContain("</body></html>");
+    expect(html).toContain('<span id="time-loading">Loading...</span>');
+    expect(html).not.toContain('id="time"');
+
+    // A Client Component the route imports but doesn't render isn't loaded,
+    // so the import its synchronous module would start doesn't keep the
+    // prerender from ending what waits on io().
+    const unusedSyncHtml = readPrerenderedHtml(root, files, "unused-sync-import");
+    expect(unusedSyncHtml).toContain("</body></html>");
+    expect(unusedSyncHtml).toContain('<div id="page">static page</div>');
+    expect(unusedSyncHtml).not.toContain('id="starter"');
+    expect(unusedSyncHtml).toContain('<span id="io-loading">Loading...</span>');
+    expect(unusedSyncHtml).toContain('"BAILOUT_TO_CLIENT_SIDE_RENDERING"');
+  } finally {
+    removeIsolatedFixtureSync(root);
+  }
+}, 120_000);

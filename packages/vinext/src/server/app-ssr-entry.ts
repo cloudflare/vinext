@@ -652,8 +652,10 @@ export async function handleSsr(
     // loads its payload starts before it aborts (see
     // `wrapClientReferenceRequire`). So a module the render never names
     // doesn't run, nor start imports the prerender would wait for (see
-    // `shims/internal/track-dynamic-import.ts`).
-    if (!clientPrerender || !routeReferences) {
+    // `shims/internal/track-dynamic-import.ts`). That holds without a route
+    // plan too (`rsc: false`). Only a PPR fallback shell, which aborts on the
+    // next tick, still loads every reference first.
+    if (!clientPrerender || pprFallbackShellSignal !== undefined) {
       await clientReferencePreloader.preload(
         routeReferences?.references,
         streamedReferences?.streamed,
