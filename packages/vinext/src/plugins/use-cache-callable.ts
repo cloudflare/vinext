@@ -446,7 +446,18 @@ export async function createUseCacheCallablePlugin(
       const cached = wrap(value, name, directiveMatch, meta);
       const secureName = secureExportName(name);
       needsReactServer = true;
-      return `(${secureName} = $$VinextReactServer.registerServerReference(${cached}, ${JSON.stringify(reference.referenceKey)}, ${JSON.stringify(secureName)}))`;
+      // plugin-rsc prefixes `/* #__PURE__ */` to this expression, so it must be
+      // a call: before an assignment the annotation is invalid and Rolldown
+      // warns INVALID_ANNOTATION. The registration must not be that call,
+      // though: where plugin-rsc binds the result to a wrapper only the source
+      // export reads (specifier and default exports), a bundle that reaches
+      // the module only through its secure export drops the pure call and
+      // keeps just its arguments' side effects. So the pure call is an
+      // identity function, and the registration and the secure export's
+      // binding stay in its argument. The function is inline: a name, whether
+      // a global like `Object` or a helper vinext declares, could be one the
+      // module declares itself.
+      return `((value) => value)(${secureName} = $$VinextReactServer.registerServerReference(${cached}, ${JSON.stringify(reference.referenceKey)}, ${JSON.stringify(secureName)}))`;
     };
 
     const specifierValueNodes = moduleDirective ? getSpecifierExportValueNodes(ast) : undefined;

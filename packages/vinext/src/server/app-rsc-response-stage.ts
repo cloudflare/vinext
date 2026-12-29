@@ -3,7 +3,9 @@ import {
   getDraftModeCookieHeader,
   headersContextFromRequest,
   restoreDraftModeTransition,
+  setRequestRoutePattern,
 } from "vinext/shims/headers";
+import { UNDERSCORE_NOT_FOUND_ROUTE } from "vinext/shims/constants";
 import { ensureFetchPatch, setCurrentFetchSoftTags } from "vinext/shims/fetch-cache";
 import {
   getRequestExecutionContext,
@@ -253,7 +255,13 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
       request.headers.get(PRERENDER_REVALIDATE_HEADER),
     ),
     requestSignal: executionContext?.requestSignal ?? rawRequestSignal,
-    unstableCacheRevalidation: "background",
+    // An adapter's regeneration of an entry it stores is an ISR regeneration:
+    // like the direct App page, route handler and metadata route ones, it
+    // refreshes stale data before reading it. A Pages render keeps its own.
+    cacheRevalidationMode:
+      props.kind !== "hybrid-pages" && stageOptions?.regeneratesStoredEntry === true
+        ? "foreground"
+        : "background",
   });
   const middlewareContext: AppMiddlewareContext = {
     headers: null,
@@ -268,6 +276,8 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
       params: {},
     });
     setRootParams({});
+    // Next.js renders it as its `/_not-found` page.
+    setRequestRoutePattern(UNDERSCORE_NOT_FOUND_ROUTE);
     return (
       (await traceAppPageRender("/404", "render", () =>
         options.renderNotFound({
@@ -410,6 +420,7 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
         });
         const rootParams = pickRootParams(renderParams, route.rootParamNames);
         setRootParams(rootParams);
+        setRequestRoutePattern(route.pattern);
 
         if (props.kind === "app-route-handler") {
           setCurrentFetchSoftTags(

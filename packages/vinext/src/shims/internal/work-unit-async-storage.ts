@@ -112,7 +112,29 @@ export type WorkUnitStore =
 
 export type WorkUnitAsyncStorage = AsyncLocalStorage<WorkUnitStore>;
 
-export const workUnitAsyncStorage: WorkUnitAsyncStorage = new AsyncLocalStorage();
+// Dev program reloads and dev server restarts re-evaluate this module while
+// the scope-exit registry on `globalThis` lives on. In dev, vinext defines the
+// Vite environment the module runs in, so each environment reuses one store
+// across evaluations instead of enrolling a new one below every time. Copies
+// without the define (builds, Node's native copy behind an externalized
+// handler) keep a store of their own, as do other environments' copies.
+const _DEV_STORES_KEY = Symbol.for("vinext.workUnit.devStores");
+
+function createWorkUnitAsyncStorage(): WorkUnitAsyncStorage {
+  const devEnvironment =
+    typeof process === "undefined" ? undefined : process.env.__VINEXT_DEV_SERVER_ENVIRONMENT;
+  if (!devEnvironment) return new AsyncLocalStorage();
+  const g = globalThis as unknown as Record<PropertyKey, unknown>;
+  const stores = (g[_DEV_STORES_KEY] ??= new Map()) as Map<string, WorkUnitAsyncStorage>;
+  let store = stores.get(devEnvironment);
+  if (!store) {
+    store = new AsyncLocalStorage();
+    stores.set(devEnvironment, store);
+  }
+  return store;
+}
+
+export const workUnitAsyncStorage: WorkUnitAsyncStorage = createWorkUnitAsyncStorage();
 
 // Stays module-local (Sentry resolves this module by specifier), so enrol it
 // for scope exit explicitly instead of creating it via `getOrCreateAls`.

@@ -1295,10 +1295,13 @@ describe("app route handler dispatch", () => {
         }),
       );
       expect(result).toBe(404);
+      // Next.js: revalidate() in packages/next/src/server/web/spec-extension/revalidate.ts
+      const learnMore = "Learn more: https://nextjs.org/docs/messages/revalidate-in-use-cache";
       expect(errors).toEqual([
-        expect.stringContaining('used "revalidateTag posts" inside `generateStaticParams`'),
-        expect.stringContaining('used "revalidatePath /posts" inside `generateStaticParams`'),
-        expect.stringContaining('used "revalidateTag cached" inside `generateStaticParams`'),
+        `Route "/posts/[slug]": \`revalidateTag("posts")\` can't be called inside \`generateStaticParams\`. Call it from a Server Action or Route Handler instead.\n${learnMore}`,
+        `Route "/posts/[slug]": \`revalidatePath("/posts")\` can't be called inside \`generateStaticParams\`. Call it from a Server Action or Route Handler instead.\n${learnMore}`,
+        // The cached function's work unit is the innermost, so its error wins.
+        `Route "/posts/[slug]": \`revalidateTag("cached")\` can't be called inside a cached function. Call it from a Server Action or Route Handler instead.\n${learnMore}`,
       ]);
     });
 
@@ -1548,7 +1551,9 @@ describe("app route handler dispatch", () => {
         return (await listed.response).status;
       });
       expect(status).toBe(200);
-      expect(outcome).toContain('`connection()` cannot be called inside "use cache"');
+      expect(outcome).toBe(
+        'Route "/posts/[slug]": `connection()` can\'t be called inside `"use cache"` because cached functions may run during prerendering, without an incoming request. Call it outside the cached function.\nLearn more: https://nextjs.org/docs/messages/next-request-in-use-cache',
+      );
     });
 
     it('rejects "use cache: private" in generateStaticParams, as Next.js does', async () => {
@@ -1578,7 +1583,9 @@ describe("app route handler dispatch", () => {
         return (await listed.response).status;
       });
       expect(status).toBe(200);
-      expect(outcome).toBe('"use cache: private" cannot be used outside of a request context.');
+      expect(outcome).toBe(
+        'Route "/posts/[slug]": `"use cache: private"` needs an active request, so it can\'t be used during `generateStaticParams` or other build-time contexts. Move it to a request-time component or function.\nLearn more: https://nextjs.org/docs/messages/use-cache-private-composition',
+      );
       expect(calls).toBe(1);
     });
 
@@ -1927,6 +1934,53 @@ describe("app route handler dispatch", () => {
     });
 
     expect(receivedParams).toBeNull();
+  });
+
+  it("names the route in cache-scope errors during stale regeneration, as Next.js does", async () => {
+    // Next.js restores the route's work store for the regeneration, so its
+    // cache-scope errors name the route: use-cache-messages.ts.
+    const connectInCache = registerCachedFunction(async () => {
+      await connection();
+      return "connected";
+    }, "test:route-handler-regeneration-connection");
+    let message = "";
+    let scheduledRender: (() => Promise<void>) | undefined;
+    await dispatchAppRouteHandler({
+      cleanPathname: "/api/posts/1",
+      clearRequestContext() {},
+      draftModeSecret: "test-draft-secret",
+      isDevelopment: false,
+      isProduction: true,
+      isrGet: async () => buildISRCacheEntry(buildCachedRouteValue("stale"), true),
+      isrRouteKey: (path) => path,
+      async isrSet() {},
+      middlewareContext: { headers: null, status: null },
+      params: { id: "1" },
+      request: new Request("https://example.com/api/posts/1"),
+      route: {
+        pattern: "/api/posts/:id",
+        routeSegments: ["api", "posts", "[id]"],
+        routeHandler: {
+          revalidate: 60,
+          async GET() {
+            message = await connectInCache().then(
+              () => "stored",
+              (error: Error) => error.message,
+            );
+            return new Response("regenerated");
+          },
+        },
+      },
+      scheduleBackgroundRegeneration(_key, renderFn) {
+        scheduledRender = renderFn;
+      },
+      searchParams: new URLSearchParams(),
+    });
+    expect(message).toBe("");
+    await scheduledRender?.();
+    expect(message).toBe(
+      'Route "/api/posts/[id]": `connection()` can\'t be called inside `"use cache"` because cached functions may run during prerendering, without an incoming request. Call it outside the cached function.\nLearn more: https://nextjs.org/docs/messages/next-request-in-use-cache',
+    );
   });
 
   it("attaches App Router route context when stale route handler cache schedules regeneration", async () => {
@@ -2423,6 +2477,88 @@ describe("app route handler dispatch", () => {
     } finally {
       releaseInvalidation();
       setDataCacheHandler(previousHandler);
+    }
+  });
+
+  // Next.js's patch-fetch waits for fresh data when a stale fetch entry is read
+  // by a render whose result is stored ("wait for fresh data so it doesn't
+  // persist a stale value"), so a regenerated route stores the fresh response.
+  it("refetches a stale fetch entry in the foreground during stale route background regeneration", async () => {
+    let hits = 0;
+    const server = createServer((_request, response) => {
+      hits += 1;
+      response.end(`fresh-${hits}`);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/data`;
+    const previousHandler = getDataCacheHandler();
+    setDataCacheHandler({
+      async get(_key, ctx) {
+        if (ctx?.kind !== "FETCH") return null;
+        return {
+          lastModified: Date.now() - 120_000,
+          cacheState: "stale",
+          value: {
+            kind: "FETCH",
+            data: { headers: {}, body: Buffer.from("stale-data").toString("base64"), url },
+            revalidate: 60,
+          },
+        };
+      },
+      async set() {},
+      async revalidateTag() {},
+    });
+    let scheduledRender: (() => Promise<void>) | undefined;
+    const isrSet = vi.fn();
+
+    try {
+      const response = await dispatchAppRouteHandler({
+        cleanPathname: "/api/stale-fetch-regeneration",
+        clearRequestContext() {},
+        draftModeSecret: "test-draft-secret",
+        i18n: null,
+        isDevelopment: false,
+        isProduction: true,
+        async isrGet() {
+          return buildISRCacheEntry(buildCachedRouteValue("stale"), true);
+        },
+        isrRouteKey(pathname) {
+          return "route:" + pathname;
+        },
+        isrSet,
+        middlewareContext: { headers: null, status: null },
+        middlewareRequestHeaders: null,
+        params: {},
+        request: new Request("https://example.com/api/stale-fetch-regeneration"),
+        route: {
+          pattern: "/api/stale-fetch-regeneration",
+          routeHandler: {
+            revalidate: 60,
+            async GET() {
+              const upstream = await fetch(url, { next: { revalidate: 60 } });
+              return new Response(await upstream.text());
+            },
+          },
+          routeSegments: ["api", "stale-fetch-regeneration"],
+        },
+        scheduleBackgroundRegeneration(_key, renderFn) {
+          scheduledRender = renderFn;
+        },
+        searchParams: new URLSearchParams(),
+      });
+
+      expect(response.headers.get("x-vinext-cache")).toBe("STALE");
+      if (!scheduledRender) {
+        throw new Error("expected stale route handler cache to schedule regeneration");
+      }
+      await scheduledRender();
+
+      expect(isrSet).toHaveBeenCalledTimes(1);
+      const stored = isrSet.mock.calls[0][1] as CachedRouteValue;
+      expect(new TextDecoder().decode(stored.body)).toBe("fresh-1");
+    } finally {
+      setDataCacheHandler(previousHandler);
+      await new Promise((resolve) => server.close(resolve));
     }
   });
 

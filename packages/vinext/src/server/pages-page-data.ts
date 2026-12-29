@@ -325,6 +325,14 @@ export type ResolvePagesPageDataOptions = {
    * skipped as it is for an entry read through `isrGet`.
    */
   regeneratesStoredEntry?: boolean;
+  /**
+   * Set for the build prerender's render of a path this page's
+   * `getStaticPaths()` listed when the build collected its paths. The path is
+   * admitted, so `getStaticPaths()` is not called again: Next.js calls it once
+   * per page in the build (`build/utils.ts` `buildPagesStaticPaths`) and its
+   * export worker renders the listed paths.
+   */
+  prerendersListedPath?: boolean;
   previewData?: PagesPreviewData | false;
   /**
    * The deployment ID used for deployment-skew protection. When set, it is
@@ -429,6 +437,12 @@ type ResolvePagesPageDataResponseResult = {
   onDemandRevalidateSuccess?: boolean;
   /** See {@link ResolvePagesPageDataNotFoundResult.noFallback}. */
   noFallback?: true;
+  /**
+   * A cached page, its document or its data payload. Next.js's pages-handler.ts
+   * sends it with its development `no-store`, while a redirect result, a
+   * `notFound` data response and a response user code sent leave before that.
+   */
+  cachedPage?: true;
 };
 
 type ResolvePagesPageDataNotFoundResult = {
@@ -1165,6 +1179,15 @@ function finalizeCachedPagesResponse(
   return { kind: "response", response };
 }
 
+/** {@link finalizeCachedPagesResponse} for a cached page's document or data. */
+function finalizeCachedPageResponse(
+  response: Response,
+  options: Parameters<typeof finalizeCachedPagesResponse>[1],
+  html?: string,
+): ResolvePagesPageDataResponseResult {
+  return { ...finalizeCachedPagesResponse(response, options, html), cachedPage: true };
+}
+
 export async function resolvePagesPageData(
   options: ResolvePagesPageDataOptions,
 ): Promise<ResolvePagesPageDataResult> {
@@ -1241,7 +1264,7 @@ export async function resolvePagesPageData(
             options.statusCode ?? value.status,
             value.headers,
           );
-      return finalizeCachedPagesResponse(
+      return finalizeCachedPageResponse(
         response,
         options,
         sendsPagePropsJson ? undefined : value.html,
@@ -1288,8 +1311,11 @@ export async function resolvePagesPageData(
   // Next.js never calls the export for one on request (next-server.ts runs it
   // as an edge function, and build/templates/edge-ssr.ts passes only
   // getServerSideProps to the render).
+  // A path the build prerender collected from getStaticPaths is listed, which
+  // is what the gate would find, so it renders without the call.
   if (
     !hasStoredEntry &&
+    options.prerendersListedPath !== true &&
     previewData === false &&
     options.pageModule.getStaticPaths &&
     options.route.isDynamic &&
@@ -1664,7 +1690,7 @@ export async function resolvePagesPageData(
             ? { headers: { [NEXTJS_DEPLOYMENT_ID_HEADER]: options.deploymentId } }
             : undefined,
         );
-        return finalizeCachedPagesResponse(
+        return finalizeCachedPageResponse(
           applyCachedPagesRepresentationHeaders(response, "HIT", cached.value, options),
           options,
         );
@@ -1698,7 +1724,7 @@ export async function resolvePagesPageData(
         options.statusCode ?? cachedValue.status,
         cachedValue.headers,
       );
-      return finalizeCachedPagesResponse(hitResponse, options, cachedValue.html);
+      return finalizeCachedPageResponse(hitResponse, options, cachedValue.html);
     }
 
     if (
@@ -1738,7 +1764,7 @@ export async function resolvePagesPageData(
             ? { headers: { [NEXTJS_DEPLOYMENT_ID_HEADER]: options.deploymentId } }
             : undefined,
         );
-        return finalizeCachedPagesResponse(
+        return finalizeCachedPageResponse(
           applyCachedPagesRepresentationHeaders(response, "STALE", cached.value, options),
           options,
         );
@@ -1768,7 +1794,7 @@ export async function resolvePagesPageData(
         options.statusCode ?? cachedValue.status,
         cachedValue.headers,
       );
-      return finalizeCachedPagesResponse(staleResponse, options, cachedValue.html);
+      return finalizeCachedPageResponse(staleResponse, options, cachedValue.html);
     }
 
     const generatedPageData =

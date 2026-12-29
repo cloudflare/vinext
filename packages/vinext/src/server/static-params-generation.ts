@@ -24,9 +24,9 @@ export function runStaticParamsGeneration<T>(
   pattern: string,
   routeSegments: readonly string[],
   fn: () => Promise<T>,
-  // The route its root param errors name, when not `pattern`: a generated
-  // metadata route's, as Next.js names its work store.
-  rootParamsRoutePattern: string = pattern,
+  // The route its root param and cache-scope errors name, when not `pattern`:
+  // a generated metadata route's, as Next.js names its work store.
+  workStoreRoutePattern: string = pattern,
   // The route's leaf in its implicit tags: an App page's `/page`, or a route
   // handler's (or metadata route's) `/route`.
   leafKind: "page" | "route" = "route",
@@ -43,7 +43,7 @@ export function runStaticParamsGeneration<T>(
       // a root param getter fails: these generators have no parent params.
       result = await workUnitAsyncStorage.run({ type: "generate-static-params" }, () =>
         runWithGenerateStaticParamsRootParams(
-          patternToNextRoute(rootParamsRoutePattern),
+          patternToNextRoute(workStoreRoutePattern),
           {},
           [],
           fn,
@@ -104,7 +104,7 @@ export function runStaticParamsGeneration<T>(
     ctx.headersContext = {
       headers: new Headers(),
       cookies: new Map(),
-      staticParamsRoute: pattern,
+      staticParamsRoute: workStoreRoutePattern,
       accessError: new Error(
         `Route ${pattern} used a request API such as \`headers()\`, \`cookies()\`, \`connection()\` or \`draftMode()\` inside \`generateStaticParams\`. ` +
           "This is not supported because `generateStaticParams` runs at build time without an HTTP request. " +
