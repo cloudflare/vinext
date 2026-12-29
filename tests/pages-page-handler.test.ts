@@ -1062,7 +1062,13 @@ describe("createPagesPageHandler — prerender render errors", () => {
         AppComponent: Object.assign(() => null, { getInitialProps: async () => ({}) }),
       }),
     );
-    const res = await handler(makeRequest("/missing-default"), "/missing-default", null, null, null);
+    const res = await handler(
+      makeRequest("/missing-default"),
+      "/missing-default",
+      null,
+      null,
+      null,
+    );
     expect(res.status).toBe(500);
     expect(res.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("page-render");
   });
