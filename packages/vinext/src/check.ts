@@ -350,8 +350,8 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
       "SWC transform not applied; @emotion/react still works at runtime, but component selectors need the transform",
   },
   "compiler.relay": {
-    status: "unsupported",
-    detail: "Relay graphql tag transform is not applied",
+    status: "supported",
+    detail: "graphql tagged templates are replaced with their generated artifacts",
   },
   "experimental.optimizePackageImports": {
     status: "supported",
@@ -412,6 +412,11 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
     status: "supported",
     detail:
       "App Router production HTML inlines stylesheet links as <style> in <head>; next/font CSS is merged into the first inline style",
+  },
+  "experimental.sri": {
+    status: "supported",
+    detail:
+      "App Router production builds add integrity to the framework scripts the HTML names; as in Next.js, the Pages Router and chunks the client runtime loads later get none",
   },
   "experimental.varyParams": {
     status: "partial",

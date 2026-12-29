@@ -8,6 +8,7 @@ import {
   readPrerenderedPagesValue,
 } from "vinext/internal/server/prerendered-pages";
 import {
+  getRenderedAppPageCachePathname,
   isFallbackShellArtifactPath,
   readPrerenderManifest,
   type PrerenderManifestRoute,
@@ -91,14 +92,15 @@ export function finalizeStaticAssetsPrerenderOutput(
     const pathname = route.path ?? route.route;
     const cachePathname = normalizePregeneratedPathname(pathname);
     if (route.router === "app") {
-      const appKey = isFallbackShellArtifactPath(pathname, route)
-        ? appIsrFallbackShellKey
-        : appIsrCacheKey;
+      const isFallbackShell = isFallbackShellArtifactPath(pathname, route);
+      const appKey = isFallbackShell ? appIsrFallbackShellKey : appIsrCacheKey;
+      // A page rendered past a route that rejected the path has its own entry.
+      const keyPathname = isFallbackShell ? cachePathname : getRenderedAppPageCachePathname(route);
       count += Number(
         writeCacheAsset(
           outputDir,
           index,
-          appKey(cachePathname, "html", manifest.buildId),
+          appKey(keyPathname, "html", manifest.buildId),
           "html",
           path.join(prerenderDir, getOutputPath(pathname, manifest.trailingSlash ?? false)),
           route,
@@ -108,7 +110,7 @@ export function finalizeStaticAssetsPrerenderOutput(
         writeCacheAsset(
           outputDir,
           index,
-          appKey(cachePathname, "rsc", manifest.buildId),
+          appKey(keyPathname, "rsc", manifest.buildId),
           "rsc",
           path.join(prerenderDir, getRscOutputPath(pathname)),
           route,

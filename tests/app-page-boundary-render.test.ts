@@ -373,6 +373,73 @@ describe("app page boundary render helpers", () => {
     expect(html).toContain('content="noindex"');
   });
 
+  it.each([
+    { label: "without crossorigin by default", fontCrossOrigin: undefined, expected: null },
+    {
+      label: "with next.config's anonymous",
+      fontCrossOrigin: "anonymous" as const,
+      expected: "anonymous",
+    },
+    {
+      label: "with next.config's use-credentials",
+      fontCrossOrigin: "use-credentials" as const,
+      expected: "use-credentials",
+    },
+  ])("links the boundary's font stylesheets $label", async ({ fontCrossOrigin, expected }) => {
+    // Next.js links stylesheets with renderOpts.crossOrigin, and none when it
+    // is unset: packages/next/src/server/app-render/render-css-resource.tsx
+    const response = await renderAppPageHttpAccessFallback<TestModule>({
+      ...createCommonOptions(),
+      fontCrossOrigin,
+      getFontStylesheets: async () => ["/assets/font.css"],
+      matchedParams: { slug: "missing" },
+      rootLayouts: [rootLayoutModule],
+      route: {
+        layoutTreePositions: [0, 1],
+        layouts: [rootLayoutModule, leafLayoutModule],
+        notFound: notFoundModule,
+        params: { slug: "missing" },
+        pattern: "/posts/[slug]",
+        routeSegments: ["posts", "[slug]"],
+      },
+      statusCode: 404,
+    });
+
+    const html = (await response?.text()) ?? "";
+    const link = html.match(/<link[^>]*href="\/assets\/font\.css"[^>]*>/)?.[0];
+    expect(link).toContain('rel="stylesheet"');
+    expect(link?.match(/crossorigin="([^"]*)"/)?.[1] ?? null).toBe(expected);
+  });
+
+  it("sends the boundary's runtime font rules with its stylesheets in a navigation payload", async () => {
+    // A local font's `:root` variable rule stays a runtime rule beside its
+    // CSS module, so a client navigation to a not-found boundary needs it in
+    // the payload, as a matched page's payload carries it.
+    const rootRule = ":root { --font-boundary: 'boundaryFont', sans-serif; }\n";
+    const response = await renderAppPageHttpAccessFallback<TestModule>({
+      ...createCommonOptions(),
+      getFontStyles: () => [rootRule],
+      getFontStylesheets: async () => ["/assets/font.css"],
+      isRscRequest: true,
+      matchedParams: { slug: "missing" },
+      renderToReadableStream: renderWirePayloadToStream,
+      rootLayouts: [rootLayoutModule],
+      route: {
+        layoutTreePositions: [0, 1],
+        layouts: [rootLayoutModule, leafLayoutModule],
+        notFound: notFoundModule,
+        params: { slug: "missing" },
+        pattern: "/posts/[slug]",
+        routeSegments: ["posts", "[slug]"],
+      },
+      statusCode: 404,
+    });
+
+    const payload = (await response?.text()) ?? "";
+    expect(payload).toContain('"stylesheets":["/assets/font.css"]');
+    expect(payload).toContain(`"styles":${JSON.stringify([rootRule])}`);
+  });
+
   it("renders not-found boundary metadata exactly once for HTTP access fallbacks", async () => {
     // Ported from Next.js:
     // test/e2e/app-dir/metadata-streaming/metadata-streaming.test.ts

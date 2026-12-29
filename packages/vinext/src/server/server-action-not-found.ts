@@ -90,15 +90,33 @@ export function isServerActionNotFoundError(error: unknown, actionId: string | n
 }
 
 /**
- * Whether `id` has the shape of a Server Action id this deployment could have
- * produced. The counterpart of Next.js' `mightBeServerReferenceId`, for
- * `@vitejs/plugin-rsc`'s ids, which are `<referenceKey>#<exportName>`: the
+ * Next.js' Server Reference id length. Next.js treats any id of this length as
+ * plausible (`mightBeServerReferenceId`):
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/shared/lib/server-reference-info.ts
+ */
+const NEXTJS_SERVER_REFERENCE_ID_LENGTH = 42;
+
+/**
+ * Whether `id` has the shape of a `@vitejs/plugin-rsc` Server Action id, the
+ * only ids this deployment can load: `<referenceKey>#<exportName>`, where the
  * reference key is a 12-hex-digit hash in builds and a Vite module URL (always
- * starting with `/`) in dev. plugin-rsc loads an action with
- * `id.split("#")`, so exactly one `#` separates the two parts.
+ * starting with `/`) in dev. plugin-rsc loads an action with `id.split("#")`,
+ * so exactly one `#` separates the two parts.
+ */
+export function isPluginRscServerActionId(id: string): boolean {
+  return /^(?:[0-9a-f]{12}|\/[^#]+)#[^#]+$/.test(id);
+}
+
+/**
+ * Whether `id` has the shape of a Server Action id a deployment of this app
+ * could have produced. The counterpart of Next.js' `mightBeServerReferenceId`.
+ *
+ * Besides plugin-rsc's ids, an id in Next.js' own format (any 42 characters)
+ * is plausible, as in Next.js: a client still running the app's earlier
+ * Next.js build sends one, and it gets the 409 deployment-skew answer, not 400.
  */
 export function mightBeServerActionId(id: string): boolean {
-  return /^(?:[0-9a-f]{12}|\/[^#]+)#[^#]+$/.test(id);
+  return id.length === NEXTJS_SERVER_REFERENCE_ID_LENGTH || isPluginRscServerActionId(id);
 }
 
 /** 400 for a malformed Server Action request, 409 for an unavailable action. */

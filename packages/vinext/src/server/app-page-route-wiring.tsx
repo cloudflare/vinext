@@ -1,4 +1,11 @@
-import { Fragment, Suspense, type ComponentType, type ReactNode } from "react";
+import {
+  Fragment,
+  isValidElement,
+  Suspense,
+  type ComponentType,
+  type ReactElement,
+  type ReactNode,
+} from "react";
 import {
   AppElementsWire,
   APP_LAYOUT_IDS_KEY,
@@ -33,13 +40,7 @@ import DefaultUnauthorized from "vinext/shims/default-unauthorized";
 import type { AppRouteSemanticIds } from "../routing/app-route-graph.js";
 import { LayoutSegmentProvider } from "vinext/shims/layout-segment-context";
 import { withUseCacheLayoutMarker } from "vinext/shims/internal/app-page-props-cache-key";
-import {
-  MetadataHead,
-  ViewportHead,
-  renderMetadataToHtml,
-  type Metadata,
-  type Viewport,
-} from "vinext/shims/metadata";
+import { MetadataHead, ViewportHead, type Metadata, type Viewport } from "vinext/shims/metadata";
 import {
   BfcacheChildrenBoundary,
   BfcacheSegmentBoundary,
@@ -50,11 +51,11 @@ import {
   Slot,
 } from "vinext/shims/slot";
 import { slotSegmentElementKey } from "./app-client-reference-preloader.js";
-import { StreamedIconsInsertion } from "vinext/shims/streamed-icons";
+import { StreamedMetadata, type StreamedMetadataTag } from "vinext/shims/streamed-icons";
+import { renderMetadataElementsToHtml } from "vinext/shims/metadata-html";
 import { RouteFontsInsertion, type AppRouteFonts } from "vinext/shims/route-fonts";
 import { fnv1a64 } from "vinext/internal/utils/hash";
 import { createBfcacheChildSegmentStateKey } from "./bfcache-identity.js";
-import { createInlineScriptTag, escapeHtmlAttr } from "./html.js";
 import type { AppPageParams } from "./app-page-boundary.js";
 import {
   createAppRenderDependency,
@@ -74,6 +75,7 @@ import {
 import { createAppPageLayoutGate, registerAppPageLayoutGate } from "./app-page-layout-gate.js";
 import { hashMountedLayoutIdentity } from "./app-mounted-layouts.js";
 import { keepsMountedSlot, type MountedSlots } from "./app-mounted-slots-header.js";
+import type { AppPageSegmentConvention } from "./app-segment-default-export.js";
 import { resolveAppPageBranchParams, resolveAppPageSegmentParams } from "./app-page-params.js";
 import { probeReactServerSubtree } from "./app-page-probe.js";
 import {
@@ -144,6 +146,11 @@ export type AppPageRouteWiringSlot<
   id?: string | null;
   /** Slot prop name passed to the owning layout (e.g. "modal" from @modal). */
   name: string;
+  /**
+   * The depth of the slot page's folder below the slot, route groups
+   * included, which the route manifest emits.
+   */
+  pageTreePosition?: number | null;
   default?: TModule | null;
   configLayouts?: readonly (TModule | null | undefined)[] | null;
   configLayoutTreePositions?: readonly number[] | null;
@@ -402,6 +409,12 @@ export type AppPageRouteHead = {
 
 type MakeThenableParams = (params: AppPageParams) => unknown;
 
+export type AppPageSegmentModuleRecorder = (
+  module: Readonly<Record<string, unknown>> | null | undefined,
+  convention: AppPageSegmentConvention,
+  depth: number,
+) => void;
+
 type BuildAppPageElementsOptions<
   TModule extends AppPageModule = AppPageModule,
   TErrorModule extends AppPageErrorModule = AppPageErrorModule,
@@ -438,6 +451,14 @@ type BuildAppPageElementsOptions<
   mountedLayouts?: ReadonlySet<string> | null;
   /** The slots the navigating client holds (see app-mounted-slots-header.ts). */
   mountedSlots?: MountedSlots | null;
+  /**
+   * Receives each segment file the render uses as it wires it, at the depth of
+   * its segment (the app directory is 0, a page one below its folder), so dev
+   * and prerendering renders can check that it default-exports a React
+   * component (see app-segment-default-export.ts). A file is reported even
+   * without a component, which the render would otherwise leave out.
+   */
+  onRenderSegmentModule?: AppPageSegmentModuleRecorder;
   renderIdentity?: AppPageRenderIdentity;
   /**
    * The render has no PPR (see app-page-dispatch.ts), so a loading-shell
@@ -664,11 +685,18 @@ function getPrefetchLoadingEntry<TModule extends AppPageModule>(
     AppPageRouteWiringRoute<TModule>,
     "loading" | "loadings" | "loadingTreePositions" | "routeSegments"
   >,
+  /**
+   * Which loading files count: those with a component, or, for a render that
+   * reports its segment files to check them, every file it finds, as Next.js
+   * reaches the segment from the file and then checks it.
+   */
+  isLoadingModule: (module: TModule | null | undefined) => boolean = (module) =>
+    Boolean(getDefaultExport(module)),
 ): AppPageLoadingEntry<TModule> | null {
   let rootEntry: AppPageLoadingEntry<TModule> | null = null;
   let firstNestedEntry: AppPageLoadingEntry<TModule> | null = null;
   for (const [index, loadingModule] of (route.loadings ?? []).entries()) {
-    if (!getDefaultExport(loadingModule)) continue;
+    if (!isLoadingModule(loadingModule)) continue;
     const treePosition = route.loadingTreePositions?.[index];
     if (treePosition === undefined) continue;
     if (treePosition === 0) {
@@ -684,7 +712,7 @@ function getPrefetchLoadingEntry<TModule extends AppPageModule>(
   if (rootEntry) return rootEntry;
 
   // Legacy/eager route fixtures may only expose the leaf loading field.
-  return getDefaultExport(route.loading)
+  return isLoadingModule(route.loading)
     ? { loadingModule: route.loading, treePosition: route.routeSegments?.length ?? 0 }
     : null;
 }
@@ -692,6 +720,9 @@ function getPrefetchLoadingEntry<TModule extends AppPageModule>(
 function createAppPageSlotLoadingEntries<TModule extends AppPageModule>(
   slot: Pick<AppPageRouteWiringSlot<TModule>, "loading" | "loadings" | "loadingTreePositions">,
   override: Pick<AppPageSlotOverride<TModule>, "loadingModules" | "loadingTreePositions"> | null,
+  // Which loading files count, as for getPrefetchLoadingEntry.
+  isLoadingModule: (module: TModule | null | undefined) => boolean = (module) =>
+    Boolean(getDefaultExport(module)),
 ): AppPageLoadingEntry<TModule>[] {
   const entries: AppPageLoadingEntry<TModule>[] = [];
   const slotLoadingModules =
@@ -701,7 +732,7 @@ function createAppPageSlotLoadingEntries<TModule extends AppPageModule>(
 
   for (const [index, loadingModule] of slotLoadingModules.entries()) {
     const treePosition = slotLoadingTreePositions[index];
-    if (!getDefaultExport(loadingModule) || treePosition === undefined) continue;
+    if (!isLoadingModule(loadingModule) || treePosition === undefined) continue;
     // An interception replaces the slot's normal active branch. Only the slot
     // root is necessarily shared; nested normal-branch loadings belong to a
     // sibling subtree and must not wrap the intercepting page.
@@ -711,7 +742,7 @@ function createAppPageSlotLoadingEntries<TModule extends AppPageModule>(
 
   for (const [index, loadingModule] of (override?.loadingModules ?? []).entries()) {
     const treePosition = override?.loadingTreePositions?.[index];
-    if (!getDefaultExport(loadingModule) || treePosition === undefined) continue;
+    if (!isLoadingModule(loadingModule) || treePosition === undefined) continue;
     entries.push({ loadingModule, treePosition });
   }
 
@@ -916,8 +947,20 @@ function createStreamedIconKey(pathname: string, metadataHtml: string): string {
 }
 
 const STREAMED_ICON_KEY_PLACEHOLDER = "vinext-pending-streamed-icon-key";
+const STREAMED_ICON_ATTRIBUTE = "data-vinext-streamed-icon";
 
-const REINSERT_STREAMED_ICONS_SCRIPT = `document.querySelectorAll('body link[rel="icon"], body link[rel="apple-touch-icon"]').forEach(el => document.head.appendChild(el));const a='data-vinext-streamed-icon',o=el=>{const m=el.getAttribute(a),i=m.lastIndexOf(':');return Number(m.slice(i+1))};[...document.querySelectorAll('link['+a+']')].sort((l,r)=>o(l)-o(r)).forEach(el=>document.head.appendChild(el))`;
+// Plain data rather than elements: past 3200 bytes in a row, Flight defers each
+// further element to a lazy reference (a long description pushes the icons
+// after it there), and the client can't serialize a lazy one synchronously.
+function getMetadataTags(head: ReactElement): StreamedMetadataTag[] {
+  const children: unknown = Reflect.get(head.props as object, "children");
+  if (!Array.isArray(children)) return [];
+  return children.flatMap((child) =>
+    isValidElement(child) && typeof child.type === "string"
+      ? [{ type: child.type, props: { ...(child.props as Record<string, unknown>) } }]
+      : [],
+  );
+}
 
 export function createAppPageRouteBodyMetadata(
   metadata: Metadata | null,
@@ -927,29 +970,28 @@ export function createAppPageRouteBodyMetadata(
 ): ReactNode {
   if (!metadata || metadataPlacement !== "body") return null;
   const streamedIconKey = hasStreamedIcons(metadata) ? STREAMED_ICON_KEY_PLACEHOLDER : undefined;
-  const renderedMetadataHtml = renderMetadataToHtml(metadata, { streamedIconKey });
-  const metadataKey = streamedIconKey ? createStreamedIconKey(pathname, renderedMetadataHtml) : "";
-  const metadataHtml = streamedIconKey
-    ? renderedMetadataHtml.replaceAll(
-        `<link data-vinext-streamed-icon="${STREAMED_ICON_KEY_PLACEHOLDER}:`,
-        // A replacer function keeps `$` sequences in the key literal.
-        () => `<link data-vinext-streamed-icon="${escapeHtmlAttr(metadataKey)}:`,
-      )
-    : renderedMetadataHtml;
-  const parserInsertedMetadataHtml =
-    metadataHtml + createInlineScriptTag(REINSERT_STREAMED_ICONS_SCRIPT, scriptNonce);
-  return (
-    <>
-      <div
-        hidden
-        suppressHydrationWarning
-        dangerouslySetInnerHTML={{
-          __html: parserInsertedMetadataHtml,
-        }}
-      />
-      <StreamedIconsInsertion metadataKey={metadataKey} />
-    </>
-  );
+  const head = MetadataHead({ metadata, streamedIconKey });
+  let tags = getMetadataTags(head);
+  let metadataKey = "";
+  if (streamedIconKey) {
+    metadataKey = createStreamedIconKey(pathname, renderMetadataElementsToHtml(head));
+    const markerPrefix = `${STREAMED_ICON_KEY_PLACEHOLDER}:`;
+    tags = tags.map((tag) => {
+      const marker = tag.props[STREAMED_ICON_ATTRIBUTE];
+      return typeof marker === "string" && marker.startsWith(markerPrefix)
+        ? {
+            type: tag.type,
+            props: {
+              ...tag.props,
+              [STREAMED_ICON_ATTRIBUTE]: `${metadataKey}:${marker.slice(markerPrefix.length)}`,
+            },
+          }
+        : tag;
+    });
+  }
+  // The tags are sent as data and serialized where they render, so the
+  // inline Flight payload doesn't repeat their markup.
+  return <StreamedMetadata tags={tags} metadataKey={metadataKey} scriptNonce={scriptNonce} />;
 }
 
 async function AppPageStreamingMetadata(props: {
@@ -1054,7 +1096,10 @@ export function buildAppPageElements<
   // on a dependency that only the page invocation can release.
   const pageRenderDependency = isPrefetchLoadingShell ? null : options.pageRenderDependency;
   const prefetchLoadingEntry = isPrefetchLoadingShell
-    ? getPrefetchLoadingEntry(options.route)
+    ? getPrefetchLoadingEntry(
+        options.route,
+        options.onRenderSegmentModule ? (module) => module != null : undefined,
+      )
     : null;
   const layoutEntriesByTreePosition = new Map<number, AppPageLayoutEntry<TModule, TErrorModule>>();
   const templateEntriesByTreePosition = new Map<number, AppPageTemplateEntry<TModule>>();
@@ -1121,6 +1166,9 @@ export function buildAppPageElements<
       entry: AppPageLayoutEntry<TModule, TErrorModule>,
     ) => TModule | null | undefined,
     builtInComponent: AppPageComponent | null,
+    // Filled, for a render that reports its segment files, with every file
+    // found, with or without a component, in its own segment.
+    checkFiles?: Map<number, TModule>,
   ): Map<number, AppPageAccessBoundary<TModule>> => {
     const files = new Map<number, TModule>();
     if (segmentTreePositions) {
@@ -1143,6 +1191,22 @@ export function buildAppPageElements<
     const rootTreePosition = layoutEntriesByTreePosition.has(0)
       ? 0
       : (layoutEntries[0]?.treePosition ?? null);
+    // Each file counts in its own segment, as Next.js checks the root segment
+    // before the segments below it, even where the rendered boundaries fold
+    // files above a deeper root layout into its own.
+    if (checkFiles) {
+      if (segmentTreePositions) {
+        for (const [index, treePosition] of segmentTreePositions.entries()) {
+          const module = segmentModules?.[index];
+          if (module) checkFiles.set(treePosition, module);
+        }
+      } else {
+        for (const entry of layoutEntries) {
+          const module = getLayoutModule(entry);
+          if (module) checkFiles.set(entry.treePosition, module);
+        }
+      }
+    }
     // The root layout holds <html>, so the deepest file at or above it renders
     // inside it.
     let rootModuleTreePosition = files.has(0) ? 0 : null;
@@ -1192,23 +1256,33 @@ export function buildAppPageElements<
   const rootUnauthorizedModule = options.route.segmentUnauthorizedTreePositions
     ? null
     : options.rootUnauthorizedModule;
+  const accessCheckFiles = options.onRenderSegmentModule
+    ? {
+        "not-found": new Map<number, TModule>(),
+        forbidden: new Map<number, TModule>(),
+        unauthorized: new Map<number, TModule>(),
+      }
+    : null;
   const notFoundBoundaries = resolveAccessBoundaries(
     options.route.segmentNotFounds,
     options.route.segmentNotFoundTreePositions,
     (entry) => entry.notFoundModule,
     rootNotFoundModule ? null : DEFAULT_NOT_FOUND_COMPONENT,
+    accessCheckFiles?.["not-found"],
   );
   const forbiddenBoundaries = resolveAccessBoundaries(
     options.route.segmentForbiddens,
     options.route.segmentForbiddenTreePositions,
     (entry) => entry.forbiddenModule,
     rootForbiddenModule ? null : DEFAULT_FORBIDDEN_COMPONENT,
+    accessCheckFiles?.forbidden,
   );
   const unauthorizedBoundaries = resolveAccessBoundaries(
     options.route.segmentUnauthorizeds,
     options.route.segmentUnauthorizedTreePositions,
     (entry) => entry.unauthorizedModule,
     rootUnauthorizedModule ? null : DEFAULT_UNAUTHORIZED_COMPONENT,
+    accessCheckFiles?.unauthorized,
   );
   const layoutGate = createAppPageLayoutGate();
   const layoutDependenciesByIndex = new Map<number, AppRenderDependency>();
@@ -1264,15 +1338,23 @@ export function buildAppPageElements<
     ? Object.entries(options.route.slots ?? {}).flatMap(([slotKey, slot]) => {
         const override = getAppPageSlotTreeOverride(resolveSlotOverride(slotKey, slot.name));
         const firstLoadingEntry = getFirstLoadingEntry(
-          createAppPageSlotLoadingEntries(slot, override),
+          createAppPageSlotLoadingEntries(
+            slot,
+            override,
+            options.onRenderSegmentModule ? (module) => module != null : undefined,
+          ),
         );
         return firstLoadingEntry ? [{ ownerTreePosition: slot.ownerTreePosition ?? 0 }] : [];
       })
     : [];
   const prefetchLoadingComponent = getDefaultExport(prefetchLoadingEntry?.loadingModule);
+  // A render that reports its segment files reaches a loading file without a
+  // component too, as Next.js does before checking it.
   const shouldRenderPrefetchLoadingShell =
     isPrefetchLoadingShell &&
-    (prefetchLoadingComponent !== null || prefetchSlotLoadingEntries.length > 0);
+    (prefetchLoadingComponent !== null ||
+      (options.onRenderSegmentModule !== undefined && prefetchLoadingEntry !== null) ||
+      prefetchSlotLoadingEntries.length > 0);
   // A loading-shell prefetch with no loading boundary is the counterpart of
   // Next.js's pre-PPR no-loading prefetch, which sends only the router state
   // and a [null, null] head. Leave the streamed generateMetadata() tags out of
@@ -1447,21 +1529,41 @@ export function buildAppPageElements<
   }
   // A loading-shell prefetch with no loading boundary is the counterpart of
   // Next.js's pre-PPR no-loading prefetch, which sends only the router state
-  // and a [null, null] head (walkTreeWithFlightRouterState() in
+  // (walkTreeWithFlightRouterState() in
   // server/app-render/walk-tree-with-flight-router-state.tsx). The client only
-  // learns the route from it, so no layout, template, slot or head renders.
+  // learns the route from it, so no layout, template, slot or page renders.
   // A static route's shell does the same, as it's learning-only too, where
   // Next.js serves the route's prerendered payload. With PPR, Next.js renders
   // the layouts.
+  //
+  // The head comes in the same request: Next.js's scheduler adds the head to
+  // the request tree of the loading-boundary prefetch whenever it's pending
+  // (scheduler.ts), so its streamed tags arrive beside the route. A
+  // navigation shows them until its own metadata streams in.
   if (
     isPrefetchLoadingShell &&
     !shouldRenderPrefetchLoadingShell &&
     options.routeTreeOnlyPrefetchShell === true
   ) {
+    const headBodyId =
+      headRef && metadataPlacement === "body"
+        ? `${APP_STREAMING_METADATA_BODY_ID_PREFIX}${routeId}`
+        : null;
     return {
       ...metadataEntries,
       ...(options.route.staticSiblings && options.route.staticSiblings.length > 0
         ? { [APP_STATIC_SIBLINGS_KEY]: options.route.staticSiblings }
+        : {}),
+      ...(headRef && headBodyId
+        ? {
+            [headBodyId]: (
+              <AppPageStreamingMetadata
+                head={headRef}
+                pathname={options.resolvedMetadataPathname ?? options.routePath}
+                scriptNonce={options.scriptNonce}
+              />
+            ),
+          }
         : {}),
       [pageElementId]: null,
       [routeId]: null,
@@ -1651,6 +1753,7 @@ export function buildAppPageElements<
     // The client keeps the one it holds.
     if (skippedLayoutIds.has(layoutEntry.id) || retainedElementIds.has(layoutEntry.id)) continue;
     if (!layoutEntry.layoutModule) continue;
+    options.onRenderSegmentModule?.(layoutEntry.layoutModule, "layout", layoutEntry.treePosition);
     const layoutComponent = traceGetLayoutOrPageModule(
       resolveAppPageModuleTraceSegment(routeSegments, layoutEntry.treePosition),
       () => getDefaultExport(layoutEntry.layoutModule),
@@ -1757,6 +1860,135 @@ export function buildAppPageElements<
       : isPrefetchLoadingShell
         ? getFirstLoadingEntry(slotLoadingEntries)
         : null;
+    // The slot's files this render wires, for a render that reports its
+    // segment files, from the folder holding the slot down. An unmatched
+    // slot renders only its default, as Next.js's `__DEFAULT__` segment, and
+    // a slot the navigating client keeps renders none. A loading shell stops
+    // at the slot's loading boundary, or, owned at the route's cutoff, at the
+    // route's.
+    if (options.onRenderSegmentModule) {
+      const recordSlotModule = options.onRenderSegmentModule;
+      const slotBaseTreePosition = ownerTreePosition + 1;
+      // Every loading file the slot has, with or without a component, and the
+      // loading shell's cutoff they give.
+      const reachedSlotLoadingEntries = createAppPageSlotLoadingEntries(
+        slot,
+        slotTreeOverride,
+        (module) => module != null,
+      );
+      const reachedPrefetchSlotLoadingEntry = isOwnedAtRoutePrefetchCutoff
+        ? prefetchLoadingEntry
+        : isPrefetchLoadingShell
+          ? getFirstLoadingEntry(reachedSlotLoadingEntries)
+          : null;
+      const slotPageModule = slotOverride?.pageModule || slot.page;
+      // A loading shell reaches only a slot with a loading boundary.
+      const reachesSlot = !isPrefetchLoadingShell || reachedPrefetchSlotLoadingEntry !== null;
+      const recordSlotFile = (
+        module: Readonly<Record<string, unknown>> | null | undefined,
+        convention: AppPageSegmentConvention,
+        treePosition: number | undefined,
+      ) => {
+        if (!module || treePosition === undefined) return;
+        if (
+          reachedPrefetchSlotLoadingEntry &&
+          (isOwnedAtRoutePrefetchCutoff ||
+            treePosition > reachedPrefetchSlotLoadingEntry.treePosition)
+        ) {
+          return;
+        }
+        recordSlotModule(module, convention, slotBaseTreePosition + treePosition);
+      };
+      const recordSlotFiles = (
+        modules:
+          | readonly (Readonly<Record<string, unknown>> | null | undefined)[]
+          | null
+          | undefined,
+        treePositions: readonly number[] | null | undefined,
+        convention: AppPageSegmentConvention,
+      ) => {
+        for (const [index, module] of (modules ?? []).entries()) {
+          recordSlotFile(module, convention, treePositions?.[index]);
+        }
+      };
+      if (!reachesSlot) {
+        // Nothing of the slot renders.
+      } else if (!slotPageModule) {
+        const keepsClientSlot =
+          options.isRscRequest === true &&
+          keepsMountedSlot(
+            options.mountedSlots,
+            slotId,
+            segmentPlan.bfcacheSegmentIdentities[slotId],
+          );
+        if (!keepsClientSlot && !reachedPrefetchSlotLoadingEntry) {
+          recordSlotModule(slot.default, "page", slotBaseTreePosition + 1);
+        }
+      } else {
+        if (!reachedPrefetchSlotLoadingEntry) {
+          // Its page's own folder, route groups included, which the manifest
+          // gives a slot; an interception's branch counts from the slot.
+          recordSlotModule(
+            slotPageModule,
+            "page",
+            slotBaseTreePosition +
+              (hasSlotTreeOverride
+                ? branchSegments.length
+                : (slot.pageTreePosition ?? slot.routeSegments?.length ?? branchSegments.length)) +
+              1,
+          );
+        } else if (!isOwnedAtRoutePrefetchCutoff) {
+          recordSlotFile(
+            reachedPrefetchSlotLoadingEntry.loadingModule,
+            "loading",
+            reachedPrefetchSlotLoadingEntry.treePosition,
+          );
+        }
+        recordSlotFile(slot.layout, "layout", 0);
+        recordSlotFile(slot.error, "error", 0);
+        if (hasSlotTreeOverride) {
+          for (const [index, layoutModule] of (slotOverride?.layoutModules ?? []).entries()) {
+            recordSlotFile(
+              layoutModule,
+              "layout",
+              slotOverride?.layoutSegments?.[index]?.length ?? branchSegments.length,
+            );
+          }
+          recordSlotFiles(slotOverride?.errorModules, slotOverride?.errorTreePositions, "error");
+          recordSlotFiles(
+            slotOverride?.loadingModules,
+            slotOverride?.loadingTreePositions,
+            "loading",
+          );
+          recordSlotFiles(
+            slotOverride?.notFoundModules,
+            slotOverride?.notFoundTreePositions,
+            "not-found",
+          );
+          recordSlotFiles(
+            slotOverride?.forbiddenModules,
+            slotOverride?.forbiddenTreePositions,
+            "forbidden",
+          );
+          recordSlotFiles(
+            slotOverride?.unauthorizedModules,
+            slotOverride?.unauthorizedTreePositions,
+            "unauthorized",
+          );
+        } else {
+          recordSlotFiles(
+            slot.configLayouts,
+            slot.configLayoutTreePositions ?? slot.configLayouts?.map(() => 0),
+            "layout",
+          );
+          recordSlotFiles(slot.errors, slot.errorTreePositions, "error");
+          recordSlotFiles(slot.notFounds, slot.notFoundTreePositions, "not-found");
+        }
+        for (const entry of reachedSlotLoadingEntries) {
+          recordSlotFile(entry.loadingModule, "loading", entry.treePosition);
+        }
+      }
+    }
     if (isPrefetchLoadingShell && prefetchSlotLoadingEntry === null) {
       continue;
     }
@@ -2445,6 +2677,71 @@ export function buildAppPageElements<
   const renderedTreePositions = isPrefetchLoadingShell
     ? spineTreePositions.filter(includesPrefetchTreePosition)
     : spineTreePositions;
+  // The route's own boundary files, for a render that reports its segment
+  // files, in the segments it renders: none the client keeps beneath an
+  // interception's source, and none past a loading shell's cutoff.
+  const recordSegmentModule = options.onRenderSegmentModule;
+  if (recordSegmentModule) {
+    const leafTreePosition = routeSegments.length;
+    const recordRouteFile = (
+      module: Readonly<Record<string, unknown>> | null | undefined,
+      convention: AppPageSegmentConvention,
+      treePosition: number,
+    ) => {
+      if (
+        module &&
+        !isRetainedSourceTreePosition(treePosition) &&
+        (!isPrefetchLoadingShell || includesPrefetchTreePosition(treePosition))
+      ) {
+        recordSegmentModule(module, convention, treePosition);
+      }
+    };
+    for (const entry of errorEntries)
+      recordRouteFile(entry.errorModule, "error", entry.treePosition);
+    for (const entry of layoutEntries)
+      recordRouteFile(entry.errorModule, "error", entry.treePosition);
+    recordRouteFile(options.route.error, "error", leafTreePosition);
+    if (isPrefetchLoadingShell) {
+      if (prefetchLoadingEntry) {
+        recordRouteFile(
+          prefetchLoadingEntry.loadingModule,
+          "loading",
+          prefetchLoadingEntry.treePosition,
+        );
+      }
+    } else {
+      for (const entry of loadingEntries) {
+        recordRouteFile(entry.loadingModule, "loading", entry.treePosition);
+      }
+      recordRouteFile(options.route.loading, "loading", leafTreePosition);
+    }
+    for (const [convention, files] of Object.entries(accessCheckFiles ?? {}) as [
+      AppPageSegmentConvention,
+      Map<number, TModule>,
+    ][]) {
+      for (const [treePosition, module] of files) recordRouteFile(module, convention, treePosition);
+    }
+    // The page's own boundaries, its nearest files walking up from its folder,
+    // and the manifest's root files where the route has no segment data.
+    recordRouteFile(
+      options.route.notFound,
+      "not-found",
+      options.route.notFoundTreePosition ?? leafTreePosition,
+    );
+    recordRouteFile(
+      options.route.forbidden,
+      "forbidden",
+      options.route.forbiddenTreePosition ?? leafTreePosition,
+    );
+    recordRouteFile(
+      options.route.unauthorized,
+      "unauthorized",
+      options.route.unauthorizedTreePosition ?? leafTreePosition,
+    );
+    recordRouteFile(rootNotFoundModule, "not-found", 0);
+    recordRouteFile(rootForbiddenModule, "forbidden", 0);
+    recordRouteFile(rootUnauthorizedModule, "unauthorized", 0);
+  }
   // The segment a layout's children render: the page, or the nearest layout
   // below. The list keyed by it sits one level above that segment. A loading
   // shell keys its levels like the full render, even past its cutoff, so the

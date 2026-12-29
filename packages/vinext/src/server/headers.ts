@@ -135,14 +135,63 @@ export const VINEXT_PRERENDER_CACHE_LIFE_HEADER = "x-vinext-prerender-cache-life
 export const VINEXT_PRERENDER_REWRITTEN_HEADER = "x-vinext-prerender-rewritten";
 
 /**
+ * Prerender-only App marker naming the route that answered past a
+ * `dynamicParams = false` route that rejected the path. The build seeds the
+ * render under that route's own cache entry, as runtime stores it.
+ */
+export const VINEXT_PRERENDER_RESUMED_ROUTE_HEADER = "x-vinext-prerender-resumed-route";
+
+/**
  * Pages page handler → request pipeline marker naming the `fallback: false`
  * route pattern that rejected the path. The pipeline strips it and resumes
  * routing past that route, as Next.js does on `NoFallbackError`.
  */
 export const VINEXT_PAGES_NO_FALLBACK_HEADER = "x-vinext-pages-no-fallback";
 
+/**
+ * Pages page handler → request pipeline marker on a render Next.js's
+ * base-server.ts `is404Page` check applies to: a top-level `/404` render that
+ * isn't a page data request, or the 404 a getStaticProps or getServerSideProps
+ * `notFound` result answers with. It stays on the response a response-stage
+ * cache stores, so the request pipeline (or, in a hybrid app, the Pages
+ * bridge) can answer a subresource request for it with the plain-text 404
+ * after the cache, as Next.js's check runs after its response cache, and then
+ * strips it.
+ */
+export const VINEXT_PAGES_NOT_FOUND_RENDER_HEADER = "x-vinext-pages-not-found-render";
+
 /** Marks a local prerender-server 500 that originated from a thrown render error. */
 export const VINEXT_PRERENDER_RENDER_ERROR_HEADER = "x-vinext-prerender-render-error";
+
+/**
+ * The render error header's value for an error of the root not-found page's
+ * own render (Next.js's `/_not-found`), which fails the build's 404 prerender.
+ */
+export const VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR = "not-found";
+
+/**
+ * The render error header's value on the root not-found page's 404 when its
+ * segment config makes it dynamic, so the build leaves it to runtime and
+ * writes no 404.html. Unlike the prerender cache-life header, a config or
+ * middleware header can't set it.
+ */
+export const VINEXT_PRERENDER_NOT_FOUND_DYNAMIC = "not-found-dynamic";
+
+/**
+ * The render error header's value in place of `VINEXT_PRERENDER_NOT_FOUND_DYNAMIC`
+ * on a static export's root not-found page when its render bails out at a
+ * `dynamic = "force-dynamic"` segment, which fails Next.js's export
+ * (StaticGenBailoutError). A bailout at `revalidate = 0` only leaves the page
+ * out of the export.
+ */
+export const VINEXT_PRERENDER_NOT_FOUND_FORCE_DYNAMIC = "not-found-force-dynamic";
+
+/**
+ * `VINEXT_PRERENDER_RENDER_ERROR_HEADER` value for a Pages render that threw a
+ * data-method usage error (`getStaticPaths` without `getStaticProps`, ...),
+ * which fails the build.
+ */
+export const VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR = "pages-data-methods";
 
 /**
  * Set by the prerender step on its request for the 404 page, which is a route
@@ -152,6 +201,12 @@ export const VINEXT_PRERENDER_RENDER_ERROR_HEADER = "x-vinext-prerender-render-e
 export const VINEXT_PRERENDER_NOT_FOUND_HEADER = "x-vinext-prerender-not-found";
 
 /**
+ * Set by the prerender step on its request for the App Router 404 page in a
+ * static export (`output: "export"`). Honored only while prerendering.
+ */
+export const VINEXT_PRERENDER_STATIC_EXPORT_HEADER = "x-vinext-prerender-static-export";
+
+/**
  * Prerender-only marker: the response's 401, 403, 404 or redirect is its page's
  * notFound(), forbidden(), unauthorized() or redirect(), which escaped the shell.
  * Its value is the JSON of the headers to store: a redirect's own location, or
@@ -159,6 +214,19 @@ export const VINEXT_PRERENDER_NOT_FOUND_HEADER = "x-vinext-prerender-not-found";
  * recorded on its ctx, and it drops one that the response carries.
  */
 export const VINEXT_PRERENDER_SPECIAL_ERROR_HEADER = "x-vinext-prerender-special-error";
+
+/**
+ * vinext's own response markers, which only vinext's handlers set: next.config
+ * headers, middleware and an external rewrite's upstream response can't.
+ */
+export const VINEXT_INTERNAL_RESPONSE_MARKERS: ReadonlySet<string> = new Set([
+  VINEXT_SPECIAL_ERROR_STATUS_HEADER,
+  VINEXT_ROUTE_MISS_HEADER,
+  VINEXT_PRERENDER_RESUMED_ROUTE_HEADER,
+  VINEXT_PRERENDER_REWRITTEN_HEADER,
+  VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+]);
 
 /** Internal marker persisted only inside metadata-route APP_ROUTE cache values. */
 export const VINEXT_METADATA_ROUTE_CACHE_HEADER = "x-vinext-metadata-route-cache";
@@ -340,6 +408,7 @@ export const VINEXT_INTERNAL_HEADERS = [
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
   VINEXT_PRERENDER_CACHE_LIFE_HEADER,
+  VINEXT_PRERENDER_RESUMED_ROUTE_HEADER,
   VINEXT_PRERENDER_REWRITTEN_HEADER,
   VINEXT_REVALIDATE_HOST_HEADER,
   VINEXT_REVALIDATED_CACHE_TAG_HEADER,

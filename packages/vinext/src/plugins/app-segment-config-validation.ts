@@ -12,11 +12,20 @@ const APP_SEGMENT_PREFETCH_VALUES = ["auto", "partial", "force-disabled"] as con
 export type AppSegmentPrefetch = (typeof APP_SEGMENT_PREFETCH_VALUES)[number];
 
 /**
- * Cheap pre-parse gate: only modules that mention `prefetch`, or hold a
- * `\u` escape that may spell it (`pre\u0066etch`), can export it.
+ * The route segment configs Next.js allows only in a Server Component module,
+ * in the order it checks them. Ported from getAppPageStaticInfo in
+ * packages/next/src/build/analysis/get-page-static-info.ts, and
+ * server_only_route_configs in crates/next-core/src/segment_config.rs.
+ */
+const SERVER_ONLY_SEGMENT_CONFIGS = ["instant", "prefetch", "ensureStatic"] as const;
+
+/**
+ * Cheap pre-parse gate: only modules that mention one of the server-only
+ * segment configs, or hold a `\u` escape that may spell one
+ * (`pre\u0066etch`), can export it.
  * Usable as a Rolldown `transform.filter.code` regex.
  */
-export const APP_SEGMENT_PREFETCH_CANDIDATE_RE = /\bprefetch\b|\\u/;
+export const APP_SEGMENT_CONFIG_CANDIDATE_RE = /\b(?:instant|prefetch|ensureStatic)\b|\\u/;
 
 function isAppSegmentPrefetch(value: unknown): value is AppSegmentPrefetch {
   return (APP_SEGMENT_PREFETCH_VALUES as readonly unknown[]).includes(value);
@@ -186,8 +195,18 @@ function normalizeAppPath(page: string): string {
 }
 
 export type ValidateAppSegmentConfigOptions = {
-  /** Whether `cacheComponents` is enabled in next.config. */
+  /**
+   * Whether `cacheComponents` counts as enabled for this module: false for a
+   * dynamic metadata file, which Next.js analyses with an empty next.config.
+   */
   cacheComponents: boolean;
+  /**
+   * Whether the RSC transform's segment config check rejects an `instant`
+   * export in this module itself: the app's cacheComponents is off, and the
+   * module is one of the App entries that check covers (not the root
+   * not-found).
+   */
+  instantRejectedByRscTransform: boolean;
   /** The module's path, as named in the "use client" diagnostic. */
   filePath: string;
   /** The module id, used to choose the parser language. */
@@ -208,8 +227,10 @@ export type ValidateAppSegmentConfigOptions = {
 };
 
 /**
- * Validate the `prefetch` route segment config of an App Router page or
- * layout module, as Next.js does when it statically analyses the module.
+ * Validate the server-only route segment configs (`instant`, `prefetch`,
+ * `ensureStatic`) of an App Router page or layout module, as Next.js does
+ * when it statically analyses the module: the `prefetch` value, that the
+ * module is a Server Component, and that cacheComponents is enabled.
  *
  * Ported from Next.js: getAppPageStaticInfo in
  * packages/next/src/build/analysis/get-page-static-info.ts, and the
@@ -217,7 +238,7 @@ export type ValidateAppSegmentConfigOptions = {
  * packages/next/src/build/segment-config/app/app-segment-config.ts
  */
 export function validateAppSegmentConfig(code: string, options: ValidateAppSegmentConfigOptions) {
-  if (!APP_SEGMENT_PREFETCH_CANDIDATE_RE.test(code)) return;
+  if (!APP_SEGMENT_CONFIG_CANDIDATE_RE.test(code)) return;
   const valueOnly = options.valueOnly === true || !isAppSegmentScriptSource(options.id);
 
   let program: ESTree.Program;
@@ -228,44 +249,55 @@ export function validateAppSegmentConfig(code: string, options: ValidateAppSegme
     return;
   }
 
-  const prefetch = findExportedConst(program, "prefetch");
-  if (prefetch === null) return;
-  // collectSegments parses only Server Component modules (attach in
-  // packages/next/src/build/segment-config/app/app-segments.ts).
-  if (valueOnly && hasUseClientDirective(program)) return;
+  const exported = new Map<(typeof SERVER_ONLY_SEGMENT_CONFIGS)[number], StaticLiteral>();
+  for (const exportName of SERVER_ONLY_SEGMENT_CONFIGS) {
+    const value = findExportedConst(program, exportName);
+    if (value !== null) exported.set(exportName, value);
+  }
+  if (exported.size === 0) return;
 
   const { page } = options;
   const route = normalizeAppPath(page);
 
-  // parseAppSegmentConfig checks every value first, `instant` before
-  // `prefetch`, and reports every invalid one. Each schema entry is
-  // optional, so `undefined` passes it, but the export still counts for the
-  // checks below, as in Next.js.
-  const instant = findExportedConst(program, "instant");
-  const issues: string[] = [];
-  if (instant !== null && instant.value !== undefined && !hasInstantConfigShape(instant.value)) {
-    issues.push(
-      `Invalid instant value ${JSON.stringify(instant.value)} on "${route}", must be \`true\`, \`false\`, or an object. Read more at https://nextjs.org/docs/messages/invalid-instant-configuration at "instant"`,
-    );
-  }
-  if (prefetch.value !== undefined && !isAppSegmentPrefetch(prefetch.value)) {
-    issues.push(
-      `Invalid prefetch value ${JSON.stringify(prefetch.value)} on "${route}", must be "auto", "partial", or "force-disabled". at "prefetch"`,
-    );
-  }
-  if (issues.length > 0) {
-    throw new Error(
-      `Invalid segment configuration options detected for "${route}". Read more at https://nextjs.org/docs/app/api-reference/file-conventions/route-segment-config: ` +
-        issues.join("; "),
-    );
+  // The value checks run only for a module exporting `prefetch`.
+  const prefetch = exported.get("prefetch");
+  if (prefetch !== undefined) {
+    // collectSegments parses only Server Component modules (attach in
+    // packages/next/src/build/segment-config/app/app-segments.ts).
+    if (valueOnly && hasUseClientDirective(program)) return;
+
+    // parseAppSegmentConfig checks every value first, `instant` before
+    // `prefetch`, and reports every invalid one. Each schema entry is
+    // optional, so `undefined` passes it, but the export still counts for the
+    // checks below, as in Next.js.
+    const instant = exported.get("instant");
+    const issues: string[] = [];
+    if (
+      instant !== undefined &&
+      instant.value !== undefined &&
+      !hasInstantConfigShape(instant.value)
+    ) {
+      issues.push(
+        `Invalid instant value ${JSON.stringify(instant.value)} on "${route}", must be \`true\`, \`false\`, or an object. Read more at https://nextjs.org/docs/messages/invalid-instant-configuration at "instant"`,
+      );
+    }
+    if (prefetch.value !== undefined && !isAppSegmentPrefetch(prefetch.value)) {
+      issues.push(
+        `Invalid prefetch value ${JSON.stringify(prefetch.value)} on "${route}", must be "auto", "partial", or "force-disabled". at "prefetch"`,
+      );
+    }
+    if (issues.length > 0) {
+      throw new Error(
+        `Invalid segment configuration options detected for "${route}". Read more at https://nextjs.org/docs/app/api-reference/file-conventions/route-segment-config: ` +
+          issues.join("; "),
+      );
+    }
   }
   if (valueOnly) return;
 
-  // Next.js runs these checks for `instant` before `prefetch`, so a module
-  // exporting both reports the `instant` error. A module exporting only
-  // `instant` is left to the RSC transform's check.
-  const exportNames = instant === null ? ["prefetch"] : ["instant", "prefetch"];
-  for (const exportName of exportNames) {
+  // Next.js runs these checks in SERVER_ONLY_SEGMENT_CONFIGS order, so a
+  // module exporting several reports the first.
+  for (const exportName of exported.keys()) {
     if (hasUseClientDirective(program)) {
       throw new Error(
         `"${exportName}" is a route segment config and can only be used when the segment is a Server Component module. Remove the "use client" directive from "${options.filePath}" to use this API.`,
@@ -273,6 +305,11 @@ export function validateAppSegmentConfig(code: string, options: ValidateAppSegme
     }
 
     if (!options.cacheComponents) {
+      // A Server Component exporting only `instant` is left to the RSC
+      // transform's "requires `nextConfig.cacheComponents`" check, where
+      // that check covers the module.
+      if (exported.size === 1 && exportName === "instant" && options.instantRejectedByRscTransform)
+        return;
       throw new Error(
         `Route "${page}" cannot use \`export const ${exportName} = ...\` without enabling \`cacheComponents\`.`,
       );

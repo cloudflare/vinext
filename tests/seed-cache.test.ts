@@ -19,7 +19,10 @@ import {
   type IncrementalCacheValue,
 } from "../packages/vinext/src/shims/cache.js";
 import { appIsrCacheKey, appIsrFallbackShellKey } from "../packages/vinext/src/server/isr-cache.js";
-import { getRenderedConcreteUrlPathsForRoute } from "../packages/vinext/src/server/pregenerated-concrete-paths.js";
+import {
+  getRenderedConcreteUrlPathsForRoute,
+  resumedRouteCachePathname,
+} from "../packages/vinext/src/server/pregenerated-concrete-paths.js";
 import { seedMemoryCacheFromPrerender } from "../packages/vinext/src/server/seed-cache.js";
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -374,6 +377,88 @@ describe("seedMemoryCacheFromPrerender", () => {
     const htmlEntry = await getCacheHandler().get(htmlKey);
     expect(htmlEntry).not.toBeNull();
     expect(htmlEntry?.value?.kind).toBe("APP_PAGE");
+  });
+
+  it("seeds a page rendered past a rejecting dynamicParams = false route under its own entry", async () => {
+    // The rejecting route reads the path's entry before it checks its params,
+    // so the page that answered is seeded where the request handler stores it.
+    const buildId = "resumed-route-test";
+    setupPrerenderFixture(
+      serverDir,
+      {
+        buildId,
+        routes: [
+          {
+            route: "/blog/:rest+",
+            status: "rendered",
+            revalidate: 60,
+            path: "/blog/hello-world",
+            router: "app",
+            resumed: true,
+          },
+        ],
+      },
+      {
+        "blog/hello-world.html": "<html><body>Catch-all</body></html>",
+        "blog/hello-world.rsc": "RSC catch-all payload",
+      },
+    );
+
+    await seedMemoryCacheFromPrerender(serverDir);
+
+    const ownPathname = resumedRouteCachePathname("/blog/hello-world", "/blog/:rest+");
+    const htmlKey = appIsrCacheKey(ownPathname, "html", buildId);
+    const rscKey = appIsrCacheKey(ownPathname, "rsc", buildId);
+    expect(await getCacheHandler().get(htmlKey)).not.toBeNull();
+    expect(await getCacheHandler().get(rscKey)).not.toBeNull();
+    expect(await getCacheHandler().get(appIsrCacheKey("/blog/hello-world", "html", buildId))).toBe(
+      null,
+    );
+    expect(getRenderedConcreteUrlPathsForRoute("/blog/:rest+")?.has("/blog/hello-world")).toBe(
+      true,
+    );
+
+    // Its tags still come from the path.
+    await Promise.resolve(revalidatePath("/blog/hello-world"));
+    expect(await getCacheHandler().get(htmlKey)).toBeNull();
+    expect(await getCacheHandler().get(rscKey)).toBeNull();
+  });
+
+  it("seeds a resumed page under the key runtime reads for its trailing-slash URL", async () => {
+    // Under `trailingSlash: true` the manifest records `/blog/hello-world`,
+    // while runtime handles the canonical `/blog/hello-world/` request.
+    const buildId = "resumed-route-trailing-slash-test";
+    setupPrerenderFixture(
+      serverDir,
+      {
+        buildId,
+        trailingSlash: true,
+        routes: [
+          {
+            route: "/blog/:rest+",
+            status: "rendered",
+            revalidate: 60,
+            path: "/blog/hello-world",
+            router: "app",
+            resumed: true,
+          },
+        ],
+      },
+      {
+        "blog/hello-world/index.html": "<html><body>Catch-all</body></html>",
+        "blog/hello-world.rsc": "RSC catch-all payload",
+      },
+    );
+
+    await seedMemoryCacheFromPrerender(serverDir);
+
+    const runtimePathname = resumedRouteCachePathname("/blog/hello-world/", "/blog/:rest+");
+    expect(await getCacheHandler().get(appIsrCacheKey(runtimePathname, "html", buildId))).not.toBe(
+      null,
+    );
+    expect(await getCacheHandler().get(appIsrCacheKey(runtimePathname, "rsc", buildId))).not.toBe(
+      null,
+    );
   });
 
   it("seeds encoded dynamic App Router paths under the runtime-normalized cache key", async () => {
