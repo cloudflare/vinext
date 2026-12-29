@@ -752,7 +752,11 @@ export function createPagesPageHandler(
     // returns a plain "Internal Server Error" text response instead of trying
     // to render an error page again. Fixes #1458.
     const isInternalErrorRender = !!(options && options.__isInternalErrorRender);
-    const err = options && options.err;
+    // Next.js's production edge entry renders an edge page's error page
+    // without `renderOpts.err` (build/templates/edge-ssr.ts), so neither its
+    // data nor any lifecycle sees the error. In development that entry
+    // rethrows, and the dev server renders `_error` with it.
+    const err = !isDev && options?.__isEdgeRuntime ? undefined : options?.err;
 
     const localeInfo = i18nConfig
       ? resolvePagesI18nRequest(
@@ -1219,10 +1223,8 @@ export function createPagesPageHandler(
           // That error stays on the request for a getStaticProps /500 that
           // returns notFound, so the 404 page rendered for it has it too. A
           // prerendered status document is served as is (base-server.ts
-          // serves a string `Component`), which has none. In production, an
-          // edge-runtime page's entry renders its error page without
-          // `renderOpts.err` (build/templates/edge-ssr.ts), so that one has
-          // none either.
+          // serves a string `Component`), which has none. A production
+          // edge page's error render has no `err` at all (see above).
           // Development prerenders nothing, and its error is errorToJSON
           // (render.tsx `serializeError(dev = true)`). There an edge page's
           // entry rethrows (edge-ssr.ts `errRouteModule.isDev`), and the dev
@@ -1232,18 +1234,16 @@ export function createPagesPageHandler(
             ? undefined
             : isDev
               ? serializePagesDevelopmentError(err, isEdgeRuntime ? "edge-server" : "server")
-              : isEdgeRuntime
+              : servesPrerenderedPagesStatusDocument({
+                    routePattern,
+                    renderStatusCode,
+                    autoExport: pagesReadiness.autoExport === true,
+                    pageModule,
+                    appComponent: AppComponent,
+                    hasI18n: !!i18nConfig,
+                  })
                 ? undefined
-                : servesPrerenderedPagesStatusDocument({
-                      routePattern,
-                      renderStatusCode,
-                      autoExport: pagesReadiness.autoExport === true,
-                      pageModule,
-                      appComponent: AppComponent,
-                      hasI18n: !!i18nConfig,
-                    })
-                  ? undefined
-                  : serializePagesProductionError(),
+                : serializePagesProductionError(),
           __vinext: {
             ...pagesNextData.__vinext,
             pageModuleUrl,

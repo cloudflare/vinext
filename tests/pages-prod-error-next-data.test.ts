@@ -146,6 +146,7 @@ describe("Pages production error page __NEXT_DATA__.err through a notFound /500"
     const data = nextData(html);
     expect(data.page).toBe("/_error");
     expect(data.err).toEqual(PROD_ERR);
+    expect(data.props.pageProps.ctxErr).toBe("present");
     expect(html).not.toContain("secret detail");
   });
 
@@ -167,12 +168,14 @@ describe("Pages production error page __NEXT_DATA__.err through a notFound /500"
   // That entry also passes no getStaticProps to /500, so Next.js never
   // reaches the 404 page here, while Vinext still runs /500's getStaticProps
   // and renders the 404 page. That status and page are left out of this
-  // test; it only pins that the error page has no `err`.
+  // test; it only pins that the error page has no `err`, in its
+  // __NEXT_DATA__ or in its getInitialProps context.
   it("leaves err out of the error page rendered for an edge page's error", async () => {
     const res = await fetch(`${baseUrl}/edge-throws`);
     const html = await res.text();
     const data = nextData(html);
     expect(data).not.toHaveProperty("err");
+    expect(data.props.pageProps.ctxErr).toBe("none");
     expect(html).not.toContain("secret detail");
   });
 

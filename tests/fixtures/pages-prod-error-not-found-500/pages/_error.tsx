@@ -20,7 +20,8 @@ ErrorPage.getInitialProps = ({ res, err }: any) => {
     throw Object.assign(new Error("error page failed"), { loopThrows });
   }
   const statusCode = res ? res.statusCode : err ? err.statusCode : 404;
-  return { statusCode };
+  // Whether this lifecycle was given the render error (`ctx.err`).
+  return { statusCode, ctxErr: err ? "present" : "none" };
 };
 
 export default ErrorPage;
