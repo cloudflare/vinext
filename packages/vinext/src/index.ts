@@ -4366,6 +4366,8 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           // NEXT_SERVER_ACTIONS_ENCRYPTION_KEY overrides it
           // (getActionEncryptionKey in server/app-render/encryption-utils.ts).
           // A stable key keeps them decryptable across identical rebuilds.
+          // Builds also salt Server Action ids with it, as Next.js does
+          // (see plugins/server-reference-salt.ts).
           // Chosen after next.config is evaluated, as Next does, since the
           // config may set the variable.
           serverActionsEncryptionKey = loadOrGenerateServerActionsEncryptionKey({

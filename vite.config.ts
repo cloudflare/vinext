@@ -233,6 +233,7 @@ export default defineConfig({
             // When adding a test that calls startFixtureServer() or createServer(),
             // move it here.
             "tests/als-registry-reload.test.ts",
+            "tests/app-action-id-clean-rebuild.test.ts",
             "tests/app-after-request-apis.test.ts",
             "tests/app-cache-components-segment-config.test.ts",
             "tests/app-cancelled-document-cookies.test.ts",
@@ -396,6 +397,7 @@ export default defineConfig({
           // `setupServer` rather than reverting this exclusion.
           include: [
             "tests/als-registry-reload.test.ts",
+            "tests/app-action-id-clean-rebuild.test.ts",
             "tests/app-after-request-apis.test.ts",
             "tests/app-cache-components-segment-config.test.ts",
             "tests/app-cancelled-document-cookies.test.ts",

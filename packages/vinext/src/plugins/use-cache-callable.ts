@@ -14,6 +14,7 @@ import {
 } from "../build/server-actions-encryption-key.js";
 import { parseProgramAsync } from "./ast-utils.js";
 import { NODE_MODULES_PATH_RE } from "../utils/path.js";
+import { saltServerReferenceKeys } from "./server-reference-salt.js";
 import { magicStringTransformResult, serverReferenceProxyResult } from "./transform-result.js";
 
 type RscTransforms = typeof import("@vitejs/plugin-rsc/transforms");
@@ -337,10 +338,11 @@ export async function createUseCacheCallablePlugin(
   const transforms: RscTransforms = await import(pathToFileURL(transformsPath).href);
   // Cache functions use React's server-reference transport when they are passed
   // to Client Components or invoked by the Response Store. The upstream RSC
-  // plugin's reference key is a public, deterministic module-path hash, so the
+  // plugin's reference key is a public module-path hash, so the
   // original export name must not also be the remotely addressable name. A
   // per-plugin secret keeps aliases stable across every environment/build pass
   // in one Vite build without making sibling exports derivable from each other.
+  let encryptionKey: string | undefined;
   let referenceSecret: Buffer | undefined;
   let manager: RscPluginManager | undefined;
 
@@ -561,16 +563,17 @@ export async function createUseCacheCallablePlugin(
       const hasRscPlugin = config.plugins.some((plugin) => plugin.name === "rsc");
       if (!pluginApi && options.allowMissingRsc && !hasRscPlugin) return;
       // Read after vinext's config hook has loaded `.env` files.
-      referenceSecret ??= createReferenceSecret(
+      encryptionKey ??=
         options.getEncryptionKey?.() ??
-          loadOrGenerateServerActionsEncryptionKey({
-            root: config.root,
-            isBuild: config.command === "build",
-          }),
-      );
+        loadOrGenerateServerActionsEncryptionKey({
+          root: config.root,
+          isBuild: config.command === "build",
+        });
+      referenceSecret ??= createReferenceSecret(encryptionKey);
       if (!pluginApi?.manager.serverReferences) {
         throw new Error("vinext: callable use cache requires @vitejs/plugin-rsc 0.5.34 or newer.");
       }
+      saltServerReferenceKeys(pluginApi.manager, encryptionKey);
       if (options.allowMissingRsc) {
         const useCacheIndex = config.plugins.findIndex((plugin) => plugin.name === PLUGIN_NAME);
         const useServerIndex = config.plugins.findIndex(
