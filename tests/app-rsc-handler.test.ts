@@ -23,6 +23,8 @@ import {
   VINEXT_MW_CTX_HEADER,
   VINEXT_PARAMS_HEADER,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+  VINEXT_PRERENDER_RESUMED_ROUTE_HEADER,
+  VINEXT_PRERENDER_REWRITTEN_HEADER,
   VINEXT_RENDERED_PATH_AND_SEARCH_HEADER,
   VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER,
   VINEXT_ROUTE_MISS_HEADER,
@@ -6093,14 +6095,20 @@ describe("createAppRscHandler", () => {
     },
   );
 
-  // The build's prerender reads this marker as its own render's error, so a
-  // proxied upstream can't set it, as next.config headers and middleware can't.
+  // The build's prerender reads the render error and prerender markers from
+  // the response it fetched, so a proxied upstream can't set any of vinext's
+  // internal response markers, as next.config headers and middleware can't.
   it.each(["beforeFiles", "afterFiles", "fallback", "middleware"] as const)(
-    "drops vinext's prerender render error marker from a %s external rewrite's upstream",
+    "drops vinext's internal response markers from a %s external rewrite's upstream",
     async (rewrite) => {
       const upstream = createServer((_req, res) => {
         res.statusCode = 500;
         res.setHeader(VINEXT_PRERENDER_RENDER_ERROR_HEADER, "not-found");
+        res.setHeader(VINEXT_PRERENDER_REWRITTEN_HEADER, "0");
+        res.setHeader(VINEXT_PRERENDER_RESUMED_ROUTE_HEADER, "/outside");
+        res.setHeader(VINEXT_SPECIAL_ERROR_STATUS_HEADER, "404");
+        res.setHeader(VINEXT_ROUTE_MISS_HEADER, "1");
+        res.setHeader(VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER, "1");
         res.setHeader("x-upstream-header", "1");
         res.end("upstream error");
       });
@@ -6132,7 +6140,16 @@ describe("createAppRscHandler", () => {
         expect(response.status).toBe(500);
         expect(await response.text()).toBe("upstream error");
         expect(response.headers.get("x-upstream-header")).toBe("1");
-        expect(response.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+        expect(
+          [
+            VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+            VINEXT_PRERENDER_REWRITTEN_HEADER,
+            VINEXT_PRERENDER_RESUMED_ROUTE_HEADER,
+            VINEXT_SPECIAL_ERROR_STATUS_HEADER,
+            VINEXT_ROUTE_MISS_HEADER,
+            VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER,
+          ].filter((name) => response.headers.has(name)),
+        ).toEqual([]);
       } finally {
         upstream.closeAllConnections();
         await new Promise<void>((resolve) => upstream.close(() => resolve()));
