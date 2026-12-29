@@ -1,6 +1,7 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import vm from "node:vm";
 import { describe, expect, it, vi } from "vite-plus/test";
 import {
   createRequireConditionResolutionPlugin,
@@ -364,7 +365,8 @@ describe("vinext:require-condition-resolution", () => {
 
       const module = { exports: undefined as unknown };
       const requireFake = vi.fn();
-      new Function("module", "require", transformed)(module, requireFake);
+      // This realm's error classes, so instanceof checks hold.
+      vm.runInNewContext(transformed, { module, require: requireFake, Error, TypeError });
       // Nothing throws until the call runs.
       expect(typeof module.exports).toBe("function");
       const error = (module.exports as () => unknown)();
