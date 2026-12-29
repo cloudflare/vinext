@@ -100,19 +100,24 @@ export function pagesStaticPathsUsageFailsBuild(
 }
 
 /**
- * Whether `next build` prerenders a page, so that any other error its render
- * throws fails the build. Never for an edge runtime page, even with
- * `getStaticProps`: Next.js clears `isStatic` and `hasStaticProps` for a Pages
- * edge route before it fills `ssgPages` (build/index.ts, the
- * `isEdgeRuntime(pageRuntime)` branch), so it only renders one on request.
+ * Whether any other error a page's render throws fails `next build`: the build
+ * prerenders the page, or rejects it anyway.
+ *
+ * Next.js never prerenders an edge runtime page, even with `getStaticProps`:
+ * it clears `isStatic` and `hasStaticProps` for a Pages edge route before it
+ * fills `ssgPages` (build/index.ts, the `isEdgeRuntime(pageRuntime)` branch).
+ * Right after, it throws for a `/404` or static status page (`/500`) with both
+ * cleared, so an edge one fails the build whatever its render does.
  * A usage error `next build` rejects goes by `pagesStaticPathsUsageFailsBuild`.
  */
 export function pagesRenderErrorFailsBuild(
   pageModule: PagesStaticPathsUsageModule,
   appComponent: unknown,
   isEdgeRuntime: boolean,
+  routePattern: string,
 ): boolean {
-  return !isEdgeRuntime && pagesStaticPathsUsageFailsBuild(pageModule, appComponent, false);
+  if (isEdgeRuntime) return routePattern === "/404" || routePattern === "/500";
+  return pagesStaticPathsUsageFailsBuild(pageModule, appComponent, false);
 }
 
 // The page's `runtime` (or `config.runtime`) export. Read here rather than

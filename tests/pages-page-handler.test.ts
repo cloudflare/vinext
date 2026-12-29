@@ -1108,22 +1108,39 @@ describe("createPagesPageHandler — prerender render errors", () => {
   // Next.js clears `hasStaticProps` for a Pages edge route before it fills
   // `ssgPages` (build/index.ts, the `isEdgeRuntime(pageRuntime)` branch), so
   // `next build` never prerenders an edge getStaticProps page, and its render
-  // error doesn't fail the build. A static export still fails the path.
+  // error doesn't fail the build. It then rejects an edge `/404` or `/500`,
+  // with or without getStaticProps (STATIC_STATUS_PAGE_GET_INITIAL_PROPS_ERROR),
+  // so their render errors still fail it. A static export still fails the path.
+  // The status pages have no getStaticProps, which keeps them out of the ISR
+  // cache other tests fill.
   it.each([
-    ["an edge", false, "1", { runtime: "experimental-edge" }],
-    ["an edge", true, "page-render", { runtime: "experimental-edge" }],
-    ["a Node.js", false, "page-render", {}],
+    ["an edge getStaticProps", "/gsp-throws", false, "1", { runtime: "experimental-edge" }],
+    [
+      "an edge getStaticProps",
+      "/gsp-throws",
+      true,
+      "page-render",
+      { runtime: "experimental-edge" },
+    ],
+    ["a Node.js getStaticProps", "/gsp-throws", false, "page-render", {}],
+    ["an edge", "/404", false, "page-render", { runtime: "experimental-edge" }],
+    ["an edge", "/500", false, "page-render", { runtime: "experimental-edge" }],
   ])(
-    "marks %s getStaticProps page's render error as the build would (export: %s)",
-    async (_kind, isStaticExport, expected, config) => {
+    "marks %s page %s's render error as the build would (export: %s)",
+    async (_kind, pattern, isStaticExport, expected, config) => {
       vi.stubEnv("VINEXT_PRERENDER", "1");
       const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
       try {
         const opts = makeOpts({
           pageRoutes: [
             makeRoute(
-              "/gsp-throws",
-              makePageModule({ config, getStaticProps: async () => ({ props: {} }) }),
+              pattern,
+              makePageModule({
+                config,
+                ...(pattern === "/gsp-throws"
+                  ? { getStaticProps: async () => ({ props: {} }) }
+                  : {}),
+              }),
             ),
           ],
           renderToReadableStream: async () => {
@@ -1134,7 +1151,7 @@ describe("createPagesPageHandler — prerender render errors", () => {
           ...opts,
           vinextConfig: { ...opts.vinextConfig, isStaticExport },
         });
-        const res = await handler(makeRequest("/gsp-throws"), "/gsp-throws", null, null, null);
+        const res = await handler(makeRequest(pattern), pattern, null, null, null);
         await res.body?.cancel();
         expect(res.status).toBe(500);
         expect(res.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(expected);

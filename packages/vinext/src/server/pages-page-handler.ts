@@ -1663,6 +1663,7 @@ export function createPagesPageHandler(
                   pageModule,
                   AppComponent,
                   isEdgeRuntime,
+                  routePattern,
                 ),
                 isBuildPrerender,
               },
@@ -1909,7 +1910,8 @@ export function createPagesPageHandler(
         // A render error marks whatever answers it, so the prerender fails
         // the build for this page, when `next build` prerenders it (off the
         // edge runtime, with getStaticProps, or with no getServerSideProps and
-        // no getInitialProps of its own or a custom `_app`'s). A data-method
+        // no getInitialProps of its own or a custom `_app`'s) or rejects it
+        // anyway (an edge `/404` or `/500`). A data-method
         // usage error that `next build` rejects keeps its own mark, and fails
         // it for an edge getStaticProps page too (build/utils.ts
         // `isPageStatic`). A static export renders every page, and its export
@@ -1920,7 +1922,7 @@ export function createPagesPageHandler(
           (options?.__notFoundSourcePrerendered ??
             (e instanceof PagesStaticPathsUsageError
               ? pagesStaticPathsUsageFailsBuild(pageModule, AppComponent, isEdgeRuntime)
-              : pagesRenderErrorFailsBuild(pageModule, AppComponent, isEdgeRuntime)));
+              : pagesRenderErrorFailsBuild(pageModule, AppComponent, isEdgeRuntime, routePattern)));
         const pageErrorKind =
           e instanceof PagesStaticPathsUsageError
             ? VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR
