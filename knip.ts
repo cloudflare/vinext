@@ -39,6 +39,8 @@ export default {
         "tests/e2e/cloudflare-workers/fixture/app/**/route.ts",
         // Started by the package-export Workerd E2E's shell command.
         "tests/e2e/cloudflare-workers/fixtures/client-module-with-package-type/vite.config.ts",
+        // Started by the CommonJS "use client" package E2E's dev command.
+        "tests/e2e/cloudflare-workers/fixtures/cjs-use-client-package/vite.config.ts",
         // Isolated E2E fixtures loaded through Playwright server commands and
         // Vite's filesystem route/worker discovery rather than static imports.
         "tests/e2e/web-worker/fixtures/**/{vite.config.ts,*.worker.ts}",
