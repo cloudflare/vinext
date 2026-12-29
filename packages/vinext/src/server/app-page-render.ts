@@ -963,10 +963,22 @@ async function renderAppPageLifecycleImpl(
     const rendersDocument =
       isPageDocumentRender &&
       (cdnCacheAdapter.ownsBackgroundRevalidation || captureAdmittedDocument !== undefined);
+    // A stored payload whose document isn't stored beside it (a nonce request,
+    // an interception, an edge adapter that doesn't capture the document)
+    // still fails on its document's SSR errors, as Next.js's static
+    // generation renders HTML beside every payload it stores. A prefetch
+    // shell's payload stops at its loading boundaries, so its document can't
+    // show the page's errors, and a mounted-slots variant is never stored.
+    const checkDocumentErrors =
+      !rendersDocument &&
+      options.isCacheCandidate === true &&
+      !options.mountedSlotsHeader &&
+      (options.renderMode === undefined || options.renderMode === APP_RSC_RENDER_MODE_NAVIGATION);
     const resolveRscRenderStatus = resolvesRscRenderStatus
       ? createAppPageRscRenderStatusResolver({
           basePath: options.basePath,
           capturedRscData,
+          checkDocumentErrors,
           ...(rendersDocument
             ? {
                 document: {
