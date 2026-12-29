@@ -320,9 +320,22 @@ export async function buildAppRouteCacheValue(
   browserCacheControl?: string,
 ): Promise<CachedRouteValue> {
   const body = await response.arrayBuffer();
+  return {
+    kind: "APP_ROUTE",
+    body,
+    status: response.status,
+    headers: buildAppRouteCacheHeaders(response.headers, browserCacheControl),
+  };
+}
+
+/** The headers an APP_ROUTE cache value stores for a response. */
+export function buildAppRouteCacheHeaders(
+  responseHeaders: Headers,
+  browserCacheControl?: string,
+): CachedRouteValue["headers"] {
   const headers: CachedRouteValue["headers"] = {};
 
-  response.headers.forEach((value, key) => {
+  responseHeaders.forEach((value, key) => {
     if (
       key === "set-cookie" ||
       key === "connection" ||
@@ -343,17 +356,11 @@ export async function buildAppRouteCacheValue(
     headers[key] = value;
   });
   if (browserCacheControl !== undefined) headers["cache-control"] = browserCacheControl;
-  const setCookies = response.headers.getSetCookie?.() ?? [];
+  const setCookies = responseHeaders.getSetCookie?.() ?? [];
   if (setCookies.length > 0) {
     headers["set-cookie"] = setCookies;
   }
-
-  return {
-    kind: "APP_ROUTE",
-    body,
-    status: response.status,
-    headers,
-  };
+  return headers;
 }
 
 export function finalizeRouteHandlerResponse(

@@ -1,11 +1,4 @@
-import {
-  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
-  VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER,
-  VINEXT_PRERENDER_RESUMED_ROUTE_HEADER,
-  VINEXT_PRERENDER_REWRITTEN_HEADER,
-  VINEXT_ROUTE_MISS_HEADER,
-  VINEXT_SPECIAL_ERROR_STATUS_HEADER,
-} from "./headers.js";
+import { VINEXT_INTERNAL_RESPONSE_MARKERS } from "./headers.js";
 
 const ADDITIVE_RESPONSE_HEADER_NAMES = new Set(["set-cookie", "vary"]);
 
@@ -55,16 +48,7 @@ export function mergeMiddlewareResponseHeaders(
   for (const [key, value] of middlewareHeaders) {
     const lowerName = key.toLowerCase();
     // vinext's own markers, which middleware can't forge.
-    if (
-      lowerName === VINEXT_SPECIAL_ERROR_STATUS_HEADER ||
-      lowerName === VINEXT_ROUTE_MISS_HEADER ||
-      lowerName === VINEXT_PRERENDER_RESUMED_ROUTE_HEADER ||
-      lowerName === VINEXT_PRERENDER_REWRITTEN_HEADER ||
-      lowerName === VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER ||
-      lowerName === VINEXT_PRERENDER_RENDER_ERROR_HEADER
-    ) {
-      continue;
-    }
+    if (VINEXT_INTERNAL_RESPONSE_MARKERS.has(lowerName)) continue;
     // Next.js only stages truthy middleware response-header values. Keep an
     // empty Link from erasing config or renderer-owned Link values.
     if (lowerName === "link" && !value) {
@@ -180,9 +164,11 @@ export function withExternalRewriteResponseHeaders(
 ): Response {
   // The proxied body owns its framing.
   staged.delete("content-length");
+  // vinext's own markers, which neither the staged headers nor the upstream
+  // can forge on a proxied response.
+  for (const name of VINEXT_INTERNAL_RESPONSE_MARKERS) staged.delete(name);
   for (const name of new Set(upstream.headers.keys())) {
-    // vinext's prerender render error marker, which an upstream can't forge.
-    if (name === "set-cookie" || name === VINEXT_PRERENDER_RENDER_ERROR_HEADER) continue;
+    if (name === "set-cookie" || VINEXT_INTERNAL_RESPONSE_MARKERS.has(name)) continue;
     staged.set(name, upstream.headers.get(name) ?? "");
   }
   const upstreamCookies = upstream.headers.getSetCookie();
