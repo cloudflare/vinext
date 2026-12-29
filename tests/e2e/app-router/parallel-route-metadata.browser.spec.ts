@@ -90,6 +90,17 @@ test.describe("experimental.parallelRouteMetadata (production)", () => {
     await expect(page).toHaveTitle("independent outlet errors");
   });
 
+  // Next.js renders a MetadataOutlet in a slot's `__DEFAULT__` segment too
+  // (create-component-tree.tsx), so a default.tsx's own head error reaches
+  // the boundaries around that slot.
+  test("throws a slot default.tsx's head error from its outlet", async ({ page }) => {
+    await page.goto(`${app.baseUrl}/default-slot-error/inner`);
+    await expect(page.locator("#default-slot-error-boundary")).toHaveText(
+      "default slot error reached boundary",
+    );
+    await expect(page).toHaveTitle("default slot error children title");
+  });
+
   test("throws notFound() from a rendered slot's outlet", async ({ page }) => {
     await page.goto(`${app.baseUrl}/slot-not-found/not-found-metadata/slot-error`);
     // The rendered @bar outlet is outside the children route that owns the

@@ -175,6 +175,13 @@ export type AppPageHeadParallelRoute<TModule extends AppPageHeadModule = AppPage
    * real branch over it for the head.
    */
   builtinFallback?: boolean | null;
+  /**
+   * With `experimental.parallelRouteMetadata`, the default.tsx an unmatched
+   * slot renders, Next.js's `__DEFAULT__` leaf, whose metadata and viewport
+   * that resolver counts as its page's. Unset without the flag, whose merged
+   * head leaves them out.
+   */
+  defaultModule?: TModule | null;
 };
 
 export type ActiveParallelRouteHeadInput<TModule extends AppPageHeadModule = AppPageHeadModule> = {
@@ -810,7 +817,13 @@ export function resolveActiveParallelRouteHeadInputs<TModule extends AppPageHead
           ...layoutTreePositions,
           ...(slot.page ? [pageTreePosition ?? moduleRouteSegments.length] : []),
         ],
-        ...(!slot.page && !slot.default ? { builtinFallback: true } : {}),
+        // Only experimental.parallelRouteMetadata reads what an unmatched
+        // slot renders.
+        ...(process.env.__NEXT_PARALLEL_ROUTE_METADATA && !slot.page
+          ? slot.default
+            ? { defaultModule: slot.default }
+            : { builtinFallback: true }
+          : {}),
       },
       // An unmatched slot renders its default.tsx as Next.js's `__DEFAULT__`
       // segment, which carries none of the slot directory's files, so the
@@ -1258,7 +1271,9 @@ function parallelRouteHasDynamicMetadata<TModule extends AppPageHeadModule>(
 ): boolean {
   return (
     getParallelRouteModules(parallelRoute).some(hasGenerateMetadata) ||
-    hasGenerateMetadata(parallelRoute.pageModule)
+    hasGenerateMetadata(parallelRoute.pageModule) ||
+    (Boolean(process.env.__NEXT_PARALLEL_ROUTE_METADATA) &&
+      hasGenerateMetadata(parallelRoute.defaultModule))
   );
 }
 

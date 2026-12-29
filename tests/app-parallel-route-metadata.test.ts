@@ -150,6 +150,16 @@ describe.each([
     );
   }, 60_000);
 
+  it("heads the route with the metadata of a slot's default.tsx", async () => {
+    // Next.js counts an unmatched slot's default.tsx as its `__DEFAULT__`
+    // leaf's page (getLayoutOrPageModule), so it defines head data below the
+    // fork, where `children` defines none.
+    const html = await render("/default-slot");
+    expect(html).toContain("default slot default");
+    expect(new Set(titles(html))).toEqual(new Set(["default slot title"]));
+    expect(metaContent(html, "theme-color")).toBe("#00ff00");
+  }, 60_000);
+
   it("ignores the head errors of slots the layout doesn't render", async () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
@@ -276,6 +286,8 @@ describe.each([false, true])(
     // of the merged walk's result (walkAppPageHead).
     const parallelMetadataBundleMarker = "Expected at least one metadata branch";
     const legacyMetadataBundleMarker = "deferredErrors";
+    // The slot metadata outlet's display name, which minifying keeps.
+    const slotOutletBundleMarker = "Vinext.SlotMetadataOutlet";
 
     function directoryContains(directory: string, expected: string): boolean {
       return fs
@@ -298,6 +310,10 @@ describe.each([false, true])(
         );
         expect(directoryContains(serverDirectory, legacyMetadataBundleMarker)).toBe(
           !parallelRouteMetadata,
+        );
+        // The slots' metadata outlets load with the parallel resolver.
+        expect(directoryContains(serverDirectory, slotOutletBundleMarker)).toBe(
+          parallelRouteMetadata,
         );
       } finally {
         removeIsolatedFixtureSync(fixtureDir);

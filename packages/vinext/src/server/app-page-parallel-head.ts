@@ -8,9 +8,16 @@
  * define, so the build of an app without the flag leaves it out.
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata-parallel.ts
  */
+import { Suspense, createElement } from "react";
 import type { Metadata, MetadataMergeKeyCallback, ResolvedViewport } from "vinext/shims/metadata";
 import { runWithFetchDedupe } from "vinext/shims/fetch-cache";
+import { createAppMetadataModuleRoute } from "./app-metadata-tracing.js";
 import { createAppMetadataWarnings } from "./app-metadata-warnings.js";
+import { resolveAppPageSpecialError } from "./app-page-execution.js";
+import { resolveAppPageRouteHeadRef, type AppPageRouteHeadRef } from "./app-page-route-head-ref.js";
+import type { AppPageModule, AppPageSlotOverride } from "./app-page-route-wiring.js";
+import { sanitizeErrorForClient } from "./app-rsc-errors.js";
+import { logRequestError } from "./request-error-log.js";
 import {
   allInOrder,
   appPageDirectoryKey,
@@ -41,7 +48,10 @@ import {
   type PreparedAppPageHead,
   type ResolveAppPageHeadOptions,
 } from "./app-page-head.js";
-import type { HttpAccessFallbackMetadataPlanOptions } from "./app-page-http-access-fallback-metadata.js";
+import {
+  createRouteNotFoundHeadPlanOptions,
+  type HttpAccessFallbackMetadataPlanOptions,
+} from "./app-page-http-access-fallback-metadata.js";
 import { resolveAppPageSegmentParams } from "./app-page-params.js";
 import {
   routeSegmentsApply,
@@ -304,6 +314,10 @@ export function resolveAppPageParallelHeadBranches(input: AppPageParallelHeadBra
       ) {
         definitionDepth = keyPathLength;
       }
+    } else if (pageDefinesHead(parallelRoute.defaultModule)) {
+      // An unmatched slot's default.tsx is its `__DEFAULT__` leaf, right below
+      // its fork, with none of the slot folder's files.
+      definitionDepth = keyPathLength;
     }
     if (leafConventionDefinesHead?.(index)) definitionDepth = keyPathLength + 1;
     return {
@@ -371,6 +385,9 @@ type AppPageHeadBranchWalk<TResolved, TValue> = {
  * prepareMetadataAccumulatorForChild only passes a segment's templates to a
  * child that isn't a page.
  *
+ * `leafStashed`, when given, is what the branch's last item takes its title
+ * templates from instead of everything resolved before it.
+ *
  * `startFiles` starts an item's image files right before its resolver, as
  * Next.js's collectMetadataAndViewport starts a layer's resolveStaticMetadata()
  * before it calls the layer's generators. Their failure is the item's, before
@@ -382,6 +399,7 @@ function walkAppPageHeadBranch<TResolved, TValue>(
   segments: readonly AppPageHeadSegment<AppPageHeadModule>[],
   parent: Promise<TResolved>,
   startFiles?: (index: number) => Promise<null> | null,
+  leafStashed?: Promise<TResolved>,
 ): AppPageHeadBranchWalk<TResolved, TValue> {
   const lastPage = segments.at(-1)?.page ? segments.at(-1) : undefined;
   const lastPageLayout = lastPage && segments.at(-2);
@@ -408,7 +426,9 @@ function walkAppPageHeadBranch<TResolved, TValue>(
       segment,
       resolved,
       false,
-      segment === lastPage ? (beforeLastPageLayout ?? resolved) : resolved,
+      segment === lastPage
+        ? (beforeLastPageLayout ?? resolved)
+        : ((index === segments.length - 1 ? leafStashed : undefined) ?? resolved),
     );
     const after = segment.files?.after;
     if (kind.mergeFiles && after) {
@@ -703,12 +723,32 @@ function prepareParallelAppPageHeadInner<TModule extends AppPageHeadModule>(
       mergedAt(sharedCount),
     );
     const layoutCount = slot.segments.filter((segment) => !segment.page).length;
+    // An unmatched slot's default.tsx is Next.js's `__DEFAULT__` leaf, right
+    // below the fork, without the slot's layouts. Next.js counts it as the
+    // branch's page (getLayoutOrPageModule), but passes it no searchParams and
+    // no files of its own: the slot's folder isn't on its branch.
+    const defaultSegment: AppPageHeadSegment<AppPageHeadModule> | null =
+      !parallelRoute.pageModule && parallelRoute.defaultModule
+        ? {
+            module: parallelRoute.defaultModule,
+            moduleRoute: createAppMetadataModuleRoute(
+              [...(parallelRoute.moduleRoutePrefixSegments ?? []), "__DEFAULT__"],
+              "page",
+            ),
+            page: false,
+            params: parallelRoute.params ?? options.params,
+          }
+        : null;
     const skip = continues
       ? Math.min(continues.sharedCount, layoutCount, continues.slot.layoutCount)
       : 0;
     // A slot's files fill their URLs with its own params, as in `parent`.
     const slotParams = slot.segments.at(-1)?.params;
     const sharedPositions = layoutInputs.slice(0, sharedCount).map((input) => input.treePosition);
+    // The folders of the slot's branch: those above its fork on the route's
+    // path and its own. The `children` side's below the fork aren't on it,
+    // and neither is an unmatched slot's own folder.
+    const sharedDirectory = routeSegments.slice(0, forkDepth);
     const slotMetadataSources = (results: readonly (Metadata | null)[]) => [
       ...createMetadataSources(
         results.slice(0, sharedCount),
@@ -717,24 +757,37 @@ function prepareParallelAppPageHeadInner<TModule extends AppPageHeadModule>(
         null,
         false,
       ),
-      ...createSlotMetadataSources([slot], [results.slice(sharedCount)]).map((source) =>
+      ...createSlotMetadataSources(
+        [slot],
+        [results.slice(sharedCount, sharedCount + slot.segments.length)],
+      ).map((source) =>
         slotParams && slot.slotSegments
           ? { ...source, slotFileParams: resolveSegmentFileParams(options, slotParams) }
           : source,
       ),
+      // The default sits below its fork's folder, as a page in it would.
+      ...(defaultSegment
+        ? [
+            {
+              metadata: results[sharedCount + slot.segments.length] ?? null,
+              routeSegments: sharedDirectory,
+            },
+          ]
+        : []),
     ];
-    // The folders of the slot's branch: those above its fork on the route's
-    // path and its own. The `children` side's below the fork aren't on it.
-    const sharedDirectory = routeSegments.slice(0, forkDepth);
     const metadataRoutes = options.metadataRoutes.filter(
       (file) =>
         !file.routeSegments ||
-        routeSegmentsApply(file.routeSegments, slotSegments) ||
+        (parallelRoute.pageModule && routeSegmentsApply(file.routeSegments, slotSegments)) ||
         routeSegmentsApply(sharedDirectory, file.routeSegments),
     );
     const slotOutputOptions = { ...options, metadataRoutes };
     const slotFileSources = slotMetadataSources(
-      [...route.segments.slice(0, sharedCount), ...slot.segments].map(() => null),
+      [
+        ...route.segments.slice(0, sharedCount),
+        ...slot.segments,
+        ...(defaultSegment ? [defaultSegment] : []),
+      ].map(() => null),
     );
     // The folders of the slot's items, below the route's shared layouts.
     const slotFolders = getSlotPageSegments(parallelRoute, routeSegments) ?? [];
@@ -758,7 +811,7 @@ function prepareParallelAppPageHeadInner<TModule extends AppPageHeadModule>(
       slotDirectories,
       slot.segments.at(-1)?.page === true,
     );
-    const ownSegments = slot.segments.slice(skip);
+    const ownSegments = [...slot.segments.slice(skip), ...(defaultSegment ? [defaultSegment] : [])];
     const sharedMetadata = continues
       ? sharedAt(
           continues.slot.ownMetadata,
@@ -773,16 +826,26 @@ function prepareParallelAppPageHeadInner<TModule extends AppPageHeadModule>(
           skip,
         )
       : sharedAt(routeViewport, initialViewport, sharedCount);
+    // A page takes its title templates from before a layout in its own
+    // segment, as the default does from before its fork's layout.
+    const forkLayoutIndex = sharedCount - 1;
+    const defaultStashed =
+      defaultSegment && layoutInputs[forkLayoutIndex]?.treePosition === forkDepth
+        ? sharedAt(routeMetadata, initialMetadata, forkLayoutIndex)
+        : undefined;
     const slotMetadata = walkAppPageHeadBranch(
       metadataKindFor,
       ownSegments,
       sharedMetadata,
       (segmentIndex) =>
-        startFiles(
-          slotOutputOptions,
-          slotFileSources,
-          slotFiles[sharedCount + skip + segmentIndex],
-        ),
+        skip + segmentIndex < slot.segments.length
+          ? startFiles(
+              slotOutputOptions,
+              slotFileSources,
+              slotFiles[sharedCount + skip + segmentIndex],
+            )
+          : null,
+      defaultStashed,
     );
     const slotViewport = walkAppPageHeadBranch(viewportKindFor, ownSegments, sharedViewport);
     const slotTrailingFiles = startFiles(
@@ -827,7 +890,8 @@ function prepareParallelAppPageHeadInner<TModule extends AppPageHeadModule>(
       },
       forkDepth,
       key: depth.key,
-      layoutCount: ownSegments.filter((segment) => !segment.page).length,
+      layoutCount: ownSegments.filter((segment) => !segment.page && segment !== defaultSegment)
+        .length,
       ownMetadata: slotMetadata,
       ownViewport: slotViewport,
       ownWarnings,
@@ -1060,4 +1124,227 @@ export function selectHttpAccessFallbackHeadBranch<TModule extends AppPageHeadMo
     parallelBranches: [branch],
     primaryParallelBranch: null,
   };
+}
+
+/** A route's HTTP access conventions, by folder and beside its layouts. */
+type HttpAccessConventionRoute<TModule> = {
+  forbiddens?: readonly (TModule | null | undefined)[] | null;
+  layoutTreePositions?: readonly number[] | null;
+  notFounds?: readonly (TModule | null | undefined)[] | null;
+  segmentForbiddens?: readonly (TModule | null | undefined)[] | null;
+  segmentForbiddenTreePositions?: readonly number[] | null;
+  segmentNotFounds?: readonly (TModule | null | undefined)[] | null;
+  segmentNotFoundTreePositions?: readonly number[] | null;
+  segmentUnauthorizeds?: readonly (TModule | null | undefined)[] | null;
+  segmentUnauthorizedTreePositions?: readonly number[] | null;
+  unauthorizeds?: readonly (TModule | null | undefined)[] | null;
+};
+
+/**
+ * The deepest convention for `statusCode` on the route's own folders at or
+ * above `depth`, whether or not its folder has a layout, as Next.js's
+ * metadata walk carries the nearest error layer down to a fork. Without
+ * segment data, the conventions beside the route's layouts, then the root's.
+ */
+export function resolveHttpAccessConventionAtOrAbove<TModule>(
+  route: HttpAccessConventionRoute<TModule> | null | undefined,
+  statusCode: number,
+  depth: number,
+  rootModule: TModule | null | undefined,
+): HttpAccessFallbackConventionAt<TModule> | null {
+  const [modules, treePositions] =
+    statusCode === 403
+      ? [route?.segmentForbiddens, route?.segmentForbiddenTreePositions]
+      : statusCode === 401
+        ? [route?.segmentUnauthorizeds, route?.segmentUnauthorizedTreePositions]
+        : [route?.segmentNotFounds, route?.segmentNotFoundTreePositions];
+  const [conventionModules, conventionTreePositions] = treePositions
+    ? [modules, treePositions]
+    : [
+        statusCode === 403
+          ? route?.forbiddens
+          : statusCode === 401
+            ? route?.unauthorizeds
+            : route?.notFounds,
+        route?.layoutTreePositions,
+      ];
+  let deepest: HttpAccessFallbackConventionAt<TModule> | null = null;
+  for (const [index, module] of (conventionModules ?? []).entries()) {
+    const treePosition = conventionTreePositions?.[index];
+    if (!module || treePosition === undefined || treePosition > depth) continue;
+    if (!deepest || treePosition >= deepest.treePosition) deepest = { module, treePosition };
+  }
+  if (deepest) return deepest;
+  // Segment data already holds the root folder's own conventions.
+  return !treePositions && rootModule ? { module: rootModule, treePosition: 0 } : null;
+}
+
+/**
+ * The branch heading the route, from a prepared head's
+ * `selectedParallelRouteIndex` into `branches`, the branches of its
+ * `parallelRoutes`: `null` for the route's own `children`, or, for a sibling
+ * intercept's, which is `children` below its fork, that branch.
+ */
+export function resolveSelectedParallelHeadBranch<TBranch>(
+  selectedParallelRouteIndex: number | undefined,
+  branches: readonly TBranch[],
+  childrenParallelRouteIndex: number | null | undefined,
+): TBranch | null {
+  const index =
+    selectedParallelRouteIndex === undefined || selectedParallelRouteIndex === -1
+      ? childrenParallelRouteIndex
+      : selectedParallelRouteIndex;
+  return index == null ? null : (branches[index] ?? null);
+}
+
+/**
+ * The not-found head a route's own head falls back to when the branch
+ * `selectedParallelBranch` heads it: `null` for `children`, or a slot's. Like
+ * Next.js's resolveMetadataForBranch, it walks only that branch: the route's
+ * layouts down to the slot's fork, the slot's own, and the deepest not-found
+ * convention on that path at its leaf, including one in a folder without a
+ * layout above the fork, as its walk carries the nearest `errorLayer` down.
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/metadata-parallel.tsx
+ */
+export function createSelectedBranchNotFoundHeadPlanOptions<TModule extends AppPageHeadModule>(
+  options: Parameters<typeof createRouteNotFoundHeadPlanOptions<TModule>>[0] & {
+    selectedParallelBranch: ActiveParallelRouteHeadInput<TModule> | null;
+  },
+): HttpAccessFallbackMetadataPlanOptions<TModule> {
+  const { route, selectedParallelBranch } = options;
+  if (!selectedParallelBranch) {
+    return { ...createRouteNotFoundHeadPlanOptions(options), parallelBranches: [] };
+  }
+  const slotSegments = selectedParallelBranch.head.slotSegments;
+  let branchRoute = route;
+  if (slotSegments) {
+    // A slot's branch shares the route's folders down to its fork.
+    const forkDepth = slotSegments.length - 1;
+    const layoutTreePositions = route.layoutTreePositions ?? [];
+    const notFound =
+      route.notFound && (route.notFoundTreePosition ?? 0) <= forkDepth
+        ? { module: route.notFound, treePosition: route.notFoundTreePosition ?? 0 }
+        : resolveSegmentNotFoundAtOrAbove(route, forkDepth);
+    branchRoute = {
+      ...route,
+      layouts: (route.layouts ?? []).filter(
+        (_, index) => (layoutTreePositions[index] ?? 0) <= forkDepth,
+      ),
+      notFound: notFound?.module ?? null,
+      notFoundTreePosition: notFound?.treePosition ?? null,
+    };
+  }
+  return {
+    ...createRouteNotFoundHeadPlanOptions({ ...options, route: branchRoute }),
+    childrenLeaf: false,
+    parallelBranches: [selectedParallelBranch],
+    // A selected slot's branch leaves out a sibling intercept's, which is `children`.
+    primaryParallelBranch: null,
+  };
+}
+
+/**
+ * The deepest not-found.tsx on the route's own folders at or above
+ * `forkDepth`, whether or not its segment has a layout.
+ */
+function resolveSegmentNotFoundAtOrAbove<TModule extends AppPageHeadModule>(
+  route: Pick<
+    HttpAccessConventionRoute<TModule>,
+    "segmentNotFounds" | "segmentNotFoundTreePositions"
+  >,
+  forkDepth: number,
+): HttpAccessFallbackConventionAt<TModule> | null {
+  let deepest: HttpAccessFallbackConventionAt<TModule> | null = null;
+  for (const [index, module] of (route.segmentNotFounds ?? []).entries()) {
+    const treePosition = route.segmentNotFoundTreePositions?.[index];
+    if (!module || treePosition === undefined || treePosition > forkDepth) continue;
+    if (!deepest || treePosition > deepest.treePosition) deepest = { module, treePosition };
+  }
+  return deepest;
+}
+
+/** A route head as the element builder resolves it, with each slot's outlet. */
+type AppPageParallelSlotOutletsHead = {
+  /** Each slot's own errors, by slot key. Rejects unsanitized. */
+  slotOutlets?: Readonly<Record<string, Promise<null>>>;
+};
+
+/** A branch of the head's `parallelRoutes`, as the element builder has it. */
+type AppPageParallelHeadBranchInput = {
+  head: AppPageHeadParallelRoute<AppPageHeadModule>;
+  slotKey?: string;
+};
+
+/** Each slot's own errors, from a prepared head's `slotErrors`, by its slot key. */
+export function resolveParallelSlotOutlets(
+  slotErrors: PreparedAppPageHead["slotErrors"],
+  branches: readonly AppPageParallelHeadBranchInput[],
+): Record<string, Promise<null>> {
+  const slotOutlets: Record<string, Promise<null>> = {};
+  slotErrors?.forEach((errors, index) => {
+    const slotKey = branches[index]?.slotKey;
+    if (slotKey !== undefined) slotOutlets[slotKey] = errors;
+  });
+  return slotOutlets;
+}
+
+/**
+ * Throws a slot's own head errors inside the slot. Like Next.js's server, which
+ * logs an outlet's error as Flight serializes it, it reports one in production
+ * too, where the client only gets a sanitized digest that Flight's error
+ * handler leaves unlogged.
+ */
+async function AppPageSlotMetadataOutlet(props: {
+  head: AppPageRouteHeadRef<AppPageParallelSlotOutletsHead>;
+  isProduction: boolean;
+  slotKey: string;
+}): Promise<null> {
+  try {
+    await resolveAppPageRouteHeadRef(props.head).slotOutlets?.[props.slotKey];
+    return null;
+  } catch (error) {
+    if (!props.isProduction) throw error;
+    if (!resolveAppPageSpecialError(error)) logRequestError("[vinext] Server render error:", error);
+    throw sanitizeErrorForClient(error, "production");
+  }
+}
+AppPageSlotMetadataOutlet.displayName = "Vinext.SlotMetadataOutlet";
+
+/**
+ * `overrides` with a metadata outlet for each slot of `branches` that renders
+ * a page or its default.tsx, rendered beside it inside the slot's boundaries,
+ * as Next.js's create-component-tree.tsx renders a MetadataOutlet in every
+ * slot's page or `__DEFAULT__` segment with the flag. A slot its layout
+ * doesn't render never throws it.
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/create-component-tree.tsx
+ */
+export function withParallelSlotMetadataOutlets<TModule extends AppPageModule>(
+  overrides: Readonly<Record<string, AppPageSlotOverride<TModule>>> | null,
+  options: {
+    branches: readonly AppPageParallelHeadBranchInput[];
+    head: AppPageRouteHeadRef<AppPageParallelSlotOutletsHead>;
+    isProduction: boolean;
+    streamGeneratedHead: boolean;
+  },
+): Readonly<Record<string, AppPageSlotOverride<TModule>>> | null {
+  let merged: Record<string, AppPageSlotOverride<TModule>> | null = null;
+  for (const { head, slotKey } of options.branches) {
+    if (!slotKey || (!head.pageModule && !head.defaultModule)) continue;
+    merged ??= { ...overrides };
+    const existing = merged[slotKey];
+    // An intercept's override already carries its own outlet.
+    if (existing?.metadataOutlet) continue;
+    const outlet = createElement(AppPageSlotMetadataOutlet, {
+      head: options.head,
+      isProduction: options.isProduction,
+      slotKey,
+    });
+    merged[slotKey] = {
+      ...existing,
+      metadataOutlet: options.streamGeneratedHead
+        ? createElement(Suspense, { fallback: null }, outlet)
+        : outlet,
+    };
+  }
+  return merged ?? overrides;
 }

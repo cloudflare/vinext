@@ -2152,6 +2152,15 @@ export function buildAppPageElements<
             {slotOverride?.metadataOutlet}
           </Fragment>
         );
+      } else if (process.env.__NEXT_PARALLEL_ROUTE_METADATA && slotOverride?.metadataOutlet) {
+        // With parallelRouteMetadata, a slot's default.tsx renders its
+        // MetadataOutlet beside it, as Next.js's `__DEFAULT__` segment does.
+        slotElement = (
+          <>
+            {slotElement}
+            {slotOverride.metadataOutlet}
+          </>
+        );
       }
       // Next.js gives each slot segment its own RedirectBoundary, so a slot
       // page's redirect() keeps the route's layouts mounted.

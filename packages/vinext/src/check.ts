@@ -334,7 +334,7 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
   "experimental.parallelRouteMetadata": {
     status: "partial",
     detail:
-      "a slot that renders its default.tsx takes no part in the head, and gets no outlet of its own",
+      "the head of a forbidden or unauthorized page takes no branch's own forbidden.tsx or unauthorized.tsx",
   },
   "experimental.rootParams": {
     status: "supported",

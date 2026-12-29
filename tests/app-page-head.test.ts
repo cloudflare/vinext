@@ -3634,6 +3634,115 @@ describe("experimental.parallelRouteMetadata branch selection", () => {
   });
 });
 
+// An unmatched slot renders its default.tsx as next-app-loader's `__DEFAULT__`
+// leaf, right below its fork, without the slot's layouts or files. Next.js's
+// getLayoutOrPageModule counts its `defaultPage` as the leaf's page, so its
+// metadata and viewport define head data there, and walkMetadataTree gives it
+// `params` without `searchParams` (its `page` is undefined). Being a page tree
+// right below the fork's layer, it takes the title templates from above that
+// layer (prepareMetadataAccumulatorForChild).
+// https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata-parallel.ts
+describe("experimental.parallelRouteMetadata default.tsx leaves", () => {
+  const unmatchedSlot = (defaultModule: Record<string, unknown>) => ({
+    defaultModule,
+    layoutModules: [{ metadata: { title: "slot layout title" } }],
+    layoutTreePositions: [0],
+    moduleRoutePrefixSegments: ["feed"],
+    params: { id: "7" },
+    routeSegments: ["feed"],
+    slotSegments: ["feed", "@slot"],
+  });
+
+  it("heads the route with a slot's default.tsx that defines metadata", async () => {
+    const generateMetadata = vi.fn(
+      async (props: { params: Promise<Record<string, string>>; searchParams?: unknown }) => ({
+        description: `default for ${(await props.params).id}`,
+        title: "default title",
+      }),
+    );
+    const prepared = prepareParallelAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      layoutModules: [
+        { metadata: { title: { default: "root", template: "%s | root" } } },
+        { metadata: { title: { default: "feed", template: "%s | feed" } } },
+      ],
+      layoutTreePositions: [0, 1],
+      metadataRoutes: [
+        // The slot's own folder isn't on its `__DEFAULT__` branch, so its
+        // files neither apply nor fail it.
+        {
+          type: "opengraph-image",
+          isDynamic: true,
+          filePath: "/tmp/app/feed/@slot/opengraph-image.tsx",
+          routePrefix: "/feed",
+          routeSegments: ["feed", "@slot"],
+          servedUrl: "/feed/opengraph-image",
+          contentType: "image/png",
+          module: {
+            generateImageMetadata: () => {
+              throw new Error("slot folder image error");
+            },
+          },
+        },
+      ],
+      // The route's page defines nothing below the fork.
+      pageModule: {},
+      parallelRoutes: [unmatchedSlot({ generateMetadata })],
+      params: { id: "7" },
+      routePath: "/feed",
+      routeSegments: ["feed"],
+      searchParams: new URLSearchParams("q=1"),
+    });
+
+    expect(prepared.selectedParallelRouteIndex).toBe(0);
+    const metadata = await prepared.metadata;
+    expect(metadata).toMatchObject({ description: "default for 7", title: "default title | root" });
+    expect(metadata?.openGraph).toBeUndefined();
+    expect(generateMetadata).toHaveBeenCalledTimes(1);
+    expect(generateMetadata.mock.calls[0][0].searchParams).toBeUndefined();
+    await expect(prepared.slotErrors?.[0]).resolves.toBeNull();
+  });
+
+  it("leaves a default.tsx without head data behind `children`", () => {
+    const prepared = prepareParallelAppPageHead<Record<string, unknown>>({
+      layoutModules: [{}, {}],
+      layoutTreePositions: [0, 1],
+      metadataRoutes: [],
+      pageModule: {},
+      parallelRoutes: [unmatchedSlot({ default: () => null })],
+      params: { id: "7" },
+      routePath: "/feed",
+      routeSegments: ["feed"],
+    });
+
+    expect(prepared.selectedParallelRouteIndex).toBe(-1);
+  });
+
+  it("throws a default.tsx's own head errors in its slot's outlet only", async () => {
+    const prepared = prepareParallelAppPageHead<Record<string, unknown>>({
+      layoutModules: [{}, {}],
+      layoutTreePositions: [0, 1],
+      metadataRoutes: [],
+      pageModule: { metadata: { title: "page title" } },
+      parallelRoutes: [
+        unmatchedSlot({
+          generateViewport: () => {
+            throw new Error("default viewport error");
+          },
+        }),
+      ],
+      params: { id: "7" },
+      routePath: "/feed",
+      routeSegments: ["feed"],
+    });
+
+    expect(prepared.selectedParallelRouteIndex).toBe(-1);
+    await expect(prepared.metadata).resolves.toMatchObject({ title: "page title" });
+    await expect(prepared.routeErrors).resolves.toBeNull();
+    await expect(prepared.slotErrors?.[0]).rejects.toThrow("default viewport error");
+  });
+});
+
 // Next.js's collectMetadataAndViewport starts each layer's resolveStaticMetadata()
 // before it calls the layer's generators, and accumulateMetadataLayer awaits
 // the parent accumulator, then the layer's files, then its generator
