@@ -22,6 +22,7 @@ import {
   isFunctionNode,
   type AstScope,
 } from "./ast-scope.js";
+import { isRuntimeModuleStatement } from "./commonjs-syntax.js";
 import { magicStringTransformResult } from "./transform-result.js";
 import { stripViteModuleQuery } from "../utils/path.js";
 
@@ -144,28 +145,6 @@ export function collectLiteralRequires(code: string, id: string): LiteralRequire
   return collectLiteralRequireSites(code, id).requires;
 }
 
-// Import and export declarations: the module syntax by which Node's syntax
-// detection, and plugin-rsc's CommonJS transform (through es-module-lexer),
-// read a file without an explicit format as an ES module. A type-only one
-// (`import type`, `export type`, `export interface`, or an import of types
-// only) doesn't count: Vite's TypeScript transform erases it before any
-// CommonJS converter sees the file.
-function isModuleDeclaration(node: ESTree.Node): boolean {
-  if (node.type === "ImportDeclaration") {
-    return (
-      node.importKind !== "type" &&
-      (node.specifiers.length === 0 ||
-        node.specifiers.some(
-          (specifier) => specifier.type !== "ImportSpecifier" || specifier.importKind !== "type",
-        ))
-    );
-  }
-  if (node.type === "ExportNamedDeclaration" || node.type === "ExportAllDeclaration") {
-    return node.exportKind !== "type";
-  }
-  return node.type === "ExportDefaultDeclaration";
-}
-
 /**
  * {@link collectLiteralRequires}, with whether `code` has module syntax: an
  * import or export declaration, or `import.meta`.
@@ -190,7 +169,17 @@ function collectLiteralRequireSites(
 
   const root = ast;
   const requires: LiteralRequire[] = [];
-  let hasModuleSyntax = root.body.some(isModuleDeclaration);
+  // Import and export declarations are the module syntax by which Node's
+  // syntax detection, and plugin-rsc's CommonJS transform (through
+  // es-module-lexer), read a file without an explicit format as an ES module.
+  // A type-only one (`import type`, `export { type X }`, `export default
+  // interface`, ...) doesn't count: Vite's TypeScript transform erases it
+  // before any CommonJS converter sees the file, as the CommonJS client
+  // module classification also reads it.
+  const typeScript = lang === "ts" || lang === "tsx";
+  let hasModuleSyntax = root.body.some((statement) =>
+    isRuntimeModuleStatement(statement, typeScript),
+  );
   const rootScope = createAstScope(null);
   collectDirectScopeBindings(root, rootScope);
   collectVarScopeBindings(root, rootScope);

@@ -370,6 +370,9 @@ describe("vinext:require-condition-resolution", () => {
       `import { type Helper } from "./helper";`,
       `export type Result = Options;`,
       `export interface Shape {}`,
+      `export { type Exported } from "./exported";`,
+      `export type * from "./all-types";`,
+      `export default interface DefaultShape {}`,
       `const library: Helper = require("library");`,
       `module.exports = { library, file: __filename };`,
     ].join("\n");

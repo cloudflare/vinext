@@ -312,7 +312,7 @@ function declaresCommonJsBinding(program: ESTree.Program): boolean {
  * the CommonJS conversion, after that transform, has to see through as well.
  * `import x = require()` and `export =` still count.
  */
-function isRuntimeModuleStatement(
+export function isRuntimeModuleStatement(
   statement: ESTree.Program["body"][number],
   typeScript: boolean,
 ): boolean {
