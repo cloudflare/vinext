@@ -57,16 +57,19 @@ it("fails `vinext build` when a prerendered page throws while it renders (defaul
   expect(output).toContain("boom from getStaticProps after _app sent the response");
   expect(output).toContain("boom from not-found render");
   expect(output).toContain("boom from pages 404 render");
+  expect(output).toContain("boom from speculative page render");
   // ...and, as in `next build`, the build fails for each of them: a static
   // page, one whose error follows its shell, a generateStaticParams path, a
-  // Pages Router page that its custom 500 page answers, one whose `_app` sent
-  // a redirect before it threw, and both routers' 404 pages.
+  // page without segment config (prerendered speculatively), a Pages Router
+  // page that its custom 500 page answers, one whose `_app` sent a redirect
+  // before it threw, and both routers' 404 pages.
   expect(exitCode, `vinext build should fail like next build\n${output}`).not.toBe(0);
-  expect(output).toContain("Prerender failed: 7 routes errored during static generation.");
+  expect(output).toContain("Prerender failed: 8 routes errored during static generation.");
   const failedRoutes = [
     "/force-static",
     "/force-static-suspense",
     "/listed/:slug",
+    "/speculative-throws",
     "/pages-throws",
     "/sent-then-throws",
   ];
@@ -75,7 +78,7 @@ it("fails `vinext build` when a prerendered page throws while it renders (defaul
   }
   expect(output).toMatch(/\n\s+\/404: RSC handler returned 500\n/);
   expect(output).toMatch(/\n\s+\/404: renderPage returned 500 for \/404/);
-  // A page without segment config is prerendered speculatively, and skipped
-  // when its render fails.
-  expect(output).not.toMatch(/\n\s+\/speculative-throws: /);
+  // A page without segment config whose error follows a dynamic API read is
+  // skipped: in Next.js the read leaves the page dynamic.
+  expect(output).not.toMatch(/\n\s+\/speculative-dynamic-throws: /);
 }, 120_000);

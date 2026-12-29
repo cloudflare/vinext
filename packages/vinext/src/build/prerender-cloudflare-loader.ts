@@ -1,14 +1,32 @@
 import { register } from "node:module";
+import { headersShimAls, markDynamicUsage } from "vinext/shims/internal/headers-state";
+import { isInsideUnifiedScope } from "vinext/shims/unified-request-context";
 
 let registered = false;
+
+const BINDING_READ_HOOK = Symbol.for("vinext.prerender.cloudflareBindingRead");
+
+/**
+ * A page that reads a Cloudflare binding while it is prerendered depends on
+ * the Worker at runtime, so its read counts as dynamic API use: the build
+ * leaves a page without segment config to runtime and cache warming, instead
+ * of failing for the error the read throws. The request state lives on
+ * globalThis, so this copy of the shim marks the render that made the read.
+ */
+function markBindingReadDynamic(): void {
+  if (!isInsideUnifiedScope() && headersShimAls.getStore() === undefined) return;
+  markDynamicUsage();
+}
 
 /** Allow Node's prerender runner to import the Worker bundle without granting Worker bindings. */
 export function registerPrerenderCloudflareLoader(): void {
   if (registered) return;
   registered = true;
+  (globalThis as Record<PropertyKey, unknown>)[BINDING_READ_HOOK] = markBindingReadDynamic;
   const stub = `
     export const tracing = undefined;
     function unavailable() {
+      globalThis[Symbol.for("vinext.prerender.cloudflareBindingRead")]?.();
       throw new Error("Cloudflare bindings are unavailable during build-time prerendering. Use cache warming for binding-dependent routes.");
     }
     const inaccessible = new Proxy({}, {

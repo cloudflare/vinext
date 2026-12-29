@@ -62,6 +62,7 @@ import {
   VINEXT_PRERENDER_NOT_FOUND_HEADER,
   VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR,
   VINEXT_PRERENDER_PAGE_RENDER_ERROR,
+  VINEXT_PRERENDER_PAGE_RENDER_ERROR_AFTER_DYNAMIC_USE,
   VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_SPECIAL_ERROR_HEADER,
@@ -2238,15 +2239,18 @@ export async function prerenderApp({
     /**
      * Whether a page response's render error fails the build. A page's own
      * render error fails a default build, as in `next build`; a static export
-     * fails for every error anyway. A speculative render that failed is
-     * skipped: its error may follow a dynamic API read, which makes the page
-     * dynamic in Next.js.
+     * fails for every error anyway. A speculative render, of a page without
+     * segment config, is skipped when it also used a dynamic API: in Next.js
+     * that read interrupts the prerender and leaves the page dynamic.
      */
     function isFatalAppRenderError(response: Response, isSpeculative: boolean): boolean {
       const renderError = response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER);
       return (
         renderError === "1" ||
-        (mode === "default" && !isSpeculative && renderError === VINEXT_PRERENDER_PAGE_RENDER_ERROR)
+        (mode === "default" &&
+          (renderError === VINEXT_PRERENDER_PAGE_RENDER_ERROR ||
+            (!isSpeculative &&
+              renderError === VINEXT_PRERENDER_PAGE_RENDER_ERROR_AFTER_DYNAMIC_USE)))
       );
     }
 
@@ -2402,10 +2406,7 @@ export async function prerenderApp({
               // page's own render error is answered by its error document,
               // whose error the server has logged already.
               const errorText =
-                fatal &&
-                !ok &&
-                response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) !==
-                  VINEXT_PRERENDER_PAGE_RENDER_ERROR
+                fatal && !ok && response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1"
                   ? await response.text()
                   : null;
               if (errorText === null) await response.body?.cancel();

@@ -20,6 +20,7 @@ import {
   getDraftModeCookieHeader,
   getHeadersContext,
   isDraftModeRequest,
+  isRenderDynamicLatched,
   peekDynamicUsage,
   peekRenderRequestApiUsage,
   runWithConnectionProbe,
@@ -123,6 +124,7 @@ import {
   VINEXT_MOUNTED_LAYOUTS_HEADER,
   VINEXT_PARAMS_HEADER,
   VINEXT_PRERENDER_PAGE_RENDER_ERROR,
+  VINEXT_PRERENDER_PAGE_RENDER_ERROR_AFTER_DYNAMIC_USE,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
 } from "./headers.js";
@@ -819,11 +821,14 @@ export async function dispatchAppPage<TRoute extends AppPageDispatchRoute>(
  * prerender, so the build fails for it. Next.js throws any render error while
  * it prerenders at build time (app-render.tsx: `if (renderError !== undefined
  * && renderOpts.isBuildTimePrerendering) throw renderError.thrownValue`).
- * The prerender step decides whether the mark is fatal: it skips a failed
- * speculative prerender, of a page without segment config, whose error may
- * follow a dynamic API read, which makes the page dynamic in Next.js. The
- * speculative request header doesn't reach every server entry (a Cloudflare
- * Workers bundle filters it out), so it isn't read here.
+ * In Next.js a dynamic API read interrupts the prerender of a page without
+ * segment config, which leaves the page dynamic, but vinext's dynamic APIs
+ * return values, so a page can go on to throw. An error in a render that used
+ * a dynamic API, as its dynamic latch records, gets its own mark, and the
+ * prerender step skips a speculative page that answers with it. Every other
+ * mark fails a default build. The speculative request header doesn't reach
+ * every server entry (a Cloudflare Workers bundle filters it out), so the
+ * prerender step makes that call, not this one.
  */
 function markAppPagePrerenderRenderError(response: Response): Response {
   if (
@@ -833,7 +838,12 @@ function markAppPagePrerenderRenderError(response: Response): Response {
     return response;
   }
   const headers = new Headers(response.headers);
-  headers.set(VINEXT_PRERENDER_RENDER_ERROR_HEADER, VINEXT_PRERENDER_PAGE_RENDER_ERROR);
+  headers.set(
+    VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+    isRenderDynamicLatched()
+      ? VINEXT_PRERENDER_PAGE_RENDER_ERROR_AFTER_DYNAMIC_USE
+      : VINEXT_PRERENDER_PAGE_RENDER_ERROR,
+  );
   return new Response(response.body, {
     headers,
     status: response.status,

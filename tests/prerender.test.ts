@@ -1567,9 +1567,13 @@ describe("prerenderApp — default mode (app-basic)", () => {
   }, 60_000);
 
   // As in Next.js, whose build fails on a prerender error, a page that throws
-  // is not stored, even when an error.tsx catches the error (#4394).
+  // is not stored, even when an error.tsx catches the error (#4394). The page
+  // has no segment config and uses no dynamic API, so its error is fatal.
   it("does not store a page whose render error an error.tsx catches", () => {
-    expect(findRoute(results, "/error-server-test")).toMatchObject({ status: "skipped" });
+    expect(findRoute(results, "/error-server-test")).toMatchObject({
+      status: "error",
+      fatal: true,
+    });
     expect(fs.existsSync(path.join(outDir, "error-server-test.html"))).toBe(false);
   });
 
