@@ -570,6 +570,36 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
       ]) {
         expect(transform(`export const j = ${call};\n`, true), call).toBeNull();
       }
+      // Turbopack leaves an import with a true webpackIgnore or turbopackIgnore
+      // directive before its first argument as written, options included; the
+      // last directive wins (parse_directives).
+      for (const call of [
+        `import(/* webpackIgnore: true */ url, { with: { type: "text" } })`,
+        `import( /*turbopackIgnore:true*/ url, { with: { type: "bytes" } })`,
+        `import(// webpackIgnore: true\n url, { with: { type: "text" } })`,
+        `import(/* webpackIgnore: false */ /* turbopackIgnore: true */ (url), { with: { type: "text" } })`,
+      ]) {
+        expect(transform(`export const later = () => ${call};\n`, true), call).toBeNull();
+      }
+      for (const [call, expected] of [
+        [
+          `import(/* webpackIgnore: false */ url, { with: { type: "text" } })`,
+          `import(/* webpackIgnore: false */ url)`,
+        ],
+        [
+          `import(/* turbopackIgnore: true */ /* webpackIgnore: false */ url, { with: { type: "text" } })`,
+          `import(/* turbopackIgnore: true */ /* webpackIgnore: false */ url)`,
+        ],
+        // Only comments before the first argument count.
+        [
+          `import(url /* webpackIgnore: true */, { with: { type: "text" } })`,
+          `import(url /* webpackIgnore: true */)`,
+        ],
+      ]) {
+        expect(transform(`export const later = () => ${call};\n`, false), call).toBe(
+          `export const later = () => ${expected};\n`,
+        );
+      }
       // Next to a static import, the static one is rewritten and the dynamic
       // one loses its options.
       const mixed = `import t from "./data.txt" with { type: "text" };\nexport const later = import("./dynamic.js", { "with": { type: "text" } });\n`;

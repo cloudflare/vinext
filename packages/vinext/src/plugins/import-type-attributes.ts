@@ -172,6 +172,10 @@ export function createImportTypeAttributesPlugin(
           // A literal `data:` source keeps its options, as without this plugin.
           const source = literalString(node.source);
           if (source !== null && DATA_URI_RE.test(source)) return;
+          // Turbopack leaves an import with a true `webpackIgnore` or
+          // `turbopackIgnore` directive as written, options included
+          // (`handle_dynamic_import`, `references/mod.rs`).
+          if (hasIgnoreDirective(code, node)) return;
           const type = dynamicAttributeType(node.options);
           if (type !== "text" && type !== "bytes") return;
           output ??= new MagicString(code);
@@ -336,6 +340,41 @@ function unwrapTypeScript(node: ESTree.Node): ESTree.Node {
 
 // Whitespace, and comments, one at a time.
 const TRIVIA_TOKEN_RE = /\s+|\/\*[\s\S]*?\*\/|\/\/[^\n\r\u2028\u2029]*/y;
+
+// Whether the comments before a dynamic import's first argument set
+// `webpackIgnore` or `turbopackIgnore` to true, as Turbopack's
+// `parse_directives` (`analyzer/imports.rs`) reads them: each comment's
+// trimmed text split at its first `:`, and the last such directive wins.
+function hasIgnoreDirective(code: string, node: ESTree.ImportExpression): boolean {
+  // Past the `import` keyword and any comments, up to the call's `(`.
+  let index = node.start + "import".length;
+  let open = false;
+  let ignore = false;
+  while (index < node.source.start) {
+    TRIVIA_TOKEN_RE.lastIndex = index;
+    const token = TRIVIA_TOKEN_RE.exec(code);
+    if (token) {
+      if (open && token[0].startsWith("/")) {
+        const text = token[0].startsWith("/*") ? token[0].slice(2, -2) : token[0].slice(2);
+        const colon = text.indexOf(":");
+        const directive = colon === -1 ? "" : text.slice(0, colon).trim();
+        if (directive === "webpackIgnore" || directive === "turbopackIgnore") {
+          const value = text.slice(colon + 1).trim();
+          if (value === "true") ignore = true;
+          else if (value === "false") ignore = false;
+        }
+      }
+      index += token[0].length;
+    } else if (!open && code[index] === "(") {
+      open = true;
+      index++;
+    } else {
+      // The first argument starts here (its own parentheses included).
+      break;
+    }
+  }
+  return ignore;
+}
 
 // Removes a dynamic import's options argument, as Turbopack emits the call
 // with its first argument only. The first argument stays as written: its
