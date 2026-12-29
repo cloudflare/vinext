@@ -63,7 +63,9 @@ import {
   assertPagesDevNotFoundPageGlobalCssImports,
   assertPagesDevPageGlobalCssImports,
   createSSRHandler,
+  devPagesErrorCacheControl,
 } from "./server/dev-server.js";
+import { NEVER_CACHE_CONTROL } from "./server/cache-control.js";
 import { handleApiRoute } from "./server/api-handler.js";
 import { signalFromNodeResponse } from "./server/node-response-signal.js";
 import {
@@ -8841,6 +8843,19 @@ export const loadServerActionClient = ${
                     req.method,
                     req.headers["sec-fetch-dest"],
                   );
+                  // Next.js's router-server.ts renders /404 for this miss, and
+                  // pages-handler.ts sends it with the development `no-store`,
+                  // or the private draft-mode policy under a valid preview.
+                  // With middleware, it answers the data request before that,
+                  // with the never-cache policy its 404 case set.
+                  if (!isNonHtmlSubresourceRequest(req.method, req.headers["sec-fetch-dest"])) {
+                    notFound.headers.set(
+                      "Cache-Control",
+                      capturedMiddlewarePath !== null
+                        ? NEVER_CACHE_CONTROL
+                        : devPagesErrorCacheControl(req),
+                    );
+                  }
                   if (!nextConfig?.skipProxyUrlNormalize) {
                     if (!isNonHtmlSubresourceRequest(req.method, req.headers["sec-fetch-dest"])) {
                       await assertPagesDevNotFoundPageGlobalCssImports(
@@ -9025,6 +9040,7 @@ export const loadServerActionClient = ${
                 isDataReq,
                 isDataRequest,
                 hasMiddleware: capturedMiddlewarePath !== null,
+                isDev: true,
                 dataNotFoundResponse,
                 beforeDataNotFoundResponse: dataNotFoundResponse
                   ? () =>

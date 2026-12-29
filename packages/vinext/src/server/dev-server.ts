@@ -10,6 +10,7 @@ import { importModule, reportRequestError } from "./instrumentation.js";
 import type { NextI18nConfig } from "../config/next-config.js";
 import { NEXTJS_CACHE_HEADER, NEXTJS_DEPLOYMENT_ID_HEADER } from "./headers.js";
 import { buildMissIsrCacheControl, ISR_NEVER_CACHE_CONTROL } from "./isr-decision.js";
+import { DEV_DOCUMENT_CACHE_CONTROL } from "./cache-control.js";
 import {
   PRERENDER_REVALIDATE_HEADER,
   PRERENDER_REVALIDATE_ONLY_GENERATED_HEADER,
@@ -220,7 +221,29 @@ function applyDevPagesPreviewResponse(res: ServerResponse, preview: PagesPreview
   for (const [name, value] of Object.entries(headers)) res.setHeader(name, value);
 }
 
-const DEV_PAGES_CACHE_CONTROL = "no-cache, must-revalidate";
+const DEV_PAGES_CACHE_CONTROL = DEV_DOCUMENT_CACHE_CONTROL;
+
+/**
+ * Next.js dev answers a rendered 404 with its development page Cache-Control,
+ * over any value user code set, then the private draft-mode policy under a
+ * valid preview. An invalid preview cookie's cleanup isn't draft mode
+ * (tryGetPreviewData() returns false), so it keeps `no-store`.
+ */
+function devPagesNotFoundCacheControl(preview: PagesPreviewState): string {
+  return preview.data === false ? DEV_PAGES_CACHE_CONTROL : PAGES_PREVIEW_CACHE_CONTROL;
+}
+
+/**
+ * Next.js derives draft mode for every Pages route, error pages included
+ * (route-module.ts), and pages-handler.ts sends the private draft-mode policy
+ * over the development `no-store` when the request carries valid preview data.
+ */
+export function devPagesErrorCacheControl(req: IncomingMessage): string {
+  const preview = getPagesPreviewState(req.headers.cookie, {
+    isOnDemandRevalidate: isOnDemandRevalidateRequest(req.headers[PRERENDER_REVALIDATE_HEADER]),
+  });
+  return preview.data === false ? DEV_PAGES_CACHE_CONTROL : PAGES_PREVIEW_CACHE_CONTROL;
+}
 const PAGES_CACHE_ONE_YEAR_SECONDS = 31_536_000;
 
 function applyDevPagesCacheHeaders(
@@ -1070,9 +1093,17 @@ export function createSSRHandler(
         // `_next/data` notFound exits for deployment-skew protection. Fixes #1829.
         const deploymentId = process.env.__VINEXT_DEPLOYMENT_ID || process.env.NEXT_DEPLOYMENT_ID;
         const notFoundHeaders: Record<string, string> = { "Content-Type": "application/json" };
+        // Next.js's router-server.ts sets its never-cache 404 policy for this
+        // miss. With middleware it then answers the soft miss before any page
+        // renders; without, it renders /404, which pages-handler.ts sends with
+        // the development `no-store`, or the private draft-mode policy under a
+        // valid preview.
         if (hasMiddleware) {
           notFoundHeaders["x-nextjs-matched-path"] =
             `${locale ? `/${locale}` : ""}${localeStrippedUrl}`;
+          notFoundHeaders["Cache-Control"] = ISR_NEVER_CACHE_CONTROL;
+        } else {
+          notFoundHeaders["Cache-Control"] = devPagesErrorCacheControl(req);
         }
         if (deploymentId) notFoundHeaders[NEXTJS_DEPLOYMENT_ID_HEADER] = deploymentId;
         res.writeHead(hasMiddleware ? 200 : 404, notFoundHeaders);
@@ -1090,20 +1121,28 @@ export function createSSRHandler(
       res.on("close", closeRequest);
       await runWithRequestContext(requestContext, async () => {
         await _alsRegistration;
-        await renderErrorPage(
-          server,
-          runner,
-          req,
-          res,
-          url,
-          pagesDir,
-          404,
-          undefined,
-          matcher,
-          undefined,
-          reactStrictMode,
-          notFoundPageContext,
-        );
+        try {
+          await renderErrorPage(
+            server,
+            runner,
+            req,
+            res,
+            url,
+            pagesDir,
+            404,
+            undefined,
+            matcher,
+            undefined,
+            reactStrictMode,
+            notFoundPageContext,
+          );
+        } catch (fallbackErr) {
+          // base-server.ts answers a failed error page with a 500 sent through
+          // `pipe()`, whose development branch sends `no-store`. The error
+          // still goes on to Vite's error page, the development error UI.
+          if (!res.headersSent) res.setHeader("Cache-Control", DEV_PAGES_CACHE_CONTROL);
+          throw fallbackErr;
+        }
       });
       return;
     }
@@ -1353,6 +1392,9 @@ export function createSSRHandler(
         if (!PageComponent) {
           console.error(`[vinext] Page ${route.filePath} has no default export`);
           res.statusCode = 500;
+          // Next.js's render.tsx throws for a page without a component, and
+          // the error document goes out with the development policy.
+          res.setHeader("Cache-Control", devPagesErrorCacheControl(req));
           res.end("Page has no default export");
           return;
         }
@@ -1464,6 +1506,13 @@ export function createSSRHandler(
                 process.env.__VINEXT_DEPLOYMENT_ID || process.env.NEXT_DEPLOYMENT_ID;
               const notFoundHeaders: Record<string, string> = {
                 "Content-Type": "application/json",
+                // router-server.ts's 404 case sets its never-cache policy, then
+                // answers a data request with the middleware soft miss, or
+                // renders /404, which the development server sends with
+                // `no-store` (or the draft-mode policy).
+                "Cache-Control": hasMiddleware
+                  ? ISR_NEVER_CACHE_CONTROL
+                  : devPagesErrorCacheControl(req),
               };
               if (deploymentId) notFoundHeaders[NEXTJS_DEPLOYMENT_ID_HEADER] = deploymentId;
               res.writeHead(404, notFoundHeaders);
@@ -1702,6 +1751,7 @@ export function createSSRHandler(
               {
                 ...errorPageContext,
                 notFoundSrcPage: patternToNextFormat(route.pattern),
+                cacheControl: devPagesNotFoundCacheControl(requestPreview),
                 // Next.js answers notFound with render404(), which loads the
                 // 404 page and then reaches the base-server.ts `is404Page`
                 // check a direct /404 request does, so a subresource gets the
@@ -1712,14 +1762,6 @@ export function createSSRHandler(
                   renderOptions?.isRscRequest ?? req.headers.rsc === "1",
                   false,
                 ),
-                // Next.js dev answers the rendered 404 with its development
-                // page Cache-Control, over any value user code set. Preview
-                // and preview-cookie cleanup responses stay private, as in
-                // production's finalizePagesPreviewResponse.
-                cacheControl:
-                  requestPreview.data === false && !requestPreview.shouldClear
-                    ? DEV_PAGES_CACHE_CONTROL
-                    : PAGES_PREVIEW_CACHE_CONTROL,
               },
             );
             return;
@@ -1890,6 +1932,7 @@ export function createSSRHandler(
               {
                 ...errorPageContext,
                 notFoundSrcPage: patternToNextFormat(route.pattern),
+                cacheControl: devPagesNotFoundCacheControl(requestPreview),
                 // Next.js answers notFound with render404(), which loads the
                 // 404 page and then reaches the base-server.ts `is404Page`
                 // check a direct /404 request does, so a subresource gets the
@@ -2319,6 +2362,9 @@ export function createSSRHandler(
           // This is a dev-only code path (prod uses prod-server.ts), so
           // include the error message for debugging.
           res.statusCode = 500;
+          // Next.js sends its error fallbacks through base-server.ts `pipe()`,
+          // whose development branch sends `no-store`.
+          if (!res.headersSent) res.setHeader("Cache-Control", DEV_PAGES_CACHE_CONTROL);
           res.end(`Internal Server Error: ${(fallbackErr as Error).message}`);
         }
       } finally {
@@ -2379,7 +2425,10 @@ async function renderErrorPage(
     requestPathname?: string;
     /** Original Pages route that produced this development-only notFound render. */
     notFoundSrcPage?: string;
-    /** Cache-Control written after error-page and custom App initial props run. */
+    /**
+     * Cache-Control written after error-page and custom App initial props run,
+     * by default the development document policy.
+     */
     cacheControl?: string;
     /**
      * Answer with the plain-text 404 once the 404 page's modules load, as
@@ -2398,6 +2447,10 @@ async function renderErrorPage(
   } = { basePath: "" },
 ): Promise<void> {
   attachPagesRequestCookies(req);
+  // Next.js renders error documents through base-server.ts `pipe()`, whose
+  // development branch sends `no-store` over renderError()'s own policy, or
+  // the private draft-mode policy under a valid preview.
+  const cacheControl = context.cacheControl ?? devPagesErrorCacheControl(req);
   const matcher = fileMatcher ?? createValidFileMatcher();
   // Try specific status page first, then _error, then fallback
   const candidates = statusCode === 404 ? ["404", "_error"] : ["_error"];
@@ -2687,9 +2740,7 @@ async function renderErrorPage(
               : undefined,
           crossOrigin: context.crossOrigin,
           preserveExistingContentType: statusCode === 404,
-          extraHeaders: context.cacheControl
-            ? { "Cache-Control": context.cacheControl }
-            : undefined,
+          extraHeaders: { "Cache-Control": cacheControl },
         });
       } else {
         const bodyHtml = await tracePagesDocument(errorPage, () =>
@@ -2738,7 +2789,7 @@ async function renderErrorPage(
           ),
           protectedAssetMarker,
         );
-        if (context.cacheControl) res.setHeader("Cache-Control", context.cacheControl);
+        res.setHeader("Cache-Control", cacheControl);
         res.writeHead(
           statusCode,
           statusCode === 404 && res.hasHeader("Content-Type")
@@ -2770,11 +2821,11 @@ async function renderErrorPage(
     defaultResponse.headers.forEach((value, key) => {
       headers[key] = value;
     });
-    if (context.cacheControl) headers["cache-control"] = context.cacheControl;
+    headers["cache-control"] = cacheControl;
     res.writeHead(defaultResponse.status, headers);
     res.end(await defaultResponse.text());
     return;
   }
-  res.writeHead(statusCode, { "Content-Type": "text/plain" });
+  res.writeHead(statusCode, { "Content-Type": "text/plain", "Cache-Control": cacheControl });
   res.end(`${statusCode} - Internal Server Error`);
 }

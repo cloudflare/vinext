@@ -65,8 +65,10 @@ import {
 import { requestContextFromRequest } from "../config/request-context.js";
 import { resolveResponseStageCachePolicy } from "./config-headers.js";
 import {
+  applyCdnResponseHeaders,
   applyCdnResponseIdentityHeaders,
   captureCdnResponsePolicyOverrides,
+  NEVER_CACHE_CONTROL,
   reconcileCdnResponseHeadersAfterOuterPolicy,
   validateCdnRequest,
 } from "./cache-control.js";
@@ -574,6 +576,24 @@ async function handleRequestImpl(
             return message === null ? undefined : pagesDevGlobalCssImportErrorResponse(message);
           }
         : null;
+    if (dataNorm.notFoundResponse && pagesEntry.isDev === true) {
+      // Next.js's router-server.ts renders /404 for a stale build ID's data
+      // URL, which the development server sends as a page response. A
+      // deferred miss carries the policy into the response the pipeline
+      // rebuilds for it. A subresource gets that 404 case's never-cache policy,
+      // and so does a data request in an app with middleware, which
+      // router-server.ts answers with its soft miss before /404 renders.
+      const cacheControl =
+        hasMiddleware ||
+        isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))
+          ? NEVER_CACHE_CONTROL
+          : (await import("./pages-dev-cache-control.js")).pagesDevCacheControl(
+              dataNorm.notFoundResponse,
+              request,
+            );
+      if (cacheControl)
+        applyCdnResponseHeaders(dataNorm.notFoundResponse.headers, { cacheControl });
+    }
     if (dataNorm.notFoundResponse && !vinextConfig?.skipProxyUrlNormalize) {
       return (await devNotFoundPageGlobalCssImportError?.()) ?? dataNorm.notFoundResponse;
     }
@@ -620,6 +640,7 @@ async function handleRequestImpl(
       isDataReq,
       isDataRequest: isDataReq,
       hasMiddleware,
+      isDev: pagesEntry.isDev === true,
       isBuildPrerender,
       isStaticExport: vinextConfig?.output === "export",
       ctx,
