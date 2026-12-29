@@ -2336,10 +2336,13 @@ async function loadComponentOnlyProps(
   };
 
   if (typeof AppComponent?.getInitialProps === "function") {
+    // Next.js's wrapApp (client/index.tsx) gives every AppTree the error the
+    // page hydrated with (initialData.err), whichever route it renders.
     const AppTree = (appProps: Record<string, unknown>) =>
       createElement(AppComponent as ComponentType<Record<string, unknown>>, {
         ...appProps,
         Component: PageComponent,
+        err: window.__VINEXT_INITIAL_APP_ERR__,
         router: singletonRouter,
       });
     return propsObject(

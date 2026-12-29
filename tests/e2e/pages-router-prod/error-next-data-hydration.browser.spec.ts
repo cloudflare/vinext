@@ -89,3 +89,18 @@ test("hydrates _app with __NEXT_DATA__.err as its err prop", async ({ page, prod
   await expect(page.locator("#app-err")).toHaveText(JSON.stringify(PROD_ERR));
   await expect(page.locator("#error-page")).toBeVisible();
 });
+
+test("passes the hydrated __NEXT_DATA__.err to the AppTree of a client navigation", async ({
+  page,
+  productionApp,
+}) => {
+  const response = await page.goto(`${productionApp.baseUrl}/gssp-throw`, { waitUntil: "load" });
+  expect(response?.status()).toBe(500);
+  await waitForHydration(page);
+  await expect(page.locator("#app-tree-err")).toHaveText("not rendered");
+
+  await page.click("#to-plain");
+  await expect(page.locator("#plain-page")).toBeVisible();
+  await expect(page).toHaveURL(`${productionApp.baseUrl}/plain`);
+  await expect(page.locator("#app-tree-err")).toHaveText(JSON.stringify(PROD_ERR));
+});

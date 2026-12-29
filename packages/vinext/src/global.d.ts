@@ -85,6 +85,15 @@ declare global {
       | undefined;
 
     /**
+     * The error the production Pages Router hydrated `_app` with: the initial
+     * `__NEXT_DATA__.err` of an error page. Set by the generated client entry
+     * (`entries/pages-client-entry.ts`). Read by `shims/router.ts`, which
+     * passes it as `err` to every client-side `AppTree`, as Next.js's
+     * `wrapApp` (`client/index.tsx`) passes `initialData.err`.
+     */
+    __VINEXT_INITIAL_APP_ERR__: unknown;
+
+    /**
      * Pages Router code-split loader map. Keys are route patterns in Next.js
      * bracket format (e.g. `/blog/[slug]`), values are dynamic `import()`
      * thunks that resolve to the page module. Vite code-splits each thunk
