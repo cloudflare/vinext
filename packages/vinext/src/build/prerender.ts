@@ -2316,18 +2316,28 @@ export async function prerenderApp({
     /**
      * Whether a page response's render error fails the build. A page's own
      * render error fails a default build, as in `next build`; a static export
-     * fails for every error anyway. A speculative render, of a page without
-     * segment config, is skipped when it also used a dynamic API: in Next.js
-     * that read interrupts the prerender and leaves the page dynamic.
+     * fails for every error anyway.
      */
-    function isFatalAppRenderError(response: Response, isSpeculative: boolean): boolean {
+    function isFatalAppRenderError(response: Response): boolean {
       const renderError = response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER);
       return (
         renderError === "1" ||
-        (mode === "default" &&
-          (renderError === VINEXT_PRERENDER_PAGE_RENDER_ERROR ||
-            (!isSpeculative &&
-              renderError === VINEXT_PRERENDER_PAGE_RENDER_ERROR_AFTER_DYNAMIC_USE)))
+        (mode === "default" && renderError === VINEXT_PRERENDER_PAGE_RENDER_ERROR)
+      );
+    }
+
+    /**
+     * Whether a default build leaves a page whose render failed to runtime: a
+     * render that used a dynamic API before it threw. In Next.js that read
+     * interrupts the prerender and leaves the route dynamic, whether or not
+     * generateStaticParams listed the path. `force-static` and
+     * `dynamic = "error"` never record the read, so their errors stay fatal.
+     */
+    function isDynamicAppRenderError(response: Response): boolean {
+      return (
+        mode === "default" &&
+        response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) ===
+          VINEXT_PRERENDER_PAGE_RENDER_ERROR_AFTER_DYNAMIC_USE
       );
     }
 
@@ -2518,7 +2528,8 @@ export async function prerenderApp({
             const linkHeader = response.headers.get("link");
             const responseCacheLife = readPrerenderCacheLifeHeader(response.headers);
             const cacheTags = readPrerenderCacheTagsHeader(response.headers);
-            const fatal = isFatalAppRenderError(response, isSpeculative);
+            const fatal = isFatalAppRenderError(response);
+            const dynamicRenderError = isDynamicAppRenderError(response);
             // As in Next.js's build, the page's own special error that
             // escaped the shell is written with its status and location. A
             // static export writes an access fallback's document, as Next.js's
@@ -2563,6 +2574,7 @@ export async function prerenderApp({
                 tags: [],
                 status: response.status,
                 fatal,
+                dynamicRenderError,
                 errorText,
                 specialErrorLocation: null,
                 isSpecialError,
@@ -2585,6 +2597,7 @@ export async function prerenderApp({
               status: response.status,
               tags: cacheTags,
               fatal: false,
+              dynamicRenderError: false,
               errorText: null,
               specialErrorLocation: specialError?.location ?? null,
               isSpecialError,
@@ -2596,7 +2609,7 @@ export async function prerenderApp({
           return { route: routePattern, status: "skipped", reason: "dynamic" };
         }
         if (!htmlRender.ok) {
-          if (isSpeculative && !htmlRender.fatal) {
+          if ((isSpeculative && !htmlRender.fatal) || htmlRender.dynamicRenderError) {
             return { route: routePattern, status: "skipped", reason: "dynamic" };
           }
           if (htmlRender.fatal) {
@@ -2680,9 +2693,13 @@ export async function prerenderApp({
           if (!rscRes.ok) {
             await rscRes.body?.cancel();
             const error = `[vinext] prerenderApp: RSC fallback returned ${rscRes.status} for ${urlPath}`;
-            // The page's own render error fails the build here too.
-            if (isFatalAppRenderError(rscRes, isSpeculative)) {
+            // The page's own render error fails the build here too, unless
+            // it followed a dynamic API read, as in the HTML render.
+            if (isFatalAppRenderError(rscRes)) {
               return { route: routePattern, status: "error", error, fatal: true };
+            }
+            if (isDynamicAppRenderError(rscRes)) {
+              return { route: routePattern, status: "skipped", reason: "dynamic" };
             }
             throw new Error(error);
           }

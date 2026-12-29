@@ -78,7 +78,8 @@ it("fails `vinext build` when a prerendered page throws while it renders (defaul
   }
   expect(output).toMatch(/\n\s+\/404: RSC handler returned 500\n/);
   expect(output).toMatch(/\n\s+\/404: renderPage returned 500 for \/404/);
-  // A page without segment config whose error follows a dynamic API read is
-  // skipped: in Next.js the read leaves the page dynamic.
+  // A page whose error follows a dynamic API read is skipped, with or without
+  // generateStaticParams: in Next.js the read leaves the route dynamic.
   expect(output).not.toMatch(/\n\s+\/speculative-dynamic-throws: /);
+  expect(output).not.toMatch(/\n\s+\/listed-dynamic\/:slug: /);
 }, 120_000);
