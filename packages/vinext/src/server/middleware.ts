@@ -143,7 +143,6 @@ export async function runMiddleware(
   isStaleDataRequest?: boolean,
   skipTrailingSlashRedirect?: boolean,
   restoreLocaleRootTrailingSlash?: boolean,
-  skipProxyUrlNormalize?: boolean,
 ): Promise<MiddlewareResult> {
   // Load the middleware module via the direct-call ModuleRunner.
   // This bypasses the hot channel entirely and is safe with all Vite plugin
@@ -169,7 +168,6 @@ export async function runMiddleware(
     normalizedPathname,
     request,
     restoreLocaleRootTrailingSlash,
-    skipProxyUrlNormalize,
     skipTrailingSlashRedirect,
     trailingSlash,
   });

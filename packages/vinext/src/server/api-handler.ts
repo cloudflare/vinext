@@ -43,7 +43,6 @@ import {
 } from "./pages-node-compat.js";
 import { tracePagesApiHandler } from "./pages-execution-tracing.js";
 import { logRequestError } from "./request-error-log.js";
-import { loopbackRequestHost } from "../utils/localhost-url.js";
 
 /**
  * Extend the Node.js request with Next.js-style helpers.
@@ -474,7 +473,7 @@ export async function handleApiRoute(
         edgeRequest,
         nextConfig
           ? {
-              requestHost: loopbackRequestHost(edgeRequest.url),
+              requestHost: new URL(edgeRequest.url).host,
               nextConfig: {
                 basePath: nextConfig.basePath,
                 i18n: nextConfig.i18n ?? undefined,

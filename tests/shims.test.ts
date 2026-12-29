@@ -14302,6 +14302,22 @@ describe("NextURL basePath and locale properties", () => {
     expect(headerless.nextUrl.locale).toBe("en");
   });
 
+  // Next.js hands NextURL the Host header the request was constructed with, on
+  // any host (`initializeNextUrl` in
+  // packages/next/src/server/web/spec-extension/request.ts).
+  it("picks the i18n domain from a NextRequest's Host header on any host", async () => {
+    const { NextRequest } = await import("../packages/vinext/src/shims/server.js");
+    const domain = { domain: "fr.example.com", defaultLocale: "fr" };
+    const request = new NextRequest("https://example.com/page", {
+      headers: { host: "fr.example.com:8080" },
+      nextConfig: { i18n: { locales: ["en", "fr"], defaultLocale: "en", domains: [domain] } },
+    });
+    request.headers.set("host", "example.com");
+    expect(request.nextUrl.domainLocale).toEqual(domain);
+    expect(request.nextUrl.locale).toBe("fr");
+    expect(request.url).toBe("https://example.com/page");
+  });
+
   it("locale detection is case-insensitive", async () => {
     const { NextURL } = await import("../packages/vinext/src/shims/server.js");
     const url = new NextURL("http://localhost/FR/about", undefined, i18nConfig);
