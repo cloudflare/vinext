@@ -97,6 +97,16 @@ for (const router of ["pages-router", "app-router"] as const) {
         expect(readProps(html)).toEqual({ target: "require", optionalDependency: "missing" });
       });
 
+      // Vite lowers TypeScript's `export =` to `module.exports`, so the module
+      // stays CommonJS and vite-plugin-commonjs turns its require() into an
+      // import.
+      it("keeps the require condition in a TypeScript CommonJS dependency that uses export =", async () => {
+        const res = await fetch(`${baseUrl}/dual-exports-ts`);
+        const html = await res.text();
+        expect(res.status).toBe(200);
+        expect(readProps(html)).toEqual({ loadedFromPackage: true, hasFilename: true });
+      });
+
       // App Router counterpart of tests/pages-cjs-dependency.test.ts's linked
       // assertion: vite-plugin-commonjs converts a linked package's `.cjs`
       // file outside the root, and would import the `import` branch.

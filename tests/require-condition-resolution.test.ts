@@ -381,6 +381,36 @@ describe("vinext:require-condition-resolution", () => {
     expect(result?.code).toContain('require("/app/node_modules/library/index.cjs")');
   });
 
+  // Vite lowers TypeScript's CommonJS forms to `module.exports` and
+  // `require()`, so a module with them stays CommonJS. An exported
+  // `import x = require()` lowers to an `export const`, which is ESM.
+  it.each([
+    ["export =", `export = { library: require("library") };`, true],
+    ["import x = require()", `import other = require("other");\nrequire("library");`, true],
+    ["export import x = require()", `export import other = require("other");\nrequire("library");`, false],
+  ])("treats a TypeScript module with %s by what Vite lowers it to", async (_name, code, rewrites) => {
+    const resolve = vi.fn(async (specifier: string, _importer: string, isRequire: boolean) =>
+      specifier === "library"
+        ? isRequire
+          ? "/app/node_modules/library/index.cjs"
+          : "/app/node_modules/library/index.mjs"
+        : "/app/node_modules/other/index.js",
+    );
+    const plugin = createPlugin(
+      resolve,
+      () => true,
+      () => true,
+      undefined,
+      () => true,
+    );
+    const result = await getTransform(plugin)(code, "/app/node_modules/dependency/index.ts");
+    if (rewrites) {
+      expect(result?.code).toContain('require("/app/node_modules/library/index.cjs")');
+    } else {
+      expect(result).toBeNull();
+    }
+  });
+
   // The converters there hoist a require() inside a function to the module's
   // top, so a module that throws can't stand in for it: the call throws
   // Node's error where it runs, and imports nothing.

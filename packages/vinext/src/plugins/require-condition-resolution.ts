@@ -175,10 +175,17 @@ function collectLiteralRequireSites(
   // A type-only one (`import type`, `export { type X }`, `export default
   // interface`, ...) doesn't count: Vite's TypeScript transform erases it
   // before any CommonJS converter sees the file, as the CommonJS client
-  // module classification also reads it.
+  // module classification also reads it. TypeScript's CommonJS forms
+  // (`export =`, `import x = require()`, and `export as namespace`, which
+  // is erased) don't count either: Vite lowers them to `module.exports` and
+  // `require()`, so the file stays CommonJS.
   const typeScript = lang === "ts" || lang === "tsx";
-  let hasModuleSyntax = root.body.some((statement) =>
-    isRuntimeModuleStatement(statement, typeScript),
+  let hasModuleSyntax = root.body.some(
+    (statement) =>
+      statement.type !== "TSExportAssignment" &&
+      statement.type !== "TSImportEqualsDeclaration" &&
+      statement.type !== "TSNamespaceExportDeclaration" &&
+      isRuntimeModuleStatement(statement, typeScript),
   );
   const rootScope = createAstScope(null);
   collectDirectScopeBindings(root, rootScope);
