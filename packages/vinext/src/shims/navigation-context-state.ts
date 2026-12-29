@@ -1,4 +1,5 @@
 import * as React from "react";
+import { getDocumentGlobal } from "../utils/document-global.js";
 import type { SearchParamsGate } from "./search-params-gate.js";
 
 const LAYOUT_SEGMENT_CONTEXT_KEY = Symbol.for("vinext.layoutSegmentContext");
@@ -52,7 +53,7 @@ function createContextIfAvailable<T>(defaultValue: T): React.Context<T> | null {
 function getServerInsertedHTMLContext(): React.Context<
   ((callback: () => React.ReactNode) => void) | null
 > | null {
-  const globalState = globalThis as NavigationContextsGlobal;
+  const globalState = getDocumentGlobal() as NavigationContextsGlobal;
   if (!globalState[SERVER_INSERTED_HTML_CONTEXT_KEY]) {
     globalState[SERVER_INSERTED_HTML_CONTEXT_KEY] = createContextIfAvailable<
       ((callback: () => React.ReactNode) => void) | null
@@ -64,7 +65,7 @@ function getServerInsertedHTMLContext(): React.Context<
 export const ServerInsertedHTMLContext = getServerInsertedHTMLContext();
 
 export function getLayoutSegmentContext(): React.Context<SegmentMap> | null {
-  const globalState = globalThis as NavigationContextsGlobal;
+  const globalState = getDocumentGlobal() as NavigationContextsGlobal;
   if (!globalState[LAYOUT_SEGMENT_CONTEXT_KEY]) {
     globalState[LAYOUT_SEGMENT_CONTEXT_KEY] = createContextIfAvailable<SegmentMap>({
       children: [],
@@ -76,7 +77,7 @@ export function getLayoutSegmentContext(): React.Context<SegmentMap> | null {
 export function getBfcacheIdMapContext(): React.Context<Readonly<
   Record<string, string>
 > | null> | null {
-  const globalState = globalThis as NavigationContextsGlobal;
+  const globalState = getDocumentGlobal() as NavigationContextsGlobal;
   if (!globalState[BFCACHE_ID_MAP_CONTEXT_KEY]) {
     globalState[BFCACHE_ID_MAP_CONTEXT_KEY] = createContextIfAvailable<Readonly<
       Record<string, string>
@@ -86,7 +87,7 @@ export function getBfcacheIdMapContext(): React.Context<Readonly<
 }
 
 export function getBfcacheSegmentIdContext(): React.Context<string | null> | null {
-  const globalState = globalThis as NavigationContextsGlobal;
+  const globalState = getDocumentGlobal() as NavigationContextsGlobal;
   if (!globalState[BFCACHE_SEGMENT_ID_CONTEXT_KEY]) {
     globalState[BFCACHE_SEGMENT_ID_CONTEXT_KEY] = createContextIfAvailable<string | null>(null);
   }
@@ -113,7 +114,7 @@ type NavigationStateGlobal = typeof globalThis & {
 };
 
 function getFallbackState(): NavigationFallbackState {
-  const globalState = globalThis as NavigationStateGlobal;
+  const globalState = getDocumentGlobal() as NavigationStateGlobal;
   return (globalState[NAVIGATION_FALLBACK_STATE_KEY] ??= {
     serverContext: null,
     serverInsertedHTMLCallbacks: [],
@@ -125,7 +126,7 @@ function getGlobalAccessors(): NavigationStateAccessors | undefined {
 }
 
 function getClientHydrationContext(): NavigationContext | null | undefined {
-  const globalState = globalThis as NavigationContextsGlobal;
+  const globalState = getDocumentGlobal() as NavigationContextsGlobal;
   if (Object.prototype.hasOwnProperty.call(globalState, GLOBAL_HYDRATION_CONTEXT_KEY)) {
     return globalState[GLOBAL_HYDRATION_CONTEXT_KEY] ?? null;
   }
@@ -133,7 +134,7 @@ function getClientHydrationContext(): NavigationContext | null | undefined {
 }
 
 function setClientHydrationContext(context: NavigationContext | null): void {
-  (globalThis as NavigationContextsGlobal)[GLOBAL_HYDRATION_CONTEXT_KEY] = context;
+  (getDocumentGlobal() as NavigationContextsGlobal)[GLOBAL_HYDRATION_CONTEXT_KEY] = context;
 }
 
 export function clearClientHydrationContext(): void {

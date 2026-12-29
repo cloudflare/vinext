@@ -82,6 +82,7 @@ import {
 } from "./url-utils.js";
 import { navigationPlanner } from "../server/navigation-planner.js";
 import { stripBasePath } from "../utils/base-path.js";
+import { getDocumentGlobal } from "../utils/document-global.js";
 import { isBotUserAgent } from "../utils/html-limited-bots.js";
 import { isExternalUrl } from "../utils/external-url.js";
 import { assertSafeNavigationUrl } from "./url-safety.js";
@@ -1930,13 +1931,13 @@ type MountedSlotsHeaderGlobal = typeof globalThis & {
 
 export function setMountedSlotsHeader(header: string | null): void {
   if (isServer) return;
-  const globalState = window as MountedSlotsHeaderGlobal;
+  const globalState = getDocumentGlobal() as MountedSlotsHeaderGlobal;
   globalState[_MOUNTED_SLOTS_HEADER_KEY] = header;
 }
 
 export function getMountedSlotsHeader(): string | null {
   if (isServer) return null;
-  const globalState = window as MountedSlotsHeaderGlobal;
+  const globalState = getDocumentGlobal() as MountedSlotsHeaderGlobal;
   return globalState[_MOUNTED_SLOTS_HEADER_KEY] ?? null;
 }
 
