@@ -309,6 +309,25 @@ function relativizeLocation(location: string, requestUrl: string, isDataRequest 
 }
 
 /**
+ * Relativize a Location against the raw request origin, as Next.js's router
+ * does after the adapter (`getRelativeURL(value, initUrl)` in
+ * packages/next/src/server/lib/router-utils/resolve-routes.ts). Under
+ * `skipProxyUrlNormalize` the adapter leaves the Location as set, so loopback
+ * hosts are not collapsed and the destination keeps its own slash.
+ */
+function relativizeRawLocation(location: string, requestUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(location, requestUrl);
+  } catch {
+    return location;
+  }
+  if (parsed.origin !== new URL(requestUrl).origin) return parsed.toString();
+  if (isOpenRedirectShaped(parsed.pathname)) return parsed.toString();
+  return parsed.pathname + parsed.search + parsed.hash;
+}
+
+/**
  * Translate a middleware redirect Response into the soft-redirect protocol
  * used by Next.js for `_next/data` requests: a 200 OK with the redirect target
  * carried in the `x-nextjs-redirect` header. The client router consumes this
@@ -725,13 +744,14 @@ async function executeMiddlewareModule(
     if (location) {
       // Make same-host Location relative for parity with Next.js, which only
       // emits absolute URLs for cross-origin redirects. With
-      // `skipProxyUrlNormalize` it leaves the Location as middleware set it,
-      // and only a data request's soft redirect is still made relative:
+      // `skipProxyUrlNormalize` its adapter leaves the Location as middleware
+      // set it (a data request's soft redirect is still formatted), and only
+      // the router relativizes it against the raw request origin:
       // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/web/adapter.ts
-      const keepLocation = skipProxyUrlNormalize && !options.isDataRequest;
-      const relativeLocation = keepLocation
-        ? location
-        : relativizeLocation(location, middlewareUrl.href, options.isDataRequest);
+      const relativeLocation =
+        skipProxyUrlNormalize && !options.isDataRequest
+          ? relativizeRawLocation(location, middlewareUrl.href)
+          : relativizeLocation(location, middlewareUrl.href, options.isDataRequest);
 
       // Normalize trailing slash on middleware redirect Locations that came
       // from a plain `new URL(...)` rather than `request.nextUrl`. NextURL
