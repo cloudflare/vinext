@@ -95,6 +95,15 @@ describe("cacheComponents prospective render errors (standard build)", () => {
     },
   );
 
+  it("leaves dynamic a route handler whose first call reads the request before it throws", () => {
+    // Next.js's prospective pass is aborted by the read, and the route is
+    // dynamic without a final pass (prerenderToResponse in
+    // route-modules/app-route/module.ts).
+    const result = routes.find((r) => r.route === "/routes/request-read");
+    expect(result).toMatchObject({ status: "skipped", reason: "dynamic" });
+    expect(fs.existsSync(path.join(outDir, "routes/request-read.route"))).toBe(false);
+  });
+
   it("prerenders a metadata route whose first call throws", () => {
     expect(routes.find((r) => r.route === "/sitemap.xml")).toMatchObject({ status: "rendered" });
     expect(fs.readFileSync(path.join(outDir, "sitemap.xml.route"), "utf8")).toContain(

@@ -374,8 +374,35 @@ export async function runAppRouteHandler(
   }
   const { renderWithPrerenderRetry } = await import("./app-page-prerender-retry.js");
   const restoreRenderState = captureRenderAttemptState();
-  return renderWithPrerenderRetry({
-    render: () => runAppRouteHandlerOnce(options),
+  // A first call that read the request is kept, even when it throws: in
+  // Next.js that read aborts the prospective pass, and the route is dynamic
+  // without a final pass. Calling the handler again could return what the
+  // first call read, kept in module state, without reading it, as static.
+  let calls = 0;
+  let firstCallReadRequest = false;
+  const outcome = await renderWithPrerenderRetry<
+    { result: RunAppRouteHandlerResult } | { requestReadError: unknown }
+  >({
+    async render() {
+      const isFirstCall = calls++ === 0;
+      try {
+        const result = await runAppRouteHandlerOnce(
+          isFirstCall
+            ? {
+                ...options,
+                markDynamicUsage() {
+                  firstCallReadRequest = true;
+                  options.markDynamicUsage();
+                },
+              }
+            : options,
+        );
+        return { result };
+      } catch (error) {
+        if (isFirstCall && firstCallReadRequest) return { requestReadError: error };
+        throw error;
+      }
+    },
     resetRenderState() {
       restoreRenderState();
       // The route's tags and cache life are the kept call's alone, and it
@@ -386,6 +413,8 @@ export async function runAppRouteHandler(
     },
     routePattern: options.routePattern ?? new URL(options.request.url).pathname,
   });
+  if ("requestReadError" in outcome) throw outcome.requestReadError;
+  return outcome.result;
 }
 
 async function runAppRouteHandlerOnce(
