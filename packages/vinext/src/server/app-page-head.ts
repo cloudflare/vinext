@@ -2153,6 +2153,29 @@ function moduleDefinesHead(module: AppPageHeadModule | null | undefined): boolea
 }
 
 /**
+ * Whether an HTTP access convention in `directory` defines head data, as
+ * Next.js's hasHeadDefinition reads an error layer: its module's exports or
+ * its folder's metadata files.
+ */
+export function appPageConventionDefinesHead(
+  module: AppPageHeadModule | null | undefined,
+  directory: readonly string[],
+  metadataRoutes: readonly MetadataFileRoute[],
+): boolean {
+  if (!module) return false;
+  const key = appPageDirectoryKey(directory);
+  return (
+    moduleDefinesHead(module) ||
+    metadataRoutes.some(
+      (file) =>
+        file.routeSegments !== undefined &&
+        HEAD_DEFINING_FILE_TYPES.has(file.type) &&
+        appPageDirectoryKey(file.routeSegments) === key,
+    )
+  );
+}
+
+/**
  * A branch at a parallel-route fork, as Next.js's selectDefaultMetadataBranch
  * reads it. Depths count loader-tree segments from the root layout's: a
  * folder's segment is its depth, route groups included, a page is one segment
@@ -2233,6 +2256,175 @@ export function selectAppPageHeadForkBranch<TBranch extends AppPageHeadForkBranc
   }
 
   return selected.branch;
+}
+
+/** A route's branches at its forks, for {@link resolveAppPageParallelHeadBranches}. */
+export type AppPageParallelHeadBranchesInput = {
+  /** `children` renders Next.js's built-in default. */
+  childrenBuiltinFallback?: boolean;
+  layoutModules: readonly (AppPageHeadModule | null | undefined)[];
+  layoutTreePositions?: readonly number[] | null;
+  metadataRoutes: readonly MetadataFileRoute[];
+  pageModule?: AppPageHeadModule | null;
+  parallelRoutes: readonly AppPageHeadParallelRoute<AppPageHeadModule>[];
+  routeSegments: readonly string[];
+  /**
+   * The head of a page an HTTP access convention renders: whether the
+   * convention appended at each branch's leaf defines head data, by index in
+   * `parallelRoutes`, or -1 for `children`. Like Next.js's walkMetadataTree
+   * with an `errorConvention`, a page's module then takes no part (each layer
+   * loads only its layout), and a leaf whose convention defines head data
+   * defines it one segment below the leaf.
+   */
+  leafConventionDefinesHead?: (index: number) => boolean;
+};
+
+/** One of a route's slots at its fork: its branch, the fork's depth and the slot's name. */
+export type AppPageParallelHeadSlotBranch<TBranch extends AppPageHeadForkBranch> = {
+  branch: TBranch;
+  forkDepth: number;
+  key: string;
+};
+
+/**
+ * What Next.js's walkMetadataTree records for each of a route's branches,
+ * `children` and every slot of `parallelRoutes`, in order: the deepest
+ * segment on its path that defines head data, its leaf's depth and whether
+ * it is a built-in default. Whether a segment defines head data is known
+ * statically, from its module's exports and its folder's metadata files, as
+ * hasHeadDefinition reads them. Each slot's branch inherits the deepest
+ * definition on the route's folders down to its fork, as the walk passes
+ * `state.definitionDepth` down.
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata-parallel.ts
+ */
+export function resolveAppPageParallelHeadBranches(input: AppPageParallelHeadBranchesInput): {
+  children: AppPageHeadForkBranch;
+  slots: AppPageParallelHeadSlotBranch<AppPageHeadForkBranch>[];
+} {
+  const { routeSegments, leafConventionDefinesHead } = input;
+  const layoutInputs = createLayoutInputs(input.layoutModules, input.layoutTreePositions ?? []);
+  const headFileDirectories = new Set(
+    input.metadataRoutes.flatMap((file) =>
+      file.routeSegments && HEAD_DEFINING_FILE_TYPES.has(file.type)
+        ? [appPageDirectoryKey(file.routeSegments)]
+        : [],
+    ),
+  );
+  const hasHeadFiles = (directory: readonly string[]) =>
+    headFileDirectories.has(appPageDirectoryKey(directory));
+  // A page's module defines head data only outside a convention's head.
+  const pageDefinesHead = (module: AppPageHeadModule | null | undefined) =>
+    !leafConventionDefinesHead && moduleDefinesHead(module);
+  // The deepest definition on the route's folders down to `depth`.
+  const routeDefinitionDepth = (depth: number) => {
+    let definitionDepth = -1;
+    for (let position = 0; position <= Math.min(depth, routeSegments.length); position++) {
+      if (hasHeadFiles(routeSegments.slice(0, position))) definitionDepth = position;
+    }
+    for (const layoutInput of layoutInputs) {
+      if (layoutInput.treePosition <= depth && moduleDefinesHead(layoutInput.module)) {
+        definitionDepth = Math.max(definitionDepth, layoutInput.treePosition);
+      }
+    }
+    return definitionDepth;
+  };
+  const childrenKeyPathLength = routeSegments.length + 1;
+  let childrenDefinitionDepth = routeDefinitionDepth(routeSegments.length);
+  if (input.pageModule) {
+    // A page in an explicit `@children` folder is below its route's segments
+    // (`app/foo/@children/page.tsx` is `["foo"]`), and so are that folder's files.
+    const childrenFolderDefinesHead = input.metadataRoutes.some(
+      (file) =>
+        file.routeSegments !== undefined &&
+        HEAD_DEFINING_FILE_TYPES.has(file.type) &&
+        file.routeSegments.length === routeSegments.length + 1 &&
+        routeSegmentsApplyThroughChildren(
+          routeSegments,
+          file.routeSegments,
+          file.childrenFolderHasPage,
+        ),
+    );
+    if (pageDefinesHead(input.pageModule) || childrenFolderDefinesHead) {
+      childrenDefinitionDepth = childrenKeyPathLength;
+    }
+  }
+  if (leafConventionDefinesHead?.(-1)) childrenDefinitionDepth = childrenKeyPathLength + 1;
+  const slots = input.parallelRoutes.map((parallelRoute, index) => {
+    const slotSegments = parallelRoute.slotSegments ?? [];
+    const forkDepth = slotSegments.length - 1;
+    let definitionDepth = routeDefinitionDepth(forkDepth);
+    let keyPathLength = forkDepth + 1;
+    if (parallelRoute.pageModule) {
+      // Below its fork, a slot's branch starts with its `(__SLOT__)` segment,
+      // the `@name` folder's, at slot tree position 0.
+      const slotFolders = getSlotPageSegments(parallelRoute, routeSegments) ?? [];
+      for (let position = 0; position <= slotFolders.length; position++) {
+        if (hasHeadFiles([...slotSegments, ...slotFolders.slice(0, position)])) {
+          definitionDepth = forkDepth + 1 + position;
+        }
+      }
+      const modules = getParallelRouteModules(parallelRoute);
+      modules.forEach((module, moduleIndex) => {
+        const position = parallelRoute.slotTreePositions?.[moduleIndex] ?? 0;
+        if (moduleDefinesHead(module)) {
+          definitionDepth = Math.max(definitionDepth, forkDepth + 1 + position);
+        }
+      });
+      const pagePosition = parallelRoute.slotTreePositions?.[modules.length] ?? 0;
+      keyPathLength = forkDepth + 2 + pagePosition;
+      if (
+        pageDefinesHead(parallelRoute.pageModule) ||
+        hasHeadFiles(parallelRoute.pageDirectory ?? [])
+      ) {
+        definitionDepth = keyPathLength;
+      }
+    }
+    if (leafConventionDefinesHead?.(index)) definitionDepth = keyPathLength + 1;
+    return {
+      branch: {
+        definitionDepth,
+        isBuiltinFallback: parallelRoute.builtinFallback === true,
+        keyPathLength,
+      },
+      forkDepth,
+      key: slotSegments[forkDepth]?.slice(1) ?? "",
+    };
+  });
+  return {
+    children: {
+      definitionDepth: childrenDefinitionDepth,
+      isBuiltinFallback: input.childrenBuiltinFallback === true,
+      keyPathLength: childrenKeyPathLength,
+    },
+    slots,
+  };
+}
+
+/**
+ * Select the branch heading a route at each of its forks, deepest first: the
+ * branch selected below a fork is that fork's `children`.
+ */
+export function selectAppPageParallelHead<TBranch extends AppPageHeadForkBranch>(
+  children: TBranch,
+  slots: readonly AppPageParallelHeadSlotBranch<TBranch>[],
+): TBranch {
+  let selected = children;
+  const forkDepths = [...new Set(slots.map((slot) => slot.forkDepth))].sort(
+    (left, right) => right - left,
+  );
+  for (const forkDepth of forkDepths) {
+    selected = selectAppPageHeadForkBranch(
+      [
+        { branch: selected, key: "children" },
+        ...slots
+          .filter((slot) => slot.forkDepth === forkDepth)
+          .sort((left, right) => compareFolderNames(left.key, right.key))
+          .map(({ branch, key }) => ({ branch, key })),
+      ],
+      forkDepth,
+    );
+  }
+  return selected;
 }
 
 /** Whether `options` resolve their head with `experimental.parallelRouteMetadata`. */
@@ -2369,15 +2561,15 @@ function prepareParallelAppPageHead<TModule extends AppPageHeadModule>(context: 
   const { options, route, layoutInputs, headDataCache, socialFiles, pageSearchParams } = context;
   const routeSegments = options.routeSegments ?? [];
   const parallelRoutes = options.parallelRoutes ?? [];
-  const headFileDirectories = new Set(
-    options.metadataRoutes.flatMap((file) =>
-      file.routeSegments && HEAD_DEFINING_FILE_TYPES.has(file.type)
-        ? [appPageDirectoryKey(file.routeSegments)]
-        : [],
-    ),
-  );
-  const hasHeadFiles = (directory: readonly string[]) =>
-    headFileDirectories.has(appPageDirectoryKey(directory));
+  const depths = resolveAppPageParallelHeadBranches({
+    childrenBuiltinFallback: options.childrenBuiltinFallback,
+    layoutModules: options.layoutModules,
+    layoutTreePositions: options.layoutTreePositions,
+    metadataRoutes: options.metadataRoutes,
+    pageModule: options.pageModule,
+    parallelRoutes,
+    routeSegments,
+  });
   // Each item records the warnings its merge collects, so only the selected
   // branch's are logged, as Next.js logs only the selected branch's.
   const warningsOf = new Map<AppPageHeadSegment<AppPageHeadModule>, MetadataMergeKeyCall[]>();
@@ -2551,40 +2743,8 @@ function prepareParallelAppPageHead<TModule extends AppPageHeadModule>(context: 
     routeMetadataSources,
     options,
   );
-  // The deepest definition on the route's folders down to `depth`, which
-  // every branch below a fork at `depth` inherits, as Next.js passes
-  // `state.definitionDepth` down its walk.
-  const routeDefinitionDepth = (depth: number) => {
-    let definitionDepth = -1;
-    for (let position = 0; position <= Math.min(depth, routeSegments.length); position++) {
-      if (hasHeadFiles(routeSegments.slice(0, position))) definitionDepth = position;
-    }
-    for (const input of layoutInputs) {
-      if (input.treePosition <= depth && moduleDefinesHead(input.module)) {
-        definitionDepth = Math.max(definitionDepth, input.treePosition);
-      }
-    }
-    return definitionDepth;
-  };
-  let childrenDefinitionDepth = routeDefinitionDepth(routeSegments.length);
-  // A page in an explicit `@children` folder is below its route's segments
-  // (`app/foo/@children/page.tsx` is `["foo"]`), and so are that folder's files.
-  const childrenFolderDefinesHead = options.metadataRoutes.some(
-    (file) =>
-      file.routeSegments !== undefined &&
-      HEAD_DEFINING_FILE_TYPES.has(file.type) &&
-      file.routeSegments.length === routeSegments.length + 1 &&
-      routeSegmentsApplyThroughChildren(
-        routeSegments,
-        file.routeSegments,
-        file.childrenFolderHasPage,
-      ),
-  );
-  if (options.pageModule && (moduleDefinesHead(options.pageModule) || childrenFolderDefinesHead)) {
-    childrenDefinitionDepth = routeSegments.length + 1;
-  }
   const children: AppPageParallelHeadBranch = {
-    definitionDepth: childrenDefinitionDepth,
+    ...depths.children,
     errors: branchErrors(
       childrenTrailingFiles,
       routeMetadata.errors,
@@ -2593,8 +2753,6 @@ function prepareParallelAppPageHead<TModule extends AppPageHeadModule>(context: 
       routeMetadata.resolved,
     ),
     index: -1,
-    isBuiltinFallback: options.childrenBuiltinFallback === true,
-    keyPathLength: routeSegments.length + 1,
     metadata: childrenMetadata,
     viewport: routeViewport.resolved,
     warnings: route.segments.map((segment) => warningsOf.get(segment) ?? []),
@@ -2685,33 +2843,8 @@ function prepareParallelAppPageHead<TModule extends AppPageHeadModule>(context: 
       slotMetadataSources,
       slotOutputOptions,
     );
-    let definitionDepth = routeDefinitionDepth(forkDepth);
-    let keyPathLength = forkDepth + 1;
-    if (parallelRoute.pageModule) {
-      // Below its fork, a slot's branch starts with its `(__SLOT__)` segment,
-      // the `@name` folder's, at slot tree position 0.
-      for (let position = 0; position <= slotFolders.length; position++) {
-        if (hasHeadFiles([...slotSegments, ...slotFolders.slice(0, position)])) {
-          definitionDepth = forkDepth + 1 + position;
-        }
-      }
-      slot.segments.forEach((segment, segmentIndex) => {
-        const position = parallelRoute.slotTreePositions?.[segmentIndex] ?? 0;
-        if (segment.page) {
-          keyPathLength = forkDepth + 2 + position;
-          if (
-            moduleDefinesHead(segment.module) ||
-            hasHeadFiles(parallelRoute.pageDirectory ?? [])
-          ) {
-            definitionDepth = keyPathLength;
-          }
-        } else if (moduleDefinesHead(segment.module)) {
-          definitionDepth = Math.max(definitionDepth, forkDepth + 1 + position);
-        }
-      });
-    }
     const branch: AppPageParallelHeadBranch = {
-      definitionDepth,
+      ...depths.slots[index].branch,
       errors: branchErrors(
         slotTrailingFiles,
         [...routeMetadata.errors.slice(0, sharedCount), ...slotMetadata.errors],
@@ -2720,8 +2853,6 @@ function prepareParallelAppPageHead<TModule extends AppPageHeadModule>(context: 
         slotMetadata.resolved,
       ),
       index,
-      isBuiltinFallback: parallelRoute.builtinFallback === true,
-      keyPathLength,
       metadata,
       viewport: slotViewport.resolved,
       warnings: [
@@ -2729,29 +2860,10 @@ function prepareParallelAppPageHead<TModule extends AppPageHeadModule>(context: 
         ...slot.segments.map((segment) => warningsOf.get(segment) ?? []),
       ],
     };
-    return { branch, forkDepth, key: slotSegments[forkDepth].slice(1) };
+    return { branch, forkDepth, key: depths.slots[index].key };
   });
 
-  // Select at each fork, deepest first: the branch selected below a fork is
-  // that fork's `children`.
-  let selected = children;
-  const forkDepths = [...new Set(slotBranches.map((slot) => slot.forkDepth))].sort(
-    (left, right) => right - left,
-  );
-  for (const forkDepth of forkDepths) {
-    selected = selectAppPageHeadForkBranch(
-      [
-        { branch: selected, key: "children" },
-        ...slotBranches
-          .filter((slot) => slot.forkDepth === forkDepth)
-          .sort((left, right) => compareFolderNames(left.key, right.key))
-          .map(({ branch, key }) => ({ branch, key })),
-      ],
-      forkDepth,
-    );
-  }
-
-  const selectedBranch = selected;
+  const selectedBranch = selectAppPageParallelHead(children, slotBranches);
   const metadata = selectedBranch.metadata.then((resolved) => {
     const warnings = createAppMetadataWarnings(options.routePath);
     for (const itemWarnings of selectedBranch.warnings) {

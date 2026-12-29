@@ -9,11 +9,14 @@ import { isStaticGenerationAccessError } from "vinext/shims/internal/headers-sta
 import { resolveAppPageParentHttpAccessBoundary, type AppPageParams } from "./app-page-boundary.js";
 import { resolveAppPageSpecialError } from "./app-page-execution.js";
 import {
+  appPageConventionDefinesHead,
   getParallelRouteModules,
   getSlotPageSegments,
   placeAppPageSegmentFiles,
+  resolveAppPageParallelHeadBranches,
   resolveSlotFileStartDepth,
   resolveOrderedAppPageMetadata,
+  selectAppPageParallelHead,
   type ActiveParallelRouteHeadInput,
   type AppPageHeadModule,
   type AppPageMergedDirectories,
@@ -505,6 +508,125 @@ export function createRouteNotFoundHeadPlanOptions<TModule extends AppPageHeadMo
     primaryParallelBranch: options.primaryParallelBranch,
     routeSegments: route.routeSegments ?? null,
     ...(selectedParallelBranch ? { childrenLeaf: false } : {}),
+  };
+}
+
+/** An HTTP access convention module and its folder's depth in the route's tree. */
+type HttpAccessFallbackConventionAt<TModule> = { module: TModule; treePosition: number };
+
+/**
+ * `experimental.parallelRouteMetadata` for the head of a page an HTTP access
+ * convention renders in place of a route with parallel routes: the plan of
+ * only the branch Next.js selects, as metadata-parallel.tsx resolves such a
+ * render through resolveMetadataResolution with its error convention.
+ *
+ * Its walkMetadataTree then loads only each layer's layout, so a page takes
+ * no part, and appends the nearest convention on each branch's path at its
+ * leaf: that convention defines head data one segment below the leaf. Each
+ * fork's branch is selected as for the route's own head
+ * (selectDefaultMetadataBranch). A slot's leaf takes its own not-found when
+ * it has one, otherwise the route's nearest convention at or above its fork
+ * (`resolveConventionAtOrAbove`). The selected slot's branch keeps the
+ * route's layouts down to its fork.
+ *
+ * A sibling intercept's head, whose primary branch replaces `children`, and
+ * branches without their place in the tree are left as they are.
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata-parallel.ts
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/metadata-parallel.tsx
+ */
+export function selectHttpAccessFallbackHeadBranch<TModule extends AppPageHeadModule>(
+  options: HttpAccessFallbackMetadataPlanOptions<TModule>,
+  context: {
+    childrenBuiltinFallback?: boolean;
+    metadataRoutes: readonly MetadataFileRoute[];
+    resolveConventionAtOrAbove: (depth: number) => HttpAccessFallbackConventionAt<TModule> | null;
+  },
+): HttpAccessFallbackMetadataPlanOptions<TModule> {
+  const branches = options.parallelBranches ?? [];
+  if (
+    options.primaryParallelBranch ||
+    branches.length === 0 ||
+    branches.some((branch) => !branch.head.slotSegments)
+  ) {
+    return options;
+  }
+  const routeSegments = options.routeSegments ?? [];
+  const boundaryRouteSegments = options.boundaryRouteSegments ?? [];
+  // A slot's not-found replaces the route's at its leaf (createHttpAccessFallbackPlan).
+  const ownConvention = (branch: ActiveParallelRouteHeadInput<TModule>) =>
+    options.errorConvention === "not-found" && options.branchNotFoundConventions !== false
+      ? (branch.notFoundModule ?? null)
+      : null;
+  const routeConventionAt = (
+    forkDepth: number,
+  ): { module: TModule | null; treePosition: number | null } => {
+    if (options.boundaryModule && boundaryRouteSegments.length <= forkDepth) {
+      return { module: options.boundaryModule, treePosition: boundaryRouteSegments.length };
+    }
+    const convention = context.resolveConventionAtOrAbove(forkDepth);
+    return convention ?? { module: null, treePosition: null };
+  };
+  const leafConventionDefinesHead = (index: number) => {
+    if (index === -1) {
+      return appPageConventionDefinesHead(
+        options.boundaryModule,
+        boundaryRouteSegments,
+        context.metadataRoutes,
+      );
+    }
+    const branch = branches[index];
+    const slotSegments = branch.head.slotSegments ?? [];
+    const own = ownConvention(branch);
+    if (own) {
+      return appPageConventionDefinesHead(
+        own,
+        branch.notFoundSegments ?? slotSegments,
+        context.metadataRoutes,
+      );
+    }
+    const route = routeConventionAt(slotSegments.length - 1);
+    return appPageConventionDefinesHead(
+      route.module,
+      routeSegments.slice(0, route.treePosition ?? 0),
+      context.metadataRoutes,
+    );
+  };
+  const depths = resolveAppPageParallelHeadBranches({
+    childrenBuiltinFallback: context.childrenBuiltinFallback,
+    layoutModules: options.layoutModules,
+    layoutTreePositions: options.layoutTreePositions,
+    leafConventionDefinesHead,
+    metadataRoutes: context.metadataRoutes,
+    pageModule: null,
+    parallelRoutes: branches.map((branch) => branch.head),
+    routeSegments,
+  });
+  const selected = selectAppPageParallelHead(
+    { ...depths.children, index: -1 },
+    depths.slots.map((slot, index) => ({ ...slot, branch: { ...slot.branch, index } })),
+  );
+  if (selected.index === -1) return { ...options, parallelBranches: [] };
+
+  const branch = branches[selected.index];
+  const forkDepth = (branch.head.slotSegments ?? []).length - 1;
+  const route = ownConvention(branch) ? null : routeConventionAt(forkDepth);
+  return {
+    ...options,
+    ...(route
+      ? {
+          boundaryModule: route.module,
+          boundaryParams:
+            route.module && route.treePosition !== null
+              ? resolveAppPageSegmentParams(routeSegments, route.treePosition, options.params)
+              : {},
+          boundaryRouteSegments: routeSegments.slice(0, route.treePosition ?? 0),
+        }
+      : {}),
+    childrenLeaf: false,
+    layoutModules: options.layoutModules.map((layoutModule, index) =>
+      (options.layoutTreePositions?.[index] ?? 0) <= forkDepth ? layoutModule : null,
+    ),
+    parallelBranches: [branch],
   };
 }
 

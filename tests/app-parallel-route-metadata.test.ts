@@ -190,6 +190,22 @@ describe.each([
     expect(new Set(titles(html))).toEqual(new Set(["image metadata started eagerly"]));
   }, 60_000);
 
+  it("heads a page a component's signal renders with one branch", async () => {
+    // A layout below the fork throws notFound(). Next.js's
+    // metadata-parallel.tsx resolves the errored render with its error
+    // convention appended at each leaf, and walkMetadataTree selects
+    // `children`, whose not-found.tsx defines a title, without merging the
+    // slot layout's description. An HTML-limited bot reads that head.
+    const response = await fetch(`${target.baseUrl}/signal-not-found/inner`, {
+      headers: { "user-agent": "Twitterbot" },
+    });
+    expect(response.status).toBe(404);
+    const html = await response.text();
+    expect(html).toContain('id="signal-not-found"');
+    expect(titles(html)).toContain("signal not found title");
+    expect(metaContent(html, "description")).toBeUndefined();
+  }, 60_000);
+
   it("recovers a selected slot's not-found head from a convention above its fork", async () => {
     // The route's nearest not-found.tsx is on `children`'s side, below the
     // fork; the slot's branch reaches the one above it, in a folder without a
@@ -223,5 +239,15 @@ describe("App Router metadata without experimental.parallelRouteMetadata", () =>
     expect(new Set(titles(conflict))).toEqual(new Set(["foo slot title"]));
     const lexical = await (await fetch(`${baseUrl}/metadata-selection/lexical`)).text();
     expect(new Set(titles(lexical))).toEqual(new Set(["foo lexical title"]));
+  }, 60_000);
+
+  it("still merges every slot into the head of a page a component's signal renders", async () => {
+    const response = await fetch(`${baseUrl}/signal-not-found/inner`, {
+      headers: { "user-agent": "Twitterbot" },
+    });
+    expect(response.status).toBe(404);
+    const html = await response.text();
+    expect(titles(html)).toContain("signal not found title");
+    expect(metaContent(html, "description")).toBe("signal slot layout description");
   }, 60_000);
 });
