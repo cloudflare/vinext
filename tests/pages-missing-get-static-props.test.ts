@@ -363,6 +363,28 @@ describe("data-method errors on an _error page shadowed by a catch-all redirect"
       "getStaticPaths is only allowed for dynamic SSG pages",
     );
   }, 120_000);
+
+  // An `_error` that inherits next/error's getInitialProps counts as having
+  // none (build/utils.ts `hasCustomGetInitialProps`), so `next build` still
+  // renders it as the static 404, and the render rejects getStaticPaths.
+  it("fails the build for an _error that inherits next/error's getInitialProps", async () => {
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+    const routes = await prerenderFixture(
+      path.resolve(import.meta.dirname, "fixtures/pages-error-extends-next-error"),
+    );
+    const logged = errorLog.mock.calls.map((args) => format(...args)).join("\n");
+    const error = "renderPage returned 500 for /404";
+    expect(routeErrors(routes, "/404")).toEqual([
+      expect.objectContaining({ status: "error", fatal: true, error }),
+    ]);
+    // The render's error reaches the build output through the server's log.
+    expect(logged).toContain(
+      "getStaticPaths is only allowed for dynamic SSG pages and was found on '/_error'.",
+    );
+    const { assertNoFatalPrerenderRoutes } =
+      await import("../packages/vinext/src/build/run-prerender.js");
+    expect(() => assertNoFatalPrerenderRoutes(routes)).toThrow(error);
+  }, 120_000);
 });
 
 // A non-dynamic page with both getStaticProps and getStaticPaths fails
