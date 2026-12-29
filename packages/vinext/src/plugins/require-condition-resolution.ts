@@ -34,7 +34,8 @@ const CONDITIONAL_REQUIRE_SCRIPT_ID_RE = /\.vinext-require\.(?:js|jsx|ts|tsx)$/i
 // their extension and package scope, as for any other dependency file. A
 // target without an extension (`"require": "./main"`), or one Vite would
 // compile (`.jsx`, `.ts`), keeps the import resolution.
-const REAL_REQUIRE_TARGET_RE = /\.(?:[cm]?js|json)$/i;
+// Lowercase only, as both converters match extensions.
+const REAL_REQUIRE_TARGET_RE = /\.(?:[cm]?js|json)$/;
 type LiteralRequire = {
   argument: ESTree.Node;
   /** The whole call expression. */
@@ -140,6 +141,29 @@ function isPackageSpecifier(specifier: string): boolean {
  * `code`, skipping one a local binding shadows.
  */
 export function collectLiteralRequires(code: string, id: string): LiteralRequire[] {
+  return collectLiteralRequireSites(code, id).requires;
+}
+
+// Import and export declarations: the module syntax by which Node's syntax
+// detection, and plugin-rsc's CommonJS transform (through es-module-lexer),
+// read a file without an explicit format as an ES module.
+function isModuleDeclaration(node: ESTree.Node): boolean {
+  return (
+    node.type === "ImportDeclaration" ||
+    node.type === "ExportNamedDeclaration" ||
+    node.type === "ExportDefaultDeclaration" ||
+    node.type === "ExportAllDeclaration"
+  );
+}
+
+/**
+ * {@link collectLiteralRequires}, with whether `code` has module syntax: an
+ * import or export declaration, or `import.meta`.
+ */
+function collectLiteralRequireSites(
+  code: string,
+  id: string,
+): { requires: LiteralRequire[]; hasModuleSyntax: boolean } {
   const lang = scriptParserLanguage(id) ?? "jsx";
   let ast: ESTree.Program;
   try {
@@ -150,12 +174,13 @@ export function collectLiteralRequires(code: string, id: string): LiteralRequire
     try {
       ast = parseProgram(code, { lang, sourceType: "commonjs" });
     } catch {
-      return [];
+      return { requires: [], hasModuleSyntax: false };
     }
   }
 
   const root = ast;
   const requires: LiteralRequire[] = [];
+  let hasModuleSyntax = root.body.some(isModuleDeclaration);
   const rootScope = createAstScope(null);
   collectDirectScopeBindings(root, rootScope);
   collectVarScopeBindings(root, rootScope);
@@ -217,6 +242,8 @@ export function collectLiteralRequires(code: string, id: string): LiteralRequire
       collectBindingNames(node.id, scope.bindings);
     }
 
+    if (node.type === "MetaProperty" && node.meta.name === "import") hasModuleSyntax = true;
+
     if (node.type === "CallExpression") {
       const callee = unwrapExpression(node.callee);
       const args = node.arguments;
@@ -239,7 +266,7 @@ export function collectLiteralRequires(code: string, id: string): LiteralRequire
   }
 
   for (const statement of root.body) visit(statement, rootScope);
-  return requires;
+  return { requires, hasModuleSyntax };
 }
 
 /**
@@ -357,10 +384,14 @@ export function createRequireConditionResolutionPlugin(
         ) {
           return null;
         }
-        const requires = collectLiteralRequires(code, id);
+        const { requires, hasModuleSyntax } = collectLiteralRequireSites(code, id);
         if (requires.length === 0 || !resolveImport || !resolveRequire) return null;
 
         const toRealTarget = rewritesToRealTarget(cleanId, code, this.environment);
+        // A file with module syntax is an ES module to Node and to the
+        // converters there: no converter turns its `require()` calls into
+        // imports, so they stay as they are.
+        if (toRealTarget && hasModuleSyntax) return null;
         const defersErrors = !toRealTarget && defersResolutionErrors(cleanId, this.environment);
         const toleratesErrors = toRealTarget || defersErrors;
         const output = new MagicString(code);

@@ -294,6 +294,7 @@ describe("vinext:require-condition-resolution", () => {
       data: "/app/node_modules/data/data.json",
       extensionless: "/app/node_modules/extensionless/main",
       quoted: '/app/"quoted"/node_modules/quoted/index.cjs',
+      uppercase: "/app/node_modules/uppercase/INDEX.CJS",
     };
     const resolve = vi.fn(async (specifier: string, _importer: string, isRequire: boolean) =>
       isRequire ? targets[specifier] : `/app/node_modules/${specifier}/index.mjs`,
@@ -310,6 +311,7 @@ describe("vinext:require-condition-resolution", () => {
       `const data = require("data");`,
       `const extensionless = require("extensionless");`,
       `const quoted = require("quoted");`,
+      `const uppercase = require("uppercase");`,
     ].join("\n");
 
     const result = await getTransform(plugin)(code, "/app/node_modules/dependency/index.js");
@@ -320,7 +322,34 @@ describe("vinext:require-condition-resolution", () => {
     // writes the literal's value back between double quotes unescaped.
     expect(result?.code).toContain('require("extensionless")');
     expect(result?.code).toContain('require("quoted")');
+    // Both converters match extensions in lowercase only, so an uppercase
+    // one would load unconverted.
+    expect(result?.code).toContain('require("uppercase")');
     expect(result?.code).not.toContain("vinext-require");
+  });
+
+  // Node's syntax detection, and plugin-rsc's CommonJS transform, read a file
+  // with module syntax as an ES module, which no converter handles.
+  it.each([
+    [
+      "an export",
+      `export const library = typeof require === "function" ? require("library") : null;`,
+    ],
+    ["an import", `import "side-effect";\ntry { require("library"); } catch {}`],
+    ["import.meta", `const url = import.meta.url;\ntry { require("library"); } catch {}`],
+  ])("leaves a module with %s alone in modules the caller names", async (_name, code) => {
+    const resolve = vi.fn(async (_specifier: string, _importer: string, isRequire: boolean) => {
+      if (isRequire) throw new Error('Missing "." specifier in "library" package');
+      return "/app/node_modules/library/index.mjs";
+    });
+    const plugin = createPlugin(
+      resolve,
+      () => true,
+      () => true,
+      undefined,
+      () => true,
+    );
+    expect(await getTransform(plugin)(code, "/app/node_modules/dependency/index.js")).toBeNull();
   });
 
   // The converters there hoist a require() inside a function to the module's
