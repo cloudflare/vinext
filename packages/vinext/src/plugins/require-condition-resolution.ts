@@ -151,23 +151,19 @@ export function collectLiteralRequires(code: string, id: string): LiteralRequire
 // only) doesn't count: Vite's TypeScript transform erases it before any
 // CommonJS converter sees the file.
 function isModuleDeclaration(node: ESTree.Node): boolean {
-  switch (node.type) {
-    case "ImportDeclaration":
-      return (
-        node.importKind !== "type" &&
-        (node.specifiers.length === 0 ||
-          node.specifiers.some(
-            (specifier) => specifier.type !== "ImportSpecifier" || specifier.importKind !== "type",
-          ))
-      );
-    case "ExportNamedDeclaration":
-    case "ExportAllDeclaration":
-      return node.exportKind !== "type";
-    case "ExportDefaultDeclaration":
-      return true;
-    default:
-      return false;
+  if (node.type === "ImportDeclaration") {
+    return (
+      node.importKind !== "type" &&
+      (node.specifiers.length === 0 ||
+        node.specifiers.some(
+          (specifier) => specifier.type !== "ImportSpecifier" || specifier.importKind !== "type",
+        ))
+    );
   }
+  if (node.type === "ExportNamedDeclaration" || node.type === "ExportAllDeclaration") {
+    return node.exportKind !== "type";
+  }
+  return node.type === "ExportDefaultDeclaration";
 }
 
 /**
