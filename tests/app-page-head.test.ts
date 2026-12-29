@@ -3848,6 +3848,93 @@ describe("experimental.parallelRouteMetadata convention head", () => {
   });
 });
 
+// With an error convention, Next.js's collectMetadataAndViewport still resolves
+// every layer's static files, the page leaf's included, and a sibling
+// intercept's key path walks only the route's layers down to its fork
+// (lib/metadata/resolve-metadata-parallel.ts).
+describe("experimental.parallelRouteMetadata convention head leaves", () => {
+  type Module = Record<string, unknown>;
+  const slotAt = (slotSegments: string[], layoutModules: Module[]) => ({
+    head: {
+      layoutModules,
+      layoutTreePositions: layoutModules.map(() => 0),
+      pageModule: {},
+      params: {},
+      routeSegments: [],
+      slotPageSegments: [],
+      slotSegments,
+      slotTreePositions: [...layoutModules.map(() => 0), 0],
+    },
+    ownerTreePosition: slotSegments.length - 1,
+  });
+
+  it("counts an explicit `@children` page folder's files as `children`'s definition", () => {
+    const slot = slotAt(["foo", "@slot"], [{ metadata: { description: "slot layout" } }]);
+    const icon = {
+      type: "icon",
+      isDynamic: false,
+      filePath: "/tmp/app/foo/@children/icon.png",
+      routePrefix: "/foo",
+      routeSegments: ["foo", "@children"],
+      childrenFolderHasPage: true,
+      servedUrl: "/foo/icon.png",
+      contentType: "image/png",
+    };
+    const select = (metadataRoutes: (typeof icon)[]) =>
+      selectHttpAccessFallbackHeadBranch<Module>(
+        {
+          boundaryModule: {},
+          boundaryParams: {},
+          boundaryRouteSegments: ["foo"],
+          errorConvention: "not-found",
+          layoutModules: [{}, {}],
+          layoutTreePositions: [0, 1],
+          parallelBranches: [slot],
+          params: {},
+          routeSegments: ["foo"],
+        },
+        { metadataRoutes, resolveConventionAtOrAbove: () => null },
+      );
+
+    expect(select([]).parallelBranches).toEqual([slot]);
+    expect(select([icon]).parallelBranches).toEqual([]);
+  });
+
+  it("keeps only the route's layouts down to a selected sibling intercept's fork", () => {
+    const listLayout: Module = { metadata: { title: "list layout" } };
+    const primary = {
+      head: {
+        layoutModules: [],
+        pageModule: { metadata: { title: "intercepting page" } },
+        params: {},
+        routeSegments: ["feed", "(.)photo"],
+        slotSegments: ["feed", "(.)photo"],
+      },
+      ownerTreePosition: 2,
+    };
+    const side = slotAt(["feed", "@side"], []);
+    const selected = selectHttpAccessFallbackHeadBranch<Module>(
+      {
+        boundaryModule: {},
+        boundaryParams: {},
+        boundaryRouteSegments: [],
+        errorConvention: "not-found",
+        layoutModules: [{}, {}, listLayout],
+        layoutTreePositions: [0, 1, 2],
+        parallelBranches: [side],
+        params: {},
+        primaryParallelBranch: primary,
+        routeSegments: ["feed", "list"],
+      },
+      { metadataRoutes: [], resolveConventionAtOrAbove: () => null },
+    );
+
+    expect(selected.primaryParallelBranch).toBe(primary);
+    expect(selected.parallelBranches).toEqual([]);
+    expect(selected.layoutModules[2]).toBeNull();
+  });
+});
+
 // Next.js's hasStaticMetadataFiles counts the root folder's favicon.ico among
 // its icons (build/webpack/loaders/metadata/discover.ts), so a convention in
 // that folder defines head data through it alone.

@@ -253,7 +253,10 @@ export function resolveAppPageParallelHeadBranches(input: AppPageParallelHeadBra
   };
   const childrenKeyPathLength = routeSegments.length + 1;
   let childrenDefinitionDepth = routeDefinitionDepth(routeSegments.length);
-  if (input.pageModule) {
+  // A convention's head leaves out the page's module, but its loader-tree leaf
+  // still holds its folder's files (collectMetadataAndViewport resolves every
+  // layer's static files whatever the error convention).
+  if (input.pageModule || leafConventionDefinesHead) {
     // A page in an explicit `@children` folder is below its route's segments
     // (`app/foo/@children/page.tsx` is `["foo"]`), and so are that folder's files.
     const childrenFolderDefinesHead = input.metadataRoutes.some(
@@ -1030,7 +1033,18 @@ export function selectHttpAccessFallbackHeadBranch<TModule extends AppPageHeadMo
       : { ...slots[childrenIndex].branch, isBuiltinFallback: false, index: -1 },
     slots.filter((_, index) => index !== childrenIndex),
   );
-  if (selected.index === -1) return { ...options, parallelBranches: [] };
+  if (selected.index === -1) {
+    if (!primary) return { ...options, parallelBranches: [] };
+    // The sibling intercept's branch takes only the route's layouts down to its fork.
+    const primaryForkDepth = (primary.head.slotSegments ?? []).length - 1;
+    return {
+      ...options,
+      layoutModules: options.layoutModules.map((layoutModule, index) =>
+        (options.layoutTreePositions?.[index] ?? 0) <= primaryForkDepth ? layoutModule : null,
+      ),
+      parallelBranches: [],
+    };
+  }
 
   const branch = forkBranches[selected.index];
   const forkDepth = (branch.head.slotSegments ?? []).length - 1;
