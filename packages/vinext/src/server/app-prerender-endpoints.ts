@@ -6,6 +6,7 @@ import {
 } from "./headers.js";
 import { notFoundResponse } from "./http-error-responses.js";
 import {
+  assertPagesStaticPathsBuildUsage,
   callPagesStaticPaths,
   shouldCallPagesStaticPathsForBuild,
 } from "./pages-static-paths-usage.js";
@@ -174,6 +175,19 @@ async function handlePagesStaticPathsEndpoint(
       pattern === "/_error"
         ? findPageRoute([await options.loadPagesErrorPageRoute?.()], pattern)
         : findPageRoute(await options.loadPagesRoutes?.(), pattern);
+    // `checks=build`: only the checks `next build` runs while it collects page
+    // data (build/utils.ts `isPageStatic`), for a page it never renders, such
+    // as a custom `_error` beside a `pages/500`.
+    if (url.searchParams.get("checks") === "build") {
+      if (route?.module) {
+        assertPagesStaticPathsBuildUsage(
+          route.module,
+          patternToNextFormat(route.pattern),
+          route.isDynamic !== false,
+        );
+      }
+      return jsonNullResponse();
+    }
     // Next.js never calls getStaticPaths for a page it refuses to render. When
     // `next build` fails for the page, fail the route's prerender with its
     // error; otherwise the page has no static paths.

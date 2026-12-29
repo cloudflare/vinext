@@ -1095,11 +1095,18 @@ export async function prerenderPages({
     // not call its getStaticPaths again. One check per page, whatever its
     // locales.
     const shadowedPageChecks = new Map<string, Promise<void>>();
-    const assertShadowedPageDataMethods = (pattern: string): Promise<void> => {
-      let check = shadowedPageChecks.get(pattern);
+    // `buildChecksOnly` runs only `next build`'s page-data checks, for a page
+    // it never renders.
+    const assertShadowedPageDataMethods = (
+      pattern: string,
+      buildChecksOnly = false,
+    ): Promise<void> => {
+      const key = buildChecksOnly ? `${pattern}\0build` : pattern;
+      let check = shadowedPageChecks.get(key);
       if (!check) {
         check = (async () => {
           const search = new URLSearchParams({ pattern });
+          if (buildChecksOnly) search.set("checks", "build");
           const res = await fetch(`${baseUrl}/__vinext/prerender/pages-static-paths?${search}`, {
             headers: secretHeaders,
           });
@@ -1110,7 +1117,7 @@ export async function prerenderPages({
             throw error;
           }
         })();
-        shadowedPageChecks.set(pattern, check);
+        shadowedPageChecks.set(key, check);
       }
       return check;
     };
@@ -1696,27 +1703,23 @@ export async function prerenderPages({
     // - when it prerenders `_error` as the static `/500`, which it does without
     //   a `pages/500` (build/index.ts `useDefaultStatic500`), where render.tsx
     //   rejects `getStaticPaths` alone.
-    // The static-paths endpoint runs both checks, and leaves out the `_error`
-    // `next build` doesn't prerender (its own or `_app`'s getInitialProps,
-    // getServerSideProps). Without a custom `/404`, the block above already
+    // The static-paths endpoint runs both checks on the module's own exports,
+    // and leaves out the `_error` `next build` doesn't prerender (its own or
+    // `_app`'s custom getInitialProps, getServerSideProps). With a `pages/500`,
+    // it runs only the first. Without a custom `/404`, the block above already
     // checked `_error`.
     if (errorPageFile !== null && hasCustom404) {
       const hasCustom500 = findRouteFileWithExts(pagesDir, "500", fileMatcher) !== null;
-      // isPageStatic checks the exports before it runs getStaticProps, so a
-      // `revalidate: 0` getStaticProps still counts. `hasStaticPaths` is set
-      // only beside a getStaticProps export, whatever its revalidate.
-      if (!hasCustom500 || classifyPagesRoute(errorPageFile).hasStaticPaths) {
-        try {
-          await assertShadowedPageDataMethods("/_error");
-        } catch (e) {
-          recordRenderError(e);
-          results.push({
-            route: "/_error",
-            status: "error",
-            error: (e as Error).message,
-            ...(e instanceof PrerenderUserFunctionError ? { fatal: true as const } : {}),
-          });
-        }
+      try {
+        await assertShadowedPageDataMethods("/_error", hasCustom500);
+      } catch (e) {
+        recordRenderError(e);
+        results.push({
+          route: "/_error",
+          status: "error",
+          error: (e as Error).message,
+          ...(e instanceof PrerenderUserFunctionError ? { fatal: true as const } : {}),
+        });
       }
     }
     // Close the workers before the final check, so one that exited on its own
