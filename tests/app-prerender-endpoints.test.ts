@@ -18,8 +18,12 @@ type TestPageRoute = {
   pattern: string;
   module?: {
     getStaticPaths?: (opts: { locales: string[]; defaultLocale: string }) => unknown;
+    getStaticProps?: () => unknown;
   };
 };
+
+// A page with getStaticPaths needs getStaticProps, or Next.js refuses it.
+const getStaticProps = () => ({ props: {} });
 
 describe("App prerender endpoint helpers", () => {
   it("composes layout and page generateStaticParams sources top-down", async () => {
@@ -421,7 +425,7 @@ describe("App prerender endpoint helpers", () => {
     }));
     const pageRoutes: TestPageRoute[] = [
       {
-        module: { getStaticPaths },
+        module: { getStaticPaths, getStaticProps },
         pattern: "/posts/:id",
       },
     ];
@@ -446,6 +450,35 @@ describe("App prerender endpoint helpers", () => {
     });
   });
 
+  // `next build` rejects a non-dynamic getStaticProps page with getStaticPaths
+  // in isPageStatic (build/utils.ts), with that check's wording.
+  it("fails a non-dynamic getStaticProps page with getStaticPaths as next build does", async () => {
+    const getStaticPaths = vi.fn(() => ({ fallback: false, paths: [] }));
+    const pageRoutes: Array<TestPageRoute & { isDynamic: boolean }> = [
+      { isDynamic: false, module: { getStaticPaths, getStaticProps }, pattern: "/about" },
+    ];
+
+    const response = await handleAppPrerenderEndpoint(
+      new Request("http://localhost/__vinext/prerender/pages-static-paths?pattern=/about"),
+      {
+        isPrerenderEnabled: () => true,
+        loadPagesRoutes: async () => pageRoutes,
+        pathname: "/__vinext/prerender/pages-static-paths",
+        staticParamsMap: {},
+      },
+    );
+
+    expect(getStaticPaths).not.toHaveBeenCalled();
+    expect(response?.status).toBe(500);
+    await expect(response?.json()).resolves.toEqual(
+      expect.objectContaining({
+        error: expect.stringContaining(
+          "getStaticPaths can only be used with dynamic pages, not '/about'.",
+        ),
+      }),
+    );
+  });
+
   // Next.js reads a present undefined optional catch-all as the root path but
   // a missing one as not provided (build/static-paths/pages.ts and app.ts
   // validateParams), so JSON must not drop the key.
@@ -457,6 +490,7 @@ describe("App prerender endpoint helpers", () => {
             fallback: false,
             paths: ["/posts", { params: { slug: undefined }, locale: "fr" }, { params: {} }],
           }),
+          getStaticProps,
         },
         pattern: "/posts/:slug*",
       },
@@ -555,6 +589,7 @@ describe("App prerender endpoint helpers", () => {
             {
               module: {
                 getStaticPaths: () => ({ fallback: false, paths: [{ params: { slug: value } }] }),
+                getStaticProps,
               },
               pattern: "/posts/:slug",
             },
@@ -594,7 +629,7 @@ describe("App prerender endpoint helpers", () => {
       {
         isPrerenderEnabled: () => true,
         loadPagesRoutes: async () => [
-          { module: { getStaticPaths: () => result }, pattern: "/:slug*" },
+          { module: { getStaticPaths: () => result, getStaticProps }, pattern: "/:slug*" },
         ],
         pathname: "/__vinext/prerender/pages-static-paths",
         staticParamsMap: {},
@@ -698,6 +733,157 @@ describe("App prerender endpoint helpers", () => {
     await expect(pagesResponse?.text()).resolves.toBe("");
   });
 
+  // Next.js refuses to render these pages (render.tsx) and never calls their
+  // getStaticPaths; `next build` fails for them.
+  it("fails a Pages route whose getStaticPaths and getStaticProps don't go together", async () => {
+    const getStaticPaths = vi.fn(() => ({ fallback: false, paths: [] }));
+    const request = (pattern: string) =>
+      handleAppPrerenderEndpoint(
+        new Request(`http://localhost/__vinext/prerender/pages-static-paths?pattern=${pattern}`),
+        {
+          isPrerenderEnabled: () => true,
+          loadPagesRoutes: async () => [
+            { isDynamic: true, module: { getStaticPaths }, pattern: "/:slug" },
+            { isDynamic: true, module: { getStaticProps }, pattern: "/ssg/:id" },
+          ],
+          pathname: "/__vinext/prerender/pages-static-paths",
+          staticParamsMap: {},
+        },
+      );
+
+    const withoutProps = await request("/:slug");
+    expect(withoutProps?.status).toBe(500);
+    await expect(withoutProps?.json()).resolves.toEqual({
+      error:
+        "Error: getStaticPaths was added without a getStaticProps in /[slug]. Without getStaticProps, getStaticPaths does nothing",
+      stack: expect.stringContaining(
+        "Error: getStaticPaths was added without a getStaticProps in /[slug].",
+      ),
+    });
+    expect(getStaticPaths).not.toHaveBeenCalled();
+
+    const withoutPaths = await request("/ssg/:id");
+    expect(withoutPaths?.status).toBe(500);
+    await expect(withoutPaths?.json()).resolves.toEqual({
+      error:
+        "Error: getStaticPaths is required for dynamic SSG pages and is missing for '/ssg/[id]'.\nRead more: https://nextjs.org/docs/messages/invalid-getstaticpaths-value",
+      stack: expect.stringContaining(
+        "Error: getStaticPaths is required for dynamic SSG pages and is missing for '/ssg/[id]'.",
+      ),
+    });
+  });
+
+  // Without a custom /404, `next build` renders `_error` as the static 404
+  // (build/index.ts), so its data methods are checked like a page's. `_error`
+  // isn't routable, so it comes from its own loader, not the page routes.
+  it("checks the `_error` page from its own loader", async () => {
+    const getStaticPaths = vi.fn(() => ({ fallback: false, paths: [] }));
+    const response = await handleAppPrerenderEndpoint(
+      new Request("http://localhost/__vinext/prerender/pages-static-paths?pattern=/_error"),
+      {
+        isPrerenderEnabled: () => true,
+        loadPagesErrorPageRoute: async () => ({
+          isDynamic: false,
+          module: { getStaticPaths },
+          pattern: "/_error",
+        }),
+        loadPagesRoutes: async () => [],
+        pathname: "/__vinext/prerender/pages-static-paths",
+        staticParamsMap: {},
+      },
+    );
+
+    expect(response?.status).toBe(500);
+    await expect(response?.json()).resolves.toMatchObject({
+      error:
+        "Error: getStaticPaths is only allowed for dynamic SSG pages and was found on '/_error'.\nRead more: https://nextjs.org/docs/messages/non-dynamic-getstaticpaths-usage",
+    });
+    expect(getStaticPaths).not.toHaveBeenCalled();
+  });
+
+  // `next build` doesn't prerender an edge page, or a page with getInitialProps
+  // of its own or a custom `_app`'s (build/index.ts), so getStaticPaths without
+  // getStaticProps builds there: only a request for the page throws.
+  it("leaves a Pages route without getStaticProps to runtime where next build doesn't prerender it", async () => {
+    const getStaticPaths = vi.fn(() => ({ fallback: false, paths: [] }));
+    class BaseApp {
+      static getInitialProps = () => ({});
+      static origGetInitialProps = BaseApp.getInitialProps;
+    }
+    class InheritingApp extends BaseApp {}
+    class CustomApp extends BaseApp {
+      static override getInitialProps = () => ({ pageProps: {} });
+    }
+    const Page = Object.assign(() => null, { getInitialProps: () => ({}) });
+    // `next build` tests these exports for truthiness (build/utils.ts).
+    const PageWithValue = Object.assign(() => null, { getInitialProps: {} });
+    const AppWithValue = Object.assign(() => null, { getInitialProps: {} });
+    const request = (pattern: string, appComponent: unknown = null) =>
+      handleAppPrerenderEndpoint(
+        new Request(`http://localhost/__vinext/prerender/pages-static-paths?pattern=${pattern}`),
+        {
+          isPrerenderEnabled: () => true,
+          loadPagesAppComponent: async () => appComponent,
+          loadPagesRoutes: async () => [
+            { isDynamic: true, module: { getStaticPaths }, pattern: "/:slug" },
+            {
+              isDynamic: true,
+              module: { config: { runtime: "experimental-edge" }, getStaticPaths },
+              pattern: "/edge/:slug",
+            },
+            {
+              isDynamic: true,
+              module: { default: Page, getStaticPaths },
+              pattern: "/initial-props/:slug",
+            },
+            {
+              isDynamic: true,
+              module: { config: { runtime: "experimental-edge" }, getStaticProps },
+              pattern: "/edge-ssg/:id",
+            },
+            {
+              isDynamic: true,
+              module: { getServerSideProps: {}, getStaticPaths },
+              pattern: "/server-value/:slug",
+            },
+            {
+              isDynamic: true,
+              module: { default: PageWithValue, getStaticPaths },
+              pattern: "/initial-props-value/:slug",
+            },
+            {
+              isDynamic: true,
+              // Next.js counts any truthy export (build/utils.ts `!!getStaticProps`).
+              module: { config: { runtime: "experimental-edge" }, getStaticProps: {} },
+              pattern: "/edge-ssg-value/:id",
+            },
+          ],
+          pathname: "/__vinext/prerender/pages-static-paths",
+          staticParamsMap: {},
+        },
+      );
+
+    for (const [pattern, appComponent] of [
+      ["/edge/:slug", null],
+      ["/initial-props/:slug", null],
+      ["/:slug", CustomApp],
+      ["/server-value/:slug", null],
+      ["/initial-props-value/:slug", null],
+      ["/:slug", AppWithValue],
+    ] as const) {
+      const response = await request(pattern, appComponent);
+      expect(response?.status).toBe(204);
+      await expect(response?.text()).resolves.toBe("");
+    }
+    expect(getStaticPaths).not.toHaveBeenCalled();
+
+    // An `_app` inheriting App.getInitialProps doesn't count, and the edge
+    // runtime doesn't exempt a getStaticProps page (build/utils.ts).
+    expect((await request("/:slug", InheritingApp))?.status).toBe(500);
+    expect((await request("/edge-ssg/:id"))?.status).toBe(500);
+    expect((await request("/edge-ssg-value/:id"))?.status).toBe(500);
+  });
+
   it("returns no content when a lazy App route resolves without a generator", async () => {
     const response = await handleAppPrerenderEndpoint(
       new Request("http://localhost/__vinext/prerender/static-params?pattern=/dynamic/:slug"),
@@ -725,6 +911,56 @@ describe("App prerender endpoint helpers", () => {
 
     expect(response?.status).toBe(204);
     await expect(response?.text()).resolves.toBe("");
+  });
+
+  // Every runtime's Pages build, the Node production server's included,
+  // answers getStaticPaths requests here.
+  it("checks each Pages route on its own and sends a thrown getStaticPaths as the JSON error", async () => {
+    const pathname = "/__vinext/prerender/pages-static-paths";
+    const getStaticPaths = vi.fn(() => ({ fallback: false, paths: [] }));
+    const pageRoutes = [
+      // A malformed entry doesn't hide the routes after it.
+      { pattern: "/broken/:id", module: "not a module" },
+      { pattern: "/posts/:id", module: { getStaticPaths, getStaticProps } },
+      {
+        pattern: "/throws/:id",
+        module: {
+          getStaticPaths: () => {
+            throw new Error("boom from getStaticPaths");
+          },
+          getStaticProps,
+        },
+      },
+    ];
+    const request = (query: string) =>
+      handleAppPrerenderEndpoint(new Request(`http://localhost${pathname}${query}`), {
+        isPrerenderEnabled: () => true,
+        loadPagesRoutes: async () => pageRoutes,
+        pathname,
+        staticParamsMap: {},
+      });
+
+    const found = await request(`?pattern=/posts/:id&locales=${encodeURIComponent('["en",1]')}`);
+    expect(found?.status).toBe(200);
+    expect(found?.headers.get("cache-control")).toBe("no-store");
+    // Only the string locales reach getStaticPaths.
+    expect(getStaticPaths).toHaveBeenCalledWith({ defaultLocale: "", locales: ["en"] });
+
+    const broken = await request("?pattern=/broken/:id");
+    expect(broken?.status).toBe(204);
+
+    const missingPattern = await request("");
+    expect(missingPattern?.status).toBe(400);
+    expect(missingPattern?.headers.get("cache-control")).toBe("no-store");
+    await expect(missingPattern?.text()).resolves.toBe("missing pattern");
+
+    const thrown = await request("?pattern=/throws/:id");
+    expect(thrown?.status).toBe(500);
+    expect(thrown?.headers.get("content-type")).toBe("application/json");
+    await expect(thrown?.json()).resolves.toEqual({
+      error: "Error: boom from getStaticPaths",
+      stack: expect.stringMatching(/^Error: boom from getStaticPaths\n\s+at /),
+    });
   });
 
   it("returns explicit endpoint errors for missing query fields and thrown user functions", async () => {

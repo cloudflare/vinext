@@ -37,6 +37,7 @@ import {
   getFetchCacheState as _getState,
   resetFallbackFetchCacheState as _resetFallbackState,
   type FetchCacheMode,
+  type BufferedFetchResponse,
   type FetchDedupeEntry,
 } from "./fetch-cache-state.js";
 import {
@@ -49,6 +50,7 @@ import {
   _hasPendingRevalidatedTag,
   _isOnDemandRevalidate,
   _setRequestScopedCacheLife,
+  shouldRefreshStaleFetchFirst,
 } from "./cache-request-state.js";
 import { getRequestExecutionContext } from "./request-context.js";
 import {
@@ -977,13 +979,6 @@ function lowerCurrentFetchRevalidate(revalidateSeconds: number): void {
   }
 }
 
-// Like Next.js's patch-fetch (`willConsumerServerCache`), a stale entry read in
-// a "use cache" or unstable_cache scope is refetched first, even in a dynamic
-// request, so that scope doesn't store the stale response and extend its life.
-function shouldRefreshStaleFetchInForeground(): boolean {
-  return _getState().refreshStaleFetchesInForeground || isInsideAnyCacheScope();
-}
-
 async function buildFetchCacheValue(
   response: Response,
   tags: string[],
@@ -1127,10 +1122,6 @@ export function setCurrentForceDynamicFetchDefault(enabled: boolean): void {
 /** Mark the current Pages Router render as a preview/draft render. */
 export function setCurrentFetchDraftMode(enabled: boolean): void {
   _getState().isDraftMode = enabled;
-}
-
-export function setRefreshStaleFetchesInForeground(enabled: boolean): void {
-  _getState().refreshStaleFetchesInForeground = enabled;
 }
 
 function isNoStoreFetch(
@@ -1330,6 +1321,117 @@ function cloneDedupeResponse(response: Response): [Response, Response] {
 
   const [body1, body2] = response.body.tee();
   return [buildDedupeClone(body1, response), buildDedupeClone(body2, response)];
+}
+
+/** Carries a shared foreground refresh's origin error past the cache-read fallback. */
+class SharedFetchRefreshError extends Error {
+  constructor(cause: unknown) {
+    super("[vinext] fetch cache foreground refresh failed", { cause });
+  }
+}
+
+// Like Next.js's patch-fetch, whose stale revalidation (`doOriginalFetch(true)`)
+// doesn't pass the caller's `signal` through: the refresh is shared by every
+// reader of the key, so no single reader's abort may cancel it. The request is
+// built once from the whole effective init (method, body and the rest), and
+// each attempt (the refresh and its retry) sends a clone of it, so a body is
+// sent again. An init body replaces a Request input's without reading it. A
+// reader that joins a refresh builds none.
+function createUnsignaledFetch(
+  input: string | URL | Request,
+  init: RequestInit | undefined,
+): () => Promise<Response> {
+  let request: Request | undefined;
+  return () => {
+    request ??= new Request(input, { ...toRuntimeFetchInit(init), signal: null });
+    return dedupeFetch(request.clone(), undefined);
+  };
+}
+
+async function bufferFetchResponse(response: Response): Promise<BufferedFetchResponse> {
+  return {
+    body: response.body === null ? null : await response.arrayBuffer(),
+    headers: [...response.headers],
+    status: response.status,
+    statusText: response.statusText,
+    url: response.url,
+  };
+}
+
+// Like Next.js's patch-fetch, a reader that joins a refresh gets a plain
+// Response of the buffered copy, with no `url` or `redirected`. The cache write
+// gets the origin's URL, which it stores.
+function responseFromBuffer(buffered: BufferedFetchResponse, withUrl = false): Response {
+  const response = new Response(buffered.body === null ? null : buffered.body.slice(0), {
+    headers: buffered.headers,
+    status: buffered.status,
+    statusText: buffered.statusText,
+  });
+  if (withUrl) {
+    Object.defineProperty(response, "url", {
+      value: buffered.url,
+      configurable: true,
+      enumerable: true,
+      writable: false,
+    });
+  }
+  return response;
+}
+
+/**
+ * Refresh a stale fetch entry in the foreground, sharing the refresh with
+ * concurrent reads of the key in the same request through `pendingRefreshes`.
+ *
+ * Ported from Next.js's patch-fetch, which keeps the refresh in
+ * `workStore.pendingRevalidates[cacheKey]` until its buffered copy is ready.
+ * The refresh includes its retry: a refresh whose origin request fails tries
+ * once more, and only then rejects every reader with the origin's error. The
+ * reader that starts it gets a streamed clone of the origin response (the
+ * origin response itself when it has no body), and a buffered copy serves the
+ * other readers and the cache write.
+ */
+function refreshStaleFetchInForeground(
+  pendingRefreshes: Map<string, Promise<BufferedFetchResponse>>,
+  cacheKey: string,
+  fetchFresh: () => Promise<Response>,
+  write: (fresh: Response) => Promise<void>,
+): Promise<Response> {
+  const pending = pendingRefreshes.get(cacheKey);
+  if (pending) return pending.then((buffered) => responseFromBuffer(buffered));
+
+  const fresh = fetchFresh()
+    .catch((err: unknown) => {
+      console.error("[vinext] fetch cache foreground refresh failed, retrying:", err);
+      return fetchFresh();
+    })
+    .then((origin) => {
+      // Like Next.js's cloneResponse, a response without a body is shared as
+      // is: there is no stream to disturb, and the reader keeps the origin's
+      // own metadata (such as `type`).
+      const [response, copy] = origin.body ? cloneDedupeResponse(origin) : [origin, origin];
+      return { response, copy };
+    });
+  const buffered = fresh
+    .then(({ copy }) => bufferFetchResponse(copy))
+    .finally(() => {
+      if (pendingRefreshes.get(cacheKey) === buffered) pendingRefreshes.delete(cacheKey);
+    });
+  // Its readers handle a rejection.
+  buffered.catch(_noop);
+  pendingRefreshes.set(cacheKey, buffered);
+
+  // No reader waits for the cache write; the request's waitUntil keeps it
+  // alive, as on a miss. A failed write keeps the fresh response.
+  const written = buffered.then(
+    (value) =>
+      write(responseFromBuffer(value, true)).catch((err) => {
+        console.error("[vinext] fetch cache write error:", err);
+      }),
+    _noop,
+  );
+  getRequestExecutionContext()?.waitUntil(written);
+
+  return fresh.then(({ response }) => response);
 }
 
 function buildCachedFetchResponse(
@@ -1750,20 +1852,28 @@ function createPatchedFetch(): typeof globalThis.fetch {
         return recordFetchOutcome(buildCachedFetchResponse(cachedData, input), "hit", cacheReason);
       }
 
-      // Stale entry — we could do stale-while-revalidate here, but for fetch()
-      // the simpler approach is to just re-fetch (the page-level ISR handles SWR).
-      // However, if we have a stale entry, return it and trigger background refetch.
+      // Stale entry: an App Router render that persists its output (ISR
+      // regeneration) or a cache scope refetches it first; anything else
+      // returns it and refetches in the background.
       if (cached?.value && cached.value.kind === "FETCH" && cached.cacheState === "stale") {
         staleEntry = cached;
-        if (shouldRefreshStaleFetchInForeground()) {
-          const freshResponse = await dedupeFetch(input, fetchInit);
-          // A failed write keeps the fresh response rather than fetching again.
-          await writeFetchCacheResponse(handler, cacheKey, freshResponse, tags, revalidateSeconds, {
-            staleEntry: cached,
-          }).catch((err) => {
-            console.error("[vinext] fetch cache write error:", err);
+        if (shouldRefreshStaleFetchFirst()) {
+          // Concurrent reads of this stale entry in the request share one
+          // refresh.
+          const staleForWrite = cached;
+          const response = await refreshStaleFetchInForeground(
+            _getState().pendingForegroundFetchRefreshes,
+            cacheKey,
+            createUnsignaledFetch(input, fetchInit),
+            (fresh) =>
+              writeFetchCacheResponse(handler, cacheKey, fresh, tags, revalidateSeconds, {
+                cloneForReturn: false,
+                staleEntry: staleForWrite,
+              }),
+          ).catch((err: unknown) => {
+            throw new SharedFetchRefreshError(err);
           });
-          return recordFetchOutcome(freshResponse, "miss", cacheReason);
+          return recordFetchOutcome(response, "miss", cacheReason);
         }
 
         const staleData = cached.value.data;
@@ -1817,6 +1927,9 @@ function createPatchedFetch(): typeof globalThis.fetch {
         return recordFetchOutcome(buildCachedFetchResponse(staleData, input), "hit", cacheReason);
       }
     } catch (cacheErr) {
+      // A failed shared refresh already retried: its readers get the origin's
+      // error instead of each fetching again.
+      if (cacheErr instanceof SharedFetchRefreshError) throw cacheErr.cause;
       // Cache read failed — fall through to network
       console.error("[vinext] fetch cache read error:", cacheErr);
     }
@@ -1933,8 +2046,8 @@ export async function runWithFetchCache<T>(fn: () => Promise<T>): Promise<T> {
       uCtx.currentFetchSoftTags = [];
       uCtx.dynamicFetchUrls = new Set<string>();
       uCtx.uncachedFetchUrls = new Set<string>();
-      uCtx.refreshStaleFetchesInForeground = false;
       uCtx.isFetchDedupeActive = true;
+      uCtx.pendingForegroundFetchRefreshes = new Map();
       uCtx.currentFetchDedupeEntries = new Map();
       uCtx.nextFetchId = 1;
     }, fn);
@@ -1949,8 +2062,8 @@ export async function runWithFetchCache<T>(fn: () => Promise<T>): Promise<T> {
       isDraftMode: false,
       dynamicFetchUrls: new Set<string>(),
       uncachedFetchUrls: new Set<string>(),
-      refreshStaleFetchesInForeground: false,
       isFetchDedupeActive: true,
+      pendingForegroundFetchRefreshes: new Map(),
       currentFetchDedupeEntries: new Map(),
       nextFetchId: 1,
     },

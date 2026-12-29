@@ -150,6 +150,9 @@ export default async function rscHandler(request, _ctx, dispatchResponseStage, _
   if (new URL(request.url).pathname === "/page.png") {
     return dispatchResponseStage(request, { kind: "page" }, {});
   }
+  if (new URL(request.url).pathname === "/missing.png") {
+    return dispatchResponseStage(request, { kind: "app-not-found" }, {});
+  }
   if (new URL(request.url).pathname === "/public-signal") {
     const { createStaticFileSignal } = await import(${JSON.stringify(STATIC_FILE_SIGNAL_MODULE)});
     return createStaticFileSignal("/visible.txt", {});
@@ -712,10 +715,19 @@ describe("App Router Production server worker entry compatibility", () => {
           request: Request,
           env: unknown,
           ctx: undefined,
-          dispatchResponseStage: () => Promise<Response>,
+          dispatchResponseStage: (
+            request: Request,
+            props: { kind: string },
+            options: unknown,
+          ) => Promise<Response>,
         ): Promise<Response>;
       };
-      const dispatchResponseStage = vi.fn(async () => new Response("page"));
+      const dispatchResponseStage = vi.fn(
+        async (_request: Request, props: { kind: string }, _options: unknown) =>
+          props.kind === "app-not-found"
+            ? new Response("not found", { status: 404 })
+            : new Response("page"),
+      );
       const requestImage = (source: string) =>
         entry.handleRequestStage(
           new Request(
@@ -727,9 +739,10 @@ describe("App Router Production server worker entry compatibility", () => {
           dispatchResponseStage,
         );
 
+      // Next.js keeps the status the source's internal response answered with.
       const denied = await requestImage("/members.png");
-      expect(denied.status).toBe(400);
-      expect(await denied.text()).toBe("The requested resource isn't a valid image.");
+      expect(denied.status).toBe(403);
+      expect(await denied.text()).toBe('"url" parameter is valid but internal response is invalid');
       expect(sourceRequests).toHaveLength(1);
       expect(sourceRequests[0].method).toBe("GET");
       expect(sourceRequests[0].headers.has("cookie")).toBe(false);
@@ -741,9 +754,27 @@ describe("App Router Production server worker entry compatibility", () => {
       expect(admitted.headers.get("x-middleware-image")).toBe("admitted");
       expect(fetchAsset).toHaveBeenCalledOnce();
 
-      // A source is served only as a public file; it never renders a page.
-      expect((await requestImage("/page.png")).status).toBe(400);
-      expect(dispatchResponseStage).not.toHaveBeenCalled();
+      // A source a route serves renders in the response stage, like a direct
+      // request (Next.js: test/e2e/og-api/index.test.ts). This one's body is
+      // not an image, which Next.js' imageOptimizerTransform refuses as no
+      // valid image.
+      const page = await requestImage("/page.png");
+      expect(page.status).toBe(400);
+      expect(await page.text()).toBe("The requested resource isn't a valid image.");
+      expect(dispatchResponseStage).toHaveBeenCalledOnce();
+      const [pageRequest] = dispatchResponseStage.mock.calls[0] as unknown as [Request];
+      expect(new URL(pageRequest.url).pathname).toBe("/page.png");
+      expect(pageRequest.headers.has("cookie")).toBe(false);
+      // A miss keeps the 404 its not-found page answers with.
+      const missing = await requestImage("/missing.png");
+      expect(missing.status).toBe(404);
+      expect(await missing.text()).toBe(
+        '"url" parameter is valid but internal response is invalid',
+      );
+      expect(dispatchResponseStage.mock.calls.map(([, props]) => props.kind)).toEqual([
+        "page",
+        "app-not-found",
+      ]);
       expect(fetchAsset).toHaveBeenCalledOnce();
 
       // A probe of a route that resolves to the image endpoint still receives
@@ -1115,12 +1146,15 @@ export default {
       expect(image.headers.getSetCookie()).toEqual(["mw=1"]);
       await expect(image.text()).resolves.toBe("/open.png");
 
+      // Next.js keeps the status the source's internal response answered with.
       const denied = await get("/protected/private.png");
-      expect(denied.status).toBe(400);
+      expect(denied.status).toBe(403);
       expect(denied.headers.get("x-mw")).toBe("1");
       // Only an image replaces the Content-Type middleware or config set.
       expect(denied.headers.get("content-type")).toBe("text/plain");
-      await expect(denied.text()).resolves.toBe("The requested resource isn't a valid image.");
+      await expect(denied.text()).resolves.toBe(
+        '"url" parameter is valid but internal response is invalid',
+      );
       expect(fetchedAssets).toEqual(["/open.png"]);
     } finally {
       setImageOptimizer(null);

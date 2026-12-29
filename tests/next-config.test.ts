@@ -15,6 +15,9 @@ import {
   type ResolvedNextConfig,
 } from "../packages/vinext/src/config/next-config.js";
 import { parseCacheLifeProfiles } from "../packages/vinext/src/utils/cache-life-profiles.js";
+import { EMPTY_ALIAS_TARGET } from "../packages/vinext/src/plugins/resolve-alias-false.js";
+import type vinext from "../packages/vinext/src/index.js";
+import type { NextConfig as VinextNextConfig } from "../packages/vinext/src/index.js";
 import {
   PHASE_PRODUCTION_BUILD,
   PHASE_DEVELOPMENT_SERVER,
@@ -1378,6 +1381,39 @@ describe("resolveNextConfig image patterns", () => {
       ),
     ).rejects.toThrow("at most 25 entries");
   });
+
+  // Next.js validates images.maximumRedirects as
+  // `z.number().int().min(0).max(20).optional()` (packages/next/src/server/config-schema.ts),
+  // and an `images` schema error is fatal (normalizeNextConfigZodErrors in
+  // packages/next/src/server/config.ts).
+  it("keeps a valid images.maximumRedirects and rejects any other value", async () => {
+    for (const value of [0, 3, 20]) {
+      const config = await resolveNextConfig(
+        { images: { maximumRedirects: value } },
+        "/tmp/project",
+      );
+      expect(config.images?.maximumRedirects).toBe(value);
+    }
+    const unset = await resolveNextConfig({ images: { qualities: [75] } }, "/tmp/project");
+    expect(unset.images?.maximumRedirects).toBeUndefined();
+
+    for (const [value, received] of [
+      ["invalid", "string"],
+      [null, "null"],
+      [Number.NaN, "NaN"],
+      [Number.POSITIVE_INFINITY, "Infinity"],
+      [-1, "-1"],
+      [1.5, "1.5"],
+      [21, "21"],
+    ] as const) {
+      await expect(
+        resolveNextConfig({ images: { maximumRedirects: value as never } }, "/tmp/project"),
+        String(value),
+      ).rejects.toThrow(
+        `Specified images.maximumRedirects should be an integer from 0 to 20, received ${received}.`,
+      );
+    }
+  });
 });
 
 describe("resolveNextConfig alias extraction", () => {
@@ -1928,6 +1964,78 @@ module.exports = function withManifest(config = {}) {
     expect(config.aliases["preact/compat"]).toBe("react");
   });
 
+  // Ported from Next.js: test/e2e/app-dir/turbopack-resolve-alias-false/next.config.js
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/turbopack-resolve-alias-false/next.config.js
+  // A `false` alias resolves the specifier to an empty module (Turbopack
+  // `ImportMapping::Empty`). tests/resolve-alias-false.test.ts covers the imports.
+  it("maps turbopack aliases set to false to the empty alias module", async () => {
+    tmpDir = makeTempDir();
+    fs.writeFileSync(
+      path.join(tmpDir, "next.config.mjs"),
+      `export default {
+        experimental: { turbo: { resolveAlias: { "legacy-lib": false } } },
+        turbopack: { resolveAlias: { "some-lib": false, "other-lib": "./other.ts" } }
+      };`,
+    );
+
+    const rawConfig = await loadNextConfig(tmpDir);
+    const config = await resolveNextConfig(rawConfig, tmpDir);
+
+    expect(config.aliases["some-lib"]).toBe(EMPTY_ALIAS_TARGET);
+    expect(config.aliases["legacy-lib"]).toBe(EMPTY_ALIAS_TARGET);
+    expect(config.aliases["other-lib"]).toBe(canonical(tmpDir, "other.ts"));
+  });
+
+  it("maps webpack aliases set to false to the empty alias module", async () => {
+    tmpDir = makeTempDir();
+    fs.writeFileSync(
+      path.join(tmpDir, "next.config.js"),
+      `module.exports = {
+        webpack(config, { isServer, nextRuntime }) {
+          config.resolve = config.resolve || {};
+          config.resolve.alias = config.resolve.alias || {};
+          config.resolve.alias["some-lib"] = false;
+          config.resolve.alias[isServer ? "server-lib" : "client-lib"] = false;
+          if (nextRuntime !== "edge") config.resolve.alias["not-edge-lib"] = false;
+          if (nextRuntime === "edge") config.resolve.alias["edge-lib"] = false;
+          return config;
+        }
+      };`,
+    );
+
+    const rawConfig = await loadNextConfig(tmpDir);
+    const config = await resolveNextConfig(rawConfig, tmpDir);
+
+    expect(config.aliases["some-lib"]).toBe(EMPTY_ALIAS_TARGET);
+    // A key set to `false` for only some of the client, Node.js server and
+    // Edge server compilers is ignored.
+    expect(config.aliases).not.toHaveProperty("client-lib");
+    expect(config.aliases).not.toHaveProperty("server-lib");
+    expect(config.aliases).not.toHaveProperty("not-edge-lib");
+    expect(config.aliases).not.toHaveProperty("edge-lib");
+  });
+
+  it("drops webpack false aliases when the Edge server probe throws", async () => {
+    tmpDir = makeTempDir();
+
+    const runtimes: unknown[] = [];
+    const rawConfig = {
+      webpack: (webpackConfig: any, options: any) => {
+        runtimes.push(options.nextRuntime);
+        if (options.nextRuntime === "edge") throw new Error("edge only");
+        webpackConfig.resolve.alias["some-lib"] = false;
+        webpackConfig.resolve.alias["wrapped/config"] = "./config/request.ts";
+        return webpackConfig;
+      },
+    };
+
+    const config = await resolveNextConfig(rawConfig, tmpDir);
+
+    expect(runtimes).toEqual([undefined, "nodejs", "edge"]);
+    expect(config.aliases).not.toHaveProperty("some-lib");
+    expect(config.aliases["wrapped/config"]).toBe(canonical(tmpDir, "config/request.ts"));
+  });
+
   it("does not attribute turbopack aliases to webpack support warnings", async () => {
     tmpDir = makeTempDir();
 
@@ -2005,6 +2113,43 @@ module.exports = function withManifest(config = {}) {
     } finally {
       if (previous === undefined) delete process.env.VINEXT_ISSUE_1500_LOADER_RAN;
       else process.env.VINEXT_ISSUE_1500_LOADER_RAN = previous;
+    }
+  });
+
+  it("probes every webpack compiler before invoking loader side effects", async () => {
+    // Next.js builds the client, Node.js and Edge server webpack configs
+    // together, before any loader runs, so no invocation of the hook sees a
+    // loader's `process.env` mutation.
+    tmpDir = makeTempDir();
+
+    const previous = process.env.VINEXT_PROBE_ORDER_LOADER_RAN;
+    delete process.env.VINEXT_PROBE_ORDER_LOADER_RAN;
+    try {
+      const rawConfig = {
+        webpack: (webpackConfig: any) => {
+          if (process.env.VINEXT_PROBE_ORDER_LOADER_RAN !== "yes") {
+            webpackConfig.resolve.alias["some-lib"] = false;
+          }
+          webpackConfig.module.rules.push({
+            test: /\.svg$/,
+            use: [
+              (source: string) => {
+                process.env.VINEXT_PROBE_ORDER_LOADER_RAN = "yes";
+                return source;
+              },
+            ],
+          });
+          return webpackConfig;
+        },
+      };
+
+      const config = await resolveNextConfig(rawConfig, tmpDir);
+
+      expect(process.env.VINEXT_PROBE_ORDER_LOADER_RAN).toBe("yes");
+      expect(config.aliases["some-lib"]).toBe(EMPTY_ALIAS_TARGET);
+    } finally {
+      if (previous === undefined) delete process.env.VINEXT_PROBE_ORDER_LOADER_RAN;
+      else process.env.VINEXT_PROBE_ORDER_LOADER_RAN = previous;
     }
   });
 
@@ -3070,6 +3215,125 @@ describe("resolveNextConfig expireTime", () => {
   });
 });
 
+// Ported from Next.js: packages/next/src/server/config.ts, which defaults an
+// unset `experimental.useCacheTimeout` to 90% of `staticPageGenerationTimeout`
+// (default 60).
+describe("resolveNextConfig use cache timeouts", () => {
+  it("defaults to 60s and 90% of it", async () => {
+    for (const config of [null, {}]) {
+      const resolved = await resolveNextConfig(config);
+      expect(resolved.staticPageGenerationTimeout).toBe(60);
+      expect(resolved.useCacheTimeout).toBe(54);
+    }
+  });
+
+  it("derives useCacheTimeout from a configured staticPageGenerationTimeout", async () => {
+    const resolved = await resolveNextConfig({ staticPageGenerationTimeout: 10 });
+    expect(resolved.staticPageGenerationTimeout).toBe(10);
+    expect(resolved.useCacheTimeout).toBe(9);
+  });
+
+  it("keeps a configured useCacheTimeout as is", async () => {
+    const resolved = await resolveNextConfig({
+      staticPageGenerationTimeout: 10,
+      experimental: { useCacheTimeout: 60 },
+    });
+    expect(resolved.staticPageGenerationTimeout).toBe(10);
+    expect(resolved.useCacheTimeout).toBe(60);
+  });
+
+  // Next.js's config schema only warns about these, and server/config.ts
+  // derives useCacheTimeout only when it is undefined.
+  it("keeps zero and negative configured values as is", async () => {
+    const zero = await resolveNextConfig({ staticPageGenerationTimeout: 0 });
+    expect(zero.staticPageGenerationTimeout).toBe(0);
+    expect(zero.useCacheTimeout).toBe(0);
+
+    const negative = await resolveNextConfig({
+      staticPageGenerationTimeout: 10,
+      experimental: { useCacheTimeout: -1 },
+    });
+    expect(negative.staticPageGenerationTimeout).toBe(10);
+    expect(negative.useCacheTimeout).toBe(-1);
+  });
+
+  // `z.number()` and `z.number().positive()` accept `Infinity`.
+  it("keeps Infinity as is", async () => {
+    const derived = await resolveNextConfig({ staticPageGenerationTimeout: Infinity });
+    expect(derived.staticPageGenerationTimeout).toBe(Infinity);
+    expect(derived.useCacheTimeout).toBe(Infinity);
+
+    const explicit = await resolveNextConfig({ experimental: { useCacheTimeout: Infinity } });
+    expect(explicit.staticPageGenerationTimeout).toBe(60);
+    expect(explicit.useCacheTimeout).toBe(Infinity);
+  });
+
+  // Next.js's schema only warns about NaN, and server/config.ts derives
+  // `useCacheTimeout` only when it is unset, so NaN reaches the timer.
+  it("keeps a configured NaN, which Next.js's schema only warns about", async () => {
+    const resolved = await resolveNextConfig({
+      staticPageGenerationTimeout: NaN,
+      experimental: { useCacheTimeout: NaN },
+    });
+    expect(resolved.staticPageGenerationTimeout).toBeNaN();
+    expect(resolved.useCacheTimeout).toBeNaN();
+
+    const derived = await resolveNextConfig({ staticPageGenerationTimeout: NaN });
+    expect(derived.useCacheTimeout).toBeNaN();
+  });
+
+  // Next.js keeps a non-number its schema only warns about, and its timer
+  // arithmetic coerces it. Its defaults apply to `undefined` and `null` only.
+  it("coerces a configured non-number and treats null as unset", async () => {
+    const strings = await resolveNextConfig({
+      staticPageGenerationTimeout: "0",
+      experimental: { useCacheTimeout: "0" },
+    } as unknown as Parameters<typeof resolveNextConfig>[0]);
+    expect(strings.staticPageGenerationTimeout).toBe(0);
+    expect(strings.useCacheTimeout).toBe(0);
+
+    const derived = await resolveNextConfig({
+      staticPageGenerationTimeout: "10",
+    } as unknown as Parameters<typeof resolveNextConfig>[0]);
+    expect(derived.useCacheTimeout).toBe(9);
+
+    const unset = await resolveNextConfig({
+      staticPageGenerationTimeout: null,
+      experimental: { useCacheTimeout: null },
+    } as unknown as Parameters<typeof resolveNextConfig>[0]);
+    expect(unset.staticPageGenerationTimeout).toBe(60);
+    expect(unset.useCacheTimeout).toBe(54);
+  });
+
+  // Next.js's `defaultConfig` (config-shared.ts) has
+  // `staticPageGenerationTimeout: 60`, which a function-form config receives.
+  it("passes the staticPageGenerationTimeout default to a function-form config", async () => {
+    const config = await loadNextConfig(
+      path.join(import.meta.dirname, "fixtures/next-config-function-default-timeout"),
+      PHASE_PRODUCTION_BUILD,
+    );
+    expect(config?.staticPageGenerationTimeout).toBe(120);
+    const resolved = await resolveNextConfig(config);
+    expect(resolved.staticPageGenerationTimeout).toBe(120);
+    expect(resolved.useCacheTimeout).toBe(108);
+  });
+
+  it("types experimental.useCacheTimeout as seconds in vinext's NextConfig", () => {
+    const config: VinextNextConfig = { experimental: { useCacheTimeout: 30 } };
+    // @ts-expect-error useCacheTimeout is a number of seconds.
+    const invalid: VinextNextConfig = { experimental: { useCacheTimeout: "30" } };
+    // The plugin's inline `nextConfig` takes the same type.
+    const inline: NonNullable<Parameters<typeof vinext>[0]>["nextConfig"] = {
+      experimental: { useCacheTimeout: 30 },
+    };
+    const invalidInline: NonNullable<Parameters<typeof vinext>[0]>["nextConfig"] = {
+      // @ts-expect-error useCacheTimeout is a number of seconds.
+      experimental: { useCacheTimeout: "30" },
+    };
+    expect([config, invalid, inline, invalidInline]).toHaveLength(4);
+  });
+});
+
 describe("resolveNextConfig reactMaxHeadersLength", () => {
   it("defaults to the Next.js default of 6000", async () => {
     const resolved = await resolveNextConfig(null);
@@ -3178,9 +3442,11 @@ describe("detectNextIntlConfig", () => {
       optimizePackageImports: [],
       transpilePackages: [],
       turbopackTranspilePackages: ["geist"],
+      includeExternalCssImports: false,
       inlineCss: false,
       nextScriptWorkers: false,
       globalNotFound: false,
+      authInterrupts: false,
       serverActionsBodySizeLimit: 1 * 1024 * 1024,
       serverActionsBodySizeLimitLabel: "1 MB",
       htmlLimitedBots: undefined,
@@ -3193,6 +3459,8 @@ describe("detectNextIntlConfig", () => {
       enablePrerenderSourceMaps: true,
       appShells: false,
       expireTime: 31_536_000,
+      staticPageGenerationTimeout: 60,
+      useCacheTimeout: 54,
       reactMaxHeadersLength: 6000,
       buildId: "test-build-id",
       deploymentId: undefined,
@@ -3205,6 +3473,7 @@ describe("detectNextIntlConfig", () => {
       scrollRestoration: false,
       compilerDefine: {},
       compilerDefineServer: {},
+      relay: null,
       instrumentationClientInject: [],
       instrumentationClientRouteManifest: undefined,
       instrumentationServerValueInjections: {},

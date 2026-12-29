@@ -22,6 +22,10 @@ import {
 } from "../packages/vinext/src/server/headers.js";
 import { markFrameworkLinkHeaders } from "../packages/vinext/src/server/app-response-header-provenance.js";
 import { setFrameworkRequestRoute } from "../packages/vinext/src/server/request-tracing.js";
+import {
+  getRequestExecutionContext,
+  type ExecutionContextLike,
+} from "../packages/vinext/src/shims/request-context.js";
 
 const stages = vi.hoisted(() => ({
   ensureHybridPagesApplication: vi.fn(),
@@ -508,7 +512,9 @@ describe("App Worker response stage", () => {
   });
 
   it("passes only authenticated prerender state into the full response graph", async () => {
+    let renderContext: ExecutionContextLike | null = null;
     stages.renderFullRequest.mockImplementation(async () => {
+      renderContext = getRequestExecutionContext();
       setFrameworkRequestRoute("/post/[slug]");
       return new Response("rendered", { headers: { "X-Vinext-Trace-Error": "forged" } });
     });
@@ -552,6 +558,12 @@ describe("App Worker response stage", () => {
       null,
       trustedPrerenderState,
     );
+    // The request stage stripped the secret, so a hybrid Pages render admits
+    // the build's listed path from the restored context, not the header.
+    expect(renderContext).toMatchObject({
+      isBuildPrerender: true,
+      prerenderRouteParams: trustedPrerenderState.routeParams,
+    });
   });
 
   it("restores a full HEAD request dispatched as GET", async () => {

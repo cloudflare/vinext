@@ -2060,6 +2060,47 @@ describe("app page render lifecycle", () => {
     expect(common.isrSet).not.toHaveBeenCalled();
   });
 
+  // The prerender writes a 2xx RSC payload as the route's artifact, as when it
+  // asks for the payload of a page whose shell rejected with a special error.
+  // Next.js fails the build on a render error (app-render.tsx throws
+  // `renderError.thrownValue` when `isBuildTimePrerendering`).
+  it.each([
+    { name: "renders whole", fails: false },
+    { name: "reports an error after its first chunk", fails: true },
+  ])("answers a prerender RSC request whose Flight render $name", async ({ fails }) => {
+    const common = createCommonOptions();
+
+    const response = await renderAppPageLifecycle({
+      ...common.options,
+      isPrerender: true,
+      isProduction: true,
+      isRscRequest: true,
+      renderToReadableStream(_element, renderOptions) {
+        let sent = false;
+        return new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (sent) {
+              if (fails) renderOptions?.onError?.(new Error("upstream failed"), null, null);
+              controller.close();
+              return;
+            }
+            controller.enqueue(new TextEncoder().encode("flight-data"));
+            sent = true;
+          },
+        });
+      },
+      revalidateSeconds: 60,
+    });
+
+    if (fails) {
+      expect(response.status).toBe(500);
+      expect(response.headers.get("cache-control")).toContain("no-store");
+    } else {
+      expect(response.status).toBe(200);
+      await expect(response.text()).resolves.toBe("flight-data");
+    }
+  });
+
   it("asks for the error document on a shell error, except in a speculative prerender", async () => {
     for (const [prerender, expected] of [
       [{}, true],
@@ -3519,7 +3560,7 @@ describe("ISR storage of a page's special error", () => {
 
     expect(common.renderPageSpecialError).toHaveBeenCalledWith(
       expect.objectContaining({ statusCode: 404 }),
-      { isCacheCandidate: true },
+      { isCacheCandidate: true, onRenderFailure: expect.any(Function) },
     );
   });
 
