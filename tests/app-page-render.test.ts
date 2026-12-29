@@ -660,7 +660,9 @@ describe("app page render lifecycle", () => {
   // document as a 200 with the digest, in dev as in production.
   it("streams a special error a Suspense boundary caught as the page's 200 document", async () => {
     const common = createCommonOptions();
-    const notFoundError = Object.assign(new Error("NEXT_NOT_FOUND"), { digest: "NEXT_NOT_FOUND" });
+    const notFoundError = Object.assign(new Error("NEXT_HTTP_ERROR_FALLBACK;404"), {
+      digest: "NEXT_HTTP_ERROR_FALLBACK;404",
+    });
     let capturedOnError: ((error: unknown, ...args: unknown[]) => void) | null = null;
 
     const response = await renderAppPageLifecycle({
@@ -2869,7 +2871,9 @@ describe("app page render lifecycle", () => {
   // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/prerendered-http-status-codes/index.test.ts
   it("prerenders a special error a Suspense boundary caught with its status", async () => {
     const common = createCommonOptions();
-    const notFoundError = Object.assign(new Error("NEXT_NOT_FOUND"), { digest: "NEXT_NOT_FOUND" });
+    const notFoundError = Object.assign(new Error("NEXT_HTTP_ERROR_FALLBACK;404"), {
+      digest: "NEXT_HTTP_ERROR_FALLBACK;404",
+    });
     let capturedOnError: ((error: unknown, ...args: unknown[]) => void) | null = null;
 
     const response = await renderAppPageLifecycle({
@@ -2905,7 +2909,9 @@ describe("ISR storage of a page's special error", () => {
   // Next.js stores the render of a special error that escapes the shell under
   // the route's own key: the fallback or redirect document with its status and
   // `location`, and the page's RSC payload carrying the digest.
-  const notFoundError = Object.assign(new Error("NEXT_NOT_FOUND"), { digest: "NEXT_NOT_FOUND" });
+  const notFoundError = Object.assign(new Error("NEXT_HTTP_ERROR_FALLBACK;404"), {
+    digest: "NEXT_HTTP_ERROR_FALLBACK;404",
+  });
   const redirectError = Object.assign(new Error("NEXT_REDIRECT"), {
     digest: "NEXT_REDIRECT;replace;/target;307;",
   });

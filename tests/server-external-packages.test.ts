@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vite-plus/test";
 import {
+  findNativeAddonPackages,
   findOpenTelemetryPackages,
   mergeServerExternalPackages,
 } from "../packages/vinext/src/config/server-external-packages.js";
@@ -63,6 +64,14 @@ describe("mergeServerExternalPackages", () => {
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  it("finds direct dependencies that load a native addon", () => {
+    // native-addon ships a binding.gyp, prebuilt-addon depends on
+    // node-gyp-build; bindings and native-addon-wrapper are plain JS.
+    const root = path.resolve(import.meta.dirname, "fixtures/prerender-native-module/pages-router");
+
+    expect(findNativeAddonPackages(root)).toEqual(["native-addon", "prebuilt-addon"]);
   });
 
   it("externalizes direct OpenTelemetry packages unless explicitly transpiled", () => {

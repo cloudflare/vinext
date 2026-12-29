@@ -85,6 +85,7 @@ import { AppRouterScrollCommitProvider } from "vinext/shims/app-router-scroll";
 import {
   beginAppRouterScrollIntent,
   consumeAppRouterScrollIntent,
+  clearAppRouterScrollIntent,
   type AppRouterScrollIntent,
 } from "vinext/shims/app-router-scroll-state";
 import { installWindowNext, setWindowNextInternalSourcePage } from "../client/window-next.js";
@@ -131,11 +132,14 @@ import {
   requireCompleteSupplementalRefresh,
   resolvePersistedRefreshInterceptions,
   resolvePersistedSourcePageRefreshes,
+  resolveHistoryKeptSlots,
   resolveKeptSlots,
   resolveServerActionSupplementalRefresh,
   resolveSupplementalRefreshes,
   supplyRetainedElements,
   takesSupplementalRefreshes,
+  resolveHistoryTraversalSlotPaths,
+  withShownUrlSlotBindings,
 } from "./app-browser-supplemental-refresh.js";
 import { createAppBrowserNavigationAbortCoordinator } from "./app-browser-navigation-abort.js";
 import {
@@ -144,11 +148,11 @@ import {
   hydrateRootInTransition,
   resolveFetchedHydrationLocation,
 } from "./app-browser-hydration.js";
-import { stripBasePath } from "../utils/base-path.js";
+import { restoreBasePath, stripBasePath } from "../utils/base-path.js";
 import { isUnknownRecord } from "../utils/record.js";
 import {
   AppElementsWire,
-  bindAppElementsSlotRefreshPathname,
+  bindAppElementsSlotRefreshPathAndSearch,
   getMountedSlotIdsHeader,
   resolveVisitedResponseInterceptionContext,
   type AppElements,
@@ -163,12 +167,12 @@ import {
   isCacheRestorableAppPayloadMetadata,
   isCompleteAppPayloadMetadata,
   isExternalHistoryState,
-  readHistoryStateActiveRoutePaths,
   readHistoryStatePreviousNextUrl,
-  resolveActiveRoutePaths,
+  resolveActiveSlotPaths,
   resolveInterceptionContextFromPreviousNextUrl,
   resolveNavigationInterceptionSource,
   type AppNavigationPayloadOrigin,
+  type ActiveSlotPath,
   type AppRouterState,
   type HistoryTraversalIntent,
   type OperationLane,
@@ -391,6 +395,7 @@ function isStaticExportPayloadDeploymentCompatible(elements: AppElements): boole
 }
 
 const MAX_HISTORY_STATE_SNAPSHOTS = 50;
+
 const historyController = new AppBrowserHistoryController({
   initialHistoryState: window.history.state,
   maxHistoryStateSnapshots: MAX_HISTORY_STATE_SNAPSHOTS,
@@ -403,7 +408,7 @@ const historyController = new AppBrowserHistoryController({
     if (!hasBrowserRouterState()) return null;
     const routerState = getBrowserRouterState();
     return {
-      activeRoutePaths: resolveActiveRoutePaths(routerState.slotBindings),
+      activeSlotPaths: resolveActiveSlotPaths(routerState.slotBindings),
       bfcacheIds: routerState.bfcacheIds,
       previousNextUrl: routerState.previousNextUrl,
     };
@@ -421,8 +426,17 @@ const browserNavigationController = createAppBrowserNavigationController({
     }
     navigateDocumentDirectly(href, mode);
   },
-  syncHistoryStatePreviousNextUrl: (previousNextUrl, bfcacheIds) =>
-    historyController.syncCurrentHistoryStatePreviousNextUrl(previousNextUrl, bfcacheIds),
+  // A visible state is a render committing on the current entry: its page
+  // rendered its own slots at its snapshot's URL.
+  syncHistoryStatePreviousNextUrl: (previousNextUrl, bfcacheIds, visibleState) =>
+    historyController.syncCurrentHistoryStatePreviousNextUrl(
+      previousNextUrl,
+      bfcacheIds,
+      visibleState === undefined ? undefined : resolveActiveSlotPaths(visibleState.slotBindings),
+      visibleState === undefined
+        ? undefined
+        : `${restoreBasePath(visibleState.navigationSnapshot.pathname, __basePath)}${visibleState.navigationSnapshot.search}`,
+    ),
   onNavigationPayloadDispatched: (navId) => serverActionQueue.markNavigationDispatched(navId),
 });
 const serverActionQueue: ServerActionQueue = hasServerActions
@@ -738,7 +752,7 @@ function resolveUnheldSourcePageRefreshes(
     return [];
   }
   return resolvePersistedSourcePageRefreshes({
-    activeRoutePaths: [],
+    activeSlotPaths: [],
     basePath: __basePath,
     refreshUrl: targetUrl,
     state: { previousNextUrl, slotBindings: [] },
@@ -793,9 +807,10 @@ async function decodeSupplementalRefresh(
   );
   // The slots it rendered are refetched at the URL it was fetched from, like
   // the slots a navigation commits.
-  return bindAppElementsSlotRefreshPathname(
+  const targetUrl = new URL(targetPathname, window.location.origin);
+  return bindAppElementsSlotRefreshPathAndSearch(
     elements,
-    stripBasePath(new URL(targetPathname, window.location.origin).pathname, __basePath),
+    `${stripBasePath(targetUrl.pathname, __basePath)}${targetUrl.search}`,
   );
 }
 
@@ -920,7 +935,7 @@ function createActionInitiationSnapshot(queue: ServerActionQueueControl) {
 type ActionInitiationSnapshot = ReturnType<typeof createActionInitiationSnapshot>;
 
 function createNavigationCommitEffect(options: {
-  activeRoutePaths: readonly string[];
+  activeSlotPaths: readonly ActiveSlotPath[];
   bfcacheIds: Readonly<Record<string, string>>;
   href: string;
   historyUpdateMode: HistoryUpdateMode | undefined;
@@ -933,7 +948,7 @@ function createNavigationCommitEffect(options: {
   publish(commit: { releaseSnapshot: boolean }): void;
 } {
   const {
-    activeRoutePaths,
+    activeSlotPaths,
     bfcacheIds,
     href,
     historyUpdateMode,
@@ -951,7 +966,7 @@ function createNavigationCommitEffect(options: {
       if (!browserNavigationController.isCurrentNavigation(navId)) return;
 
       historyController.commitNavigationHistory({
-        activeRoutePaths,
+        activeSlotPaths,
         bfcacheIds,
         href,
         // Without an update mode the current entry keeps its URL and only
@@ -1075,17 +1090,25 @@ async function commitSameUrlNavigatePayload(
       actionInitiation.routerState.previousNextUrl,
       __basePath,
     );
+    // The revalidation requests the URL shown when the action started, which a
+    // shallow history write can have moved since the state's page was
+    // committed.
+    const refreshState = withShownUrlSlotBindings(
+      actionInitiation.routerState,
+      refreshUrl,
+      __basePath,
+    );
     const persistedInterceptions = resolvePersistedRefreshInterceptions({
       basePath: __basePath,
       refreshUrl,
       requestInterceptionContext,
       routeManifest: getBrowserRouteManifest(),
-      state: actionInitiation.routerState,
+      state: refreshState,
     });
     const sourcePageRefreshes = resolvePersistedSourcePageRefreshes({
       basePath: __basePath,
       refreshUrl,
-      state: actionInitiation.routerState,
+      state: refreshState,
     });
     if (persistedInterceptions.length > 0 || sourcePageRefreshes.length > 0) {
       supplementalHandle = serverActionSupplementalRefreshCoordinator.begin({
@@ -1097,7 +1120,7 @@ async function commitSameUrlNavigatePayload(
       // only when the server rendered it as an intercept from that source.
       const sourcePageRefreshMerge = createInterceptionSourceRefreshMerge({
         basePath: __basePath,
-        keptSlots: resolveKeptSlots(actionInitiation.routerState.slotBindings),
+        keptSlots: resolveKeptSlots(refreshState.slotBindings),
         previousNextUrl: actionInitiation.routerState.previousNextUrl,
         refreshUrl,
       });
@@ -1584,7 +1607,10 @@ function BrowserRoot({
   const resolvedElements = use(initialElements);
   // The slots the document rendered are refetched at the document's URL.
   const initialMetadata = AppElementsWire.readMetadata(
-    bindAppElementsSlotRefreshPathname(resolvedElements, initialNavigationSnapshot.pathname),
+    bindAppElementsSlotRefreshPathAndSearch(
+      resolvedElements,
+      createSnapshotPathAndSearch(initialNavigationSnapshot),
+    ),
   );
   const [treeStateValue, setTreeStateValue] = useState<
     AppRouterState | Promise<AppRouterState> | MpaNavigationState
@@ -1766,7 +1792,7 @@ function BrowserRoot({
     }
 
     historyController.writeHydratedHistoryMetadata({
-      activeRoutePaths: resolveActiveRoutePaths(treeState.slotBindings),
+      activeSlotPaths: resolveActiveSlotPaths(treeState.slotBindings),
       bfcacheIds: treeState.bfcacheIds,
       previousNextUrl: treeState.previousNextUrl,
     });
@@ -2701,6 +2727,18 @@ function bootstrapHydration(
       while (true) {
         prediction = null;
         const url = new URL(currentHref, window.location.origin);
+        // A refresh requests the URL shown now, which a shallow history write
+        // can have moved since the state's page was committed, and each
+        // redirect hop requests the URL it was redirected to. The slots the
+        // state's page rendered come from that request, as Next.js fills the
+        // segments with no refresh URL of their own from its primary request
+        // and only corrects the canonical URL on a redirect. Slots an earlier
+        // page left keep the URL they were rendered at.
+        // Ref: packages/next/src/client/components/render-tree.ts (RedirectRetry)
+        const refreshInitiationState =
+          navigationKind === "refresh"
+            ? withShownUrlSlotBindings(navigationInitiationState, url, __basePath)
+            : navigationInitiationState;
         const requestState = getRequestState(
           navigationKind,
           url.pathname,
@@ -2723,21 +2761,33 @@ function bootstrapHydration(
                 refreshUrl: url,
                 requestInterceptionContext,
                 routeManifest: getBrowserRouteManifest(),
-                state: navigationInitiationState,
+                state: refreshInitiationState,
               })
             : [];
+        // A traversal starts from another entry: the slots that entry kept,
+        // each with the URL it was rendered at, come from its history state,
+        // which a raw history write copies from the entry it was made on. The
+        // slots the entry's page rendered come from the request for the URL
+        // the traversal requests: the entry's own, or a redirect hop's.
+        const traversalActiveSlotPaths =
+          navigationKind === "traverse"
+            ? resolveHistoryTraversalSlotPaths({
+                basePath: __basePath,
+                entryUrl: new URL(href, window.location.origin),
+                historyState: activeTraversalIntent?.historyState,
+                requestedUrl: url,
+              })
+            : null;
         const persistedSourcePageRefreshes = shouldSupplementVisibleBranches
           ? resolvePersistedSourcePageRefreshes({
-              activeRoutePaths:
-                navigationKind === "traverse"
-                  ? (readHistoryStateActiveRoutePaths(activeTraversalIntent?.historyState) ?? [])
-                  : undefined,
+              activeSlotPaths:
+                navigationKind === "traverse" ? (traversalActiveSlotPaths ?? []) : undefined,
               basePath: __basePath,
               refreshUrl: url,
               state:
                 navigationKind === "traverse"
                   ? { previousNextUrl: requestPreviousNextUrl, slotBindings: [] }
-                  : navigationInitiationState,
+                  : refreshInitiationState,
             })
           : [];
         const hasSupplementalRefresh =
@@ -2746,7 +2796,7 @@ function bootstrapHydration(
           historyController.syncCurrentHistoryStatePreviousNextUrl(
             requestPreviousNextUrl,
             getBrowserRouterState().bfcacheIds,
-            resolveActiveRoutePaths(getBrowserRouterState().slotBindings),
+            resolveActiveSlotPaths(getBrowserRouterState().slotBindings),
           );
         }
 
@@ -3345,8 +3395,8 @@ function bootstrapHydration(
             basePath: __basePath,
             keptSlots:
               navigationKind === "traverse"
-                ? null
-                : resolveKeptSlots(navigationInitiationState.slotBindings),
+                ? resolveHistoryKeptSlots(traversalActiveSlotPaths)
+                : resolveKeptSlots(refreshInitiationState.slotBindings),
             previousNextUrl:
               navigationKind === "traverse"
                 ? requestPreviousNextUrl
@@ -3813,6 +3863,12 @@ function bootstrapHydration(
       restorePopstateScrollPosition(historyState);
       return;
     }
+    // The traversal supersedes any navigation still in flight and restores the
+    // entry's own scroll position. Neither the hash target nor the top-of-page
+    // fallback that navigateClientSide schedules once the superseded navigation
+    // settles may scroll the restored page, as when a raw history write
+    // discards a pending navigation (discardPendingNavigation).
+    clearAppRouterScrollIntent();
     if (canRestoreSnapshot) {
       const snapshotNavigationId = browserNavigationController.beginNavigation();
       // A traversal discards the Server Action in flight, as any navigation

@@ -97,7 +97,7 @@ describe("renderAppPageCacheArtifacts", () => {
       getFontPreloads: () => [],
       getFontStyles: () => [],
       getNavigationContext: () => null,
-      isCapturedRscError: () => false,
+      rscErrorTracker: { isCapturedError: () => false, onSsrRenderError: () => {} },
       loadSsrHandler: async () => ({
         async handleSsr(_stream, _navigation, _fontData, options) {
           options?.onSsrError?.({ digest: "NEXT_REDIRECT;replace;%2Ftarget;307" });

@@ -56,6 +56,7 @@ import {
   CACHE_FUNCTION_REVALIDATOR_ID,
   captureResponseStoreDataRegeneration,
   DATA_REVALIDATOR_ID,
+  GENERATED_AT_HEADER,
   runWithResponseStoreInvocation,
   setResponseStore,
   trackResponseStoreRegenerationWork,
@@ -281,6 +282,8 @@ export function createVinextResponseStoreOptions<Env extends VinextResponseStore
             ? otherPagePart(request, invocation.props)
             : undefined;
         const capture = otherPagePartCapture(otherPart);
+        // Dates both parts: the other part's write is reserved after the render.
+        const generatedAt = Date.now();
         // No client waits on a regeneration, so it renders the document
         // whole, as Next.js renders a static page. Only the store invokes
         // this callback, and only for an entry it holds, so the render may
@@ -298,7 +301,7 @@ export function createVinextResponseStoreOptions<Env extends VinextResponseStore
           void capture.rscData?.catch(() => {});
           throw new Error("Vinext response-stage regeneration was not cacheable");
         }
-        const stored = withoutRequestScopedHeaders(response, invocation.props);
+        const stored = storedResponse(response, invocation.props, generatedAt);
         // The Store can cancel unawaited work once the regeneration returns.
         try {
           await putOtherPagePart(otherPart, capture, stored);
@@ -398,6 +401,11 @@ async function cacheRequest(invocation: StoredInvocation): Promise<Request> {
 }
 
 /**
+ * The response a render stores, dated from when the render started. A page is
+ * stored after its response is sent, so a tag can be invalidated after the
+ * render read its data but before the write reserves its revision; the Store
+ * then publishes the write stale, as it does a data entry.
+ *
  * The request stage recomposes the routed params and path on every App page
  * RSC response, HITs included, so such an entry shared across queries must not
  * carry the values of the request that filled it. Every other response kind
@@ -406,25 +414,26 @@ async function cacheRequest(invocation: StoredInvocation): Promise<Request> {
  * include its target's, which the request stage doesn't match, and the key
  * holds the context.
  */
-function withoutRequestScopedHeaders(response: Response, responseStageProps: unknown): Response {
+function storedResponse(
+  response: Response,
+  responseStageProps: unknown,
+  generatedAt: number,
+): Response {
+  const stored = new Response(response.body, response);
+  stored.headers.set(GENERATED_AT_HEADER, String(generatedAt));
   if (
     responseStageProps === null ||
     typeof responseStageProps !== "object" ||
     Reflect.get(responseStageProps, "kind") !== "app-page" ||
     Reflect.get(responseStageProps, "isRscRequest") !== true
   ) {
-    return response;
+    return stored;
   }
-  const headers = new Headers(response.headers);
   if (Reflect.get(responseStageProps, "interceptionContext") == null) {
-    headers.delete(VINEXT_PARAMS_HEADER);
+    stored.headers.delete(VINEXT_PARAMS_HEADER);
   }
-  headers.delete(VINEXT_RENDERED_PATH_AND_SEARCH_HEADER);
-  return new Response(response.body, {
-    headers,
-    status: response.status,
-    statusText: response.statusText,
-  });
+  stored.headers.delete(VINEXT_RENDERED_PATH_AND_SEARCH_HEADER);
+  return stored;
 }
 
 /**
@@ -836,6 +845,8 @@ const handler = {
       // Data-cache writes replay the render that produced them, real query
       // included, so they keep the full invocation.
       // No client waits on a warm-up either, so it renders the document whole.
+      // Its writes are reserved after the render, so they are dated from its start.
+      const generatedAt = Date.now();
       const rendered = await invokeResponseStage(
         stageRequest,
         props,
@@ -864,7 +875,7 @@ const handler = {
                 void capture.rscData?.catch(() => {});
                 return;
               }
-              const stored = withoutRequestScopedHeaders(admitted, props);
+              const stored = storedResponse(admitted, props, generatedAt);
               try {
                 await putOtherPagePart(otherPart, capture, stored);
               } catch (error) {
@@ -910,7 +921,7 @@ const handler = {
       }
 
       const [foregroundBody, cacheBody] = rendered.body ? rendered.body.tee() : [null, null];
-      const cacheResponse = withoutRequestScopedHeaders(new Response(cacheBody, rendered), props);
+      const cacheResponse = storedResponse(new Response(cacheBody, rendered), props, generatedAt);
       try {
         // A manifest-backed admission completes the response before it returns.
         await putOtherPagePart(otherPart, capture, cacheResponse);

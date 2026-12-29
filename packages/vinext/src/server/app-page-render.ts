@@ -103,8 +103,10 @@ import {
 import {
   getRouteCacheabilityCaptureOptions,
   isRouteCacheabilityEvaluation,
+  isRouteCacheabilityProbe,
   recordRouteCacheabilityClientTraceMetadataMarker,
 } from "vinext/shims/cacheability-classification";
+import { workUnitAsyncStorage } from "vinext/shims/internal/work-unit-async-storage";
 
 type AppPageBoundaryOnError = (
   error: unknown,
@@ -839,9 +841,16 @@ async function renderAppPageLifecycleImpl(
 
   let revalidateSeconds = options.revalidateSeconds;
   let expireSeconds = options.expireSeconds;
+  // A Cache Components probe prerenders as the build does: like Next.js, which
+  // prerenders the whole page, it waits for the whole render before the
+  // response, so a request API read in a Suspense child that streams after
+  // the shell still ends its prerender instead of hanging the body.
+  const isCacheComponentsProbe =
+    isRouteCacheabilityProbe() && workUnitAsyncStorage.getStore()?.type === "prerender";
   const shouldWaitForAllReady =
     (options.isPrerender === true && options.isSpeculativePrerender !== true) ||
-    options.renderWholeDocument === true;
+    options.renderWholeDocument === true ||
+    isCacheComponentsProbe;
   const shouldReadRequestCacheLifeForPrerender = options.isPrerender === true;
   // A cache candidate's cacheLife can still lower its lifetime after headers,
   // including under the default `revalidate = false`.
@@ -984,7 +993,7 @@ async function renderAppPageLifecycleImpl(
                       ...errorContextOverrides,
                       renderSource: "server-rendering",
                     }),
-                    rscErrorTracker.isCapturedError,
+                    rscErrorTracker,
                   ),
                   reactMaxHeadersLength: options.reactMaxHeadersLength,
                 },
@@ -995,6 +1004,7 @@ async function renderAppPageLifecycleImpl(
           isForceStatic: options.isForceStatic,
           loadSsrHandler: options.loadSsrHandler,
           navigationContext: options.getNavigationContext(),
+          onSsrRenderError: rscErrorTracker.onSsrRenderError,
           rootParams: options.rootParams,
           routePattern: options.routePattern,
         })
@@ -1597,7 +1607,7 @@ async function renderAppPageLifecycleImpl(
         isStaticGeneration: options.isPrerender === true,
         isForceStatic: options.isForceStatic,
         isCacheCandidate: isCacheCandidateHtmlRender,
-        onSsrError: createAppPageSsrErrorHandler(onSsrError, rscErrorTracker.isCapturedError),
+        onSsrError: createAppPageSsrErrorHandler(onSsrError, rscErrorTracker),
         // A document that streams a special error a boundary caught carries
         // Next.js's `self.__next_f` Flight transport, as the boundary's own
         // document does.

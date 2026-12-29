@@ -64,6 +64,12 @@ type CreateAppPageRscRenderStatusResolverOptions = {
   isForceStatic: boolean;
   loadSsrHandler: () => Promise<AppPageSsrHandler>;
   navigationContext: NavigationContext | null;
+  /**
+   * Record an SSR error of a document rendered only for its status, which
+   * fails the render as the stored document's does (a client component that
+   * threw beside the special error). `document.onSsrError` records its own.
+   */
+  onSsrRenderError?: (error: unknown) => void;
   rootParams?: RootParams;
   routePattern: string;
 };
@@ -214,9 +220,10 @@ async function renderAppPageRscRenderStatus(
           : {
               isStaticGeneration: true,
               // The RSC render already reported its errors, and this document
-              // is discarded.
+              // is discarded, but its own errors still fail the render.
               onSsrError(error) {
                 staticGenerationStatus.capture(error);
+                options.onSsrRenderError?.(error);
                 return undefined;
               },
             }),
