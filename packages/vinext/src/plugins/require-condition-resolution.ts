@@ -467,11 +467,13 @@ export function createRequireConditionResolutionPlugin(
           try {
             resolved = await this.resolve(specifier, id);
           } catch (error) {
-            // Vite's resolver failing with the error the import resolution
-            // above reported (an exports map with only a `require` condition)
-            // isn't a plugin's doing. Any other failure fails the transform,
-            // as it would have failed the converter's import.
-            if (importError !== undefined && errorMessage(error).includes(importError)) {
+            // Vite's resolver failing with exactly the error the import
+            // resolution above reported (an exports map with only a `require`
+            // condition; the plugin container passes it on unchanged) isn't a
+            // plugin's doing. Any other failure, a plugin's error that wraps
+            // that message included, fails the transform, as it would have
+            // failed the converter's import.
+            if (importError !== undefined && errorMessage(error) === importError) {
               return false;
             }
             throw error;

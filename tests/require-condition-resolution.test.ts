@@ -315,6 +315,8 @@ describe("vinext:require-condition-resolution", () => {
       library: "/app/node_modules/library/index.cjs",
       data: "/app/node_modules/data/data.json",
       extensionless: "/app/node_modules/extensionless/main",
+      // Without an extension, in a directory named like a file.
+      dotted: "/app/node_modules/dotted/dist.js/main",
       quoted: '/app/"quoted"/node_modules/quoted/index.cjs',
       uppercase: "/app/node_modules/uppercase/INDEX.CJS",
     };
@@ -332,6 +334,7 @@ describe("vinext:require-condition-resolution", () => {
       `const library = require("library");`,
       `const data = require("data");`,
       `const extensionless = require("extensionless");`,
+      `const dotted = require("dotted");`,
       `const quoted = require("quoted");`,
       `const uppercase = require("uppercase");`,
     ].join("\n");
@@ -343,6 +346,7 @@ describe("vinext:require-condition-resolution", () => {
     // as before, and so does one vite-plugin-commonjs couldn't quote: it
     // writes the literal's value back between double quotes unescaped.
     expect(result?.code).toContain('require("extensionless")');
+    expect(result?.code).toContain('require("dotted")');
     expect(result?.code).toContain('require("quoted")');
     // Both converters match extensions in lowercase only, so an uppercase
     // one would load unconverted.
@@ -444,11 +448,15 @@ describe("vinext:require-condition-resolution", () => {
       () => true,
     );
     const pipeline = vi.fn(async (specifier: string) => {
-      // Vite's resolver, in the pipeline, fails as it did above.
-      if (specifier === "require-only") throw new Error(`[vite] ${requireOnlyError(specifier)}`);
-      // A plugin fails first.
+      // Vite's resolver, in the pipeline, fails with the same error as above.
+      if (specifier === "require-only") throw new Error(requireOnlyError(specifier));
+      // A plugin fails first, with an error of its own or one wrapping
+      // Vite's message.
       if (specifier === "require-only-plugin" || specifier === "throwing") {
         throw new Error(`cannot resolve ${specifier}`);
+      }
+      if (specifier === "require-only-wrapped") {
+        throw new Error(`cannot resolve ${specifier}: ${requireOnlyError(specifier)}`);
       }
       if (specifier === "external") return { id: specifier, external: true };
       // Vite's own version query, the optimizer's hash, is still its
@@ -483,7 +491,7 @@ describe("vinext:require-condition-resolution", () => {
 
     // A plugin that throws fails the transform, as it would have failed the
     // converter's import, whether or not Vite's import resolution fails too.
-    for (const specifier of ["throwing", "require-only-plugin"]) {
+    for (const specifier of ["throwing", "require-only-plugin", "require-only-wrapped"]) {
       await expect(
         transform(`require("${specifier}");`, "/app/node_modules/dependency/index.js"),
       ).rejects.toThrow(`cannot resolve ${specifier}`);
