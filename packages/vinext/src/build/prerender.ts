@@ -2706,6 +2706,19 @@ export async function prerenderApp({
           const rscRes = await runWithHeadersContext(headersContextFromRequest(rscRequest), () =>
             rscHandler(rscRequest),
           );
+          // As for the HTML render, a response another route answered (an
+          // RSC-only rewrite, or a route resumed past a dynamicParams = false
+          // one) leaves the path to runtime, whatever its render-error mark.
+          const rscResumedRoute =
+            mode === "default" ? rscRes.headers.get(VINEXT_PRERENDER_RESUMED_ROUTE_HEADER) : null;
+          if (
+            mode === "default" &&
+            (rscRes.headers.get(VINEXT_PRERENDER_REWRITTEN_HEADER) === "1" ||
+              (rscResumedRoute !== null && (rscResumedRoute !== routePattern || isFallback)))
+          ) {
+            await rscRes.body?.cancel();
+            return { route: routePattern, status: "skipped", reason: "dynamic" };
+          }
           if (rscRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1") {
             // Same rule as the HTML render: a render error the page can't hide
             // (a timed-out "use cache" fill) fails the build, even for a

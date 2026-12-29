@@ -838,7 +838,12 @@ function bailsOutOfAppPagePrerender(route: AppPageDispatchRoute): boolean {
   if (bailsOutOfAppPageSegmentChain([...route.layouts, route.page])) return true;
   for (const slot of Object.values(route.slots ?? {})) {
     const ownerLayouts = appPageSlotOwnerLayouts(route, slot);
-    const slotSegments = [slot.layout, ...(slot.configLayouts ?? []), slot.page ?? slot.default];
+    // An unmatched slot is Next.js's lone `__DEFAULT__` node, holding only its
+    // default (next-app-loader's setSyntheticDefault), so the slot's layouts
+    // take no part there.
+    const slotSegments = slot.page
+      ? [slot.layout, ...(slot.configLayouts ?? []), slot.page]
+      : [slot.default];
     if (bailsOutOfAppPageSegmentChain([...ownerLayouts, ...slotSegments])) return true;
   }
   return false;

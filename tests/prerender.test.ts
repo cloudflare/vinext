@@ -884,6 +884,59 @@ describe("prerenderApp — RSC extraction", () => {
   });
 });
 
+// An RSC-only rewrite (or a route resumed past a dynamicParams = false one)
+// answers the fallback RSC request from another route. As for the HTML render,
+// the path is left to runtime: the other route's render error isn't this
+// page's.
+describe("prerenderApp — RSC fallback answered by another route", () => {
+  it.each([
+    ["an RSC-only rewrite", { "x-vinext-prerender-rewritten": "1" }],
+    ["a resumed route", { "x-vinext-prerender-resumed-route": "/other" }],
+  ])("skips the page when %s answers with a page render error", async (_label, headers) => {
+    const root = tmpDir("vinext-prerender-rsc-fallback-rewritten-");
+    const outDir = path.join(root, "out");
+    const appDir = path.resolve(import.meta.dirname, "./fixtures/app-prerender-render-error/app");
+    const server = createServer((req, res) => {
+      if (req.headers.rsc === "1") {
+        res.statusCode = 500;
+        for (const [name, value] of Object.entries(headers)) res.setHeader(name, value);
+        res.setHeader(VINEXT_PRERENDER_RENDER_ERROR_HEADER, "page-render");
+        res.end("Internal Server Error");
+        return;
+      }
+      // HTML without embedded RSC chunks, as middleware's own response.
+      res.setHeader("content-type", "text/html");
+      res.end("<html><body>ok</body></html>");
+    });
+
+    const port = await listen(server);
+    try {
+      const { prerenderApp } = await import("../packages/vinext/src/build/prerender.js");
+      const { appRouter } = await import("../packages/vinext/src/routing/app-router.js");
+      const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
+      const routes = (await appRouter(appDir)).filter((r) => r.pattern === "/force-static");
+      expect(routes).toHaveLength(1);
+      const result = await prerenderApp({
+        mode: "default",
+        rscBundlePath: path.join(root, "dist", "server", "index.js"),
+        routes,
+        outDir,
+        config: await resolveNextConfig({}),
+        _prodServer: { port },
+      });
+
+      expect(findRoute(result.routes, "/force-static")).toEqual({
+        route: "/force-static",
+        status: "skipped",
+        reason: "dynamic",
+      });
+    } finally {
+      await closeServer(server);
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
 // As in Next.js's build, a page whose notFound(), forbidden(), unauthorized()
 // or redirect() escapes the shell is written with its status and location.
 describe("prerenderApp — special errors that escape the shell", () => {
