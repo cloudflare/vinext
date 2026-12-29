@@ -99,6 +99,42 @@ describe("trackDynamicImports", () => {
     expect(output).toContain('__vinext_trackDynamicImport(import.defer("./b"))');
   });
 
+  it("wraps phased imports with a comment around the dot", () => {
+    const code = 'import./*x*/source("./a.wasm");\nimport. /*x*/ defer("./b");';
+    const output = trackDynamicImports(code, "/app/a.js")!.code;
+    expect(output).toContain('__vinext_trackDynamicImport(import./*x*/source("./a.wasm"))');
+    expect(output).toContain('__vinext_trackDynamicImport(import. /*x*/ defer("./b"))');
+  });
+
+  it("leaves a sloppy module whose block declares function globalThis untracked", () => {
+    // Annex B binds `globalThis` in the CommonJS wrapper's scope too, so the
+    // helper would read `undefined.__vinext_dynamicImportTracker`.
+    const code = [
+      "if (false) { function globalThis() {} }",
+      'module.exports.load = () => import("./a");',
+    ].join("\n");
+    for (const id of ["/app/lib/legacy.cjs", "/app/lib/legacy.js"]) {
+      const output = trackDynamicImports(code, id)?.code ?? code;
+      const load = vm.runInThisContext(`(function (module) {\n${output}\n})`) as (module: {
+        exports: object;
+      }) => void;
+      const module = { exports: {} as { load?: () => Promise<unknown> } };
+      load(module);
+      // The import itself rejects here (vm has no module loader); the loader
+      // must still return its promise rather than throw.
+      let pending: Promise<unknown> | undefined;
+      expect(() => {
+        pending = module.exports.load!();
+      }).not.toThrow();
+      void pending?.catch(() => {});
+    }
+    // A function declared in a nested function's block stays there.
+    const nested = 'function f() { if (x) { function globalThis() {} } }\nimport("./a");';
+    expect(trackDynamicImports(nested, "/app/a.cjs")?.code).toContain(
+      '__vinext_trackDynamicImport(import("./a"))',
+    );
+  });
+
   it("tracks compiled MDX, parsed as JSX", () => {
     const code = 'export default () => <Lazy load={() => import("./a")} />;';
     const output = trackDynamicImports(code, "/app/page.mdx")!.code;
@@ -179,6 +215,9 @@ describe("createTrackDynamicImportsPlugin", () => {
     expect(filter.code.test('import /* x */ ("./a")')).toBe(true);
     expect(filter.code.test('import.source("./a.wasm")')).toBe(true);
     expect(filter.code.test('import . defer("./a")')).toBe(true);
+    expect(filter.code.test('import./*x*/source("./a.wasm")')).toBe(true);
+    expect(filter.code.test('import. /*x*/ defer("./a")')).toBe(true);
+    expect(filter.code.test('import.\n// x\nsource("./a.wasm")')).toBe(true);
     expect(filter.code.test("const url = import.meta.url;")).toBe(false);
     expect(filter.code.test('import a from "./a";')).toBe(false);
   });

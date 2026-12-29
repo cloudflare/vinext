@@ -17,6 +17,7 @@ import MagicString from "magic-string";
 import type { ESTree, Plugin } from "vite";
 import {
   DYNAMIC_IMPORT_PRESCAN,
+  forEachAstChild,
   parseProgram,
   scriptParserLanguage,
   walkAst,
@@ -25,6 +26,7 @@ import {
   collectDirectScopeBindings,
   collectVarScopeBindings,
   createAstScope,
+  isFunctionNode,
 } from "./ast-scope.js";
 import { magicStringTransformResult, type MagicStringTransformResult } from "./transform-result.js";
 
@@ -43,9 +45,11 @@ const FRAMEWORK_VIRTUAL_MODULE_ID_RE = /^\0(?:virtual:vinext-|vinext[:-]|virtual
 
 // `import(`, with any comment before its parenthesis (DYNAMIC_IMPORT_PRESCAN),
 // and the phased `import.source(` and `import.defer(`, which Next.js's
-// transform wraps too (any `Callee::Import`). `import.meta` doesn't match.
+// transform wraps too (any `Callee::Import`). A comment may sit on either side
+// of the dot (`import./*x*/source(`), so a slash there is admitted too, and
+// the parse decides. `import.meta` doesn't match.
 const TRACKED_IMPORT_PRESCAN = new RegExp(
-  `${DYNAMIC_IMPORT_PRESCAN.source}|\\bimport\\s*\\.\\s*(?:source|defer)\\b`,
+  `${DYNAMIC_IMPORT_PRESCAN.source}|\\bimport\\s*\\.\\s*(?:\\/|(?:source|defer)\\b)`,
 );
 
 // A hoisted declaration, so it can go after the module's code, past any
@@ -62,20 +66,43 @@ function bindsGlobalThis(program: ESTree.Program): boolean {
   const scope = createAstScope(null);
   collectDirectScopeBindings(program, scope);
   collectVarScopeBindings(program, scope);
-  return scope.bindings.has("globalThis");
+  return scope.bindings.has("globalThis") || hoistsGlobalThisFunction(program);
+}
+
+// Whether a block of the module's own scope declares `function globalThis`.
+// In sloppy code, a CommonJS module's, Annex B (B.3.3) also binds it in the
+// enclosing function's scope, `undefined` until the block runs. Strict code
+// keeps it in its block, so this only leaves such a module untracked.
+function hoistsGlobalThisFunction(node: ESTree.Node, root = true): boolean {
+  if (node.type === "FunctionDeclaration" && node.id?.name === "globalThis") return true;
+  if (
+    !root &&
+    (isFunctionNode(node) || node.type === "StaticBlock" || node.type === "TSModuleBlock")
+  ) {
+    return false;
+  }
+  let found = false;
+  forEachAstChild(node, (child) => {
+    found ||= hoistsGlobalThisFunction(child, false);
+  });
+  return found;
 }
 
 export function createTrackDynamicImportsPlugin(isCacheComponents: () => boolean): Plugin {
   return {
     name: "vinext:track-dynamic-imports",
     // After the transforms that write `import()` calls of their own (glob
-    // imports, extensionless and variable dynamic imports), and after MDX is
-    // compiled.
+    // imports, extensionless and variable dynamic imports, a plugin's
+    // generated Client Component), and after MDX is compiled. `enforce`
+    // only places the plugin in the post group; the hook's `order` runs it
+    // after every transform without one, a plugin registered after vinext's
+    // included. A later plugin's `order: "post"` transform still runs after it.
     enforce: "post",
     applyToEnvironment(environment) {
       return environment.name === "ssr";
     },
     transform: {
+      order: "post",
       filter: {
         id: { exclude: FRAMEWORK_VIRTUAL_MODULE_ID_RE },
         code: TRACKED_IMPORT_PRESCAN,

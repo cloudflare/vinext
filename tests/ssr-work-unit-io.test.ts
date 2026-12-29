@@ -16,7 +16,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { createBuilder } from "vite";
+import { createBuilder, type Plugin } from "vite";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import { VINEXT_BUILD_LIFECYCLE_CONFIG } from "../packages/vinext/src/build/lifecycle.js";
 import { runPrerender } from "../packages/vinext/src/build/run-prerender.js";
@@ -28,6 +28,19 @@ const FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/app-cache-stages
 function readPrerendered(root: string, route: string): string | null {
   const file = path.join(root, `dist/server/prerendered-routes/${route}.html`);
   return fs.existsSync(file) ? fs.readFileSync(file, "utf-8") : null;
+}
+
+// A plugin registered after vinext's whose post transform writes a lazy
+// import(), as a plugin that generates a Client Component does.
+function laterLazyImportPlugin(): Plugin {
+  return {
+    name: "test:later-lazy-import",
+    enforce: "post",
+    transform(_code, id) {
+      if (!id.endsWith("/client-plugin-lazy/loader.ts")) return null;
+      return { code: 'export const loadWidget = () => import("./widget");', map: null };
+    },
+  };
 }
 
 describe("the work unit the SSR of Client Components runs under", () => {
@@ -42,7 +55,7 @@ describe("the work unit the SSR of Client Components runs under", () => {
     const builder = await createBuilder({
       root,
       configFile: false,
-      plugins: [vinext({ appDir: root })],
+      plugins: [vinext({ appDir: root }), laterLazyImportPlugin()],
       logLevel: "silent",
       [VINEXT_BUILD_LIFECYCLE_CONFIG]: {},
     } as Parameters<typeof createBuilder>[0]);
@@ -111,6 +124,15 @@ describe("the work unit the SSR of Client Components runs under", () => {
     // Next.js tracks each import() of its SSR layer (`trackDynamicImport`) and
     // waits for them before its final client prerender.
     expect(html).toContain('<p id="client-lazy-content">client lazy content</p>');
+    expect(html).not.toContain("BAILOUT_TO_CLIENT_SIDE_RENDERING");
+  });
+
+  it("tracks an import() a plugin after vinext's writes", () => {
+    const route = prerenderResult?.routes.find((entry) => entry.route === "/client-plugin-lazy");
+    expect(route?.status).toBe("rendered");
+    const html = readPrerendered(root, "client-plugin-lazy");
+    // Next.js wraps the import()s of whatever its loaders compile.
+    expect(html).toContain('<p id="client-plugin-lazy-content">client plugin lazy content</p>');
     expect(html).not.toContain("BAILOUT_TO_CLIENT_SIDE_RENDERING");
   });
 
