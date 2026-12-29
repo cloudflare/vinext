@@ -48,10 +48,13 @@ import {
  * server.
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/app-render.tsx (getErrorRSCPayload)
  */
-function expectErrorDocument(res: Response, html: string): void {
+function expectErrorDocument(res: Response, html: string, mode: "dev" | "prod"): void {
   expect(res.status).toBe(500);
+  // Development sends no-store on every page response, the error document
+  // included (app-page-runtime.ts, `routeModule.isDev`).
+  // https://github.com/vercel/next.js/blob/canary/test/development/dev-cache-control/dev-cache-control.test.ts
   expect(res.headers.get("cache-control")).toBe(
-    "private, no-cache, no-store, max-age=0, must-revalidate",
+    mode === "dev" ? "no-store" : "private, no-cache, no-store, max-age=0, must-revalidate",
   );
   expect(html).toContain('<html id="__next_error__"');
   expect(html).not.toContain('data-testid="global-error"');
@@ -81,7 +84,7 @@ describe("Next.js compat: global-error", () => {
 
   it("error-server-test: server component throw answers with the error document", async () => {
     const { res, html } = await fetchHtml(baseUrl, "/error-server-test");
-    expectErrorDocument(res, html);
+    expectErrorDocument(res, html, "dev");
     expect(html).not.toContain("Server Error Caught");
     // The browser reports the error it throws again itself, so the document
     // carries no copy of it for the overlay.
@@ -90,14 +93,14 @@ describe("Next.js compat: global-error", () => {
 
   it("error-nested-test: nested error answers with the error document", async () => {
     const { res, html } = await fetchHtml(baseUrl, "/error-nested-test/child");
-    expectErrorDocument(res, html);
+    expectErrorDocument(res, html, "dev");
     expect(html).not.toContain('data-testid="inner-error-boundary"');
   });
 
   it("route group error.tsx without sibling layout: descendant server error answers with the error document", async () => {
     // The browser renders the route group's error.tsx; see error-handling.spec.ts.
     const { res, html } = await fetchHtml(baseUrl, "/nextjs-compat/route-group-error/child");
-    expectErrorDocument(res, html);
+    expectErrorDocument(res, html, "dev");
     expect(html).not.toContain('id="route-group-error-boundary"');
   });
 
@@ -113,7 +116,7 @@ describe("Next.js compat: global-error", () => {
     // global-error-rsc/page.tsx throws "server page error" with no error.tsx.
     // Source: index.test.ts#L29-L49
     const { res, html } = await fetchHtml(baseUrl, "/nextjs-compat/global-error-rsc");
-    expectErrorDocument(res, html);
+    expectErrorDocument(res, html, "dev");
     // In development the payload carries the error's message.
     expect(html).toContain("server page error");
     expect(html).not.toContain("__VINEXT_INITIAL_DEV_ERRORS__");
@@ -129,7 +132,7 @@ describe("Next.js compat: global-error", () => {
     // "use client" component throws during SSR. The browser renders it again,
     // and global-error.tsx catches it. Source: index.test.ts#L51-L66
     const { res, html } = await fetchHtml(baseUrl, "/nextjs-compat/global-error-ssr");
-    expectErrorDocument(res, html);
+    expectErrorDocument(res, html, "dev");
     // Only the HTML render threw it, so the document carries it for the overlay.
     expect(html).toContain("__VINEXT_INITIAL_DEV_ERRORS__");
     expect(html).toContain("client page error");
@@ -315,7 +318,7 @@ describe("Next.js compat: global-error (production preview)", () => {
 
   it("server component throw without local error.tsx answers with the error document", async () => {
     const { res, html } = await fetchHtml(baseUrl, "/nextjs-compat/global-error-rsc");
-    expectErrorDocument(res, html);
+    expectErrorDocument(res, html, "prod");
     // The payload carries the error by its digest, not its message.
     expect(html).not.toContain("server page error");
     expect(html).toMatch(/\\"digest\\":\\"\d+\\"/);
@@ -323,7 +326,7 @@ describe("Next.js compat: global-error (production preview)", () => {
 
   it("client component SSR throw without local error.tsx answers with the error document", async () => {
     const { res, html } = await fetchHtml(baseUrl, "/nextjs-compat/global-error-ssr");
-    expectErrorDocument(res, html);
+    expectErrorDocument(res, html, "prod");
     // Production never sends the error for the overlay.
     expect(html).not.toContain("client page error");
     expect(html).not.toContain("__VINEXT_INITIAL_DEV_ERRORS__");
@@ -331,13 +334,13 @@ describe("Next.js compat: global-error (production preview)", () => {
 
   it("server component throw with local error.tsx answers with the error document", async () => {
     const { res, html } = await fetchHtml(baseUrl, "/error-server-test");
-    expectErrorDocument(res, html);
+    expectErrorDocument(res, html, "prod");
     expect(html).not.toContain("Server Error Caught");
   });
 
   it("nested server component throw answers with the error document", async () => {
     const { res, html } = await fetchHtml(baseUrl, "/error-nested-test/child");
-    expectErrorDocument(res, html);
+    expectErrorDocument(res, html, "prod");
     expect(html).not.toContain('data-testid="inner-error-boundary"');
   });
 
