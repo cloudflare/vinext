@@ -817,7 +817,6 @@ export async function dispatchAppPage<TRoute extends AppPageDispatchRoute>(
     response.status >= 500 &&
     process.env.VINEXT_PRERENDER === "1" &&
     options.isStaticGenerationEdgeRuntime !== true &&
-    options.dynamicConfig !== "force-dynamic" &&
     !bailsOutOfAppPagePrerender(options.route)
   ) {
     response = markAppPagePrerenderRenderError(response);

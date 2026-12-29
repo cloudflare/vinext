@@ -2716,7 +2716,7 @@ export async function prerenderApp({
             (rscRes.headers.get(VINEXT_PRERENDER_REWRITTEN_HEADER) === "1" ||
               (rscResumedRoute !== null && (rscResumedRoute !== routePattern || isFallback)))
           ) {
-            await rscRes.body?.cancel();
+            void rscRes.body?.cancel().catch(() => {});
             return { route: routePattern, status: "skipped", reason: "dynamic" };
           }
           if (rscRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1") {

@@ -60,6 +60,7 @@ it("fails `vinext build` when a prerendered page throws while it renders (defaul
   expect(output).toContain("boom from speculative page render");
   expect(output).toContain("boom from force-static page with revalidate = 0");
   expect(output).toContain("boom from page beside a default-only slot");
+  expect(output).toContain("boom from page beside a default-only force-dynamic slot");
   expect(output).toContain('Error occurred prerendering page "/dynamic-error-binding"');
   // ...and, as in `next build`, the build fails for each of them: a static
   // page, one whose error follows its shell, a generateStaticParams path, a
@@ -69,7 +70,7 @@ it("fails `vinext build` when a prerendered page throws while it renders (defaul
   // binding, a Pages page without a default export (even one `next build`
   // doesn't prerender), and both routers' 404 pages.
   expect(exitCode, `vinext build should fail like next build\n${output}`).not.toBe(0);
-  expect(output).toContain("Prerender failed: 12 routes errored during static generation.");
+  expect(output).toContain("Prerender failed: 13 routes errored during static generation.");
   const failedRoutes = [
     "/force-static",
     "/force-static-suspense",
@@ -80,9 +81,11 @@ it("fails `vinext build` when a prerendered page throws while it renders (defaul
     "/dynamic-error-binding",
     "/force-static-revalidate-zero",
     "/app-initial-props-no-default",
-    // Its slot renders only its default, so the slot's layout, which sets
-    // `revalidate = 0`, doesn't make the route dynamic.
+    // Their slot renders only its default, so the slot's layout, which sets
+    // `revalidate = 0` or `dynamic = "force-dynamic"`, doesn't make the
+    // route dynamic.
     "/slot-default-only",
+    "/slot-default-only-force-dynamic",
   ];
   for (const route of failedRoutes) {
     expect(output).toMatch(new RegExp(`\\n\\s+${route}: `));
