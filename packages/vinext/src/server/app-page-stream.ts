@@ -613,6 +613,39 @@ function isRenderFailure(error: unknown): boolean {
   return isNavigationSignalError(error) && !isValidNavigationSignalError(error);
 }
 
+const NEXT_ROUTER_HTTP_ACCESS_FALLBACK_STATUSES = new Set([401, 403, 404]);
+const NEXT_ROUTER_REDIRECT_STATUSES = new Set([303, 307, 308]);
+
+/**
+ * Next.js's strict `isNextRouterError`: a well-formed
+ * `NEXT_HTTP_ERROR_FALLBACK;<401|403|404>` or
+ * `NEXT_REDIRECT;<push|replace>;<url>;<303|307|308>;` digest. Unlike
+ * `isValidNavigationSignalError`, it accepts neither the legacy
+ * `NEXT_NOT_FOUND` digest nor a redirect without a type.
+ * Ported from Next.js: packages/next/src/client/components/is-next-router-error.ts
+ * (`isHTTPAccessFallbackError`, `isRedirectError`).
+ */
+function isStrictNextRouterError(error: unknown): boolean {
+  if (
+    typeof error !== "object" ||
+    error === null ||
+    !("digest" in error) ||
+    typeof error.digest !== "string"
+  ) {
+    return false;
+  }
+  const parts = error.digest.split(";");
+  const [code, second] = parts;
+  if (code === "NEXT_HTTP_ERROR_FALLBACK") {
+    return NEXT_ROUTER_HTTP_ACCESS_FALLBACK_STATUSES.has(Number(second));
+  }
+  return (
+    code === "NEXT_REDIRECT" &&
+    (second === "push" || second === "replace") &&
+    NEXT_ROUTER_REDIRECT_STATUSES.has(Number(parts.at(-2)))
+  );
+}
+
 /**
  * Whether an SSR error is the app's own, as Next.js's `isUserLandError`
  * decides which of the document's errors fails a static generation. React's
@@ -624,7 +657,7 @@ function isUserLandSsrError(error: unknown): boolean {
     !isAppRenderAbortError(error) &&
     !isReactLargeShellError(error) &&
     !isBailoutToCSRError(error) &&
-    !isValidNavigationSignalError(error)
+    !isStrictNextRouterError(error)
   );
 }
 

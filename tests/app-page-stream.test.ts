@@ -1367,15 +1367,22 @@ describe("app page stream helpers", () => {
 
   // Without an RSC error, Next.js's static generation fails on the first SSR
   // error `isUserLandError` accepts: not a cancellation, a bail-out to client
-  // rendering or a navigation signal, recognized by its well-formed digest
-  // (app-render.tsx, create-error-handler.tsx).
+  // rendering or a navigation signal, recognized by its well-formed digest as
+  // `isNextRouterError` recognizes it (app-render.tsx, create-error-handler.tsx,
+  // is-next-router-error.ts). The legacy `NEXT_NOT_FOUND` digest and a
+  // redirect without a type or status aren't router errors there.
   it.each([
     { digest: undefined, fails: true },
     { digest: "1234567890", fails: true },
     { digest: "NEXT_REDIRECT;push;/login;307;", fails: false },
+    { digest: "NEXT_REDIRECT;replace;/a;b;308;", fails: false },
     { digest: "NEXT_HTTP_ERROR_FALLBACK;404", fails: false },
-    { digest: "NEXT_NOT_FOUND", fails: false },
+    { digest: "NEXT_HTTP_ERROR_FALLBACK;403", fails: false },
     { digest: "BAILOUT_TO_CLIENT_SIDE_RENDERING", fails: false },
+    { digest: "NEXT_NOT_FOUND", fails: true },
+    { digest: "NEXT_REDIRECT;;/login;307;", fails: true },
+    { digest: "NEXT_REDIRECT;replace;%2Flogin", fails: true },
+    { digest: "NEXT_HTTP_ERROR_FALLBACK;500", fails: true },
     { digest: "NEXT_REDIRECT;broken", fails: true },
   ])("fails the render on an SSR error with digest $digest: $fails", ({ digest, fails }) => {
     const onRenderFailure = vi.fn();

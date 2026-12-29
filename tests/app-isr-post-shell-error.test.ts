@@ -195,6 +195,32 @@ describe("App Router ISR: Server Component error after the shell flushed", () =>
       expect(later.headers.get("x-vinext-cache")).not.toBe("HIT");
     });
 
+    // An RSC request with a CSP nonce stores its payload but no document beside
+    // it. A render whose Suspense boundary caught notFound() still renders the
+    // document from the payload for its status, and that document's SSR error
+    // fails the render too.
+    describe("an RSC render whose document renders only for its status", () => {
+      const nonceRscRequest = async (pathname: string) => {
+        const headers = new Headers(RSC_REQUEST.headers);
+        headers.set("content-security-policy", "script-src 'nonce-abc'");
+        const rscUrl = await createRscRequestUrl(pathname, headers);
+        const response = await fetch(new URL(rscUrl, baseUrl), { headers });
+        expect(response.headers.get("content-type")).toContain("text/x-component");
+        await response.text();
+        await wait(CACHE_WRITE_WINDOW_MS);
+      };
+
+      it("stores the payload when its client component renders whole", async () => {
+        await nonceRscRequest("/client-caught/ok");
+        expect(storedKeys("/client-caught/ok").length).toBeGreaterThan(0);
+      });
+
+      it("does not store the payload when its client component failed during SSR", async () => {
+        await nonceRscRequest("/client-caught/broken");
+        expect(storedKeys("/client-caught/broken")).toEqual([]);
+      });
+    });
+
     // The 404 document renders on its own, and its failure fails the render.
     it("does not store a 404 document whose client component failed during SSR", async () => {
       const stored = await fetch(`${baseUrl}/client-boundary/stored`);

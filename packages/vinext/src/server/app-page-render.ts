@@ -1004,6 +1004,7 @@ async function renderAppPageLifecycleImpl(
           isForceStatic: options.isForceStatic,
           loadSsrHandler: options.loadSsrHandler,
           navigationContext: options.getNavigationContext(),
+          onSsrRenderError: rscErrorTracker.onSsrRenderError,
           rootParams: options.rootParams,
           routePattern: options.routePattern,
         })
