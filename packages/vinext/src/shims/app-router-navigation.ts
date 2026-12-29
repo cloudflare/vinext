@@ -3023,7 +3023,11 @@ if (!isServer) {
       writeTrackedHistoryEntry(state, "raw", () =>
         state.originalPushState.call(
           window.history,
-          createExternalHistoryStatePreservingMetadata(data, window.history.state),
+          createExternalHistoryStatePreservingMetadata(
+            data,
+            window.history.state,
+            window.location.href,
+          ),
           unused,
           url,
         ),
@@ -3069,7 +3073,11 @@ if (!isServer) {
       writeTrackedHistoryEntry(state, "raw", () =>
         state.originalReplaceState.call(
           window.history,
-          createExternalHistoryStatePreservingMetadata(data, window.history.state),
+          createExternalHistoryStatePreservingMetadata(
+            data,
+            window.history.state,
+            window.location.href,
+          ),
           unused,
           url,
         ),

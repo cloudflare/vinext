@@ -28,6 +28,7 @@ import {
   parseModuleRecord,
   parseProgram,
   runtimeStaticDependencySpecifiers,
+  scriptParserLanguage,
 } from "./plugins/ast-utils.js";
 import {
   pagesRouter,
@@ -168,6 +169,7 @@ import { loadDotenv, unloadDotenv } from "./config/dotenv.js";
 import type { RscPluginOptions } from "@vitejs/plugin-rsc";
 import { loadOrGenerateServerActionsEncryptionKey } from "./build/server-actions-encryption-key.js";
 import {
+  findNativeAddonPackages,
   findOpenTelemetryPackages,
   mergeServerExternalPackages,
 } from "./config/server-external-packages.js";
@@ -487,7 +489,12 @@ import {
   runsOnModuleRunner,
 } from "./plugins/commonjs-module-runner.js";
 import { commonJsProloguePlugin } from "./plugins/commonjs-prologue.js";
-import { COMMONJS_SYNTAX_CODE_FILTER } from "./plugins/commonjs-syntax.js";
+import {
+  classifyCommonJsClientModule,
+  type CommonJsClientModule,
+  COMMONJS_SYNTAX_CODE_FILTER,
+  declareCommonJsGetterExports,
+} from "./plugins/commonjs-syntax.js";
 import {
   createConditionalRequireTargets,
   createRequireConditionResolutionPlugin,
@@ -521,7 +528,7 @@ import commonjs from "vite-plugin-commonjs";
 import { createIgnoreDynamicRequestsPlugin } from "./plugins/ignore-dynamic-requests.js";
 import { createTransformCache } from "./plugins/transform-cache.js";
 import { omitUnusedBuildSourcemap } from "./plugins/transform-result.js";
-import { isServerEnvironment } from "./plugins/environment.js";
+import { getCloudflareAuxiliaryWorkerNames, isServerEnvironment } from "./plugins/environment.js";
 import {
   BUILD_VALUES_MODULE,
   buildValuesModuleSource,
@@ -2411,17 +2418,33 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let rscResolveConditions: readonly string[] = [];
   let matchedMultiStageOutput: VinextMultiStageOutput | undefined;
   let selectedMultiStageOutput: VinextMultiStageOutput | undefined;
+  // Per resolved config: the host-entry transform asks for every module.
+  const cloudflareAuxiliaryWorkerNames = new WeakMap<object, ReadonlySet<string>>();
   const isMultiStageServerEnvironment = (environment: {
     config: { build: { ssr?: unknown }; consumer?: string };
     name: string;
-  }): boolean =>
+    getTopLevelConfig(): ResolvedConfig;
+  }): boolean => {
     // A `client` environment can inherit a top-level `build.ssr` inside
     // createBuilder().buildApp(), but it still bundles for the browser beside
     // the real `ssr` environment. Legacy `vite build --ssr` names its sole
     // environment `ssr`, so only server consumers ever own stage entries.
+    if (!isServerEnvironment(environment)) return false;
     // In App Router builds only `rsc` owns the app's request/response stages;
     // auxiliary Workers are also server environments but must keep their own entries.
-    isServerEnvironment(environment) && (!hasAppDir || environment.name === "rsc");
+    if (hasAppDir) return environment.name === "rsc";
+    // The Pages Router's auxiliary Cloudflare Workers keep their own entries too,
+    // where the Cloudflare plugin marks its entry Worker. Otherwise every server
+    // environment keeps the stages.
+    if (!hasCloudflarePlugin) return true;
+    const { environments } = environment.getTopLevelConfig();
+    let auxiliaryWorkers = cloudflareAuxiliaryWorkerNames.get(environments);
+    if (!auxiliaryWorkers) {
+      auxiliaryWorkers = getCloudflareAuxiliaryWorkerNames(environments);
+      cloudflareAuxiliaryWorkerNames.set(environments, auxiliaryWorkers);
+    }
+    return !auxiliaryWorkers.has(environment.name);
+  };
   // The environment whose output directory gets vinext-server.json. App Router
   // metadata belongs to its RSC build. Pages Router may use Vite's `ssr`
   // environment or a platform-owned server environment such as the one
@@ -3227,6 +3250,85 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     Promise<{ code: string; map: Awaited<ReturnType<typeof transformWithOxc>>["map"] }>
   >();
 
+  // A CommonJS "use client" module from a dependency (tsc's `exports.X = X`,
+  // like @next/third-parties) that is not pre-bundled: in node_modules, or a
+  // realpathed workspace package outside the root, as the module-format check
+  // classifies dependencies. ESM client modules keep their own exports and are
+  // left alone. plugin-rsc's `rsc:use-client` reads only ESM exports and drops
+  // the module body, so in rsc it would become a client reference with no
+  // exports, and its components would be undefined. Next.js proxies every
+  // CommonJS export. In dev, the ssr and client environments load the same
+  // file unbundled, where plugin-rsc's CommonJS runner would hand
+  // `__importDefault` an ESM shim's namespace (next/script) instead of its
+  // default export. Builds bundle those two environments with Rolldown's own
+  // CommonJS interop, except for TypeScript whose only module syntax is erased:
+  // Vite's TypeScript transform leaves an empty `export {}` there, and Rolldown
+  // would read the module as ESM. A module without module syntax may still be
+  // ESM: Node reads the format from the file (`.mjs`, or `.js` in a
+  // "type": "module" package scope).
+  function clientReferenceCommonJsModule(
+    environment: Environment,
+    code: string,
+    id: string,
+  ): CommonJsClientModule | null {
+    if (
+      !code.includes("use client") ||
+      !importMetaUrlCapability.isBundledCommonJsDependencyId(id)
+    ) {
+      return null;
+    }
+    const convertsCommonJs = environment.mode === "dev" || environment.name === "rsc";
+    // Only TypeScript can have erased module syntax, so a JavaScript module is
+    // never converted in a build's ssr or client environment: skip its parse.
+    if (!convertsCommonJs) {
+      const lang = scriptParserLanguage(id);
+      if (lang !== "ts" && lang !== "tsx") return null;
+    }
+    const module = classifyClientModuleOnce(environment, code, id);
+    return module?.kind === "erased-module-syntax" ||
+      (module?.kind === "commonjs" && convertsCommonJs)
+      ? module
+      : null;
+  }
+  // Classifying is an oxc parse, and both the require-condition pre-resolution
+  // and the CommonJS wrapper need it for the same module: the first to classify
+  // it in an environment keeps the result for the code it classified, and the
+  // pre-resolution moves it to its rewrite, which changes only require
+  // specifiers. Any other plugin's change in between (Vite compiling JSX in a
+  // `.jsx` file) makes the wrapper classify the new code itself. One entry per
+  // environment and module, replaced as the module changes.
+  const classifiedClientModules = new Map<
+    string,
+    { code: string; module: CommonJsClientModule | null }
+  >();
+  const classifiedClientModuleKey = (environment: Environment, id: string) =>
+    `${environment.name}\0${toSlash(stripViteModuleQuery(id))}`;
+  function classifyClientModuleOnce(
+    environment: Environment,
+    code: string,
+    id: string,
+  ): CommonJsClientModule | null {
+    const key = classifiedClientModuleKey(environment, id);
+    const classified = classifiedClientModules.get(key);
+    if (classified?.code === code) return classified.module;
+    const module = classifyCommonJsClientModule(code, id);
+    classifiedClientModules.set(key, { code, module });
+    return module;
+  }
+  // vite-plugin-commonjs converts these modules, so the require-condition
+  // pre-resolution has to see them too.
+  const requireConditionCommonJsFilter = (id: string, code: string, environment: Environment) =>
+    clientReferenceCommonJsModule(environment, code, id) !== null || commonjsTransformFilter(id);
+  const moveClientModuleClassification = (
+    id: string,
+    environment: Environment,
+    code: string,
+    rewritten: string,
+  ) => {
+    const classified = classifiedClientModules.get(classifiedClientModuleKey(environment, id));
+    if (classified?.code === code) classified.code = rewritten;
+  };
+
   // vite-plugin-commonjs calls its user filter synchronously, before its first
   // async boundary, but the filter itself receives only an id. Bridge the
   // current Vite environment into that call without creating per-environment
@@ -3234,6 +3336,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // that vite-plugin-commonjs requires to initialize its resolver.
   let transformProjectLocalCommonJs = false;
   let transformBundledCommonJsDependencies = false;
+  let transformClientReferenceCommonJs = false;
   const commonJsPlugin = commonjs({
     filter(id: string) {
       // vite-plugin-commonjs's optimizeDeps pre-bundle plugin calls this filter
@@ -3241,6 +3344,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       // runtime there too: its inlined dependencies (dist/deps) are already ESM,
       // and a second export facade breaks the whole dependency scan.
       if (isPathInside(__dirname, toSlash(stripViteModuleQuery(id)))) return false;
+      if (transformClientReferenceCommonJs) return true;
       return commonjsTransformFilter(
         id,
         transformProjectLocalCommonJs,
@@ -3326,35 +3430,52 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         importMetaUrlCapability.isBundledCommonJsDependencyId(id);
       const projectLocal =
         !bundledDependency && !id.includes("/node_modules/") && !id.includes("\\node_modules\\");
+      const clientReferenceModule = clientReferenceCommonJsModule(this.environment, code, id);
+      const clientReferenceCommonJs = clientReferenceModule !== null;
       // vite-plugin-commonjs strips comments from the whole module before it
       // consults its filter, then parses it with acorn. Apply the same filter
       // decision up front so modules it never transforms skip both passes.
-      const userCondition = commonjsTransformFilter(
-        id,
-        projectLocal && isDev,
-        bundledDependency,
-        importMetaUrlCapability.isBundledCommonJsDependencyId,
-      );
+      const userCondition =
+        clientReferenceCommonJs ||
+        commonjsTransformFilter(
+          id,
+          projectLocal && isDev,
+          bundledDependency,
+          importMetaUrlCapability.isBundledCommonJsDependencyId,
+        );
       if (userCondition === false) return null;
       if (userCondition !== true && id.includes("node_modules")) return null;
       const previousProjectLocal = transformProjectLocalCommonJs;
       const previous = transformBundledCommonJsDependencies;
+      const previousClientReference = transformClientReferenceCommonJs;
       transformProjectLocalCommonJs = projectLocal && isDev;
       transformBundledCommonJsDependencies = bundledDependency;
+      transformClientReferenceCommonJs = clientReferenceCommonJs;
       let result: ReturnType<typeof commonJsTransform>;
       try {
         // Do not await here: the filter is consulted synchronously while this
         // environment-scoped flag is set. The remaining async transform work
         // does not read it, so concurrent module transforms cannot cross-talk.
-        result = commonJsTransform.call(this, code, id, ...args);
+        // vite-plugin-commonjs exports only names assigned with `exports.X =`,
+        // so a client module's export getters are declared to it, in code
+        // that never runs.
+        const source = clientReferenceModule
+          ? declareCommonJsGetterExports(code, clientReferenceModule)
+          : code;
+        result = commonJsTransform.call(this, source, id, ...args);
       } finally {
         transformProjectLocalCommonJs = previousProjectLocal;
         transformBundledCommonJsDependencies = previous;
+        transformClientReferenceCommonJs = previousClientReference;
       }
       return Promise.resolve(result).then((transformed) => {
         if (typeof transformed !== "object" || typeof transformed?.code !== "string") {
           return transformed;
         }
+        // Already classified as CommonJS: the only export a TypeScript one can
+        // have here is the empty `export {}` Vite's transform left for its
+        // erased type imports, so its facade stays.
+        if (clientReferenceCommonJs) return transformed;
         const stripped = stripEsmCommonJsExportFacade(transformed.code);
         return stripped === undefined ? transformed : { ...transformed, code: stripped };
       });
@@ -3763,24 +3884,6 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     // Next.js ignores requests without any statically known path component
     // during graph analysis and leaves a deterministic runtime failure.
     createIgnoreDynamicRequestsPlugin(() => nextConfig?.turbopackTranspilePackages ?? []),
-    // Preserve the `require` package-export condition before the CommonJS
-    // transform below turns literal require() calls into static imports.
-    // A module vinext:commonjs-module-runner converts is pre-resolved even
-    // where the filter's extension rule says no (a linked `.cjs` dependency
-    // outside the root).
-    createRequireConditionResolutionPlugin(
-      createIdResolver,
-      (id, environment) => {
-        if (convertsCommonJsOnModuleRunner(environment, id)) return true;
-        if (ownsRequireTarget(environment, id)) return false;
-        return commonjsTransformFilter(id, false, false);
-      },
-      conditionalRequireTargets,
-      // A failing resolution throws where the `require()` runs only in the
-      // modules vinext:commonjs-module-runner converts, as Node's `require`
-      // does. Elsewhere it fails the transform, as before.
-      (id, environment) => convertsCommonJsOnModuleRunner(environment, id),
-    ),
     // Transform CJS require()/module.exports to ESM before other plugins
     // analyze imports (RSC directive scanning, shim resolution, etc.)
     //
@@ -3905,6 +4008,28 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         },
       },
     } satisfies Plugin,
+    // Preserve the `require` package-export condition before the CommonJS
+    // transform above (a normal plugin, so it runs after every "pre" one)
+    // turns literal require() calls into static imports. Runs after
+    // `vinext:jsx-in-js`, whose compiled JSX in a CommonJS module require()s
+    // the JSX runtime, which may be a package with its own `require` branch.
+    createRequireConditionResolutionPlugin(
+      createIdResolver,
+      // A module vinext:commonjs-module-runner converts is pre-resolved even
+      // where the filter's extension rule says no (a linked `.cjs` dependency
+      // outside the root).
+      (id, code, environment) => {
+        if (convertsCommonJsOnModuleRunner(environment, id)) return true;
+        if (ownsRequireTarget(environment, id)) return false;
+        return requireConditionCommonJsFilter(id, code, environment);
+      },
+      conditionalRequireTargets,
+      // A failing resolution throws where the `require()` runs only in the
+      // modules vinext:commonjs-module-runner converts, as Node's `require`
+      // does. Elsewhere it fails the transform, as before.
+      (id, environment) => convertsCommonJsOnModuleRunner(environment, id),
+      moveClientModuleClassification,
+    ),
     // Runs after `vinext:jsx-in-js` so JSX in plain `.js` files has already
     // been compiled: `vite:react-compiler` infers the source language from the
     // file extension and cannot parse JSX inside a `.js` file.
@@ -4844,10 +4969,17 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
               return false;
             }
           })();
+        // Native addons can't load on bundled runtimes (Cloudflare/Nitro
+        // bundle everything), so only Node targets keep them external. The
+        // scan runs for builds only, keeping dev start free of it.
+        const nativeAddonPackages =
+          env.command === "build" && !hasCloudflarePlugin && !hasNitroPlugin
+            ? findNativeAddonPackages(root)
+            : [];
         const nextServerExternal = mergeServerExternalPackages(
           nextConfig?.serverExternalPackages,
           serverTranspilePackages,
-          openTelemetryPackages,
+          [...openTelemetryPackages, ...nativeAddonPackages],
         );
         resolvedServerExternalPackages = nextServerExternal;
         // Detect if this is a multi-environment build (App Router or Cloudflare).

@@ -125,14 +125,14 @@ import {
   isCacheRestorableAppPayloadMetadata,
   isHistoryStateBfcacheVersionCurrent,
   isExternalHistoryState,
-  readHistoryStateActiveRoutePaths,
+  readHistoryStateActiveSlotPaths,
   readHistoryStateBfcacheIds,
   readHistoryStateBfcacheVersion,
   readHistoryStatePreviousNextUrl,
   readHistoryStateTraversalIndex,
   resolveInterceptionContextFromPreviousNextUrl,
   resolveNavigationInterceptionSource,
-  resolveActiveRoutePaths,
+  resolveActiveSlotPaths,
   resolveHistoryTraversalIntent,
   resolveServerActionRequestState,
   resolvePendingNavigationCommitDispositionDecision,
@@ -4766,7 +4766,7 @@ describe("app browser navigation controller", () => {
       const committedState = await pendingRouterState.promise;
       expect(createNavigationCommitEffect).toHaveBeenCalledWith(
         expect.objectContaining({
-          activeRoutePaths: resolveActiveRoutePaths(committedState.slotBindings),
+          activeSlotPaths: resolveActiveSlotPaths(committedState.slotBindings),
           bfcacheIds: committedState.bfcacheIds,
         }),
       );
@@ -6048,6 +6048,93 @@ describe("app browser navigation controller", () => {
         null,
         stateRef.current.bfcacheIds,
       );
+
+      // The entry also records the slots the action's render made visible, as
+      // a navigation commit does, once React commits that render.
+      controller.beginNavigationRenderCommit(stateRef.current.renderId);
+      controller.commitNavigationRender(stateRef.current.renderId);
+      expect(syncHistoryStatePreviousNextUrl).toHaveBeenCalledTimes(2);
+      expect(syncHistoryStatePreviousNextUrl).toHaveBeenLastCalledWith(
+        null,
+        undefined,
+        expect.objectContaining({
+          navigationSnapshot: stateRef.current.navigationSnapshot,
+          slotBindings: stateRef.current.slotBindings,
+        }),
+      );
+    } finally {
+      detach();
+    }
+  });
+
+  it("records only the slots of a same-URL server action render that commits", async () => {
+    const initialState = createState({
+      rootLayoutTreePath: "/",
+      routeId: "route:/settings",
+      navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/settings", {}),
+    });
+    const syncHistoryStatePreviousNextUrl = vi.fn();
+    const { controller, detach, stateRef } = createControllerHarness(initialState, {
+      syncHistoryStatePreviousNextUrl,
+    });
+    stubWindow("https://example.com/settings");
+    const commitAction = async (routeId: string) => {
+      await controller.commitSameUrlNavigatePayload(
+        Promise.resolve(
+          createResolvedElements(routeId, "/", null, {
+            [`page:${routeId.slice("route:".length)}`]: React.createElement("main", null, routeId),
+          }),
+        ),
+        stateRef.current.navigationSnapshot,
+        { data: routeId, ok: true },
+      );
+      return stateRef.current;
+    };
+    const recordedVisibleStates = () =>
+      syncHistoryStatePreviousNextUrl.mock.calls
+        .map((call: unknown[]) => call[2])
+        .filter((visibleState: unknown) => visibleState !== undefined);
+
+    try {
+      // React never commits the first action's render: it suspends, then the
+      // second action's render supersedes it.
+      const interrupted = await commitAction("route:/settings/interrupted");
+      expect(recordedVisibleStates()).toEqual([]);
+
+      const committed = await commitAction("route:/settings/committed");
+      expect(committed.renderId).toBeGreaterThan(interrupted.renderId);
+      controller.beginNavigationRenderCommit(committed.renderId);
+      controller.commitNavigationRender(committed.renderId);
+
+      expect(recordedVisibleStates()).toEqual([
+        expect.objectContaining({ renderId: committed.renderId, routeId: committed.routeId }),
+      ]);
+
+      // In dev, the recovery boundary replaces a render that throws before
+      // React commits it, and drains its queued effects. That action render
+      // never became visible, so it records nothing, nor when a later render
+      // commits.
+      const failed = await commitAction("route:/settings/failed");
+      controller.drainPrePaintEffects(failed.renderId);
+      const recovered = await commitAction("route:/settings/recovered");
+      controller.beginNavigationRenderCommit(recovered.renderId);
+      controller.commitNavigationRender(recovered.renderId);
+
+      expect(recordedVisibleStates()).toEqual([
+        expect.objectContaining({ renderId: committed.renderId, routeId: committed.routeId }),
+        expect.objectContaining({ renderId: recovered.renderId, routeId: recovered.routeId }),
+      ]);
+
+      // Neither a superseded nor a replaced render keeps its write until a
+      // later render commits: the controller holds no state for either.
+      const suspended = await commitAction("route:/settings/suspended");
+      const superseding = await commitAction("route:/settings/superseding");
+      controller.beginNavigationRenderCommit(suspended.renderId);
+      const replaced = await commitAction("route:/settings/replaced");
+      controller.drainPrePaintEffects(replaced.renderId);
+      controller.beginNavigationRenderCommit(superseding.renderId);
+      controller.beginNavigationRenderCommit(replaced.renderId);
+      expect(recordedVisibleStates()).toHaveLength(2);
     } finally {
       detach();
     }
@@ -7814,34 +7901,54 @@ describe("app browser entry previousNextUrl helpers", () => {
     expect(readHistoryStateTraversalIndex(state)).toBe(4);
   });
 
-  it("stores canonical active route evidence for the history entry", () => {
+  it("stores each active slot with the URL it was rendered at for the history entry", () => {
+    const activeSlotPaths = [
+      { intercepted: false, pathAndSearch: "/detail-page?value=first", slotId: "slot:side:/" },
+      { intercepted: true, pathAndSearch: "/dashboard/settings", slotId: "slot:modal:/" },
+    ];
     const state = createHistoryStateWithNavigationMetadata(null, {
-      activeRoutePaths: ["/detail-page", "/detail-page", "/dashboard/settings"],
+      activeSlotPaths,
       previousNextUrl: null,
     });
 
-    expect(readHistoryStateActiveRoutePaths(state)).toEqual([
-      "/detail-page",
-      "/dashboard/settings",
-    ]);
+    expect(readHistoryStateActiveSlotPaths(state)).toEqual(activeSlotPaths);
   });
 
-  it("rejects malformed active route evidence from history state", () => {
-    for (const activeRoutePaths of [
-      ["detail-page"],
-      ["//other-origin.example/detail-page"],
-      ["/detail-page?stale=1"],
-      ["/detail-page#stale"],
-      ["/detail-page\\stale"],
-      ["/detail-page\0stale"],
+  it("rejects malformed active slot evidence from history state", () => {
+    const slotPath = (pathAndSearch: unknown, slotId: unknown = "slot:side:/") => ({
+      intercepted: false,
+      pathAndSearch,
+      slotId,
+    });
+    for (const activeSlotPaths of [
+      ["/detail-page"],
+      [slotPath("detail-page")],
+      [slotPath("//other-origin.example/detail-page")],
+      [slotPath("/detail-page#stale")],
+      [slotPath("/detail-page?stale#1")],
+      [slotPath("/detail-page\\stale")],
+      [slotPath("/detail-page\0stale")],
       // A URL parser drops a tab, so this would name //other-origin.example.
-      ["/\t/other-origin.example/detail-page"],
-      ["/detail-page", 42],
+      [slotPath("/\t/other-origin.example/detail-page")],
+      [slotPath("/detail-page"), slotPath(42, "slot:other:/")],
+      [slotPath("/detail-page", "side")],
+      [slotPath("/detail-page"), slotPath("/feed")],
+      [{ pathAndSearch: "/detail-page", slotId: "slot:side:/" }],
     ]) {
       expect(
-        readHistoryStateActiveRoutePaths({ __vinext_activeRoutePaths: activeRoutePaths }),
+        readHistoryStateActiveSlotPaths({ __vinext_activeSlotPaths: activeSlotPaths }),
       ).toBeNull();
     }
+    // A retained slot is refetched with the search it was rendered with, and a
+    // URL parser keeps a backslash in the search.
+    expect(
+      readHistoryStateActiveSlotPaths({
+        __vinext_activeSlotPaths: [
+          slotPath("/detail-page?value=a\\b"),
+          slotPath("/feed", "slot:children:/"),
+        ],
+      }),
+    ).toEqual([slotPath("/detail-page?value=a\\b"), slotPath("/feed", "slot:children:/")]);
   });
 
   // Next.js refetches a reused segment at the URL of the route it came from:
@@ -7863,7 +7970,7 @@ describe("app browser entry previousNextUrl helpers", () => {
         {
           activeRouteId: "route:/feed",
           ownerLayoutId: "layout:/",
-          refreshPathname: "/feed",
+          refreshPathAndSearch: "/feed",
           slotId: "slot:aside:/",
           state: "active",
         },
@@ -7884,9 +7991,12 @@ describe("app browser entry previousNextUrl helpers", () => {
     });
 
     const expected = [
-      expect.objectContaining({ slotId: "slot:aside:/", refreshPathname: "/feed" }),
-      expect.objectContaining({ slotId: "slot:info:/", refreshPathname: "/p/caf%C3%A9" }),
-      expect.not.objectContaining({ refreshPathname: expect.anything() }),
+      expect.objectContaining({ slotId: "slot:aside:/", refreshPathAndSearch: "/feed" }),
+      expect.objectContaining({
+        slotId: "slot:info:/",
+        refreshPathAndSearch: "/p/caf%C3%A9?tab=new",
+      }),
+      expect.not.objectContaining({ refreshPathAndSearch: expect.anything() }),
     ];
     expect(pending.action.slotBindings).toEqual(expected);
     expect(AppElementsWire.readMetadata(pending.action.elements).slotBindings).toEqual(expected);
@@ -7895,7 +8005,7 @@ describe("app browser entry previousNextUrl helpers", () => {
       AppElementsWire.readMetadata(nextElements).slotBindings.find(
         (binding) => binding.slotId === "slot:info:/",
       ),
-    ).not.toHaveProperty("refreshPathname");
+    ).not.toHaveProperty("refreshPathAndSearch");
   });
 
   it("resolves back, forward, and unknown traversal intent from history state", () => {
