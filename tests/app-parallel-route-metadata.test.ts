@@ -18,6 +18,7 @@ import type { Server } from "node:http";
 import path from "node:path";
 import { createBuilder, type ViteDevServer } from "vite";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
+import type { NextConfigInput } from "../packages/vinext/src/config/next-config.js";
 import vinext from "../packages/vinext/src/index.js";
 import { createIsolatedFixture, removeIsolatedFixtureSync, startFixtureServer } from "./helpers.js";
 
@@ -41,18 +42,29 @@ async function startDev(): Promise<Target> {
   return { baseUrl, close: () => server.close() };
 }
 
-async function startProduction(): Promise<Target> {
+/** A production build of a copy of the fixture, which the caller removes. */
+async function buildFixture(nextConfig?: NextConfigInput): Promise<string> {
   const fixtureDir = await createIsolatedFixture(FIXTURE_DIR, "vinext-parallel-route-metadata-");
   fs.writeFileSync(path.join(fixtureDir, "package.json"), '{"private":true,"type":"module"}');
-  let server: Server | undefined;
   try {
     const builder = await createBuilder({
       root: fixtureDir,
       configFile: false,
-      plugins: [vinext({ appDir: fixtureDir })],
+      plugins: [vinext({ appDir: fixtureDir, nextConfig })],
       logLevel: "silent",
     });
     await builder.buildApp();
+  } catch (error) {
+    removeIsolatedFixtureSync(fixtureDir);
+    throw error;
+  }
+  return fixtureDir;
+}
+
+async function startProduction(): Promise<Target> {
+  const fixtureDir = await buildFixture();
+  let server: Server | undefined;
+  try {
     const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
     ({ server } = await startProdServer({
       port: 0,
@@ -251,3 +263,46 @@ describe("App Router metadata without experimental.parallelRouteMetadata", () =>
     expect(metaContent(html, "description")).toBe("signal slot layout description");
   }, 60_000);
 });
+
+// Ported from Next.js: test/e2e/app-dir/metadata-streaming-parallel-routes/metadata-streaming-parallel-routes.test.ts
+// ("should only bundle the selected metadata resolution implementation"). Its
+// lib/metadata/index.ts picks one resolver behind the flag's define, and vinext
+// loads app-page-parallel-head.ts behind the same define.
+describe.each([false, true])(
+  "the server bundle with experimental.parallelRouteMetadata: %s",
+  (parallelRouteMetadata) => {
+    // What only each implementation's code holds, and minifying keeps: the
+    // parallel resolver's error for a fork without branches, and a property
+    // of the merged walk's result (walkAppPageHead).
+    const parallelMetadataBundleMarker = "Expected at least one metadata branch";
+    const legacyMetadataBundleMarker = "deferredErrors";
+
+    function directoryContains(directory: string, expected: string): boolean {
+      return fs
+        .readdirSync(directory, { recursive: true, withFileTypes: true })
+        .some(
+          (entry) =>
+            entry.isFile() &&
+            (entry.name.endsWith(".js") || entry.name.endsWith(".mjs")) &&
+            fs.readFileSync(path.join(entry.parentPath, entry.name), "utf8").includes(expected),
+        );
+    }
+
+    it("only bundles the selected metadata resolution implementation", async () => {
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      const fixtureDir = await buildFixture({ experimental: { parallelRouteMetadata } });
+      try {
+        const serverDirectory = path.join(fixtureDir, "dist", "server");
+        expect(directoryContains(serverDirectory, parallelMetadataBundleMarker)).toBe(
+          parallelRouteMetadata,
+        );
+        expect(directoryContains(serverDirectory, legacyMetadataBundleMarker)).toBe(
+          !parallelRouteMetadata,
+        );
+      } finally {
+        removeIsolatedFixtureSync(fixtureDir);
+        vi.restoreAllMocks();
+      }
+    }, 180_000);
+  },
+);

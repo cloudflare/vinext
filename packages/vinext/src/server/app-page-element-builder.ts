@@ -830,28 +830,24 @@ export async function buildPageElements<
     params,
     route,
   });
-  // experimental.parallelRouteMetadata resolves each of the route's own slot
-  // branches on its own. An intercepted render keeps the merged head: its
-  // branches aren't only the route's slots at their forks.
-  const parallelRouteMetadata =
-    Boolean(process.env.__NEXT_PARALLEL_ROUTE_METADATA) &&
-    !isSiblingIntercept &&
-    !isSlotIntercept &&
-    !rendersWholeInterceptingRoute &&
-    opts?.rendersInterceptionSource !== true;
+  // experimental.parallelRouteMetadata resolves each branch of the tree the
+  // render shows on its own, an intercepted render's included, and gives each
+  // its own outlet. Only then does its resolver load (app-page-parallel-head),
+  // as Next.js's lib/metadata picks its resolver behind the same define.
+  const parallelRouteMetadata = Boolean(process.env.__NEXT_PARALLEL_ROUTE_METADATA);
+  const prepareHead = process.env.__NEXT_PARALLEL_ROUTE_METADATA
+    ? (await import("./app-page-parallel-head.js")).prepareParallelAppPageHead
+    : prepareAppPageHead;
   const sourceHeadOptions = {
     applyFileBasedMetadata: options.applyFileBasedMetadata,
     basePath: options.basePath ?? "",
     ...headFileMetadata,
-    ...(parallelRouteMetadata
-      ? {
-          // A slot sub-route without a page or default.tsx of its own renders
-          // Next.js's built-in default in `children`.
-          childrenBuiltinFallback:
-            route.childrenSlot?.synthetic === true && route.childrenSlot.state === "unmatched",
-          parallelRouteMetadata: true,
-        }
-      : {}),
+    // A slot sub-route without a page or default.tsx of its own renders
+    // Next.js's built-in default in `children`.
+    childrenBuiltinFallback:
+      route.childrenSlot?.synthetic === true && route.childrenSlot.state === "unmatched",
+    // A sibling intercept's branch is `children` below its fork.
+    childrenParallelRouteIndex: primaryParallelRouteHeadInput ? 0 : null,
     hiddenParallelRoutes,
     layoutModules: route.layouts,
     layoutTreePositions: route.layoutTreePositions,
@@ -870,6 +866,11 @@ export async function buildPageElements<
   const headOptions = retainedSourceHead
     ? {
         ...sourceHeadOptions,
+        // The whole intercepting route's children are the owner's default, or
+        // Next.js's built-in one without it. Beneath its source, the
+        // intercepting tree's children never head it here.
+        childrenBuiltinFallback: rendersWholeInterceptingRoute && !effectivePageModule,
+        childrenParallelRouteIndex: null,
         hiddenParallelRoutes: null,
         layoutModules: retainedSourceHead.layoutModules,
         layoutTreePositions: retainedSourceHead.layoutTreePositions,
@@ -880,6 +881,14 @@ export async function buildPageElements<
         parallelRoutes: [retainedSourceHead.interceptInput.head],
       }
     : sourceHeadOptions;
+  // The branch of each of the head's `parallelRoutes`, by index: a sibling
+  // intercept's first, then the slots'.
+  const headBranchInputs = retainedSourceHead
+    ? [retainedSourceHead.interceptInput]
+    : [
+        ...(primaryParallelRouteHeadInput ? [primaryParallelRouteHeadInput] : []),
+        ...headParallelRouteInputs,
+      ];
   const retainsInterceptionSource =
     headOptions !== sourceHeadOptions && !rendersWholeInterceptingRoute;
   const retainsSourceHead = retainsInterceptionSource && keepsSourceHead;
@@ -903,14 +912,17 @@ export async function buildPageElements<
   // calls share their values with the page. A separate render (a PPR warm-up,
   // a revalidation) gets its own.
   const resolveHead = cache((): AppPageResolvedRouteHead => {
-    const preparedHead = prepareAppPageHead(headOptions);
+    const preparedHead = prepareHead(headOptions);
     // With parallelRouteMetadata, the not-found head recovers from the branch
-    // heading the route, as Next.js resolves the convention along its key path.
+    // heading the route, as Next.js resolves the convention along its key path:
+    // `null` for `children`, a sibling intercept's included.
     const selectedParallelRouteIndex = preparedHead.selectedParallelRouteIndex;
     const selectedParallelBranch =
       selectedParallelRouteIndex === undefined
         ? undefined
-        : (headParallelRouteInputs[selectedParallelRouteIndex] ?? null);
+        : selectedParallelRouteIndex === -1
+          ? null
+          : (headBranchInputs[selectedParallelRouteIndex] ?? null);
     // Errors from the not-found fallback are suppressed because the original
     // digest is still rethrown by the paired outlet.
     const recoveredHead = recoverAppPageRouteHead(preparedHead, {
@@ -928,6 +940,7 @@ export async function buildPageElements<
                 primaryParallelBranch: null,
                 rootNotFoundModule,
                 route: retainedSourceHead.notFoundRoute,
+                ...(selectedParallelBranch === undefined ? {} : { selectedParallelBranch }),
               }
             : {
                 parallelBranches: headParallelRouteInputs,
@@ -958,7 +971,8 @@ export async function buildPageElements<
     // them where it renders (AppPageSlotMetadataOutlet).
     const slotOutlets: Record<string, Promise<null>> = {};
     preparedHead.slotErrors?.forEach((errors, index) => {
-      const slotKey = headParallelRouteInputs[index]?.slotKey;
+      const input = headBranchInputs[index];
+      const slotKey = input && "slotKey" in input ? input.slotKey : undefined;
       if (slotKey !== undefined) slotOutlets[slotKey] = errors;
     });
     return { ...recoveredHead, interceptOutlet, outlet, slotOutlets };
@@ -1131,8 +1145,8 @@ export async function buildPageElements<
   // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/create-component-tree.tsx
   const slotMetadataOutlets: Record<string, React.ReactNode> = {};
   if (parallelRouteMetadata) {
-    for (const input of headParallelRouteInputs) {
-      if (!input.slotKey || !input.head.pageModule) continue;
+    for (const input of headBranchInputs) {
+      if (!("slotKey" in input) || !input.slotKey || !input.head.pageModule) continue;
       const outlet = createElement(AppPageSlotMetadataOutlet, {
         head: createAppPageRouteHeadRef(resolveHead),
         isProduction,

@@ -334,7 +334,7 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
   "experimental.parallelRouteMetadata": {
     status: "partial",
     detail:
-      "intercepted renders keep one merged head for every slot",
+      "a slot that renders its default.tsx takes no part in the head, and gets no outlet of its own",
   },
   "experimental.rootParams": {
     status: "supported",

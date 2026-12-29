@@ -108,6 +108,36 @@ test.describe("experimental.parallelRouteMetadata (production)", () => {
     await expect(page.locator("body")).toContainText("Custom Not Found!");
   });
 
+  // Next.js's intercepting render is a loader tree like any other: its
+  // branches resolve on their own and each renders a MetadataOutlet
+  // (create-component-tree.tsx).
+  test("resolves a slot intercept's render branch by branch", async ({ page }) => {
+    await page.goto(`${app.baseUrl}/slot-intercept`);
+    await waitForAppRouterHydration(page);
+    await expect(page).toHaveTitle("slot intercept feed title");
+    await expect(page.locator("#slot-intercept-side-error")).toHaveText(
+      "side error reached boundary",
+    );
+    await page.click("#slot-intercept-link");
+    await expect(page.locator("#slot-intercept-modal")).toHaveText("photo modal");
+    // The source page heads the route, which keeps `children`'s head, and the
+    // other slot's viewport error still reaches its own boundary.
+    await expect(page.locator("#slot-intercept-feed")).toHaveText("feed page");
+    await expect(page.locator("#slot-intercept-side-error")).toHaveText(
+      "side error reached boundary",
+    );
+    await expect(page).toHaveTitle("slot intercept feed title");
+  });
+
+  test("heads a sibling intercept's render with its `children` branch", async ({ page }) => {
+    await page.goto(`${app.baseUrl}/sibling-intercept`);
+    await waitForAppRouterHydration(page);
+    await expect(page).toHaveTitle("sibling intercept feed title");
+    await page.click("#sibling-intercept-link");
+    await expect(page.locator("#sibling-intercept-modal")).toHaveText("photo modal");
+    await expect(page).toHaveTitle("sibling intercept modal title");
+  });
+
   test("updates the selected slot's title on a client navigation", async ({ page }) => {
     await page.goto(`${app.baseUrl}/parallel-routes-no-children/first`);
     await waitForAppRouterHydration(page);
