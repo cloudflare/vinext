@@ -999,12 +999,12 @@ function formatResolvedMetadataUrl(url: URL): string {
 const TRAILING_SLASH_FILE_REGEX =
   /^(?:\/((?!\.well-known(?:\/.*)?)((?:[^/]+\/)*)([^/]+\.\w+)))(\/?|$)/i;
 
+// Most metadata URLs are relative paths, so most of these parses fail. A
+// failed `new URL()` throws, and building that TypeError costs far more than
+// the parse (about 40µs in workerd, where `URL.parse()` costs as much);
+// `URL.canParse()` answers without one.
 function parseAbsoluteUrl(value: string): URL | null {
-  try {
-    return new URL(value);
-  } catch {
-    return null;
-  }
+  return URL.canParse(value) ? new URL(value) : null;
 }
 
 function resolveMetadataUrl(
