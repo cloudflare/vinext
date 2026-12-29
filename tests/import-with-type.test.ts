@@ -58,15 +58,13 @@ const expected = {
   },
 };
 
-// Not in the Next.js test: re-exports, extensionless and dotfile importers,
-// attribute clauses with comments, escapes or a string attribute before
-// `type`, and a dynamic import() with the attribute, which
-// Turbopack ignores.
+// Not in the Next.js test: re-exports, an extensionless importer, attribute
+// clauses with comments, escapes or a string attribute before `type`, and a
+// dynamic import() with the attribute, which Turbopack ignores.
 const expectedForms = {
   reexportedText: "hello world\n",
   reexportedBytes: { instanceofUint8Array: true, content: "this is some data\n" },
   extensionlessText: "hello world\n",
-  dotfileText: "hello world\n",
   commentedText: "hello world\n",
   escapedText: "hello world\n",
   afterStringAttributeText: "hello world\n",
@@ -450,14 +448,21 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
       }
     });
 
-    it("runs on script, extensionless and dotfile modules", () => {
+    // Turbopack's ResourcePathHasNoExtension: a file name with a `.` anywhere,
+    // a dotfile included, has an extension.
+    it("runs on script and extensionless modules, but not on dotfiles", () => {
       const ids = transformHook().filter?.id;
       if (!Array.isArray(ids)) throw new Error("Expected an id filter list");
       const matches = (id: string) => ids.some((re) => re instanceof RegExp && re.test(id));
-      for (const id of ["/app/page.js", "/app/route.ts", "/app/extensionless", "/app/.route"]) {
+      for (const id of [
+        "/app/page.js",
+        "/app/route.ts",
+        "/app/extensionless",
+        "/app/dir.d/extensionless",
+      ]) {
         expect(matches(id), id).toBe(true);
       }
-      for (const id of ["/app/data.txt", "/app/.data.txt", "/app/style.css"]) {
+      for (const id of ["/app/data.txt", "/app/.data.txt", "/app/style.css", "/app/.route"]) {
         expect(matches(id), id).toBe(false);
       }
     });

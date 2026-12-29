@@ -1,7 +1,6 @@
 // Re-exports carry the attribute too.
 import reexportedText, { bytes as reexportedBytes } from "./reexport.js";
 import extensionlessText from "./extensionless";
-import dotfileText from "./.dotfile";
 // Comments may sit anywhere in the attribute clause.
 import commentedText from "../data.txt" with /* attributes */ { /* } */ type /* : */: "text" };
 // The parser cooks escapes in the attribute's value.
@@ -23,7 +22,6 @@ export async function GET() {
       content: new TextDecoder().decode(reexportedBytes),
     },
     extensionlessText,
-    dotfileText,
     commentedText,
     escapedText,
     afterStringAttributeText,

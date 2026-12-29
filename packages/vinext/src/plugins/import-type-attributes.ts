@@ -50,8 +50,10 @@ const IMPORT_TYPE_PRESCAN = new RegExp(
     String.raw`|\bwith["']?\]?${TRIVIA}:${TRIVIA}[({<][\s\S]*?${TYPE_VALUE}`,
 );
 // Vite and Turbopack treat a module whose file name has no extension as
-// JavaScript. A dotfile (`.route`) has none either, as for `path.extname`.
-const EXTENSIONLESS_MODULE_ID_RE = /(?:^|\/)\.?[^/.?#]+(?:[?#].*)?$/;
+// JavaScript. As for Turbopack's `ResourcePathHasNoExtension`
+// (`module_options/rule_condition.rs`), a name with a `.` anywhere has one, so
+// a dotfile (`.route`) is not extensionless.
+const EXTENSIONLESS_MODULE_ID_RE = /(?:^|\/)[^/.?#]+(?:[?#].*)?$/;
 // A `data:` source is left alone, attribute clause included, as without this
 // plugin.
 const DATA_URI_RE = /^\s*data:/i;
