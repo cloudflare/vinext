@@ -119,7 +119,6 @@ import {
   type NavigationContext,
 } from "../packages/vinext/src/shims/navigation.js";
 import { notFound } from "../packages/vinext/src/shims/navigation-errors.js";
-import { registerCachedFunction } from "../packages/vinext/src/shims/cache-runtime.js";
 import type { PrerenderStore } from "../packages/vinext/src/shims/internal/work-unit-async-storage.js";
 import { SIBLING_PAGE_INTERCEPT_SLOT_KEY } from "../packages/vinext/src/server/app-rsc-route-matching.js";
 import { cacheLife, cacheTag } from "../packages/vinext/src/shims/cache.js";
