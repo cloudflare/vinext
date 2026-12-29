@@ -560,9 +560,14 @@ function followDetachedReference(
   return current;
 }
 
-/** The fields a detached copy replaces with copies of its own. */
+/**
+ * The fields a detached copy replaces with copies of its own, and the
+ * draft-mode state recorded when the headers context is cleared, which a
+ * nested scope follows with it.
+ */
 const _detachedFields = [
   "headersContext",
+  "draftModeAtHeadersClear",
   "currentRequestTags",
   "dynamicFetchUrls",
   "uncachedFetchUrls",

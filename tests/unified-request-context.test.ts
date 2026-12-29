@@ -10,7 +10,9 @@ import {
 } from "../packages/vinext/src/shims/unified-request-context.js";
 import {
   consumeRenderRequestApiUsage,
+  isDraftModeEnabled,
   markRenderRequestApiUsage,
+  setHeadersContext,
 } from "../packages/vinext/src/shims/headers.js";
 import {
   getRequestExecutionContext,
@@ -649,6 +651,34 @@ describe("unified-request-context", () => {
       );
 
       expect(readAfterDetach?.()).not.toBe(liveHeadersContext);
+    });
+
+    it("keeps a nested scope in draft mode after the attempt cleared its headers and was detached", async () => {
+      // Clearing the headers context records the draft mode it had, on the
+      // context that cleared it. A nested scope opened before then must see it
+      // once detached, so its cache calls keep their draft-mode bypass.
+      let draftModeAfterDetach: (() => boolean) | undefined;
+      await runWithRequestContext(
+        createRequestContext({
+          headersContext: { headers: new Headers(), cookies: new Map(), draftModeEnabled: true },
+        }),
+        async () => {
+          const attempt = runWithDetachableRequestContext(() => {
+            void runWithUnifiedStateMutation(
+              (ctx) => {
+                ctx.serverContext = null;
+              },
+              () => {
+                draftModeAfterDetach = bindRequestContext(() => isDraftModeEnabled());
+              },
+            );
+            setHeadersContext(null);
+          });
+          attempt.detach({ hideRequest: { draftModeEnabled: true } });
+        },
+      );
+
+      expect(draftModeAfterDetach?.()).toBe(true);
     });
 
     it("keeps a headers context a nested scope set itself after the attempt is detached", async () => {

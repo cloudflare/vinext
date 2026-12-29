@@ -9,6 +9,7 @@ import {
 } from "vinext/shims/headers";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
 import {
+  getRequestContext,
   runWithDetachableRequestContext,
   type DetachRequestContextOptions,
 } from "vinext/shims/unified-request-context";
@@ -416,6 +417,11 @@ export async function renderWithPrerenderRetry<T>(options: {
   // outside a prerender work unit is.
   const keepOnDynamicStore = options.keepOnDynamicUsage === true ? undefined : store;
   const stopWatchingLiveReads = keepAttemptOnLiveRequestRead(attempt, keepOnDynamicStore);
+  // A consumed fetch with no cache config is recorded as uncached rather than
+  // marked dynamic. Next.js leaves it hanging in the prospective pass, so an
+  // App Route's attempt that made one is kept too.
+  const requestContext = options.keepOnDynamicUsage === true ? getRequestContext() : undefined;
+  const uncachedFetchesBefore = requestContext?.uncachedFetchUrls.size ?? 0;
   const attemptRun = runWithDetachableRequestContext(
     async (): Promise<{ value: T } | { error: unknown }> => {
       try {
@@ -433,14 +439,19 @@ export async function renderWithPrerenderRetry<T>(options: {
   }
   if (
     ("value" in result && !attempt.hasRenderError) ||
-    isAttemptKept(attempt, keepOnDynamicStore)
+    isAttemptKept(attempt, keepOnDynamicStore) ||
+    (requestContext !== undefined && requestContext.uncachedFetchUrls.size > uncachedFetchesBefore)
   ) {
     keepAttempt(attempt);
     if ("error" in result) throw result.error;
     return result.value;
   }
 
-  attemptRun.detach(discardedAttemptDetachOptions(store));
+  // An App Route's discarded attempt can't read the request from here on,
+  // inside a prerender work unit too: Next.js's prerender throws on a request
+  // read, so its later work never gets request data for the next call to
+  // return.
+  attemptRun.detach(discardedAttemptDetachOptions(keepOnDynamicStore));
   discardAttempt(attempt, options.routePattern, "error" in result ? result : undefined);
   await waitForAttemptCacheReads(work.cacheReads);
   work.detached = true;

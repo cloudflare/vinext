@@ -110,6 +110,17 @@ describe("cacheComponents prospective render errors (standard build)", () => {
     expect(fs.existsSync(path.join(outDir, "routes/no-store-fetch.route"))).toBe(false);
   });
 
+  it("doesn't store a route handler whose first call makes a fetch with no cache config before it throws", () => {
+    expect(routes.find((r) => r.route === "/routes/auto-fetch")?.status).not.toBe("rendered");
+    expect(fs.existsSync(path.join(outDir, "routes/auto-fetch.route"))).toBe(false);
+  });
+
+  it("keeps the request from work a discarded route handler call queued", () => {
+    const stored = fs.readFileSync(path.join(outDir, "routes/queued-request-read.route"), "utf8");
+    expect(stored).toContain("saved: request read rejected");
+    expect(stored).not.toContain("request host");
+  });
+
   it("doesn't store a metadata route whose first call makes an uncached fetch before it throws", () => {
     expect(routes.find((r) => r.route === "/manifest.webmanifest")?.status).not.toBe("rendered");
     expect(fs.existsSync(path.join(outDir, "manifest.webmanifest.route"))).toBe(false);

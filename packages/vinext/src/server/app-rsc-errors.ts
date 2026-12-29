@@ -337,7 +337,10 @@ export function createRscOnErrorHandler(
         reportableError,
         () => logRequestError("[vinext] Server render error:", properError),
         () => {
-          if (typeof reportableError === "object" && reportableError !== null) {
+          if (
+            (typeof reportableError === "object" && reportableError !== null) ||
+            typeof reportableError === "function"
+          ) {
             loggedErrors.delete(reportableError);
           }
         },
