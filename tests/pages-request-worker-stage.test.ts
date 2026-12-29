@@ -26,7 +26,9 @@ import {
   type ExecutionContextLike,
 } from "../packages/vinext/src/shims/request-context.js";
 import {
+  beginRouteCacheability,
   CACHEABILITY_REQUEST_STATE,
+  readRouteCacheabilityState,
   type RouteCacheabilityState,
 } from "../packages/vinext/src/shims/cacheability-classification.js";
 import {
@@ -224,6 +226,114 @@ describe("Pages Worker request stage", () => {
     expect(dispatch).not.toHaveBeenCalled();
   });
 
+  // Ported from Next.js: fetchInternalImage runs the route a local source
+  // reaches and rejects its status outside 200-299
+  // (packages/next/src/server/image-optimizer.ts).
+  it("keeps the status a page or API route answers an image source with", async () => {
+    const fetchAsset = vi.fn(async () => new Response(null, { status: 404 }));
+    const dispatch = vi.fn<DispatchWorkerResponseStage>(
+      async (_request, props) =>
+        new Response("source", { status: props.kind === "pages-api" ? 403 : 404 }),
+    );
+    const results = [];
+    for (const source of ["/gssp-missing", "/api/hello"]) {
+      const response = await handleRequestStage(
+        new Request(`https://example.com/_next/image?url=${encodeURIComponent(source)}&w=640&q=75`),
+        undefined,
+        { waitUntil() {}, assets: { fetch: fetchAsset } },
+        dispatch,
+      );
+      results.push({ source, status: response.status, body: await response.text() });
+    }
+
+    const body = '"url" parameter is valid but internal response is invalid';
+    expect(results).toEqual([
+      { source: "/gssp-missing", status: 404, body },
+      { source: "/api/hello", status: 403, body },
+    ]);
+    // The source runs outside the image request's shared cache.
+    expect(dispatch.mock.calls.map(([, props, options]) => [props.kind, options])).toEqual([
+      ["pages-page", { cache: "bypass" }],
+      ["pages-api", { cache: "bypass" }],
+    ]);
+  });
+
+  // The single-entry Worker classifies the image response with the context it
+  // admits or probes the request through. A source route rendered for the
+  // image handler must not classify that response as its own.
+  it.each(["probe", "admission"] as const)(
+    "keeps an image source route out of the single-entry %s state",
+    async (mode) => {
+      if (mode === "admission") {
+        setCdnCacheAdapter({
+          buildResponseHeaders: ({ cacheControl }) => ({ "Cache-Control": cacheControl }),
+          ownsBackgroundRevalidation: false,
+          requiresCompletedResponseAdmission: true,
+          async get() {
+            return null;
+          },
+          async revalidateTag() {},
+          async set() {},
+        });
+      }
+      const sourceStates: Array<RouteCacheabilityState | null> = [];
+      // Like the response stage, the route begins classification in the
+      // context it is dispatched with.
+      mocks.renderResponse.mockImplementation(
+        async (_request: Request, _env: unknown, stageCtx: ExecutionContextLike, props) =>
+          runWithExecutionContext(stageCtx, () => {
+            beginRouteCacheability(props.kind, props.cacheability.resolvedRoutePathname);
+            sourceStates.push(readRouteCacheabilityState());
+            return new Response("source", { status: props.kind === "pages-api" ? 403 : 404 });
+          }),
+      );
+      const fetchAsset = vi.fn(async () => new Response(null, { status: 404 }));
+
+      const results = [];
+      for (const source of ["/gssp-missing", "/api/hello"]) {
+        const response = await worker.fetch(
+          new Request(
+            `https://example.com/_next/image?url=${encodeURIComponent(source)}&w=640&q=75`,
+            mode === "probe"
+              ? {
+                  headers: {
+                    [VINEXT_CACHEABILITY_PROBE_HEADER]: "identity",
+                    [VINEXT_PRERENDER_SECRET_HEADER]: "prerender-secret",
+                  },
+                }
+              : undefined,
+          ),
+          { ASSETS: { fetch: fetchAsset } },
+          { waitUntil() {} },
+        );
+        results.push(
+          mode === "probe"
+            ? await response.json()
+            : { status: response.status, body: await response.text() },
+        );
+      }
+
+      expect(sourceStates).toEqual([null, null]);
+      const body = '"url" parameter is valid but internal response is invalid';
+      const probeFailed = {
+        reason: "request did not resolve to a probeable page route",
+        state: "probe-failed",
+        version: 1,
+      };
+      expect(results).toEqual(
+        mode === "probe"
+          ? [
+              { ...probeFailed, status: 404 },
+              { ...probeFailed, status: 403 },
+            ]
+          : [
+              { status: 404, body },
+              { status: 403, body },
+            ],
+      );
+    },
+  );
+
   it("dispatches an ordinary page with a versioned build envelope", async () => {
     const dispatch = vi.fn<DispatchWorkerResponseStage>(async () => new Response("remote"));
     const response = await handleRequestStage(
@@ -250,6 +360,151 @@ describe("Pages Worker request stage", () => {
       { cache: "shared" },
     );
     expect(mocks.renderResponse).not.toHaveBeenCalled();
+  });
+
+  // The shared response-stage key doesn't include Sec-Fetch-Dest, so the
+  // getStaticProps `notFound` 404 page a document request stores answers an
+  // image request too. Next.js's base-server.ts `is404Page` check runs after
+  // its response cache, so the request stage makes it on the stored 404.
+  it("answers an image request with the plain-text 404 from a stored notFound 404 page", async () => {
+    const stored = new Map<string, { body: string; headers: [string, string][] }>();
+    const dispatch = vi.fn<DispatchWorkerResponseStage>(async (request, props, options) => {
+      expect(options.cache).toBe("shared");
+      const key = `${request.method} ${request.url} ${JSON.stringify(props)}`;
+      let entry = stored.get(key);
+      if (!entry) {
+        entry = {
+          body: "<html>404</html>",
+          headers: [
+            ["content-type", "text/html; charset=utf-8"],
+            ["x-vinext-pages-not-found-render", "page"],
+          ],
+        };
+        stored.set(key, entry);
+      }
+      return new Response(entry.body, { status: 404, headers: entry.headers });
+    });
+
+    const document = await handleRequestStage(
+      new Request("https://example.com/page", { headers: { "sec-fetch-dest": "document" } }),
+      undefined,
+      undefined,
+      dispatch,
+    );
+    expect(document.status).toBe(404);
+    expect(document.headers.has("x-vinext-pages-not-found-render")).toBe(false);
+    await expect(document.text()).resolves.toBe("<html>404</html>");
+
+    const image = await handleRequestStage(
+      new Request("https://example.com/page", { headers: { "sec-fetch-dest": "image" } }),
+      undefined,
+      undefined,
+      dispatch,
+    );
+    expect(dispatch).toHaveBeenCalledTimes(2);
+    expect(stored.size).toBe(1);
+    expect(image.status).toBe(404);
+    expect(image.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(image.headers.has("x-vinext-pages-not-found-render")).toBe(false);
+    await expect(image.text()).resolves.toBe("Not Found");
+  });
+
+  // Next.js sets the plain-text 404's no-store Cache-Control after
+  // middleware's (base-server.ts), so the request stage doesn't put
+  // middleware's policy back over it, while a stored page still gets it.
+  it("keeps the plain-text 404's Cache-Control over middleware's after a shared response stage", async () => {
+    mocks.runMiddleware.mockResolvedValue({
+      continue: true,
+      responseHeaders: new Headers({ "cache-control": "public, max-age=60", "x-mw": "1" }),
+    });
+    const dispatch = vi.fn<DispatchWorkerResponseStage>(async (_request, _props, options) => {
+      expect(options.cache).toBe("shared");
+      return new Response("<html>404</html>", {
+        status: 404,
+        headers: {
+          "cache-control": "s-maxage=31536000",
+          "content-type": "text/html; charset=utf-8",
+          "x-vinext-pages-not-found-render": "page",
+        },
+      });
+    });
+
+    const image = await handleRequestStage(
+      new Request("https://example.com/page", { headers: { "sec-fetch-dest": "image" } }),
+      undefined,
+      undefined,
+      dispatch,
+    );
+    expect(image.status).toBe(404);
+    expect(image.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(image.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+    expect(image.headers.get("x-mw")).toBe("1");
+
+    const document = await handleRequestStage(
+      new Request("https://example.com/page", { headers: { "sec-fetch-dest": "document" } }),
+      undefined,
+      undefined,
+      dispatch,
+    );
+    expect(document.status).toBe(404);
+    expect(document.headers.get("cache-control")).toBe("public, max-age=60");
+  });
+
+  // Next.js checks a /404 subresource request before it renders the page, so
+  // whatever a document request stored for /404 (with the page handler's
+  // marker) never answers an image.
+  it("answers an image request for /404 with the plain-text 404 over a stored redirect", async () => {
+    mocks.matchPageRoute.mockImplementation((url: string) => ({
+      route: {
+        dataKind: "static",
+        isDynamic: false,
+        pattern: url.endsWith("/404") ? "/404" : "/page",
+      },
+    }));
+    const stored = new Map<string, { status: number; headers: [string, string][] }>();
+    const dispatch = vi.fn<DispatchWorkerResponseStage>(async (request, props, options) => {
+      expect(options.cache).toBe("shared");
+      const key = `${request.method} ${request.url} ${JSON.stringify(props)}`;
+      let entry = stored.get(key);
+      if (!entry) {
+        entry = {
+          status: 307,
+          headers: [
+            ["location", "/elsewhere"],
+            ["refresh", "0;url=/elsewhere"],
+            ["x-vinext-pages-not-found-render", "page"],
+          ],
+        };
+        stored.set(key, entry);
+      }
+      return new Response(null, { status: entry.status, headers: entry.headers });
+    });
+
+    const document = await handleRequestStage(
+      new Request("https://example.com/404", { headers: { "sec-fetch-dest": "document" } }),
+      undefined,
+      undefined,
+      dispatch,
+    );
+    expect(document.status).toBe(307);
+    expect(document.headers.get("location")).toBe("/elsewhere");
+
+    const image = await handleRequestStage(
+      new Request("https://example.com/404", { headers: { "sec-fetch-dest": "image" } }),
+      undefined,
+      undefined,
+      dispatch,
+    );
+    expect(dispatch).toHaveBeenCalledTimes(2);
+    expect(stored.size).toBe(1);
+    expect(image.status).toBe(404);
+    expect(image.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(image.headers.has("location")).toBe(false);
+    expect(image.headers.has("refresh")).toBe(false);
+    expect(image.headers.has("x-vinext-pages-not-found-render")).toBe(false);
+    await expect(image.text()).resolves.toBe("Not Found");
   });
 
   it("returns a cache replay's body without reading it", async () => {
@@ -1637,6 +1892,62 @@ describe("Pages Worker request stage", () => {
     });
     expect(dispatch.mock.calls[0]?.[2]).toEqual({ cache: "shared" });
   });
+
+  // A /404 page without data methods answers its `_next/data` URL with 404,
+  // but 200 to an RSC request (Next.js base-server.ts `!isRSCRequest`). The
+  // shared response-stage key holds the URL and stage props, not the `RSC`
+  // header, so the stage props carry the RSC classification of a data request.
+  it.each([
+    ["an RSC request first", [true, false]],
+    ["a plain request first", [false, true]],
+  ])(
+    "keeps a /404 data request's RSC classification apart in the shared stage (%s)",
+    async (_name, order) => {
+      mocks.matchPageRoute.mockImplementation(() => ({
+        route: { dataKind: "static", isDynamic: false, pattern: "/404" },
+      }));
+      mocks.normalizeDataRequest.mockImplementation((request: Request) => {
+        const url = new URL(request.url);
+        url.pathname = "/404";
+        return {
+          isDataReq: true,
+          normalizedPathname: "/404",
+          notFoundResponse: null,
+          request: new Request(url, request),
+        };
+      });
+      const stored = new Map<string, number>();
+      const dispatch = vi.fn<DispatchWorkerResponseStage>(async (request, props, options) => {
+        expect(options.cache).toBe("shared");
+        const key = `${request.method} ${request.url} ${JSON.stringify(props)}`;
+        let status = stored.get(key);
+        if (status === undefined) {
+          // The page handler's classification of this render.
+          const renderOptions = props.kind === "pages-page" ? props.renderOptions : null;
+          const isRsc = renderOptions?.isRscRequest ?? request.headers.get("rsc") === "1";
+          status = isRsc ? 200 : 404;
+          stored.set(key, status);
+        }
+        return new Response('{"pageProps":{}}', {
+          status,
+          headers: { "content-type": "application/json" },
+        });
+      });
+
+      for (const isRsc of order) {
+        const response = await handleRequestStage(
+          new Request("https://example.com/_next/data/request-build/404.json", {
+            headers: isRsc ? { rsc: "1" } : {},
+          }),
+          undefined,
+          undefined,
+          dispatch,
+        );
+        expect(response.status).toBe(isRsc ? 200 : 404);
+      }
+      expect(stored.size).toBe(2);
+    },
+  );
 
   // Ported from Next.js: test/e2e/getserversideprops/test/index.test.ts
   // ("should have original req.url for /_next/data request")

@@ -38,14 +38,22 @@ function setupFixture(registerCleanup: (cleanup: () => void) => void): {
   // Use the same filename as the Next.js fixture: `my@style.css` has an `@`
   // which browsers leave intact in the path component, but the issue's
   // original example used spaces — exercise both shapes via two source CSS
-  // files imported from a single page.
+  // files. This app has no app/ directory, so like Next.js the global CSS is
+  // imported from pages/_app (the Next.js fixture's page sits beside app/).
   fs.writeFileSync(path.join(tmpDir, "my@style.css"), "body { background: rgb(0, 0, 255); }\n");
   fs.writeFileSync(path.join(tmpDir, "with space.css"), "html { color: rgb(255, 0, 0); }\n");
   fs.writeFileSync(
-    path.join(tmpDir, "pages", "index.tsx"),
+    path.join(tmpDir, "pages", "_app.tsx"),
     `import "../my@style.css";
 import "../with space.css";
-export default function HomePage() {
+export default function App({ Component, pageProps }: any) {
+  return <Component {...pageProps} />;
+}
+`,
+  );
+  fs.writeFileSync(
+    path.join(tmpDir, "pages", "index.tsx"),
+    `export default function HomePage() {
   return <p>hello world</p>;
 }
 `,

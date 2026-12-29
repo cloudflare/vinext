@@ -47,14 +47,18 @@ test.describe("/_next/image without an image optimizer", () => {
       `/_next/image?url=${encodeURIComponent("/members only/private.png")}&w=64&q=75`,
       { maxRedirects: 0 },
     );
-    expect(protectedSource.status()).toBe(400);
+    // Next.js keeps the status middleware answers the source with.
+    expect(protectedSource.status()).toBe(403);
   });
 
+  // Ported from Next.js: test/e2e/image-optimizer/util.ts
+  // ("should error if the image file does not exist")
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/image-optimizer/util.ts
   test("rejects a missing source", async ({ request }) => {
     const response = await request.get("/_next/image?url=%2Fmissing.png&w=64&q=75", {
       maxRedirects: 0,
     });
-    expect(response.status()).toBe(400);
-    expect(await response.text()).toBe("The requested resource isn't a valid image.");
+    expect(response.status()).toBe(404);
+    expect(await response.text()).toBe('"url" parameter is valid but internal response is invalid');
   });
 });

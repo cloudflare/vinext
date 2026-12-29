@@ -325,6 +325,14 @@ export type ResolvePagesPageDataOptions = {
    * skipped as it is for an entry read through `isrGet`.
    */
   regeneratesStoredEntry?: boolean;
+  /**
+   * Set for the build prerender's render of a path this page's
+   * `getStaticPaths()` listed when the build collected its paths. The path is
+   * admitted, so `getStaticPaths()` is not called again: Next.js calls it once
+   * per page in the build (`build/utils.ts` `buildPagesStaticPaths`) and its
+   * export worker renders the listed paths.
+   */
+  prerendersListedPath?: boolean;
   previewData?: PagesPreviewData | false;
   /**
    * The deployment ID used for deployment-skew protection. When set, it is
@@ -1288,8 +1296,11 @@ export async function resolvePagesPageData(
   // Next.js never calls the export for one on request (next-server.ts runs it
   // as an edge function, and build/templates/edge-ssr.ts passes only
   // getServerSideProps to the render).
+  // A path the build prerender collected from getStaticPaths is listed, which
+  // is what the gate would find, so it renders without the call.
   if (
     !hasStoredEntry &&
+    options.prerendersListedPath !== true &&
     previewData === false &&
     options.pageModule.getStaticPaths &&
     options.route.isDynamic &&
