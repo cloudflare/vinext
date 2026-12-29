@@ -28,6 +28,16 @@ const RESERVED_PAGE_NAMES = new Set(["_app", "_document", "_error"]);
 const routeCache = new Map<string, Promise<Route[]>>();
 let routeCacheGeneration = 0;
 
+// Matches `**/__(tests|mocks)__/**` (including at the root of `pages/` or `pages/api/`)
+// and `**/*.(spec|test).*` (requiring a non-empty stem before `.test.`/`.spec.` so
+// ordinary routes like `pages/test.tsx` or `pages/api/test.ts` remain valid).
+const IGNORED_TEST_FILE_REGEX =
+  /(?:^|[\\/])__(?:tests|mocks)__[\\/]|[^\\/]+\.(?:spec|test)\.[^\\/]+$/;
+
+function isIgnoredTestFile(relativeFilePath: string): boolean {
+  return IGNORED_TEST_FILE_REGEX.test(relativeFilePath);
+}
+
 /**
  * Invalidate cached routes for a given pages directory.
  * Called by the file watcher when pages are added/removed.
@@ -74,7 +84,11 @@ async function scanPageRoutes(pagesDir: string, matcher: ValidFileMatcher): Prom
     "**/*",
     pagesDir,
     matcher.extensions,
-    (name: string) => name === "api" || RESERVED_PAGE_NAMES.has(name),
+    (name: string) =>
+      name === "api" ||
+      name === "__tests__" ||
+      name === "__mocks__" ||
+      RESERVED_PAGE_NAMES.has(name),
   )) {
     const route = fileToRoute(file, pagesDir, matcher);
     if (route) routes.push(route);
@@ -92,6 +106,8 @@ async function scanPageRoutes(pagesDir: string, matcher: ValidFileMatcher): Prom
  * Convert a file path relative to pages/ into a Route.
  */
 function fileToRoute(file: string, pagesDir: string, matcher: ValidFileMatcher): Route | null {
+  if (isIgnoredTestFile(file)) return null;
+
   // Remove extension
   const withoutExt = matcher.stripExtension(file);
   if (withoutExt === file) return null;
@@ -235,7 +251,12 @@ async function scanApiRoutes(pagesDir: string, matcher: ValidFileMatcher): Promi
   let files: string[];
   try {
     files = [];
-    for await (const file of scanWithExtensions("**/*", apiDir, matcher.extensions)) {
+    for await (const file of scanWithExtensions(
+      "**/*",
+      apiDir,
+      matcher.extensions,
+      (name: string) => name === "__tests__" || name === "__mocks__",
+    )) {
       files.push(file);
     }
   } catch {
