@@ -73,20 +73,12 @@ function bindsGlobalThis(program: ESTree.Program, id: string): boolean {
 const STRICT_MODULE_ID_RE = /\.m[jt]s(?:$|\?)/;
 
 // Whether the module may run as sloppy code, such as a CommonJS module. An ES
-// module (import or export syntax, an `.mjs` or `.mts` file) is strict, as is
-// a script whose directive prologue says "use strict".
+// module is strict: one with module syntax (import or export, `import.meta`,
+// top-level `await`), which the parser reports as `sourceType: "module"`, or an
+// `.mjs` or `.mts` file. So is a script whose directive prologue says
+// "use strict".
 function mayBeSloppy(program: ESTree.Program, id: string): boolean {
-  if (STRICT_MODULE_ID_RE.test(id)) return false;
-  for (const statement of program.body) {
-    if (
-      statement.type === "ImportDeclaration" ||
-      statement.type === "ExportNamedDeclaration" ||
-      statement.type === "ExportDefaultDeclaration" ||
-      statement.type === "ExportAllDeclaration"
-    ) {
-      return false;
-    }
-  }
+  if (program.sourceType === "module" || STRICT_MODULE_ID_RE.test(id)) return false;
   for (const statement of program.body) {
     if (statement.type !== "ExpressionStatement" || typeof statement.directive !== "string") break;
     if (statement.directive === "use strict") return false;

@@ -144,6 +144,9 @@ describe("trackDynamicImports", () => {
       [`import { lazy } from "react";\n${block}\nlazy(() => import("./w"));`, "/app/a.tsx"],
       [`"use strict";\n${block}\nmodule.exports.load = () => import("./w");`, "/app/a.cjs"],
       [`${block}\nlazy(() => import("./w"));`, "/app/a.mjs"],
+      // Module syntax without an import or export declaration.
+      [`import.meta.url;\n${block}\nlazy(() => import("./w"));`, "/app/a.js"],
+      [`await 0;\n${block}\nlazy(() => import("./w"));`, "/app/a.js"],
     ]) {
       const output = trackDynamicImports(code, id)?.code;
       expect(output, id).toContain('__vinext_trackDynamicImport(import("./w"))');
