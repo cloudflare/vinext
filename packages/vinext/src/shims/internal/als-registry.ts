@@ -104,6 +104,10 @@ export function getOrCreateAls<T>(key: string): AsyncLocalStorage<T> {
  * Callers register themselves rather than being imported here, so this module
  * keeps importing nothing but `node:async_hooks` and stays safe to evaluate in
  * client bundles where that resolves to a constructor-less stub.
+ *
+ * The registry keeps every store it is given, so a caller must hand over the
+ * same store when its module is re-evaluated (a dev program reload), not a new
+ * one each time.
  */
 export function registerAlsForScopeExit(als: AsyncLocalStorage<never>): void {
   _registry.add(als as unknown as AsyncLocalStorage<unknown>);
@@ -126,12 +130,18 @@ export function registerAlsForScopeExit(als: AsyncLocalStorage<never>): void {
  * particular takes its `getRequestExecutionContext()` fallback precisely when
  * the unified store is absent, so a partial exit would enable that path rather
  * than close it.
+ *
+ * Only stores that hold a value here are exited: exiting one that holds none
+ * changes nothing, and skipping it keeps the nesting as deep as the scopes
+ * actually entered, however many stores have been registered.
  */
 export function runOutsideRequestScopes<T>(fn: () => T): T {
   let run = fn;
-  for (const als of _registry) {
+  const exitIfEntered = (als: AsyncLocalStorage<unknown>) => {
+    if (als.getStore() === undefined) return;
     const inner = run;
     run = () => als.exit(inner);
-  }
+  };
+  for (const als of _registry) exitIfEntered(als);
   return run();
 }

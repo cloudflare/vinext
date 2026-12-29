@@ -728,7 +728,12 @@ async function runMetadataRouteRegeneration(
   previousEntry: ISRCacheEntry,
   executionContext: ReturnType<typeof getRequestExecutionContext>,
 ): Promise<void> {
-  const requestContext = createRequestContext({ executionContext });
+  // Like an App route handler's regeneration, the render is stored, so a stale
+  // fetch entry is refetched before it is read.
+  const requestContext = createRequestContext({
+    executionContext,
+    cacheRevalidationMode: "foreground",
+  });
   try {
     await runWithRequestContext(requestContext, () =>
       runInWorkStoreScope(async () => {

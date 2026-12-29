@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { describe, expect, it, vi } from "vite-plus/test";
 import {
   ensureAppRouteModulesLoaded,
@@ -16,6 +17,8 @@ import {
   runWithExecutionContext,
 } from "../packages/vinext/src/shims/request-context.js";
 import { after } from "../packages/vinext/src/shims/server.js";
+import { workUnitAsyncStorage } from "../packages/vinext/src/shims/internal/work-unit-async-storage.js";
+import { registerAlsForScopeExit } from "../packages/vinext/src/shims/internal/als-registry.js";
 
 describe("ensureAppRouteModulesLoaded", () => {
   it("returns the route synchronously when there are no lazy thunks (eager route)", () => {
@@ -558,6 +561,60 @@ describe("lazy hydration request-context isolation", () => {
     // The module attached nothing to the request's lifecycle. The only
     // waitUntil() is the one keeping the shared load itself alive.
     expect(waitUntil).toHaveBeenCalledOnce();
+  });
+
+  it("also escapes the work-unit store prerendering enters inside the request context", async () => {
+    // workUnitAsyncStorage is module-local, not a getOrCreateAls store, so it
+    // is exited separately from the globalThis registry.
+    let moduleScopeWorkUnit: unknown = "loader-not-called";
+    const route: LazyLoadableRoute = {
+      page: null,
+      __loadPage: async () => {
+        moduleScopeWorkUnit = workUnitAsyncStorage.getStore();
+        return { default: () => null };
+      },
+    };
+
+    const requestContext = createRequestContext({
+      headersContext: headersContextFromRequest(new Request("https://example.com/dashboard")),
+    });
+
+    const liveWorkUnit = await runWithRequestContext(requestContext, () =>
+      workUnitAsyncStorage.run({ type: "prerender-legacy" }, async () => {
+        const live = workUnitAsyncStorage.getStore();
+        await ensureAppRouteModulesLoaded(route);
+        return live;
+      }),
+    );
+
+    expect(liveWorkUnit).toEqual({ type: "prerender-legacy" });
+    expect(moduleScopeWorkUnit).toBeUndefined();
+  });
+
+  it("escapes every live copy of a module-local store", async () => {
+    // In Node dev with an installed vinext, the request handler loads natively
+    // and enters Node's copy of the work-unit store, while the route-module
+    // loader runs through Vite with a copy of its own. Both are enrolled, and
+    // both must be exited.
+    const nativeCopy = new AsyncLocalStorage<{ type: string }>();
+    const viteCopy = new AsyncLocalStorage<{ type: string }>();
+    registerAlsForScopeExit(nativeCopy as unknown as AsyncLocalStorage<never>);
+    registerAlsForScopeExit(viteCopy as unknown as AsyncLocalStorage<never>);
+
+    let moduleScope: unknown[] = ["loader-not-called"];
+    const route: LazyLoadableRoute = {
+      page: null,
+      __loadPage: async () => {
+        moduleScope = [nativeCopy.getStore(), viteCopy.getStore()];
+        return { default: () => null };
+      },
+    };
+
+    await nativeCopy.run({ type: "request" }, () =>
+      viteCopy.run({ type: "request" }, () => ensureAppRouteModulesLoaded(route)),
+    );
+
+    expect(moduleScope).toEqual([undefined, undefined]);
   });
 });
 
