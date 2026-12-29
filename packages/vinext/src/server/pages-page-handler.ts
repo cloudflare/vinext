@@ -530,6 +530,12 @@ type RenderPageOptions = {
   __notFoundCachePathname?: string;
   /** Source gSSP headers that seed the recursively rendered notFound page. */
   __notFoundSourceHeaders?: Record<string, string | number | boolean | string[]>;
+  /**
+   * Whether `next build` prerenders the page whose notFound result renders this
+   * 404: its export renders the 404 too, so the 404's render error fails the
+   * build for that page, whatever the 404 page itself exports.
+   */
+  __notFoundSourcePrerendered?: boolean;
   /** Internal recursion guard while a top-level on-demand request owns the batch. */
   __skipOnDemandCoalesce?: boolean;
   /** Patterns of `fallback: false` routes that rejected this path; matching skips them. */
@@ -1165,7 +1171,8 @@ export function createPagesPageHandler(
           // React Component in page"), which fails `next build` for a page it
           // prerenders.
           const response = withDevCacheControl(renderErrorResponse("Page has no default export"));
-          return pagesStaticPathsUsageFailsBuild(pageModule, AppComponent, isEdgeRuntime)
+          return (options?.__notFoundSourcePrerendered ??
+            pagesStaticPathsUsageFailsBuild(pageModule, AppComponent, isEdgeRuntime))
             ? markPagesPrerenderPageError(response, VINEXT_PRERENDER_PAGE_RENDER_ERROR)
             : response;
         }
@@ -1648,6 +1655,11 @@ export function createPagesPageHandler(
                 __notFoundExpireSeconds: pageDataResult.expireSeconds,
                 __notFoundCachePathname: isrCachePathname,
                 __notFoundSourceHeaders: pageDataResult.responseHeaders,
+                __notFoundSourcePrerendered: pagesStaticPathsUsageFailsBuild(
+                  pageModule,
+                  AppComponent,
+                  isEdgeRuntime,
+                ),
                 isBuildPrerender,
               },
               initialResponseHeaders,
@@ -1895,11 +1907,9 @@ export function createPagesPageHandler(
         // edge runtime, with no getServerSideProps and no getInitialProps of
         // its own or a custom `_app`'s). A data-method error that `next build`
         // rejects keeps its own mark, which fails a static export too.
-        const prerenderedByNextBuild = pagesStaticPathsUsageFailsBuild(
-          pageModule,
-          AppComponent,
-          isEdgeRuntime,
-        );
+        const prerenderedByNextBuild =
+          options?.__notFoundSourcePrerendered ??
+          pagesStaticPathsUsageFailsBuild(pageModule, AppComponent, isEdgeRuntime);
         const pageErrorKind =
           e instanceof PagesStaticPathsUsageError
             ? VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR
