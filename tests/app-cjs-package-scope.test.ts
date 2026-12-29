@@ -663,6 +663,149 @@ describe('A root package.json with "type": "commonjs"', () => {
     }, 180_000);
   });
 
+  // The Pages Router's entry Worker must own the CDN adapter's host-entry
+  // exports alone, as the App Router's `rsc` environment does, whatever its
+  // auxiliary Workers' environments are named.
+  describe("Cloudflare Pages Router with an auxiliary Worker", () => {
+    let fixtureDir: string | undefined;
+    let devFixtureDir: string | undefined;
+    let devServer: ViteDevServer | undefined;
+
+    afterAll(async () => {
+      await devServer?.close();
+      if (fixtureDir) removeIsolatedFixtureSync(fixtureDir);
+      if (devFixtureDir) removeIsolatedFixtureSync(devFixtureDir);
+    });
+
+    it("keeps the CDN adapter's exports out of the auxiliary Worker's entry in dev", async () => {
+      devFixtureDir = await createIsolatedFixture(
+        CF_PAGES_FIXTURE_SOURCE_DIR,
+        "vinext-cf-pages-aux-worker-dev-",
+        undefined,
+        path.resolve(import.meta.dirname, "./fixtures/cf-app-basic/node_modules"),
+      );
+      // The Cloudflare plugin keeps each Worker's export types in module state
+      // shared by every dev server of the process, keyed by Worker name. Load
+      // a fresh instance so the App Router dev server above doesn't leave its
+      // Workers' types in place of this fixture's.
+      const { cloudflare } = (await import(
+        `${
+          pathToFileURL(
+            path.join(devFixtureDir, "node_modules/@cloudflare/vite-plugin/dist/index.mjs"),
+          ).href
+        }?pages-router-aux-worker`
+      )) as {
+        cloudflare: (options?: {
+          inspectorPort?: false;
+          auxiliaryWorkers?: {
+            config: { name: string; main: string };
+            viteEnvironment?: { name: string };
+          }[];
+        }) => Plugin;
+      };
+      const workerEntry = "virtual:cloudflare/worker-entry";
+      // The Cloudflare plugin loads every Worker's entry while the dev server
+      // starts, so record each environment's transformed entry: an auxiliary
+      // Worker given the adapter's exports fails to load and the start throws.
+      const hostEntries = new Map<string, string>();
+      let startError: unknown;
+      devServer = await createServer({
+        root: devFixtureDir,
+        configFile: false,
+        plugins: [
+          vinext({ appDir: devFixtureDir, cache: { cdn: workersCacheCdnAdapter() } }),
+          cloudflare({
+            inspectorPort: false,
+            // The entry Worker keeps the environment name the plugin derives
+            // from its Wrangler name; the auxiliary Worker takes `ssr`.
+            auxiliaryWorkers: [
+              {
+                config: { name: "aux-worker", main: "./aux-worker.js" },
+                viteEnvironment: { name: "ssr" },
+              },
+            ],
+          }),
+          sourceVinextWorkerDeps(),
+          {
+            name: "test:record-host-entries",
+            enforce: "post",
+            transform(code, id) {
+              if (id.replace(/^\0/, "") === workerEntry) {
+                hostEntries.set(this.environment.name, code);
+              }
+            },
+          } as Plugin,
+        ],
+        server: { host: "127.0.0.1", port: 0 },
+        logLevel: "silent",
+      }).catch((error: unknown) => {
+        startError = error;
+        return undefined;
+      });
+
+      expect(hostEntries.get("vinext_cf_pages_cjs_package_scope")).toMatch(/VinextCachedResponse/);
+      expect(hostEntries.get("ssr")).toBeDefined();
+      expect(hostEntries.get("ssr")).not.toMatch(/VinextCachedResponse|VinextUncachedResponse/);
+      expect(startError).toBeUndefined();
+    }, 180_000);
+
+    it("builds the request/response stages into the entry Worker alone", async () => {
+      fixtureDir = await createIsolatedFixture(
+        CF_PAGES_FIXTURE_SOURCE_DIR,
+        "vinext-cf-pages-aux-worker-build-",
+        undefined,
+        path.resolve(import.meta.dirname, "./fixtures/cf-app-basic/node_modules"),
+      );
+      const { cloudflare } = (await import(
+        pathToFileURL(path.join(fixtureDir, "node_modules/@cloudflare/vite-plugin/dist/index.mjs"))
+          .href
+      )) as {
+        cloudflare: (options?: {
+          inspectorPort?: false;
+          auxiliaryWorkers?: { config: { name: string; main: string } }[];
+        }) => Plugin;
+      };
+      const builder = await createBuilder({
+        root: fixtureDir,
+        configFile: false,
+        plugins: [
+          vinext({ appDir: fixtureDir, cache: { cdn: workersCacheCdnAdapter() } }),
+          cloudflare({
+            inspectorPort: false,
+            auxiliaryWorkers: [{ config: { name: "aux-worker", main: "./aux-worker.js" } }],
+          }),
+        ],
+        logLevel: "silent",
+      });
+      await builder.buildApp();
+
+      const output = (environment: string) => {
+        const dir = path.resolve(
+          fixtureDir!,
+          builder.environments[environment]!.config.build.outDir,
+        );
+        const files = fs.readdirSync(dir, { recursive: true }).map(String);
+        const entry = files.find((file) => /^index\.m?js$/.test(file));
+        return {
+          entry: entry ? fs.readFileSync(path.join(dir, entry), "utf-8") : undefined,
+          stages: files.filter((file) => /vinext-(?:request|response)-stage/.test(file)),
+        };
+      };
+      const app = output("vinext_cf_pages_cjs_package_scope");
+      expect(app.entry).toMatch(/VinextCachedResponse/);
+      expect(app.stages).toEqual(
+        expect.arrayContaining([
+          expect.stringMatching(/vinext-request-stage/),
+          expect.stringMatching(/vinext-response-stage/),
+        ]),
+      );
+      const aux = output("aux_worker");
+      expect(aux.entry).toBeDefined();
+      expect(aux.entry).not.toMatch(/VinextCachedResponse|VinextUncachedResponse/);
+      expect(aux.stages).toEqual([]);
+    }, 180_000);
+  });
+
   describe("Pages Router production", () => {
     let fixtureDir: string;
     let server: Server | undefined;

@@ -536,7 +536,7 @@ export function appIsrRscKey(
   return appIsrCacheKey(pathname, variant ? `rsc:${variant}` : "rsc");
 }
 
-export function appIsrRouteKey(pathname: string): string {
+export function appIsrRouteKey(pathname: string, buildId = process.env.__VINEXT_BUILD_ID): string {
   const suffix = pathname !== "/" && pathname.endsWith("/") ? "route:trailing-slash" : "route";
-  return appIsrCacheKey(pathname, suffix);
+  return appIsrCacheKey(pathname, suffix, buildId);
 }

@@ -60,7 +60,8 @@ import {
   findFileWithExts,
   findRouteFileWithExts,
 } from "./routing/file-matcher.js";
-import { createSSRHandler } from "./server/dev-server.js";
+import { createSSRHandler, devPagesErrorCacheControl } from "./server/dev-server.js";
+import { NEVER_CACHE_CONTROL } from "./server/cache-control.js";
 import { handleApiRoute } from "./server/api-handler.js";
 import { signalFromNodeResponse } from "./server/node-response-signal.js";
 import {
@@ -495,6 +496,7 @@ import { hasMdxFiles, loadMdxEsmReader, pageExtensionsIncludeMdx } from "./utils
 import { scanPublicFileRoutes, scanPublicFiles } from "./utils/public-routes.js";
 import { publicFileRouteKey } from "./utils/public-file-path.js";
 import {
+  isNonHtmlSubresourceRequest,
   methodNotAllowedResponse,
   notFoundStaticAssetResponse,
 } from "./server/http-error-responses.js";
@@ -510,7 +512,7 @@ import commonjs from "vite-plugin-commonjs";
 import { createIgnoreDynamicRequestsPlugin } from "./plugins/ignore-dynamic-requests.js";
 import { createTransformCache } from "./plugins/transform-cache.js";
 import { omitUnusedBuildSourcemap } from "./plugins/transform-result.js";
-import { isServerEnvironment } from "./plugins/environment.js";
+import { getCloudflareAuxiliaryWorkerNames, isServerEnvironment } from "./plugins/environment.js";
 import {
   BUILD_VALUES_MODULE,
   buildValuesModuleSource,
@@ -2446,17 +2448,33 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let rscResolveConditions: readonly string[] = [];
   let matchedMultiStageOutput: VinextMultiStageOutput | undefined;
   let selectedMultiStageOutput: VinextMultiStageOutput | undefined;
+  // Per resolved config: the host-entry transform asks for every module.
+  const cloudflareAuxiliaryWorkerNames = new WeakMap<object, ReadonlySet<string>>();
   const isMultiStageServerEnvironment = (environment: {
     config: { build: { ssr?: unknown }; consumer?: string };
     name: string;
-  }): boolean =>
+    getTopLevelConfig(): ResolvedConfig;
+  }): boolean => {
     // A `client` environment can inherit a top-level `build.ssr` inside
     // createBuilder().buildApp(), but it still bundles for the browser beside
     // the real `ssr` environment. Legacy `vite build --ssr` names its sole
     // environment `ssr`, so only server consumers ever own stage entries.
+    if (!isServerEnvironment(environment)) return false;
     // In App Router builds only `rsc` owns the app's request/response stages;
     // auxiliary Workers are also server environments but must keep their own entries.
-    isServerEnvironment(environment) && (!hasAppDir || environment.name === "rsc");
+    if (hasAppDir) return environment.name === "rsc";
+    // The Pages Router's auxiliary Cloudflare Workers keep their own entries too,
+    // where the Cloudflare plugin marks its entry Worker. Otherwise every server
+    // environment keeps the stages.
+    if (!hasCloudflarePlugin) return true;
+    const { environments } = environment.getTopLevelConfig();
+    let auxiliaryWorkers = cloudflareAuxiliaryWorkerNames.get(environments);
+    if (!auxiliaryWorkers) {
+      auxiliaryWorkers = getCloudflareAuxiliaryWorkerNames(environments);
+      cloudflareAuxiliaryWorkerNames.set(environments, auxiliaryWorkers);
+    }
+    return !auxiliaryWorkers.has(environment.name);
+  };
   // The environment whose output directory gets vinext-server.json. App Router
   // metadata belongs to its RSC build. Pages Router may use Vite's `ssr`
   // environment or a platform-owned server environment such as the one
@@ -8847,6 +8865,19 @@ export const loadServerActionClient = ${
                     req.method,
                     req.headers["sec-fetch-dest"],
                   );
+                  // Next.js's router-server.ts renders /404 for this miss, and
+                  // pages-handler.ts sends it with the development `no-store`,
+                  // or the private draft-mode policy under a valid preview.
+                  // With middleware, it answers the data request before that,
+                  // with the never-cache policy its 404 case set.
+                  if (!isNonHtmlSubresourceRequest(req.method, req.headers["sec-fetch-dest"])) {
+                    notFound.headers.set(
+                      "Cache-Control",
+                      capturedMiddlewarePath !== null
+                        ? NEVER_CACHE_CONTROL
+                        : devPagesErrorCacheControl(req),
+                    );
+                  }
                   if (!nextConfig?.skipProxyUrlNormalize) {
                     await writeWebResponseToNodeRes(res, notFound);
                     return;
@@ -9022,6 +9053,7 @@ export const loadServerActionClient = ${
                 isDataReq,
                 isDataRequest,
                 hasMiddleware: capturedMiddlewarePath !== null,
+                isDev: true,
                 dataNotFoundResponse,
                 // Raw query so redirect Locations aren't re-encoded by URL parsing.
                 rawSearch: url.includes("?") ? url.slice(url.indexOf("?")) : "",

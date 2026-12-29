@@ -22,14 +22,22 @@ import {
   getAfterPhaseRequestApiError,
   getHeadersAccessPhase,
   isDraftModeEnabled,
+  isInsideAnyCacheScope,
   markDynamicUsage as _markDynamic,
 } from "./headers.js";
 import { getOrCreateAls } from "./internal/als-registry.js";
+import {
+  getCacheScopeRoute,
+  recordUseCacheInvalidDynamicUsageError,
+} from "./internal/headers-state.js";
+import {
+  createRevalidateInBuildTimeGeneratorError,
+  createRevalidateInCachedFunctionError,
+} from "./internal/cache-scope-messages.js";
 import { sha256Hex } from "../utils/hash.js";
 import { isInsideUnifiedScope, getRequestContext } from "./unified-request-context.js";
 import { cacheForRequest } from "./cache-for-request.js";
 import { workUnitAsyncStorage, type WorkUnitStore } from "./internal/work-unit-async-storage.js";
-import { recordUseCacheInvalidDynamicUsageError } from "./internal/headers-state.js";
 import { makeHangingPromise } from "./internal/make-hanging-promise.js";
 import { isInsideWorkStoreScope } from "./internal/work-store-scope.js";
 import { encodeCacheTag, encodeCacheTags } from "../utils/encode-cache-tag.js";
@@ -98,17 +106,29 @@ function scheduleRevalidation(promise: Promise<void>): undefined {
 // Public API — what app code imports from 'next/cache'
 // ---------------------------------------------------------------------------
 
-// Next.js rejects revalidation inside `generateStaticParams`, also from a
-// cached function the generator calls.
+function isInsideCachedFunction(): boolean {
+  const type = workUnitAsyncStorage.getStore()?.type;
+  return (
+    type === "cache" ||
+    type === "private-cache" ||
+    type === "unstable-cache" ||
+    isInsideAnyCacheScope()
+  );
+}
+
+// Next.js rejects revalidation inside `generateStaticParams`, and from a
+// cached function the generator calls with the cached function's error.
+// Ported from Next.js: revalidate() in
+// packages/next/src/server/web/spec-extension/revalidate.ts
 function throwIfGeneratingStaticParams(expression: string): void {
   if (!isInsideUnifiedScope()) return;
-  const route = getRequestContext().headersContext?.staticParamsRoute;
-  if (route === undefined) return;
-  throw new Error(
-    `Route ${route} used "${expression}" inside \`generateStaticParams\` which is unsupported. ` +
-      "To ensure revalidation is performed consistently it must always happen outside of renders and cached functions. " +
-      "See more info here: https://nextjs.org/docs/app/building-your-application/rendering/static-and-dynamic#dynamic-rendering",
-  );
+  const state = getRequestContext();
+  if (state.headersContext?.staticParamsRoute === undefined) return;
+  const route = getCacheScopeRoute(state);
+  if (isInsideCachedFunction()) {
+    throw createRevalidateInCachedFunctionError(route, expression);
+  }
+  throw createRevalidateInBuildTimeGeneratorError(route, expression, "generateStaticParams");
 }
 
 /**
@@ -125,7 +145,7 @@ function throwIfGeneratingStaticParams(expression: string): void {
  * @param profile - cacheLife profile name (e.g. 'max', 'hours') or inline { expire: number }
  */
 export function revalidateTag(tag: string, profile?: string | { expire?: number }): undefined {
-  throwIfGeneratingStaticParams(`revalidateTag ${tag}`);
+  throwIfGeneratingStaticParams(`revalidateTag(${JSON.stringify(tag)})`);
   if (isStagedCacheabilityProbeActive()) {
     _markDynamic();
     return undefined;
@@ -200,7 +220,7 @@ async function invalidateDataCacheTag(
  * layout/page hierarchy tags, so only no-type invalidation applies there.
  */
 export function revalidatePath(path: string, type?: "page" | "layout"): undefined {
-  throwIfGeneratingStaticParams(`revalidatePath ${path}`);
+  throwIfGeneratingStaticParams(`revalidatePath(${JSON.stringify(path)})`);
   if (isStagedCacheabilityProbeActive()) {
     _markDynamic();
     return undefined;
