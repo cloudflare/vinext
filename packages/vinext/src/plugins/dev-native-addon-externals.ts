@@ -15,15 +15,17 @@ import { runsOnModuleRunner } from "./commonjs-module-runner.js";
  */
 const NATIVE_ADDON_LOADERS = ["bindings", "node-gyp-build", "@mapbox/node-pre-gyp", "node-pre-gyp"];
 
-// A `.js` or `.cjs` file under node_modules, with no query or only Vite's
-// `?v=` dep version: the files Node itself loads as CommonJS JavaScript.
-// TypeScript stays in Vite's pipeline: Node won't strip types in node_modules.
-const NODE_MODULES_FILE_RE = /[\\/]node_modules[\\/][^?#]+\.c?js(?:\?v=[\w-]+)?$/;
+// A `.js`, `.cjs` or `.jsx` file under node_modules, with no query or only
+// Vite's `?v=` dep version: the files Node itself loads as CommonJS
+// JavaScript (its `require` loads an unknown extension such as `.jsx` with
+// its `.js` loader). TypeScript stays in Vite's pipeline: Node won't strip
+// types in node_modules.
+const NODE_MODULES_FILE_RE = /[\\/]node_modules[\\/][^?#]+\.(?:c?js|jsx)(?:\?v=[\w-]+)?$/;
 // The real file must be one Node loads as JavaScript, too, behind a
-// synthetic id that only ends in `.js`: a `.js` or `.cjs` file, or, as an
-// exports map's `require` target (`"require": "./main"`), a file without an
-// extension, which Node loads as CommonJS.
-const JAVASCRIPT_FILE_RE = /\.c?js$/;
+// synthetic id that only ends in `.js`: a `.js`, `.cjs` or `.jsx` file, or,
+// as an exports map's `require` target (`"require": "./main"`), a file
+// without an extension, which Node loads as CommonJS.
+const JAVASCRIPT_FILE_RE = /\.(?:c?js|jsx)$/;
 
 /**
  * The installed package that owns `file`: its name, and its root, the
@@ -49,7 +51,9 @@ function isNativeAddonPackage(packageRoot: string): boolean {
   if (fs.existsSync(path.join(packageRoot, "binding.gyp"))) return true;
   let packageJson: unknown;
   try {
-    packageJson = JSON.parse(fs.readFileSync(path.join(packageRoot, "package.json"), "utf-8"));
+    const text = fs.readFileSync(path.join(packageRoot, "package.json"), "utf-8");
+    // Node accepts a package.json that starts with a UTF-8 byte order mark.
+    packageJson = JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
   } catch {
     // A package without a readable package.json declares no loader.
     return false;
@@ -182,7 +186,9 @@ export function createDevNativeAddonExternalsPlugin(options: {
         // The package scope says CommonJS, but an old-style `module` entry (ESM
         // in a package without `"type": "module"`) is an ES module by Node's
         // syntax detection. As vinext:commonjs-module-runner does, only a file
-        // that parses as CommonJS counts: ESM syntax doesn't.
+        // that parses as CommonJS counts: ESM syntax doesn't. Nor does JSX
+        // syntax, in a `.jsx` file: Node's `require` can't parse it, so Vite's
+        // pipeline keeps transforming it.
         let code: string;
         try {
           code = await fs.promises.readFile(file, "utf-8");

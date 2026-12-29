@@ -68,6 +68,22 @@ for (const router of ["pages-router", "app-router"] as const) {
         expect(readProps(html)).toEqual({ loadedFromPackage: true });
       });
 
+      it("renders a page whose addon's CommonJS entry is a .jsx file", async () => {
+        const res = await fetch(`${baseUrl}/jsx-entry`);
+        const html = await res.text();
+        expect(html).not.toContain("bindings:");
+        expect(res.status).toBe(200);
+        expect(readProps(html)).toEqual({ loadedFromPackage: true });
+      });
+
+      it("renders a page whose addon's package.json starts with a byte order mark", async () => {
+        const res = await fetch(`${baseUrl}/bom-manifest`);
+        const html = await res.text();
+        expect(html).not.toContain("bindings:");
+        expect(res.status).toBe(200);
+        expect(readProps(html)).toEqual({ loadedFromPackage: true });
+      });
+
       it("renders a page whose addon is required through its exports map's require target", async () => {
         const res = await fetch(`${baseUrl}/dual-exports`);
         const html = await res.text();

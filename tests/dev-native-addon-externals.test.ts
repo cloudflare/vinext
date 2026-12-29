@@ -16,6 +16,9 @@ const NODE_MODULES = path.join(FIXTURE_ROOT, "node_modules");
 const NATIVE_ADDON_ENTRY = toSlash(path.join(NODE_MODULES, "native-addon/index.js"));
 const WRAPPER_ENTRY = toSlash(path.join(NODE_MODULES, "native-addon-wrapper/index.js"));
 const ESM_ENTRY = toSlash(path.join(NODE_MODULES, "esm-entry-native-addon/index.js"));
+const JSX_ENTRY = toSlash(path.join(NODE_MODULES, "jsx-entry-native-addon/index.jsx"));
+const JSX_SYNTAX_FILE = toSlash(path.join(NODE_MODULES, "jsx-entry-native-addon/component.jsx"));
+const BOM_MANIFEST_ENTRY = toSlash(path.join(NODE_MODULES, "bom-manifest-native-addon/index.js"));
 const TYPESCRIPT_FILE = toSlash(path.join(NODE_MODULES, "native-addon/typed.cts"));
 const DUAL_REQUIRE_TARGET = toSlash(path.join(NODE_MODULES, "dual-exports-native-addon/index.cjs"));
 // The id vinext:require-condition-resolution gives the exports map's
@@ -67,6 +70,26 @@ describe("vinext:dev-native-addon-externals", () => {
     // Node loads a `require` target without an extension as CommonJS.
     const literal = JSON.stringify(EXTENSIONLESS_REQUIRE_TARGET);
     expect(await load(EXTENSIONLESS_SYNTHETIC_ID)).toBe(
+      `module.exports = require("node:module").createRequire(${literal})(${literal});\n`,
+    );
+  });
+
+  it("loads a native-addon package's CommonJS .jsx file with Node's require", async () => {
+    // Node's require loads a file with any other extension as `.js`.
+    const literal = JSON.stringify(JSX_ENTRY);
+    expect(await load(JSX_ENTRY)).toBe(
+      `module.exports = require("node:module").createRequire(${literal})(${literal});\n`,
+    );
+  });
+
+  it("leaves a native-addon package's .jsx file with JSX syntax to Vite's pipeline", async () => {
+    // Node's require can't parse JSX.
+    expect(await load(JSX_SYNTAX_FILE)).toBeNull();
+  });
+
+  it("detects a declared loader in a package.json that starts with a byte order mark", async () => {
+    const literal = JSON.stringify(BOM_MANIFEST_ENTRY);
+    expect(await load(BOM_MANIFEST_ENTRY)).toBe(
       `module.exports = require("node:module").createRequire(${literal})(${literal});\n`,
     );
   });
