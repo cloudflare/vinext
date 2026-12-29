@@ -529,6 +529,12 @@ type RenderPageOptions = {
    * error page it renders (render.tsx `serializeError`).
    */
   __serializeDevError?: boolean;
+  /**
+   * Answer a data request with the page's HTML document unless the page has
+   * getStaticProps or getServerSideProps, as Next.js's `isNextDataRequest`
+   * does for the error page it renders (base-server.ts, pages-handler.ts).
+   */
+  __dataRequestNeedsDataMethods?: boolean;
   /** Source-page cache lifetime forwarded while rendering a notFound error page. */
   __notFoundRevalidateSeconds?: number | false;
   /** Source-page expire ceiling forwarded for the outgoing notFound response. */
@@ -755,6 +761,7 @@ export function createPagesPageHandler(
       isEdgeRuntime?: boolean,
       serializeDevError?: boolean,
       skipStatusPage?: boolean,
+      dataRequestNeedsDataMethods?: boolean,
     ): Promise<Response | null> => {
       let errorRoute: PageRoute | null = null;
       if (!skipStatusPage) {
@@ -784,6 +791,7 @@ export function createPagesPageHandler(
             __isEdgeRuntime: isEdgeRuntime,
             __forcedRoute: errorRoute,
             __serializeDevError: serializeDevError,
+            __dataRequestNeedsDataMethods: dataRequestNeedsDataMethods,
             err: e instanceof Error ? e : new Error(String(e)),
           },
           initialResponseHeaders,
@@ -971,6 +979,13 @@ export function createPagesPageHandler(
     const pageModule = traceFindPageComponents(route.pattern, () => route.module);
     const isEdgeRuntime = options?.__isEdgeRuntime ?? isEdgeRuntimePage(pageModule);
     const isStaticPropsRoute = typeof pageModule.getStaticProps === "function";
+    if (
+      options?.__dataRequestNeedsDataMethods &&
+      !isStaticPropsRoute &&
+      typeof pageModule.getServerSideProps !== "function"
+    ) {
+      isDataReq = false;
+    }
     const pagesReadiness = buildPagesReadinessNextData({
       pageModule,
       appComponent: AppComponent as { getInitialProps?: unknown; origGetInitialProps?: unknown },
@@ -1014,8 +1029,11 @@ export function createPagesPageHandler(
     // before any of its code runs, so neither its data methods nor the ISR
     // cache answer it. A page or an error page that fails renders `_error`
     // with the error, never a custom /500, which `next dev` doesn't use
-    // (base-server.ts skips ensuring /500 in development); `_error` that fails
-    // too, or a data request, gets the error as text.
+    // (base-server.ts skips ensuring /500 in development). A data request gets
+    // that document too: `_error` has no getStaticProps or getServerSideProps,
+    // so Next.js's `isNextDataRequest` is false for it (base-server.ts
+    // `renderErrorToResponse()`). `_error` that fails too gets the error as
+    // text.
     if (getDevGlobalCssImportError && !skipDevGlobalCssImportCheck) {
       const message = await getDevGlobalCssImportError(route.filePath ?? null);
       if (message !== null) {
@@ -1026,10 +1044,9 @@ export function createPagesPageHandler(
         logRequestError("[vinext] SSR error:", error);
         // The page's 404 render never happened.
         pages404PageRenders.delete(request);
-        const errorResponse =
-          !isInternalErrorRender && !isDataReq
-            ? await renderServerErrorPage(error, undefined, true, true)
-            : null;
+        const errorResponse = !isInternalErrorRender
+          ? await renderServerErrorPage(error, undefined, true, true, true)
+          : null;
         return errorResponse ?? pagesDevGlobalCssImportErrorResponse(message);
       }
     }

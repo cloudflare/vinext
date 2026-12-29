@@ -790,11 +790,16 @@ describe("Invalid Global CSS (Cloudflare dev)", () => {
       expect(renderedErrorMessage(html)).toContain("Location: components/theme.js");
       expect(renderedErrorMessage(html)).toContain("Import path: ../styles/global.css");
 
+      // Its data request gets the same document: `_error` has no
+      // getStaticProps or getServerSideProps, so Next.js's
+      // `isNextDataRequest` is false for it (base-server.ts).
       const data = await fetchData(baseUrl, "test-build-id/invalid.json");
       expect(data.status).toBe(500);
+      expect(data.headers.get("content-type")).toContain("text/html");
       expect(data.body).not.toContain("__N_REDIRECT");
-      expect(data.body).toContain(CSS_GLOBAL_TEXT);
-      expect(data.body).toContain("Location: components/theme.js");
+      expect(renderedPage(data.body)).toBe("/_error");
+      expect(renderedErrorMessage(data.body)).toContain(CSS_GLOBAL_TEXT);
+      expect(renderedErrorMessage(data.body)).toContain("Location: components/theme.js");
 
       // Without middleware, Next.js answers each of these by rendering /404.
       const missing = await fetchPage(baseUrl, "/missing");
@@ -857,7 +862,8 @@ export default function Home() {
         expect(prefetch.status).toBe(500);
         expect(prefetch.headers.get("x-middleware-skip")).toBeNull();
         expect(prefetch.headers.get("x-from-middleware")).toBe("1");
-        expect(prefetch.body).toContain("Location: components/theme.js");
+        expect(renderedPage(prefetch.body)).toBe("/_error");
+        expect(renderedErrorMessage(prefetch.body)).toContain("Location: components/theme.js");
 
         // The root catch-all rejects /favicon.ico, and routing finds nothing
         // else: `next dev` still answers the empty 404 without /404.
