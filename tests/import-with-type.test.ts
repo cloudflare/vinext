@@ -459,10 +459,21 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
         "/app/route.ts",
         "/app/extensionless",
         "/app/dir.d/extensionless",
+        "/app/extensionless?v=1.2",
+        "/app/extensionless#a.b",
       ]) {
         expect(matches(id), id).toBe(true);
       }
-      for (const id of ["/app/data.txt", "/app/.data.txt", "/app/style.css", "/app/.route"]) {
+      // Only the path counts, not a `/` in the query or fragment.
+      for (const id of [
+        "/app/data.txt",
+        "/app/.data.txt",
+        "/app/style.css",
+        "/app/.route",
+        "/app/.route?url=/extensionless",
+        "/app/style.css?x=/foo",
+        "/app/style.css#/foo",
+      ]) {
         expect(matches(id), id).toBe(false);
       }
     });
