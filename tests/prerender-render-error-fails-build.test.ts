@@ -83,3 +83,36 @@ it("fails `vinext build` when a prerendered page throws while it renders (defaul
   expect(output).not.toMatch(/\n\s+\/speculative-dynamic-throws: /);
   expect(output).not.toMatch(/\n\s+\/listed-dynamic\/:slug: /);
 }, 120_000);
+
+it("fails a static export when a page without segment config throws while it renders", async () => {
+  const root = await createIsolatedFixture(
+    path.resolve(import.meta.dirname, "fixtures/app-prerender-render-error-export"),
+    "vinext-app-prerender-render-error-export-",
+    undefined,
+    NODE_MODULES_DIR,
+  );
+  let exitCode: unknown = 0;
+  let output = "";
+  try {
+    const { stdout, stderr } = await execFileAsync(process.execPath, [CLI_PATH, "build"], {
+      cwd: root,
+      env: { ...process.env, NODE_ENV: "production", NO_COLOR: "1" },
+      timeout: 90_000,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+    output = stdout + stderr;
+  } catch (error) {
+    const e = error as { code?: unknown; killed?: boolean; stdout?: string; stderr?: string };
+    output = (e.stdout ?? "") + (e.stderr ?? "");
+    expect(e.killed, output).toBe(false);
+    exitCode = e.code;
+  } finally {
+    removeIsolatedFixtureSync(root);
+  }
+  expect(output).toContain("boom from speculative page in a static export");
+  // The page isn't left out of the export as a dynamic route: like `next
+  // build`, the export fails for it.
+  expect(exitCode, `vinext build should fail like next build\n${output}`).not.toBe(0);
+  expect(output).toContain("Static export failed: 1 route cannot be statically exported.");
+  expect(output).toMatch(/\n\s+\/speculative-throws: RSC handler returned 500\n/);
+}, 120_000);

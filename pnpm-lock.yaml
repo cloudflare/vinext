@@ -1617,6 +1617,8 @@ importers:
 
   tests/fixtures/app-prerender-render-error: {}
 
+  tests/fixtures/app-prerender-render-error-export: {}
+
   tests/fixtures/app-proxy-headers-live-view: {}
 
   tests/fixtures/app-public-basepath: {}

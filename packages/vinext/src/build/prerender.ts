@@ -1627,8 +1627,7 @@ export async function prerenderPages({
         // error: fatal to a default build, and failing a static export.
         const notFoundRenderError = notFoundRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER);
         if (
-          (notFoundRenderError === "1" ||
-            notFoundRenderError === VINEXT_PRERENDER_PAGE_RENDER_ERROR ||
+          (notFoundRenderError === VINEXT_PRERENDER_PAGE_RENDER_ERROR ||
             notFoundRenderError === VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR) &&
           notFoundRes.headers.get(VINEXT_PRERENDER_REWRITTEN_HEADER) === "0"
         ) {
@@ -2326,6 +2325,15 @@ export async function prerenderApp({
       );
     }
 
+    /** Whether the response answers the page's own render error. */
+    function isAppPageRenderError(response: Response): boolean {
+      const renderError = response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER);
+      return (
+        renderError === VINEXT_PRERENDER_PAGE_RENDER_ERROR ||
+        renderError === VINEXT_PRERENDER_PAGE_RENDER_ERROR_AFTER_DYNAMIC_USE
+      );
+    }
+
     /**
      * Whether a default build leaves a page whose render failed to runtime: a
      * render that used a dynamic API before it threw. In Next.js that read
@@ -2530,6 +2538,7 @@ export async function prerenderApp({
             const cacheTags = readPrerenderCacheTagsHeader(response.headers);
             const fatal = isFatalAppRenderError(response);
             const dynamicRenderError = isDynamicAppRenderError(response);
+            const pageRenderError = isAppPageRenderError(response);
             // As in Next.js's build, the page's own special error that
             // escaped the shell is written with its status and location. A
             // static export writes an access fallback's document, as Next.js's
@@ -2575,6 +2584,7 @@ export async function prerenderApp({
                 status: response.status,
                 fatal,
                 dynamicRenderError,
+                pageRenderError,
                 errorText,
                 specialErrorLocation: null,
                 isSpecialError,
@@ -2598,6 +2608,7 @@ export async function prerenderApp({
               tags: cacheTags,
               fatal: false,
               dynamicRenderError: false,
+              pageRenderError: false,
               errorText: null,
               specialErrorLocation: specialError?.location ?? null,
               isSpecialError,
@@ -2609,7 +2620,13 @@ export async function prerenderApp({
           return { route: routePattern, status: "skipped", reason: "dynamic" };
         }
         if (!htmlRender.ok) {
-          if ((isSpeculative && !htmlRender.fatal) || htmlRender.dynamicRenderError) {
+          // A speculative render's unmarked failure leaves the page to
+          // runtime, but its own render error doesn't: a static export fails
+          // for it too.
+          if (
+            (isSpeculative && !htmlRender.fatal && !htmlRender.pageRenderError) ||
+            htmlRender.dynamicRenderError
+          ) {
             return { route: routePattern, status: "skipped", reason: "dynamic" };
           }
           if (htmlRender.fatal) {

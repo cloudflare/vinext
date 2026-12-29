@@ -2408,6 +2408,58 @@ describe("prerender — generateStaticParams/getStaticPaths errors (#1982)", () 
   });
 });
 
+// The generic render-error mark on the Pages Router's 404 render also answers
+// a `javascript:` getStaticProps redirect, which vinext rejects but Next.js
+// builds. As in the page loop, it doesn't fail the build: only the 404 page's
+// own render error (`page-render`) or a data-method error does.
+describe("prerenderPages — 404 render with the generic render-error mark", () => {
+  it("doesn't fail a default build for it", async () => {
+    const root = tmpDir("vinext-prerender-pages-404-generic-mark-");
+    const outDir = path.join(root, "out");
+    const pagesDir = path.resolve(
+      import.meta.dirname,
+      "./fixtures/app-prerender-render-error/pages",
+    );
+
+    const server = createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      res.setHeader("x-vinext-prerender-rewritten", "0");
+      if (url.pathname === "/404") {
+        res.statusCode = 500;
+        res.setHeader("x-vinext-prerender-render-error", "1");
+        res.setHeader("content-type", "text/plain; charset=utf-8");
+        res.end("Invalid redirect destination");
+        return;
+      }
+      res.setHeader("content-type", "text/html");
+      res.end("<html><body>ok</body></html>");
+    });
+
+    const port = await listen(server);
+    try {
+      const { prerenderPages } = await import("../packages/vinext/src/build/prerender.js");
+      const { pagesRouter, apiRouter } =
+        await import("../packages/vinext/src/routing/pages-router.js");
+      const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
+      const result = await prerenderPages({
+        mode: "default",
+        routes: await pagesRouter(pagesDir),
+        apiRoutes: await apiRouter(pagesDir),
+        pagesDir,
+        outDir,
+        config: await resolveNextConfig({}),
+        _prodServer: { port },
+      });
+
+      expect(result.routes.filter((r) => r.route === "/404")).toEqual([]);
+      expect(result.routes.some((r) => r.status === "error" && r.fatal)).toBe(false);
+    } finally {
+      await closeServer(server);
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
 // Next.js fails `next build` in every output mode when a getStaticPaths entry
 // has a `.` or `..` segment: normalizePagePath, applied to every prerendered
 // page, throws because posix.normalize resolves the path elsewhere. vinext
