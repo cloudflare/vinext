@@ -1460,6 +1460,41 @@ describe("single-request cacheability admission", () => {
     },
   );
 
+  // An RSC render's status comes from the page's document, rendered from its
+  // payload, whose SSR errors fail the render too: Next.js's static generation
+  // fails on a userland SSR error (app-render.tsx, `response.ssrErrors`).
+  it("does not admit an RSC render whose document reported an SSR error", async () => {
+    const { raw } = staticManifestRoute();
+    const context = createWorkerCacheabilityAdmissionContext(
+      { waitUntil() {} },
+      request,
+      raw,
+      "build-a",
+    );
+    cacheabilityState(context).route = { kind: "app-page", pattern: "/page" };
+    let renderErrorReported = false;
+    const rendered = runWithExecutionContext(context, () =>
+      finalizeAppPageCacheabilityEvaluationResponse(new Response("flight"), {
+        consumeDynamicUsage: () => false,
+        consumeRenderObservationState: () => ({ dynamicFetches: [], requestApis: [] }),
+        getPageTags: () => ["/page"],
+        hasCapturedRenderError: () => renderErrorReported,
+        isStaticEligible: true,
+        resolveRscRenderStatus: async () => {
+          // The document's client component throws while it renders.
+          renderErrorReported = true;
+          return { kind: "page" };
+        },
+        revalidateSeconds: 60,
+      }),
+    );
+
+    const response = await finalizeWorkerCacheabilityResponse(await rendered, context);
+
+    expect(response.headers.get("Cache-Control")).toContain("no-store");
+    await expect(response.text()).resolves.toBe("flight");
+  });
+
   // An ISR replay carries the stored render's stale time, never the pending
   // marker its live stream committed before cacheLife settled.
   it.each([
