@@ -541,6 +541,10 @@ jobs:
             label: cloudflare-pages-router
             shardIndex: 1
             shardTotal: 1
+          - project: cloudflare-pages-i18n-response-store
+            label: cloudflare-pages-i18n-response-store
+            shardIndex: 1
+            shardTotal: 1
           - project: pages-router-prod
             label: pages-router-prod
             shardIndex: 1
