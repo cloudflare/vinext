@@ -107,7 +107,11 @@ export function pagesStaticPathsUsageFailsBuild(
  * it clears `isStatic` and `hasStaticProps` for a Pages edge route before it
  * fills `ssgPages` (build/index.ts, the `isEdgeRuntime(pageRuntime)` branch).
  * Right after, it throws for a `/404` or static status page (`/500`) with both
- * cleared, so an edge one fails the build whatever its render does.
+ * cleared, so one fails the build whatever its render does: an edge one, or
+ * one with `getInitialProps` or `getServerSideProps` of its own and no
+ * `getStaticProps` (build/utils.ts `isPageStatic`: `isStatic` only without all
+ * three). A static status page that a custom `_app`'s `getInitialProps` keeps
+ * out of `staticPages` is neither rejected nor prerendered.
  * A usage error `next build` rejects goes by `pagesStaticPathsUsageFailsBuild`.
  */
 export function pagesRenderErrorFailsBuild(
@@ -116,7 +120,14 @@ export function pagesRenderErrorFailsBuild(
   isEdgeRuntime: boolean,
   routePattern: string,
 ): boolean {
-  if (isEdgeRuntime) return routePattern === "/404" || routePattern === "/500";
+  if (routePattern === "/404" || routePattern === "/500") {
+    if (isEdgeRuntime) return true;
+    const page = pageModule.default as { getInitialProps?: unknown } | null | undefined;
+    if (!pageModule.getStaticProps && (pageModule.getServerSideProps || page?.getInitialProps)) {
+      return true;
+    }
+  }
+  if (isEdgeRuntime) return false;
   return pagesStaticPathsUsageFailsBuild(pageModule, appComponent, false);
 }
 

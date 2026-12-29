@@ -39,6 +39,9 @@ import {
   VINEXT_MW_CTX_HEADER,
   VINEXT_PRERENDER_PAGES_STATIC_PATHS_PATH,
   VINEXT_PRERENDER_METADATA_ROUTES_PATH,
+  VINEXT_PRERENDER_PAGE_RENDER_ERROR,
+  VINEXT_PRERENDER_PAGE_RENDER_ERROR_AFTER_DYNAMIC_USE,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_RESUMED_ROUTE_HEADER,
   VINEXT_PRERENDER_REWRITTEN_HEADER,
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
@@ -586,6 +589,32 @@ function withStoredSpecialErrorStatus(response: Response, isSegmentPrefetch: boo
       headers,
       status,
       statusText: status === response.status ? response.statusText : "",
+    }),
+  );
+}
+
+/**
+ * Drops the page-render mark from a page a rewrite reached. Next.js's export
+ * worker renders a prerendered path's own page, without request rewrites, so
+ * the destination's render error isn't the path's, and fails no build.
+ */
+function withoutRewrittenPageRenderError(response: Response, isRewritten: boolean): Response {
+  if (!isRewritten) return response;
+  const marker = response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER);
+  if (
+    marker !== VINEXT_PRERENDER_PAGE_RENDER_ERROR &&
+    marker !== VINEXT_PRERENDER_PAGE_RENDER_ERROR_AFTER_DYNAMIC_USE
+  ) {
+    return response;
+  }
+  const headers = new Headers(response.headers);
+  headers.delete(VINEXT_PRERENDER_RENDER_ERROR_HEADER);
+  return preserveFullyBufferedBodyMetadata(
+    response,
+    new Response(response.body, {
+      headers,
+      status: response.status,
+      statusText: response.statusText,
     }),
   );
 }
@@ -4061,7 +4090,11 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     // Routing resumes past the response stage's miss and discards this.
     if (renderedPageResponse === null) return new Response(null, { status: 404 });
     const pageResponse = withStoredSpecialErrorStatus(
-      withRouteMissCacheControl(renderedPageResponse, isNonHtmlSubresourceMiss, request.method),
+      withRouteMissCacheControl(
+        withoutRewrittenPageRenderError(renderedPageResponse, resolvedUrl !== originalResolvedUrl),
+        isNonHtmlSubresourceMiss,
+        request.method,
+      ),
       // Next.js reads the segment header only on a prefetch.
       isRscRequest &&
         request.headers.get(NEXT_ROUTER_PREFETCH_HEADER) === "1" &&

@@ -108,6 +108,11 @@ it("fails `vinext build` when a prerendered page throws while it renders (defaul
   // A parallel slot's `revalidate = 0` makes the route dynamic in Next.js, so
   // its sibling page's render error fails no build.
   expect(output).not.toMatch(/\n\s+\/slot-revalidate-zero: /);
+  // A next.config rewrite moves a static page's path to a page that throws.
+  // Next.js's export worker renders the source page itself, without request
+  // rewrites, so the destination's error fails no build.
+  expect(output).toContain("boom from rewrite destination");
+  expect(output).not.toMatch(/\n\s+\/rewrite-source: /);
 }, 120_000);
 
 it("fails a static export when a page without segment config throws while it renders", async () => {

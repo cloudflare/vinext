@@ -1161,6 +1161,53 @@ describe("createPagesPageHandler — prerender render errors", () => {
     },
   );
 
+  // `next build` rejects a `/404` or `/500` that is neither static nor has
+  // getStaticProps (build/index.ts, STATIC_STATUS_PAGE_GET_INITIAL_PROPS_ERROR;
+  // build/utils.ts `isPageStatic`), on Node too, so their render errors fail
+  // it. A static one that a custom `_app`'s getInitialProps keeps out of
+  // `staticPages` is neither rejected nor prerendered.
+  const appWithInitialProps = Object.assign(() => null, { getInitialProps: async () => ({}) });
+  it.each([
+    [
+      "/404 with getInitialProps",
+      "/404",
+      { default: Object.assign(() => null, { getInitialProps: async () => ({}) }) },
+      null,
+      "page-render",
+    ],
+    [
+      "/500 with getServerSideProps",
+      "/500",
+      { getServerSideProps: async () => ({ props: {} }) },
+      null,
+      "page-render",
+    ],
+    ["a static /404 under a custom _app's getInitialProps", "/404", {}, appWithInitialProps, "1"],
+  ])(
+    "marks a Node.js %s's render error as the build would",
+    async (_kind, pattern, module, AppComponent, expected) => {
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const handler = createPagesPageHandler(
+          makeOpts({
+            AppComponent: AppComponent as CreatePagesPageHandlerOptions["AppComponent"],
+            pageRoutes: [makeRoute(pattern, makePageModule(module))],
+            renderToReadableStream: async () => {
+              throw new Error("render failure");
+            },
+          }),
+        );
+        const res = await handler(makeRequest(pattern), pattern, null, null, null);
+        await res.body?.cancel();
+        expect(res.status).toBe(500);
+        expect(res.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(expected);
+      } finally {
+        consoleError.mockRestore();
+      }
+    },
+  );
+
   // The `/500` render that answers a thrown page goes by that page: when its
   // render throws too, the build fails only for a page `next build` would
   // prerender, not for an edge page.
