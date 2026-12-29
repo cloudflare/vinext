@@ -1086,9 +1086,10 @@ export function createAppBrowserNavigationController(
       : options.targetHref;
 
     const currentState = getBrowserRouterState();
+    const renderId = allocateRenderId();
     const pending = createRestoredHistorySnapshotCommit({
       currentState,
-      renderId: allocateRenderId(),
+      renderId,
       restoredState: options.state,
     });
     const approval = approvePendingNavigationCommit({
@@ -1102,6 +1103,15 @@ export function createAppBrowserNavigationController(
 
     if (approval.approvedCommit === null) {
       return false;
+    }
+
+    // A copied entry renders without a snapshot of its own, so its hooks read
+    // the URL the browser shows only once no superseded render's snapshot is
+    // active. Release those now rather than when this restore commits.
+    if (options.restoreCopiedExternalHistoryEntry) {
+      for (const supersededRenderId of snapshotRenderIds) {
+        if (supersededRenderId < renderId) releaseRenderSnapshot(supersededRenderId);
+      }
     }
 
     options.beforeCommit?.();

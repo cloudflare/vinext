@@ -612,8 +612,12 @@ function restoreHistoryStateSnapshot(
             // the restored tree. A history write from one of its layout
             // effects publishes that URL state first. A copied external
             // entry's snapshot holds the copied tree's URL, not the one the
-            // browser shows.
-            if (!restoreCopiedExternalHistoryEntry) {
+            // browser shows, so publish the browser URL before the tree
+            // renders: Next restores it with window.location.href, and its
+            // hooks read that URL from the first render.
+            if (restoreCopiedExternalHistoryEntry) {
+              commitClientNavigationState(navId, { releaseSnapshot: false });
+            } else {
               activateNavigationSnapshot();
               pendingHistoryRestoreCommit = () => commitClientNavigationState(navId);
             }
@@ -636,11 +640,7 @@ function restoreHistoryStateSnapshot(
   clientNavigationCacheGeneration += 1;
   revokeHistoryRestoreNavigationReuse(visitedResponseCache);
   disableNavigationResponsePrefetchCacheReuse();
-  if (restoreCopiedExternalHistoryEntry) {
-    commitClientNavigationState(navId, { releaseSnapshot: false });
-  } else {
-    flushPendingHistoryRestoreCommit();
-  }
+  flushPendingHistoryRestoreCommit();
   return true;
 }
 
