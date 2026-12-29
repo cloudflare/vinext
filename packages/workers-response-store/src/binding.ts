@@ -143,6 +143,14 @@ export type PurgedEntry = {
   edgeInvalidate?: boolean;
 };
 
+/** The result of the metadata DO's flush of queued edge work. */
+export type R2TombstoneEdgeFlush = {
+  /** The entries whose edge request was accepted. */
+  accepted: PurgedEntry[];
+  /** No request could be sent, because the binding has no `ctx.cache`. */
+  edgeCacheUnavailable?: true;
+};
+
 export type RevalidationService = {
   regenerate(input: RevalidationInput): Promise<Response>;
 };
@@ -866,14 +874,22 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
 
   /**
    * The metadata DO's flush of queued edge work. Without `ctx.cache`, as in local `wrangler dev`,
-   * this entrypoint can never send an edge update, so a retry would fail the same way forever:
-   * the work counts as done. A refused request is still left for the retry.
+   * this entrypoint can't send an edge update, and a retry within the minute would fail the same
+   * way: it accepts nothing, logs once, and says so, so the work stays queued without a retry. A
+   * refused request is still left for the retry.
    */
-  async flushR2TombstoneEdges(entries: PurgedEntry[]): Promise<PurgedEntry[]> {
+  async flushR2TombstoneEdges(entries: PurgedEntry[]): Promise<R2TombstoneEdgeFlush> {
     if (!this.ctx.cache && this.env.WORKERS_RESPONSE_STORE_E2E_EDGE_PURGE_MODE !== "disabled") {
-      return entries;
+      console.error(
+        JSON.stringify({
+          message: "Workers Response Store queued edge updates were not sent",
+          reason: "ctx.cache is absent",
+          pending: entries.length,
+        }),
+      );
+      return { accepted: [], edgeCacheUnavailable: true };
     }
-    return this.purgeR2TombstoneEdges(entries);
+    return { accepted: await this.purgeR2TombstoneEdges(entries) };
   }
 
   private async updateEntryEdges(
