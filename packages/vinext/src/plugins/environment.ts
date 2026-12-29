@@ -38,9 +38,10 @@ function isCloudflareWorkerEnvironment(config: ResolvedEnvironmentConfig): boole
  * @cloudflare/vite-plugin 1.x marks its entry Worker: it sets `build.manifest`
  * to `true` in the entry Worker's environment and to `false` in every
  * auxiliary Worker's (`createCloudflareEnvironmentOptions`). In a build it
- * also sets it to `true` for an `experimental.prerenderWorker`, which the
- * resolved config can't tell apart from the entry Worker, so that Worker is
- * never counted as auxiliary and keeps the stages as before. 2.x sets neither,
+ * also sets it to `true` for an `experimental.prerenderWorker`, so that Worker
+ * is never counted as auxiliary and keeps the stages, on purpose: a prerender
+ * Worker that runs vinext's fetch handler dispatches to the multi-stage
+ * adapter's response-stage exports as the entry Worker does. 2.x sets neither,
  * and vinext's `vinext:cloudflare-worker-manifest` plugin then enables it on
  * every Pages Router Worker. When the Workers don't disagree, the entry Worker
  * can't be told apart and the set is empty.

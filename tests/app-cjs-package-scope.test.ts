@@ -749,7 +749,12 @@ describe('A root package.json with "type": "commonjs"', () => {
       expect(startError).toBeUndefined();
     }, 180_000);
 
-    it("builds the request/response stages into the entry Worker alone", async () => {
+    // @cloudflare/vite-plugin 1.x builds an `experimental.prerenderWorker` from
+    // the same Worker entry, with the same `build.manifest: true`, as the entry
+    // Worker. It keeps the stages: a prerender Worker whose entry delegates to
+    // vinext's fetch handler dispatches to the adapter's response-stage exports
+    // as the entry Worker does. Auxiliary Workers keep their own entries.
+    it("builds the request/response stages into the entry and prerender Workers, not auxiliary ones", async () => {
       fixtureDir = await createIsolatedFixture(
         CF_PAGES_FIXTURE_SOURCE_DIR,
         "vinext-cf-pages-aux-worker-build-",
@@ -763,6 +768,7 @@ describe('A root package.json with "type": "commonjs"', () => {
         cloudflare: (options?: {
           inspectorPort?: false;
           auxiliaryWorkers?: { config: { name: string; main: string } }[];
+          experimental?: { prerenderWorker?: { config: { name: string; main: string } } };
         }) => Plugin;
       };
       const builder = await createBuilder({
@@ -773,6 +779,13 @@ describe('A root package.json with "type": "commonjs"', () => {
           cloudflare({
             inspectorPort: false,
             auxiliaryWorkers: [{ config: { name: "aux-worker", main: "./aux-worker.js" } }],
+            experimental: {
+              prerenderWorker: {
+                // Delegates without re-exporting, so its named entrypoints come
+                // from the host-entry transform alone.
+                config: { name: "prerender-worker", main: "./prerender-worker.js" },
+              },
+            },
           }),
         ],
         logLevel: "silent",
@@ -791,14 +804,18 @@ describe('A root package.json with "type": "commonjs"', () => {
           stages: files.filter((file) => /vinext-(?:request|response)-stage/.test(file)),
         };
       };
-      const app = output("vinext_cf_pages_cjs_package_scope");
-      expect(app.entry).toMatch(/VinextCachedResponse/);
-      expect(app.stages).toEqual(
-        expect.arrayContaining([
-          expect.stringMatching(/vinext-request-stage/),
-          expect.stringMatching(/vinext-response-stage/),
-        ]),
-      );
+      for (const environment of ["vinext_cf_pages_cjs_package_scope", "prerender_worker"]) {
+        const worker = output(environment);
+        expect(worker.entry).toMatch(/export\s*\{[^}]*\bVinextCachedResponse\b[^}]*\}/);
+        expect(worker.entry).toMatch(/export\s*\{[^}]*\bVinextUncachedResponse\b[^}]*\}/);
+        // The stages are entries of their own at the output root.
+        expect(worker.stages).toEqual(
+          expect.arrayContaining([
+            expect.stringMatching(/^[^/\\]*vinext-request-stage[^/\\]*\.js$/),
+            expect.stringMatching(/^[^/\\]*vinext-response-stage[^/\\]*\.js$/),
+          ]),
+        );
+      }
       const aux = output("aux_worker");
       expect(aux.entry).toBeDefined();
       expect(aux.entry).not.toMatch(/VinextCachedResponse|VinextUncachedResponse/);
