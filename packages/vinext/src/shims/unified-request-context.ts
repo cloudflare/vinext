@@ -463,8 +463,62 @@ export function runWithUnifiedStateMutation<T>(
   // UnifiedRequestContext: when adding a new reference-typed field, add it
   // here too and verify callers still follow the replace-not-mutate rule.
   mutate(childCtx);
-  return _als.run(childCtx, fn);
+  const detachable = _detachableAncestors.get(parentCtx);
+  if (!detachable) return _als.run(childCtx, fn);
+  // In a detachable context, the nested scope follows its detachment: what it
+  // inherited and the detached copy replaced, it reads from the copy.
+  const followingCtx = new Proxy(childCtx, {
+    get: (child, key) => followDetachedReference(Reflect.get(child, key), detachable),
+  });
+  _detachableAncestors.set(followingCtx, detachable);
+  return _als.run(followingCtx, fn);
 }
+
+/**
+ * A detachable context's detachment: each reference of the request's context
+ * that the detached copy replaced, mapped to the copy's. `null` until then.
+ */
+type RequestContextDetachment = { replaced: Map<unknown, unknown> | null };
+
+/**
+ * The detachments of the detachable contexts a context runs in, innermost
+ * first, for contexts inside one: detachable contexts and their nested scopes.
+ */
+const _detachableAncestors = new WeakMap<
+  UnifiedRequestContext,
+  readonly RequestContextDetachment[]
+>();
+
+function followDetachedReference(
+  value: unknown,
+  detachments: readonly RequestContextDetachment[],
+): unknown {
+  if (typeof value !== "object" || value === null) return value;
+  let current = value;
+  // A replacement is always newer than what it replaces, so this ends.
+  for (let i = 0; i < detachments.length; i++) {
+    const replacement = detachments[i].replaced?.get(current);
+    if (replacement !== undefined) {
+      current = replacement as object;
+      i = -1;
+    }
+  }
+  return current;
+}
+
+/** The fields a detached copy replaces with copies of its own. */
+const _detachedFields = [
+  "headersContext",
+  "currentRequestTags",
+  "dynamicFetchUrls",
+  "uncachedFetchUrls",
+  "renderRequestApiUsage",
+  "renderDynamicLatch",
+  "pendingSetCookies",
+  "serverInsertedHTMLCallbacks",
+  "ssrHeadChildren",
+  "documentInitialHead",
+] as const satisfies readonly (keyof UnifiedRequestContext)[];
 
 /** @internal */
 export type DetachRequestContextOptions = {
@@ -479,8 +533,9 @@ export type DetachRequestContextOptions = {
  * request API usage, dynamic usage latch, cookies and head content, so
  * nothing it does reaches the request any more. With `hideRequest`, its
  * `headers()` and `cookies()` reject from then on, while it stays in the
- * draft mode given, so its cache calls keep their draft-mode bypass. Without
- * a request context, `detach()` does nothing.
+ * draft mode given, so its cache calls keep their draft-mode bypass. Nested
+ * scopes `fn` opened follow it: once detached, what they inherited is the
+ * copy's. Without a request context, `detach()` does nothing.
  *
  * For a page prerender's first attempt, which may be discarded and rendered
  * again: Next.js renders its prospective and final renders with separate
@@ -496,8 +551,10 @@ export function runWithDetachableRequestContext<T>(fn: () => T): {
   if (!parentCtx) return { result: fn(), detach() {} };
   ensureRenderDynamicLatch(parentCtx);
   let target: UnifiedRequestContext = parentCtx;
+  const outer = _detachableAncestors.get(parentCtx) ?? [];
+  const detachment: RequestContextDetachment = { replaced: null };
   const ctx = new Proxy(parentCtx, {
-    get: (_parent, key) => Reflect.get(target, key),
+    get: (_parent, key) => followDetachedReference(Reflect.get(target, key), outer),
     set: (_parent, key, value) => Reflect.set(target, key, value),
     has: (_parent, key) => Reflect.has(target, key),
     deleteProperty: (_parent, key) => Reflect.deleteProperty(target, key),
@@ -508,7 +565,7 @@ export function runWithDetachableRequestContext<T>(fn: () => T): {
   const detach = (options?: DetachRequestContextOptions) => {
     if (target !== parentCtx) return;
     const hideRequest = options?.hideRequest;
-    target = {
+    const detached: UnifiedRequestContext = {
       ...parentCtx,
       // A discarded attempt outside a prerender work unit would read the live
       // request, whose values the next render could then use without reading
@@ -535,7 +592,17 @@ export function runWithDetachableRequestContext<T>(fn: () => T): {
       ssrHeadChildren: [...parentCtx.ssrHeadChildren],
       documentInitialHead: [...parentCtx.documentInitialHead],
     };
+    const replaced = new Map<unknown, unknown>();
+    for (const field of _detachedFields) {
+      const original: unknown = parentCtx[field];
+      if (typeof original === "object" && original !== null && original !== detached[field]) {
+        replaced.set(original, detached[field]);
+      }
+    }
+    detachment.replaced = replaced;
+    target = detached;
   };
+  _detachableAncestors.set(ctx, [detachment, ...outer]);
   return { result: _als.run(ctx, fn), detach };
 }
 

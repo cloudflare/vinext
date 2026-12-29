@@ -29,6 +29,7 @@ import { registerCachedFunction } from "../packages/vinext/src/shims/cache-runti
 import { unstable_cache } from "../packages/vinext/src/shims/cache.js";
 import { getDataCacheHandler } from "../packages/vinext/src/shims/cache-handler.js";
 import { getRootParam } from "../packages/vinext/src/shims/root-params.js";
+import { runWithNavigationContext } from "../packages/vinext/src/shims/navigation-state.js";
 import { createWorkerCacheabilityAdmissionContext } from "../packages/vinext/src/server/cacheability-request.js";
 import {
   CACHEABILITY_REQUEST_STATE,
@@ -2383,6 +2384,31 @@ describe("metadata route prospective errors under Cache Components", () => {
           () => "rejected",
         );
       }, 0);
+    });
+    const result = await revalidateOnDemand(route, {
+      cacheComponents: true,
+      request: new Request("https://example.test/robots.txt", { headers: { "x-secret": "s" } }),
+    });
+
+    expect(state.calls).toBe(2);
+    expect(await result.response?.text()).toContain("/call-2");
+    expect(await lateRead).toBe("rejected");
+  });
+
+  it("keeps the live request from queued work of a nested scope the discarded call opened", async () => {
+    // A nested unified scope copies the context it starts in. Work it queued
+    // before the call was discarded must not read the request either.
+    let lateRead: Promise<string | null> | undefined;
+    const { route, state } = robotsThrowingFirstCall((call) => {
+      if (call !== 1) return;
+      void runWithNavigationContext(() => {
+        setTimeout(() => {
+          lateRead = headers().then(
+            (requestHeaders) => requestHeaders.get("x-secret"),
+            () => "rejected",
+          );
+        }, 0);
+      });
     });
     const result = await revalidateOnDemand(route, {
       cacheComponents: true,
