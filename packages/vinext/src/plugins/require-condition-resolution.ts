@@ -137,6 +137,17 @@ function resolutionErrorStatements(
 // quote, a backslash or a line break would make its output invalid.
 const UNQUOTABLE_PATH_RE = /["\\\n\r\u2028\u2029]/;
 
+// Vite's resolver adds a `v` version query to a dependency's id in dev; any
+// other query names another module.
+function withoutVersionQuery(id: string): string {
+  const queryStart = id.indexOf("?");
+  if (queryStart === -1) return id;
+  const params = new URLSearchParams(id.slice(queryStart + 1));
+  params.delete("v");
+  const query = params.toString();
+  return query ? `${id.slice(0, queryStart)}?${query}` : id.slice(0, queryStart);
+}
+
 function syntheticModuleType(id: string): SyntheticModuleType {
   const extension = path.extname(stripViteModuleQuery(id)).toLowerCase();
   if (extension === ".json") return "json";
@@ -439,11 +450,24 @@ export function createRequireConditionResolutionPlugin(
         // resolution stands and the specifier stays. A prebundled copy of the
         // package isn't such a resolution.
         const resolvedByPlugin = async (specifier: string, importResolution?: string) => {
-          const resolved = await this.resolve(specifier, id).catch(() => null);
-          if (!resolved || resolved.external) return false;
+          let resolved: Awaited<ReturnType<typeof this.resolve>>;
+          try {
+            resolved = await this.resolve(specifier, id);
+          } catch (error) {
+            // Vite's resolver failing as the import resolution above did (an
+            // exports map with only a `require` condition) isn't a plugin's
+            // doing. Any other failure fails the transform, as it would have
+            // failed the converter's import.
+            if (importResolution === undefined) return false;
+            throw error;
+          }
+          if (!resolved) return false;
+          // An external import (`resolve.external`) stays the external import
+          // it was: Vite externalizes bare specifiers only.
+          if (resolved.external) return true;
           if (
-            importResolution &&
-            stripViteModuleQuery(resolved.id) === stripViteModuleQuery(importResolution)
+            importResolution !== undefined &&
+            withoutVersionQuery(resolved.id) === withoutVersionQuery(importResolution)
           ) {
             return false;
           }
