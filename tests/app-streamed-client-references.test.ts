@@ -94,6 +94,44 @@ describe("wrapClientReferenceRequire with cacheComponents", () => {
     expect(kept).toEqual([true, true, true]);
   });
 
+  // The RSC and SSR environments each load isolate-shared-promise.ts. The
+  // helper `trackDynamicImport` calls is the instance the RSC entry published
+  // first, while the SSR instance runs the load on behalf of its request.
+  it("keeps the request alive when the SSR environment loads its own module instances", async () => {
+    process.env.__NEXT_CACHE_COMPONENTS = "true";
+    const rscInstance = await import("../packages/vinext/src/server/isolate-shared-promise.js");
+    vi.resetModules();
+    try {
+      const ssrInstance = await import("../packages/vinext/src/server/isolate-shared-promise.js");
+      const ssr = await import("../packages/vinext/src/server/app-streamed-client-references.js");
+      expect(ssrInstance.shareIsolatePromise).not.toBe(rscInstance.shareIsolatePromise);
+      expect(
+        (globalThis as Record<symbol, unknown>)[Symbol.for("vinext.shareIsolatePromise")],
+      ).toBe(rscInstance.shareIsolatePromise);
+
+      let releaseImport: () => void = () => {};
+      globalThis.__vite_rsc_client_require__ = async () => {
+        void trackDynamicImport(
+          new Promise<object>((resolve) => {
+            releaseImport = () => resolve({});
+          }),
+        );
+        return {};
+      };
+      ssr.wrapClientReferenceRequire(new Set(), () => undefined);
+      const creator = { waitUntil: vi.fn() };
+
+      await runWithExecutionContext(creator, () =>
+        globalThis.__vite_rsc_client_require__!("/app/client.tsx"),
+      );
+      // The reference's load and the import it started.
+      expect(creator.waitUntil).toHaveBeenCalledTimes(2);
+      releaseImport();
+    } finally {
+      vi.resetModules();
+    }
+  });
+
   // Once the load has settled, the request that started it may have ended, so
   // an import the module starts later is no longer that request's to keep.
   it("doesn't register an import started after the load settles", async () => {

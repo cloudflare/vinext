@@ -36,8 +36,16 @@ function ignore(): void {}
 
 // The request a shared load runs on behalf of while it runs outside every
 // request scope (see `runForCreatingRequest`). It stays out of the ALS
-// registry, so `runOutsideRequestScopes` keeps it.
-const creatingRequestStorage = new AsyncLocalStorage<{ ctx: WaitUntilContext | null }>();
+// registry, so `runOutsideRequestScopes` keeps it. Shared through a global
+// symbol, as `getOrCreateAls` shares the request stores: the RSC and SSR
+// environments each load this module, and the helper `trackDynamicImport`
+// calls is whichever instance published it first (see the end of this file),
+// while `runForCreatingRequest` may run in the other one.
+type CreatingRequest = { ctx: WaitUntilContext | null };
+const CREATING_REQUEST_ALS_KEY = Symbol.for("vinext.isolateSharedPromise.creatingRequest.als");
+const creatingRequestStorage = ((
+  globalThis as { [CREATING_REQUEST_ALS_KEY]?: AsyncLocalStorage<CreatingRequest> }
+)[CREATING_REQUEST_ALS_KEY] ??= new AsyncLocalStorage<CreatingRequest>());
 
 /**
  * Run `run`, a shared load started outside every request scope, on behalf of
@@ -51,7 +59,7 @@ export function runForCreatingRequest<T>(
   run: () => Promise<T>,
 ): Promise<T> {
   if (typeof ctx?.waitUntil !== "function") return run();
-  const creating: { ctx: WaitUntilContext | null } = { ctx };
+  const creating: CreatingRequest = { ctx };
   const loading = creatingRequestStorage.run(creating, run);
   const release = (): void => {
     creating.ctx = null;
