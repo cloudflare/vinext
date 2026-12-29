@@ -1,5 +1,9 @@
 import { register } from "node:module";
-import { headersShimAls, markDynamicUsage } from "vinext/shims/internal/headers-state";
+import {
+  getHeadersShimState,
+  headersShimAls,
+  markDynamicUsage,
+} from "vinext/shims/internal/headers-state";
 import { isInsideUnifiedScope } from "vinext/shims/unified-request-context";
 
 let registered = false;
@@ -12,9 +16,13 @@ const BINDING_READ_HOOK = Symbol.for("vinext.prerender.cloudflareBindingRead");
  * leaves a page without segment config to runtime and cache warming, instead
  * of failing for the error the read throws. The request state lives on
  * globalThis, so this copy of the shim marks the render that made the read.
+ * A `dynamic = "error"` page is never left to runtime (its request APIs reject
+ * with the static-generation error before they mark dynamic usage), so its
+ * read isn't marked, and the error fails the build.
  */
 function markBindingReadDynamic(): void {
   if (!isInsideUnifiedScope() && headersShimAls.getStore() === undefined) return;
+  if (getHeadersShimState().headersContext?.accessError) return;
   markDynamicUsage();
 }
 

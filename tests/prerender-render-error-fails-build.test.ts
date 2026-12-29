@@ -58,13 +58,15 @@ it("fails `vinext build` when a prerendered page throws while it renders (defaul
   expect(output).toContain("boom from not-found render");
   expect(output).toContain("boom from pages 404 render");
   expect(output).toContain("boom from speculative page render");
+  expect(output).toContain('Error occurred prerendering page "/dynamic-error-binding"');
   // ...and, as in `next build`, the build fails for each of them: a static
   // page, one whose error follows its shell, a generateStaticParams path, a
   // page without segment config (prerendered speculatively), a Pages Router
   // page that its custom 500 page answers, one whose `_app` sent a redirect
-  // before it threw, and both routers' 404 pages.
+  // before it threw, a `dynamic = "error"` page that read a Cloudflare
+  // binding, and both routers' 404 pages.
   expect(exitCode, `vinext build should fail like next build\n${output}`).not.toBe(0);
-  expect(output).toContain("Prerender failed: 8 routes errored during static generation.");
+  expect(output).toContain("Prerender failed: 9 routes errored during static generation.");
   const failedRoutes = [
     "/force-static",
     "/force-static-suspense",
@@ -72,6 +74,7 @@ it("fails `vinext build` when a prerendered page throws while it renders (defaul
     "/speculative-throws",
     "/pages-throws",
     "/sent-then-throws",
+    "/dynamic-error-binding",
   ];
   for (const route of failedRoutes) {
     expect(output).toMatch(new RegExp(`\\n\\s+${route}: `));
