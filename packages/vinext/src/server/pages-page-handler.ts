@@ -326,6 +326,14 @@ type VinextConfigSubset = {
   crossOrigin?: string;
 };
 
+/** Dev: the css-global error as text, when no error page shows it. */
+function devGlobalCssImportErrorResponse(message: string): Response {
+  return new Response(message, {
+    status: 500,
+    headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
+  });
+}
+
 function renderErrorResponse(body: string): Response {
   const headers = new Headers();
   markPagesPrerenderRenderError(headers);
@@ -419,6 +427,12 @@ export type CreatePagesPageHandlerOptions = {
    * carries: its own and `_app`'s. null carries every font.
    */
   getFontOwners?: (routePattern: string) => FontOwners | Promise<FontOwners>;
+  /**
+   * Dev only: the css-global error of the client graph of `_app` and the page
+   * at `filePath` (null for the built-in error page), or null. `next dev`
+   * fails the page's compilation on it, before any of the page's code runs.
+   */
+  getDevGlobalCssImportError?: ((filePath: string | null) => Promise<string | null>) | null;
   /** `getSSRFontLinks` from `next/font/google`, scoped to `owners`. */
   getFontLinks: (owners?: FontOwners) => string[];
   /** Combined styles from `next/font/google` + `next/font/local`, scoped to `owners`. */
@@ -548,6 +562,7 @@ export function createPagesPageHandler(
     setDocumentInitialHead,
     flushPreloads,
     getFontOwners,
+    getDevGlobalCssImportError,
     getFontLinks,
     getFontStyles,
     getFontPreloads,
@@ -661,6 +676,47 @@ export function createPagesPageHandler(
     // to render an error page again. Fixes #1458.
     const isInternalErrorRender = !!(options && options.__isInternalErrorRender);
     const err = options && options.err;
+    // Render /500 (else `_error`) for an error, as Next.js base-server.ts does
+    // when SSR throws. Fixes #1458. null when there is no error page or it
+    // failed to render.
+    const renderServerErrorPage = async (
+      e: unknown,
+      isEdgeRuntime?: boolean,
+    ): Promise<Response | null> => {
+      let errorRoute: PageRoute | null = null;
+      for (let i = 0; i < pageRoutes.length; i++) {
+        if (pageRoutes[i].pattern === "/500") {
+          errorRoute = pageRoutes[i];
+          break;
+        }
+      }
+      if (!errorRoute && errorPageRoute) {
+        traceFindPageComponents("/500", () => undefined);
+        errorRoute = errorPageRoute;
+      }
+      if (!errorRoute) return null;
+      try {
+        return await renderPage(
+          request,
+          url,
+          manifest,
+          middlewareHeaders,
+          {
+            statusCode: 500,
+            asPath: url,
+            renderErrorPageOnMiss: false,
+            __isInternalErrorRender: true,
+            __isEdgeRuntime: isEdgeRuntime,
+            __forcedRoute: errorRoute,
+            err: e instanceof Error ? e : new Error(String(e)),
+          },
+          initialResponseHeaders,
+        );
+      } catch (errorPageErr) {
+        console.error("[vinext] Error page render failed:", errorPageErr);
+        return null;
+      }
+    };
 
     const localeInfo = i18nConfig
       ? resolvePagesI18nRequest(
@@ -732,6 +788,13 @@ export function createPagesPageHandler(
         return notFoundStaticAssetResponse(undefined, request.method);
       }
       if (isDataReq) {
+        // Without middleware, `next dev` answers a `_next/data` miss by
+        // rendering /404 (router-server.ts `invokeRender`), so the 404 page's
+        // css-global error answers it. With middleware, it answers `{}` first.
+        if (getDevGlobalCssImportError && !hasMiddleware) {
+          const message = await getDevGlobalCssImportError(findNotFoundRoute()?.filePath ?? null);
+          if (message !== null) return devGlobalCssImportErrorResponse(message);
+        }
         return buildNextDataNotFoundResponse();
       }
       if (!renderErrorPageOnMiss) {
@@ -837,6 +900,26 @@ export function createPagesPageHandler(
         );
       }
       pages404PageRenders.add(request);
+    }
+    // Dev: `next dev` fails the page's compilation on a css-global error
+    // before any of its code runs, so neither its data methods nor the ISR
+    // cache answer it. A page or an error page that fails renders the 500
+    // page with the error, as a failed render does; the 500 page that fails
+    // too, or a data request, gets the error as text.
+    if (getDevGlobalCssImportError) {
+      const message = await getDevGlobalCssImportError(route.filePath ?? null);
+      if (message !== null) {
+        const error = new Error(message);
+        // A compilation error, which `next dev` reports without
+        // `instrumentation.onRequestError` (next-dev-server.ts
+        // `WrappedBuildError`).
+        logRequestError("[vinext] SSR error:", error);
+        // The page's 404 render never happened.
+        pages404PageRenders.delete(request);
+        const errorResponse =
+          !isInternalErrorRender && !isDataReq ? await renderServerErrorPage(error) : null;
+        return errorResponse ?? devGlobalCssImportErrorResponse(message);
+      }
     }
     // A page or custom `_app` getInitialProps runs on every request with the
     // live req/res, like getServerSideProps. Error renders keep their own
@@ -1756,40 +1839,8 @@ export function createPagesPageHandler(
         // Mirrors Next.js base-server.ts: render /500 or _error when SSR
         // throws. Fixes #1458.
         if (!isInternalErrorRender && (!isDataReq || routePattern === "/500")) {
-          let errorRoute: PageRoute | null = null;
-          for (let i = 0; i < pageRoutes.length; i++) {
-            if (pageRoutes[i].pattern === "/500") {
-              errorRoute = pageRoutes[i];
-              break;
-            }
-          }
-          if (!errorRoute && errorPageRoute) {
-            traceFindPageComponents("/500", () => undefined);
-            errorRoute = errorPageRoute;
-          }
-          if (errorRoute) {
-            try {
-              const errorResponse = await renderPage(
-                request,
-                url,
-                manifest,
-                middlewareHeaders,
-                {
-                  statusCode: 500,
-                  asPath: url,
-                  renderErrorPageOnMiss: false,
-                  __isInternalErrorRender: true,
-                  __isEdgeRuntime: isEdgeRuntime,
-                  __forcedRoute: errorRoute,
-                  err: e instanceof Error ? e : new Error(String(e)),
-                },
-                initialResponseHeaders,
-              );
-              return markDataMethodsError(errorResponse);
-            } catch (errorPageErr) {
-              console.error("[vinext] Error page render failed:", errorPageErr);
-            }
-          }
+          const errorResponse = await renderServerErrorPage(e, isEdgeRuntime);
+          if (errorResponse) return markDataMethodsError(errorResponse);
         }
         return markDataMethodsError(renderErrorResponse("Internal Server Error"));
       }

@@ -16,10 +16,17 @@
  */
 import fs from "node:fs/promises";
 import path from "node:path";
-import type { Plugin, ViteDevServer } from "vite";
+import { pathToFileURL } from "node:url";
+import { createServer, type Plugin, type ViteDevServer } from "vite";
 import type { NextConfigInput } from "../packages/vinext/src/config/next-config.js";
-import { describe, expect, it } from "vite-plus/test";
-import { createIsolatedFixture, removeIsolatedFixture, startFixtureServer } from "./helpers.js";
+import { describe, expect, it, vi } from "vite-plus/test";
+import vinext from "../packages/vinext/src/index.js";
+import {
+  createIsolatedFixture,
+  removeIsolatedFixture,
+  sourceVinextWorkerDeps,
+  startFixtureServer,
+} from "./helpers.js";
 
 const CSS_GLOBAL_TEXT = "Global CSS cannot be imported from files other than your Custom <App>.";
 
@@ -653,4 +660,85 @@ describe("Pages Router global CSS imports that Next.js accepts (vinext dev)", ()
       expect(status).toBe(200);
     });
   }, 60_000);
+});
+
+// With @cloudflare/vite-plugin, the Worker renders Pages through the
+// generated server entry instead of vinext's Node handler. The page and its
+// data request still fail on the css-global error, before getServerSideProps
+// redirects, and an edit that adds such an import is reported once it lands.
+describe("Invalid Global CSS imported from a module a page imports (Cloudflare dev)", () => {
+  it("answers the page and its data request with the error", async () => {
+    const root = await createIsolatedFixture(
+      fixturePath("cf-pages-invalid-global-css"),
+      "vinext-cf-pages-invalid-global-css-",
+      undefined,
+      fixturePath("cf-app-basic/node_modules"),
+    );
+    let server: ViteDevServer | undefined;
+    try {
+      const { cloudflare } = (await import(
+        pathToFileURL(path.join(root, "node_modules/@cloudflare/vite-plugin/dist/index.mjs")).href
+      )) as {
+        cloudflare: (options: {
+          inspectorPort: false;
+          viteEnvironment: { name: string };
+        }) => Plugin;
+      };
+      server = await createServer({
+        root,
+        // node_modules is a symlink to cf-app-basic's, shared with other dev
+        // servers; the default cacheDir would let them overwrite each other's
+        // optimized deps mid-request.
+        cacheDir: path.join(root, ".vite-cache"),
+        configFile: false,
+        plugins: [
+          vinext({ appDir: root }),
+          cloudflare({ inspectorPort: false, viteEnvironment: { name: "ssr" } }),
+          sourceVinextWorkerDeps(),
+        ],
+        server: { host: "127.0.0.1", port: 0 },
+        logLevel: "silent",
+      });
+      await server.listen();
+      const address = server.httpServer?.address();
+      const baseUrl = `http://127.0.0.1:${typeof address === "object" && address ? address.port : 0}`;
+
+      expect((await fetchPage(baseUrl)).status).toBe(200);
+
+      const page = await fetch(`${baseUrl}/invalid`, { redirect: "manual" });
+      await page.text();
+      expect(page.status).toBe(500);
+      expect(page.headers.get("location")).toBeNull();
+
+      const data = await fetch(`${baseUrl}/_next/data/test-build-id/invalid.json`, {
+        headers: { "x-nextjs-data": "1" },
+        redirect: "manual",
+      });
+      const body = await data.text();
+      expect(data.status).toBe(500);
+      expect(body).not.toContain("__N_REDIRECT");
+      expect(body).toContain(CSS_GLOBAL_TEXT);
+      expect(body).toContain("Location: components/theme.js");
+      expect(body).toContain("Import path: ../styles/global.css");
+
+      // The check of a page that passed is recomputed once it imports such a
+      // module.
+      await fs.writeFile(
+        path.join(root, "pages/index.js"),
+        `import { theme } from "../components/theme.js";
+
+export default function Home() {
+  return <div className={theme}>This page imports global CSS now.</div>;
+}
+`,
+      );
+      await vi.waitFor(async () => expect((await fetchPage(baseUrl)).status).toBe(500), {
+        timeout: 15_000,
+        interval: 250,
+      });
+    } finally {
+      await server?.close();
+      await removeIsolatedFixture(root);
+    }
+  }, 180_000);
 });

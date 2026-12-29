@@ -302,6 +302,7 @@ import {
   createPagesGlobalCssImportsPlugin,
   type PagesGlobalCssImportsOptions,
 } from "./plugins/pages-global-css-imports.js";
+import { createPagesDevGlobalCssErrorModulePlugin } from "./plugins/pages-dev-global-css-error-module.js";
 import { createCssTargetPlugin } from "./plugins/css-target.js";
 import {
   createRouteClientReferencesFallbackPlugin,
@@ -2846,6 +2847,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       publicFiles,
       {
         devFontOwners: isServeCommand,
+        devGlobalCssErrors: isServeCommand,
         nodeOpenTelemetryLoader: registerNodeOpenTelemetryLoader,
       },
     );
@@ -3925,6 +3927,14 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     // Rejects first-party global CSS imported outside pages/_app in a
     // Pages-only project, like next build. See plugins/pages-global-css-imports.ts.
     createPagesGlobalCssImportsPlugin(pagesGlobalCssImportsOptions),
+    // The same check where the dev server renders Pages through the generated
+    // server entry (the Cloudflare plugin's Worker). See
+    // plugins/pages-dev-global-css-error-module.ts.
+    createPagesDevGlobalCssErrorModulePlugin({
+      check: pagesDevGlobalCssImportCheck,
+      getAppFile: () => findRouteFileWithExts(pagesDir, "_app", fileMatcher),
+      isPageFile: (file) => isWithinPagesDirectory(toSlash(file)),
+    }),
     // Pins `build.cssTarget` where the app leaves it unset. See plugins/css-target.ts.
     createCssTargetPlugin(),
     createDevServerLifecyclePlugin(

@@ -1841,6 +1841,8 @@ importers:
 
   tests/fixtures/cf-pages-image-route-source: {}
 
+  tests/fixtures/cf-pages-invalid-global-css: {}
+
   tests/fixtures/cf-sentry-app:
     dependencies:
       '@cloudflare/vite-plugin':

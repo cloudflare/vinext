@@ -68,6 +68,8 @@ type TransformedStylesheetAssets = {
   globalCssImportError: string | null;
   /** Each module the walk read, with the transform result it read. */
   visited: readonly (readonly [EnvironmentModuleNode, TransformResult | null])[];
+  /** The file of each module the walk read or failed to transform. */
+  files: readonly string[];
 };
 
 const transformedStylesheetAssetsCache = new WeakMap<
@@ -189,7 +191,9 @@ async function collectTransformedStylesheetAssets(
   globalCssCheck?: PagesDevGlobalCssImportCheck,
 ): Promise<TransformedStylesheetAssets> {
   const clientEnvironment = server.environments.client;
-  if (!clientEnvironment) return { assets: [], globalCssImportError: null, visited: [] };
+  if (!clientEnvironment) {
+    return { assets: [], globalCssImportError: null, visited: [], files: [] };
+  }
 
   const cachedServerAssets = transformedStylesheetAssetsCache.get(server);
   const cache = cachedServerAssets ?? new Map<string, TransformedStylesheetAssets>();
@@ -215,6 +219,7 @@ async function collectTransformedStylesheetAssets(
   const assetKeyIndexes = new Map<string, number>();
   const seenModules = new Set<string>();
   const visited: [EnvironmentModuleNode, TransformResult | null][] = [];
+  const files = new Set<string>();
   // A module that failed to transform, or whose result Vite didn't install,
   // has no result to compare in isCurrent().
   let incomplete = false;
@@ -262,6 +267,7 @@ async function collectTransformedStylesheetAssets(
         incomplete = true;
       }
       visited.push([moduleNode, moduleNode.transformResult]);
+      if (moduleNode.file) files.add(moduleNode.file);
       for (const importedModule of moduleNode.importedModules) {
         // Like `next dev`, check each edge of the page's client graph to a
         // stylesheet, including the edges this walk doesn't follow: the
@@ -297,6 +303,8 @@ async function collectTransformedStylesheetAssets(
       // Preserve the source-manifest fallback when a third-party client
       // transform fails while the server render itself remains valid.
       incomplete = true;
+      const moduleNode = await clientEnvironment.moduleGraph.getModuleByUrl(moduleUrl);
+      if (moduleNode?.file) files.add(moduleNode.file);
     }
   }
 
@@ -349,7 +357,7 @@ async function collectTransformedStylesheetAssets(
       break;
     }
   }
-  const result = { assets, globalCssImportError, visited };
+  const result = { assets, globalCssImportError, visited, files: [...files] };
   // Vite can invalidate such a module after this walk, with nothing left in
   // `visited` to show it: walk again on the next request.
   if (!incomplete) cache.set(cacheKey, result);
@@ -372,16 +380,32 @@ export async function assertPagesDevGlobalCssImports(
   moduleIds: (string | null | undefined)[],
   globalCssCheck: PagesDevGlobalCssImportCheck,
 ): Promise<void> {
-  const { globalCssImportError } = await collectTransformedStylesheetAssets(
+  const { error } = await collectPagesDevGlobalCssImportError(server, moduleIds, globalCssCheck);
+  if (error !== null) throw new PagesDevGlobalCssImportError(error);
+}
+
+/**
+ * The css-global error for the client graph of `_app`, the page (or error
+ * page) and the client runtime modules, or null, with the file of each module
+ * the walk read: editing one can change the result.
+ */
+export async function collectPagesDevGlobalCssImportError(
+  server: ViteDevServer,
+  moduleIds: (string | null | undefined)[],
+  globalCssCheck: PagesDevGlobalCssImportCheck,
+): Promise<{ error: string | null; files: readonly string[] }> {
+  const { globalCssImportError, files } = await collectTransformedStylesheetAssets(
     server,
     moduleIds,
     globalCssCheck,
   );
   // Read the project layout only when the graph has an error, and on every
   // request: the cached walk stays valid when `app/` comes or goes.
-  if (globalCssImportError !== null && globalCssCheck.isEnabled()) {
-    throw new PagesDevGlobalCssImportError(globalCssImportError);
-  }
+  return {
+    error:
+      globalCssImportError !== null && globalCssCheck.isEnabled() ? globalCssImportError : null,
+    files,
+  };
 }
 
 function createViteStylesheetHref(moduleUrl: string): string {

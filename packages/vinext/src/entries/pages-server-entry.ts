@@ -21,6 +21,7 @@ import {
   DEV_PAGES_FONT_OWNERS_ID,
   PAGES_FONT_OWNER_MANIFEST_ID,
 } from "../plugins/font-owner-manifest.js";
+import { DEV_PAGES_GLOBAL_CSS_ERROR_ID } from "../plugins/pages-dev-global-css-error-module.js";
 
 const _requestContextShimPath = resolveEntryPath("../shims/request-context.js", import.meta.url);
 const _middlewareRuntimePath = resolveEntryPath("../server/middleware-runtime.js", import.meta.url);
@@ -92,6 +93,11 @@ type GeneratePagesServerEntryOptions = {
    * build's Pages font manifest.
    */
   devFontOwners?: boolean;
+  /**
+   * Check each rendered page's client graph for the css-global error through
+   * the dev server (plugins/pages-dev-global-css-error-module.ts).
+   */
+  devGlobalCssErrors?: boolean;
   includeMiddlewareRuntime?: boolean;
   nodeOpenTelemetryLoader?: boolean;
 };
@@ -309,7 +315,7 @@ export function generatePagesResponseEntry(
   fileMatcher: ReturnType<typeof createValidFileMatcher>,
   middlewarePath: string | null,
   instrumentationPath: string | null,
-  devFontOwners = false,
+  dev = false,
 ): Promise<string> {
   return generateServerEntry(
     pagesDir,
@@ -319,7 +325,8 @@ export function generatePagesResponseEntry(
     instrumentationPath,
     [],
     {
-      devFontOwners,
+      devFontOwners: dev,
+      devGlobalCssErrors: dev,
       includeMiddlewareRuntime: false,
     },
   );
@@ -336,6 +343,7 @@ export async function generateServerEntry(
 ): Promise<string> {
   const includeMiddlewareRuntime = options.includeMiddlewareRuntime !== false;
   const devFontOwners = options.devFontOwners === true;
+  const devGlobalCssErrors = options.devGlobalCssErrors === true;
   const pageRoutes = await pagesRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher);
   const apiRoutes = await apiRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher);
 
@@ -598,6 +606,15 @@ function _getFontOwners(routePattern) {
   return __vinextPagesFontOwners ? (__vinextPagesFontOwners.routes[routePattern] ?? []) : null;
 }`
 }
+${
+  devGlobalCssErrors
+    ? `// The css-global error of the client graph of _app and the page at filePath
+// (null: the built-in error page), or null. The dev server computes it.
+function _getDevGlobalCssImportError(filePath) {
+  return import(/* @vite-ignore */ ${JSON.stringify(`/@id/__x00__${DEV_PAGES_GLOBAL_CSS_ERROR_ID}?file=`)} + encodeURIComponent(filePath ?? "")).then((m) => m.default);
+}`
+    : ""
+}
 import { sanitizeDestination as sanitizeDestinationLocal } from ${JSON.stringify(resolveEntryPath("../config/config-matchers.js", import.meta.url))};
 import { runWithExecutionContext as _runWithExecutionContext } from ${JSON.stringify(_requestContextShimPath)};
 ${middlewareRuntimeImportCode}
@@ -794,6 +811,7 @@ function __createRenderPage() {
   setDocumentInitialHead: typeof setDocumentInitialHead === "function" ? setDocumentInitialHead : undefined,
   flushPreloads: typeof flushPreloads === "function" ? flushPreloads : undefined,
   getFontOwners: _getFontOwners,
+  getDevGlobalCssImportError: ${devGlobalCssErrors ? "_getDevGlobalCssImportError" : "null"},
   getFontLinks(owners) {
     try { return typeof _getSSRFontLinks === "function" ? _getSSRFontLinks(owners) : []; } catch { return []; }
   },
