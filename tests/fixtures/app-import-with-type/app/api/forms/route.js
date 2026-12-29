@@ -1,11 +1,7 @@
 // Re-exports carry the attribute too.
-import reexportedText, {
-  bytes as reexportedBytes,
-  asserted as reexportedAssertedText,
-} from "./reexport.js";
+import reexportedText, { bytes as reexportedBytes } from "./reexport.js";
 import extensionlessText from "./extensionless";
-// The legacy `assert` keyword works the same.
-import assertedBytes from "../data.bin" assert { type: "bytes" };
+import assertedText, { bytes as assertedBytes } from "./asserted.js";
 // Comments may sit anywhere in the attribute clause.
 import commentedText from "../data.txt" with /* attributes */ { /* } */ type /* : */: "text" };
 // The parser cooks escapes in the attribute's value.
@@ -26,8 +22,8 @@ export async function GET() {
       instanceofUint8Array: reexportedBytes instanceof Uint8Array,
       content: new TextDecoder().decode(reexportedBytes),
     },
-    reexportedAssertedText,
     extensionlessText,
+    assertedText,
     assertedBytes: {
       instanceofUint8Array: assertedBytes instanceof Uint8Array,
       content: new TextDecoder().decode(assertedBytes),

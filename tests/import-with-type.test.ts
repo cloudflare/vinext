@@ -64,8 +64,8 @@ const expected = {
 const expectedForms = {
   reexportedText: "hello world\n",
   reexportedBytes: { instanceofUint8Array: true, content: "this is some data\n" },
-  reexportedAssertedText: "hello world\n",
   extensionlessText: "hello world\n",
+  assertedText: "hello world\n",
   assertedBytes: { instanceofUint8Array: true, content: "this is some data\n" },
   commentedText: "hello world\n",
   escapedText: "hello world\n",
