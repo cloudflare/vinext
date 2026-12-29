@@ -943,9 +943,20 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     const segments = options.devRootParamsModules();
     const rootParamNames = route.rootParamNames;
     // As in Next.js's build-time generator store: no request, so request APIs
-    // throw, and the generators' fetches stay out of the request's state.
-    await runStaticParamsGeneration({}, route.pattern, route.routeSegments ?? [], () =>
-      assertAppPageRootParams({ segments, rootParamNames, routePattern: route.pattern }),
+    // throw, the generators' fetches stay out of the request's state, and they
+    // carry the page's implicit tags.
+    await runStaticParamsGeneration(
+      {},
+      route.pattern,
+      route.routeSegments ?? [],
+      () =>
+        assertAppPageRootParams({
+          segments,
+          rootParamNames,
+          routePattern: route.pattern,
+        }),
+      route.pattern,
+      "page",
     );
   }
   const dynamicConfig = options.dynamicConfig;
