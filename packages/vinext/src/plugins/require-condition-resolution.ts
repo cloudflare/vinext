@@ -458,8 +458,8 @@ export function createRequireConditionResolutionPlugin(
         // while the converter's import of the specifier goes through every
         // plugin of the environment. Where one of them (a `pre` resolveId
         // ahead of Vite's resolver) resolves the specifier itself, its
-        // resolution stands and the specifier stays. A prebundled copy of the
-        // file Vite resolved isn't such a resolution.
+        // resolution stands and the specifier stays. Where it can't be told
+        // apart from Vite's own (a prebundled copy), the specifier stays too.
         const environment = this.environment;
         const depsOptimizer =
           environment.mode === "dev" ? (environment as DevEnvironment).depsOptimizer : undefined;
@@ -487,24 +487,18 @@ export function createRequireConditionResolutionPlugin(
           // An external import (`resolve.external`) stays the external import
           // it was: Vite externalizes bare specifiers only.
           if (resolved.external) return true;
+          // Only a plain resolution to the very file Vite resolved, give or
+          // take the version query Vite adds, is Vite's own. Anything else
+          // keeps the specifier, and the converter's import as before: a
+          // result carrying a plugin's `meta`, or a prebundled copy, whose
+          // source can't be told apart from a plugin's redirect.
+          if (resolved.meta && Object.keys(resolved.meta).length > 0) return true;
+          if (depsOptimizer?.isOptimizedDepFile(resolved.id)) return true;
           const browserHash = depsOptimizer?.metadata.browserHash;
-          if (
+          return !(
             importResolution !== undefined &&
             withoutVersionQuery(resolved.id, browserHash) ===
               withoutVersionQuery(importResolution, browserHash)
-          ) {
-            return false;
-          }
-          // A prebundled copy of the very file Vite resolved is still Vite's
-          // resolution; a prebundled copy of anything else (a plugin that
-          // redirects the specifier to another package) isn't.
-          if (importResolution === undefined || !depsOptimizer?.isOptimizedDepFile(resolved.id)) {
-            return true;
-          }
-          const optimizedFile = stripViteModuleQuery(resolved.id);
-          const importFile = stripViteModuleQuery(importResolution);
-          return !depsOptimizer.metadata.depInfoList.some(
-            (dep) => dep.file === optimizedFile && dep.src === importFile,
           );
         };
         // Synthetic script modules intentionally pass through this transform

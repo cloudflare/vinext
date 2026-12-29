@@ -21,7 +21,7 @@ type TestFilter = (id: string, code: string) => boolean | undefined;
 type TestPipelineResolve = (
   specifier: string,
   importer: string,
-) => Promise<{ id: string; external?: boolean } | null>;
+) => Promise<{ id: string; external?: boolean; meta?: Record<string, unknown> } | null>;
 
 // Without other plugins, the pipeline resolves as Vite's import resolver does.
 const pipelineResolvers = new WeakMap<object, TestPipelineResolve>();
@@ -546,10 +546,10 @@ describe("vinext:require-condition-resolution", () => {
     );
   });
 
-  // A prebundled copy is Vite's resolution only when it is the copy of the
-  // file Vite resolved; a plugin's redirect to another, prebundled package
-  // stands.
-  it("keeps a specifier a plugin redirects to another prebundled package", async () => {
+  // Only a plain resolution to the file Vite resolved is Vite's own: a
+  // prebundled copy, whose source can't be told apart from a plugin's
+  // redirect, and a result carrying a plugin's metadata keep the specifier.
+  it("keeps a specifier the pipeline resolves to a prebundled copy or with metadata", async () => {
     const resolve = vi.fn(async (specifier: string, _importer: string, isRequire: boolean) =>
       isRequire
         ? `/app/node_modules/${specifier}/index.cjs`
@@ -562,28 +562,16 @@ describe("vinext:require-condition-resolution", () => {
       undefined,
       () => true,
     );
-    const pipeline = vi.fn(async (specifier: string) => ({
-      id:
-        specifier === "redirected"
-          ? "/app/.vite/deps/replacement.js?v=1a2b"
-          : `/app/.vite/deps/${specifier}.js?v=1a2b`,
-    }));
+    const pipeline = vi.fn(async (specifier: string) => {
+      if (specifier === "prebundled") return { id: "/app/.vite/deps/prebundled.js?v=1a2b" };
+      if (specifier === "redirected") return { id: "/app/.vite/deps/replacement.js?v=1a2b" };
+      const id = `/app/node_modules/${specifier}/index.mjs?v=1a2b`;
+      return specifier === "with-meta" ? { id, meta: { plugin: { custom: true } } } : { id };
+    });
     const environment = {
       mode: "dev",
       depsOptimizer: {
-        metadata: {
-          browserHash: "1a2b",
-          depInfoList: [
-            {
-              file: "/app/.vite/deps/prebundled.js",
-              src: "/app/node_modules/prebundled/index.mjs",
-            },
-            {
-              file: "/app/.vite/deps/replacement.js",
-              src: "/app/node_modules/replacement/index.mjs",
-            },
-          ],
-        },
+        metadata: { browserHash: "1a2b" },
         isOptimizedDepFile: (id: string) => id.startsWith("/app/.vite/deps/"),
       },
     };
@@ -592,11 +580,18 @@ describe("vinext:require-condition-resolution", () => {
       pipeline,
       environment,
     )(
-      `const prebundled = require("prebundled");\nconst redirected = require("redirected");`,
+      [
+        `const prebundled = require("prebundled");`,
+        `const redirected = require("redirected");`,
+        `const withMeta = require("with-meta");`,
+        `const plain = require("plain");`,
+      ].join("\n"),
       "/app/node_modules/dependency/index.js",
     );
-    expect(result?.code).toContain('require("/app/node_modules/prebundled/index.cjs")');
+    expect(result?.code).toContain('require("prebundled")');
     expect(result?.code).toContain('require("redirected")');
+    expect(result?.code).toContain('require("with-meta")');
+    expect(result?.code).toContain('require("/app/node_modules/plain/index.cjs")');
   });
 
   // Vite's TypeScript transform erases type-only declarations before any
