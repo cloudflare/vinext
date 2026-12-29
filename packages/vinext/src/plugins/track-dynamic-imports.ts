@@ -46,10 +46,11 @@ const FRAMEWORK_VIRTUAL_MODULE_ID_RE = /^\0(?:virtual:vinext-|vinext[:-]|virtual
 // `import(`, with any comment before its parenthesis (DYNAMIC_IMPORT_PRESCAN),
 // and the phased `import.source(` and `import.defer(`, which Next.js's
 // transform wraps too (any `Callee::Import`). A comment may sit on either side
-// of the dot (`import./*x*/source(`), so a slash there is admitted too, and
-// the parse decides. `import.meta` doesn't match.
+// of the dot (`import./*x*/source(`), and a script's comment may be HTML-like
+// (`<!--`, `-->`), so a slash, `<` or `-` there is admitted too, and the parse
+// decides. `import.meta` doesn't match.
 const TRACKED_IMPORT_PRESCAN = new RegExp(
-  `${DYNAMIC_IMPORT_PRESCAN.source}|\\bimport\\s*\\.\\s*(?:\\/|(?:source|defer)\\b)`,
+  `${DYNAMIC_IMPORT_PRESCAN.source}|\\bimport\\s*(?:[<-]|\\.\\s*(?:[/<-]|(?:source|defer)\\b))`,
 );
 
 // A hoisted declaration, so it can go after the module's code, past any
@@ -70,7 +71,7 @@ function bindsGlobalThis(program: ESTree.Program, id: string): boolean {
   return mayBeSloppy(program, id) && hoistsGlobalThisFunction(program);
 }
 
-const STRICT_MODULE_ID_RE = /\.m[jt]s(?:$|\?)/;
+const STRICT_MODULE_ID_RE = /\.m[jt]s(?:$|[?#])/;
 
 // Whether the module may run as sloppy code, such as a CommonJS module. An ES
 // module is strict: one with module syntax (import or export, `import.meta`,

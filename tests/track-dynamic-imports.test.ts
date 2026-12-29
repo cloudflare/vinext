@@ -106,6 +106,14 @@ describe("trackDynamicImports", () => {
     expect(output).toContain('__vinext_trackDynamicImport(import. /*x*/ defer("./b"))');
   });
 
+  it("wraps an import() with an HTML-like comment in a script", () => {
+    const code =
+      'module.exports.a = () => import <!--x\n("./a");\nmodule.exports.b = () => import\n-->x\n("./b");';
+    const output = trackDynamicImports(code, "/app/lib/legacy.cjs")!.code;
+    expect(output).toContain('__vinext_trackDynamicImport(import <!--x\n("./a"))');
+    expect(output).toContain('__vinext_trackDynamicImport(import\n-->x\n("./b"))');
+  });
+
   it("leaves a sloppy module whose block declares function globalThis untracked", () => {
     // Annex B binds `globalThis` in the CommonJS wrapper's scope too, so the
     // helper would read `undefined.__vinext_dynamicImportTracker`.
@@ -144,6 +152,8 @@ describe("trackDynamicImports", () => {
       [`import { lazy } from "react";\n${block}\nlazy(() => import("./w"));`, "/app/a.tsx"],
       [`"use strict";\n${block}\nmodule.exports.load = () => import("./w");`, "/app/a.cjs"],
       [`${block}\nlazy(() => import("./w"));`, "/app/a.mjs"],
+      [`${block}\nlazy(() => import("./w"));`, "/app/a.mjs#x"],
+      [`${block}\nlazy(() => import("./w"));`, "/app/a.mts?v=1#x"],
       // Module syntax without an import or export declaration.
       [`import.meta.url;\n${block}\nlazy(() => import("./w"));`, "/app/a.js"],
       [`await 0;\n${block}\nlazy(() => import("./w"));`, "/app/a.js"],
@@ -249,6 +259,10 @@ describe("createTrackDynamicImportsPlugin", () => {
     expect(filter.code.test('import./*x*/source("./a.wasm")')).toBe(true);
     expect(filter.code.test('import. /*x*/ defer("./a")')).toBe(true);
     expect(filter.code.test('import.\n// x\nsource("./a.wasm")')).toBe(true);
+    // A script's HTML-like comments.
+    expect(filter.code.test('import <!--x\n("./a")')).toBe(true);
+    expect(filter.code.test('import.<!--x\nsource("./a.wasm")')).toBe(true);
+    expect(filter.code.test('import\n-->x\n("./a")')).toBe(true);
     expect(filter.code.test("const url = import.meta.url;")).toBe(false);
     expect(filter.code.test('import a from "./a";')).toBe(false);
   });
@@ -372,5 +386,27 @@ describe("the client prerender's import tracking", () => {
     expect(kept).toBe(false);
     load.resolve();
     await vi.waitFor(() => expect(kept).toBe(true));
+  });
+
+  it("leaves a tracked import out of Node's waitUntil", async () => {
+    // Node runs an import's continuations whatever becomes of its request, and
+    // its waitUntil() holds a graceful shutdown, which an import that never
+    // settles would block.
+    const mod = await freshAppSsrWorkUnitModule();
+    const { runWithExecutionContext } =
+      await import("../packages/vinext/src/shims/request-context.js");
+    const waited: Promise<unknown>[] = [];
+    const load = deferred();
+    runWithExecutionContext(
+      { hostRuntime: "node", waitUntil: (promise) => waited.push(promise) },
+      () => globalTracker().track(load.promise),
+    );
+    expect(waited).toHaveLength(0);
+    // The import still holds the prerender until it settles.
+    const signal = await startClientPrerender(mod, () => {});
+    await waitTasks(10);
+    expect(signal.aborted).toBe(false);
+    load.resolve();
+    await vi.waitFor(() => expect(signal.aborted).toBe(true));
   });
 });

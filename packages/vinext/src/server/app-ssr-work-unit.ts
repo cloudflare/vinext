@@ -19,6 +19,7 @@
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/app-render.tsx
  */
 import { workUnitAsyncStorage } from "vinext/shims/internal/work-unit-async-storage";
+import { getRequestExecutionContext } from "vinext/shims/request-context";
 import { shareIsolatePromise, tagPromiseWithRequest } from "./isolate-shared-promise.js";
 
 export type AppSsrWorkUnit =
@@ -86,8 +87,12 @@ export function createDynamicImportTracker(): DynamicImportTracker {
       // On workerd, a canceled request can drop the continuations of the
       // imports it started, and `pending` would never drop back. The
       // creating request's waitUntil() keeps the import running for every
-      // render that waits on it.
-      shareIsolatePromise(load).then(settle, settle);
+      // render that waits on it. Node runs them whatever becomes of the
+      // request, and its waitUntil() holds a graceful shutdown, which an
+      // import that never settles would block.
+      const ctx = getRequestExecutionContext();
+      const settling = ctx?.hostRuntime === "node" ? load : shareIsolatePromise(load, ctx);
+      settling.then(settle, settle);
     },
     whenSettled() {
       if (pending === 0) return null;
