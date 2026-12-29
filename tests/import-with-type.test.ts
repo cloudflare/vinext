@@ -64,7 +64,9 @@ const expected = {
 const expectedForms = {
   reexportedText: "hello world\n",
   reexportedBytes: { instanceofUint8Array: true, content: "this is some data\n" },
+  reexportedAssertedText: "hello world\n",
   extensionlessText: "hello world\n",
+  assertedBytes: { instanceofUint8Array: true, content: "this is some data\n" },
   commentedText: "hello world\n",
   escapedText: "hello world\n",
   afterStringAttributeText: "hello world\n",
@@ -475,6 +477,23 @@ describe("import with { type: 'text' | 'bytes' | 'json' }", () => {
         "/app/style.css#/foo",
       ]) {
         expect(matches(id), id).toBe(false);
+      }
+    });
+
+    // SWC, which Turbopack parses with, reads a legacy `assert` clause into the
+    // same attributes as `with`.
+    it("rewrites imports and re-exports with a legacy assert clause", () => {
+      for (const [statement, expected] of [
+        [
+          `import t from "./data.txt" assert { type: "text" };`,
+          `import t from "./data.txt?vinext-import-type=text";`,
+        ],
+        [
+          `export { default } from "./data.bin" assert /* , */ { type: "bytes" };`,
+          `export { default } from "./data.bin?vinext-import-type=bytes";`,
+        ],
+      ]) {
+        expect(transform(`${statement}\n`, true), statement).toBe(`${expected}\n`);
       }
     });
 

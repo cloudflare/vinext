@@ -36,9 +36,11 @@ const TYPE_VALUE = String.raw`["'](?:text|bytes|[^"'\r\n]*\\)`;
 // parsing them costs build time. The gate errs on the side of matching (it
 // ignores which key a string belongs to): the parser, which cooks escapes,
 // decides. It matches either of:
-// - A static `with { ... }` clause holding such a string after any other
-//   attributes and comments. A clause holds only string values, so it ends at
-//   its first `}` outside a string or comment.
+// - A static `with { ... }` clause, or a legacy `assert { ... }` one (SWC,
+//   which Turbopack parses with, reads both into the same attributes, and so
+//   does OXC), holding such a string after any other attributes and comments.
+//   A clause holds only string values, so it ends at its first `}` outside a
+//   string or comment.
 // - A dynamic import's `with:` option (`"with":`, `["with"]:`) whose value
 //   starts as an object, parentheses or a `<T>` assertion, followed anywhere
 //   later by such a string. The options are any expression, so nested objects
@@ -46,7 +48,7 @@ const TYPE_VALUE = String.raw`["'](?:text|bytes|[^"'\r\n]*\\)`;
 //   literals may come first: nothing between the option and the string ends
 //   the match.
 const IMPORT_TYPE_PRESCAN = new RegExp(
-  String.raw`\bwith${TRIVIA}\{(?:[^}"'/]|${STRING}|${COMMENT})*?${TYPE_VALUE}` +
+  String.raw`\b(?:with|assert)${TRIVIA}\{(?:[^}"'/]|${STRING}|${COMMENT})*?${TYPE_VALUE}` +
     String.raw`|\bwith["']?\]?${TRIVIA}:${TRIVIA}[({<][\s\S]*?${TYPE_VALUE}`,
 );
 // Vite and Turbopack treat a module whose file name has no extension as
