@@ -96,11 +96,16 @@ const PACKAGE_PATH_NOT_EXPORTED_RE =
 // package whose exports map then fails names that package's own subpath
 // (`"."`, `"./x"`), an ERR_PACKAGE_PATH_NOT_EXPORTED.
 const PACKAGE_IMPORT_NOT_DEFINED_RE = /^(?:Missing|No known conditions for) "#/;
+// It reports an exports or imports target Node rejects (one that doesn't
+// start with "./", or leaves the package) with Node's own message, for which
+// Node throws ERR_INVALID_PACKAGE_TARGET.
+const INVALID_PACKAGE_TARGET_RE = /^Invalid "(?:exports|imports)" (?:main )?target /;
 
 /** The Node error code for a `require` resolution failure Vite reported. */
 function nodeResolutionErrorCode(message: string): string | undefined {
   if (PACKAGE_IMPORT_NOT_DEFINED_RE.test(message)) return "ERR_PACKAGE_IMPORT_NOT_DEFINED";
   if (PACKAGE_PATH_NOT_EXPORTED_RE.test(message)) return "ERR_PACKAGE_PATH_NOT_EXPORTED";
+  if (INVALID_PACKAGE_TARGET_RE.test(message)) return "ERR_INVALID_PACKAGE_TARGET";
   return undefined;
 }
 
@@ -148,7 +153,9 @@ function withoutVersionQuery(id: string, browserHash: string | undefined): strin
   const queryStart = id.indexOf("?");
   if (queryStart === -1 || !browserHash) return id;
   const params = new URLSearchParams(id.slice(queryStart + 1));
-  if (params.get("v") !== browserHash) return id;
+  // Vite adds one `v`; another one besides it is a plugin's.
+  const versions = params.getAll("v");
+  if (versions.length !== 1 || versions[0] !== browserHash) return id;
   params.delete("v");
   const query = params.toString();
   return query ? `${id.slice(0, queryStart)}?${query}` : id.slice(0, queryStart);

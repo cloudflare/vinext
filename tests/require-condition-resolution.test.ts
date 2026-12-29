@@ -465,6 +465,10 @@ describe("vinext:require-condition-resolution", () => {
       if (specifier === "custom-version") {
         return { id: `/app/node_modules/custom-version/index.mjs?v=custom` };
       }
+      // Vite's `v` with a plugin's own `v` besides it.
+      if (specifier === "two-versions") {
+        return { id: `/app/node_modules/two-versions/index.mjs?v=1a2b&v=custom` };
+      }
       // Another module than Vite's own resolution, by its query only.
       return { id: `/app/node_modules/${specifier}/index.mjs?custom` };
     });
@@ -480,11 +484,13 @@ describe("vinext:require-condition-resolution", () => {
         `const requireOnly = require("require-only");`,
         `const versioned = require("versioned");`,
         `const customVersion = require("custom-version");`,
+        `const twoVersions = require("two-versions");`,
       ].join("\n"),
       "/app/node_modules/dependency/index.js",
     );
     expect(result?.code).toContain('require("/app/node_modules/versioned/index.cjs")');
     expect(result?.code).toContain('require("custom-version")');
+    expect(result?.code).toContain('require("two-versions")');
     expect(result?.code).toContain('require("queried")');
     expect(result?.code).toContain('require("external")');
     expect(result?.code).toContain('require("/app/node_modules/require-only/index.cjs")');
@@ -673,6 +679,12 @@ describe("vinext:require-condition-resolution", () => {
       message: 'No known conditions for "#internal" specifier in "dependency" package',
       code: "ERR_PACKAGE_IMPORT_NOT_DEFINED",
       errorClass: TypeError,
+    },
+    {
+      // Vite's message for a `require` target outside the package.
+      message: `Invalid "exports" target "../outside.cjs" defined for '.' in the package config /app/node_modules/import-only/package.json`,
+      code: "ERR_INVALID_PACKAGE_TARGET",
+      errorClass: Error,
     },
   ])(
     "throws Node's $code where a failing require runs, in modules the caller names",
