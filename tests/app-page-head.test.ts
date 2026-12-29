@@ -3790,6 +3790,58 @@ describe("experimental.parallelRouteMetadata default.tsx leaves", () => {
     await expect(prepared.slotErrors?.[0]).rejects.toThrow("feed file error");
   });
 
+  // collectMetadataAndViewport passes each layer's resolveStaticMetadata()
+  // the layer's own `currentParams` (resolve-metadata-parallel.ts), so a fork
+  // folder's image gets none of the active URL's deeper params.
+  it("gives its fork folder's image generator only that folder's params", async () => {
+    // With the flag the default's generateMetadata() makes the head dynamic,
+    // so the folder's files merge into its `parent` too.
+    vi.stubEnv("__NEXT_PARALLEL_ROUTE_METADATA", "true");
+    const generateImageMetadata = vi.fn((_props: { params: Promise<Record<string, string>> }) => [
+      { id: "card" },
+    ]);
+    const prepared = prepareParallelAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      layoutModules: [{}],
+      layoutTreePositions: [0],
+      metadataRoutes: [
+        {
+          type: "opengraph-image",
+          isDynamic: true,
+          filePath: "/tmp/app/[tenant]/opengraph-image.tsx",
+          routePrefix: "/[tenant]",
+          routeSegments: ["[tenant]"],
+          servedUrl: "/[tenant]/opengraph-image",
+          contentType: "image/png",
+          module: { generateImageMetadata },
+        },
+      ],
+      pageModule: {},
+      // app/[tenant]/@slot, unmatched at /[tenant]/[id].
+      parallelRoutes: [
+        {
+          defaultModule: { generateMetadata: () => ({ title: "default title" }) },
+          moduleRoutePrefixSegments: ["[tenant]"],
+          params: { id: "7", tenant: "acme" },
+          routeSegments: ["[tenant]", "[id]"],
+          slotSegments: ["[tenant]", "@slot"],
+        },
+      ],
+      params: { id: "7", tenant: "acme" },
+      routePath: "/[tenant]/[id]",
+      routeSegments: ["[tenant]", "[id]"],
+    });
+    vi.unstubAllEnvs();
+
+    expect(prepared.selectedParallelRouteIndex).toBe(0);
+    const metadata = await prepared.metadata;
+    expect(JSON.stringify(metadata?.openGraph)).toContain("/acme/opengraph-image/card");
+    expect(generateImageMetadata).toHaveBeenCalled();
+    for (const [props] of generateImageMetadata.mock.calls) {
+      expect({ ...(await props.params) }).toEqual({ tenant: "acme" });
+    }
+  });
+
   it("gives its generateMetadata() a parent with its fork folder's images", async () => {
     // The head counts a default's generateMetadata() only with the flag.
     vi.stubEnv("__NEXT_PARALLEL_ROUTE_METADATA", "true");
