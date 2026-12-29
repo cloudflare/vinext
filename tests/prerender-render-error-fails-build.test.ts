@@ -62,6 +62,8 @@ it("fails `vinext build` when a prerendered page throws while it renders (defaul
   expect(output).toContain("boom from page beside a default-only slot");
   expect(output).toContain("boom from page beside a default-only force-dynamic slot");
   expect(output).toContain('Error occurred prerendering page "/dynamic-error-binding"');
+  expect(output).toContain('Error occurred prerendering page "/dynamic-error-no-store"');
+  expect(output).toContain("boom from page behind a query-only rewrite");
   // ...and, as in `next build`, the build fails for each of them: a static
   // page, one whose error follows its shell, a generateStaticParams path, a
   // page without segment config (prerendered speculatively), a Pages Router
@@ -70,7 +72,7 @@ it("fails `vinext build` when a prerendered page throws while it renders (defaul
   // binding, a Pages page without a default export (even one `next build`
   // doesn't prerender), and both routers' 404 pages.
   expect(exitCode, `vinext build should fail like next build\n${output}`).not.toBe(0);
-  expect(output).toContain("Prerender failed: 13 routes errored during static generation.");
+  expect(output).toContain("Prerender failed: 15 routes errored during static generation.");
   const failedRoutes = [
     "/force-static",
     "/force-static-suspense",
@@ -79,6 +81,11 @@ it("fails `vinext build` when a prerendered page throws while it renders (defaul
     "/pages-throws",
     "/sent-then-throws",
     "/dynamic-error-binding",
+    // `unstable_noStore()` under `dynamic = "error"` throws in Next.js, so it
+    // doesn't leave the page's later error to runtime.
+    "/dynamic-error-no-store",
+    // A rewrite that only adds a query renders the path's own page.
+    "/query-rewrite",
     "/force-static-revalidate-zero",
     "/app-initial-props-no-default",
     // Their slot renders only its default, so the slot's layout, which sets

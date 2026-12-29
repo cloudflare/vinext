@@ -112,6 +112,9 @@ export function pagesStaticPathsUsageFailsBuild(
  * `getStaticProps` (build/utils.ts `isPageStatic`: `isStatic` only without all
  * three). A static status page that a custom `_app`'s `getInitialProps` keeps
  * out of `staticPages` is neither rejected nor prerendered.
+ * This only judges a render that throws: the build doesn't render a
+ * `getServerSideProps` page, and doesn't yet reject a status page that renders
+ * without an error, as `next build` does.
  * A usage error `next build` rejects goes by `pagesStaticPathsUsageFailsBuild`.
  */
 export function pagesRenderErrorFailsBuild(

@@ -594,9 +594,10 @@ function withStoredSpecialErrorStatus(response: Response, isSegmentPrefetch: boo
 }
 
 /**
- * Drops the page-render mark from a page a rewrite reached. Next.js's export
- * worker renders a prerendered path's own page, without request rewrites, so
- * the destination's render error isn't the path's, and fails no build.
+ * Drops the page-render mark from a page a rewrite reached at another path.
+ * Next.js's export worker renders a prerendered path's own page, without
+ * request rewrites, so the destination's render error isn't the path's, and
+ * fails no build.
  */
 function withoutRewrittenPageRenderError(response: Response, isRewritten: boolean): Response {
   if (!isRewritten) return response;
@@ -4091,7 +4092,11 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     if (renderedPageResponse === null) return new Response(null, { status: 404 });
     const pageResponse = withStoredSpecialErrorStatus(
       withRouteMissCacheControl(
-        withoutRewrittenPageRenderError(renderedPageResponse, resolvedUrl !== originalResolvedUrl),
+        // A rewrite that only changes the query renders the path's own page.
+        withoutRewrittenPageRenderError(
+          renderedPageResponse,
+          pathnameForResolvedUrl(resolvedUrl) !== pathnameForResolvedUrl(originalResolvedUrl),
+        ),
         isNonHtmlSubresourceMiss,
         request.method,
       ),
