@@ -15,7 +15,6 @@ import {
   _drainPendingRevalidations,
   _isOnDemandRevalidate,
 } from "vinext/shims/cache-request-state";
-import { discardCollectedFetchTags, discardFetchDedupeEntries } from "vinext/shims/fetch-cache";
 import { runWithRootParamsUsage } from "vinext/shims/root-params";
 import { throwIfStaticGenerationAccessError } from "vinext/shims/internal/headers-state";
 import { workUnitAsyncStorage } from "vinext/shims/internal/work-unit-async-storage";
@@ -372,7 +371,11 @@ export async function runAppRouteHandler(
   ) {
     return runAppRouteHandlerOnce(options);
   }
-  const { renderWithPrerenderRetry } = await import("./app-page-prerender-retry.js");
+  const [{ renderWithPrerenderRetry }, { discardCollectedFetchTags, discardFetchDedupeEntries }] =
+    await Promise.all([
+      import("./app-page-prerender-retry.js"),
+      import("vinext/shims/fetch-cache"),
+    ]);
   const restoreRenderState = captureRenderAttemptState();
   // A first call that read the request is kept, even when it throws: in
   // Next.js that read aborts the prospective pass, and the route is dynamic
