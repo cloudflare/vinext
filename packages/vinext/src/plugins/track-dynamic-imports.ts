@@ -22,6 +22,11 @@ import {
   scriptParserLanguage,
   walkAst,
 } from "./ast-utils.js";
+import {
+  collectDirectScopeBindings,
+  collectVarScopeBindings,
+  createAstScope,
+} from "./ast-scope.js";
 import { magicStringTransformResult, type MagicStringTransformResult } from "./transform-result.js";
 
 const TRACK_HELPER = "__vinext_trackDynamicImport";
@@ -32,8 +37,19 @@ const MDX_ID_RE = /\.mdx(?:[?#].*)?$/i;
 
 // A hoisted declaration, so it can go after the module's code, past any
 // directive prologue. The key is the one server/app-ssr-work-unit.ts installs.
+// `globalThis` is the helper's only free name: the module can't shadow it
+// (see `bindsGlobalThis`).
 function trackHelperDeclaration(name: string): string {
-  return `\nfunction ${name}(load) { globalThis[Symbol.for("vinext.dynamicImportTracker")]?.track(load); return load; }\n`;
+  return `\nfunction ${name}(load) { globalThis.__vinext_dynamicImportTracker?.track(load); return load; }\n`;
+}
+
+// Whether the module declares its own `globalThis` in the scope the helper is
+// declared in, where the helper can't reach the global object.
+function bindsGlobalThis(program: ESTree.Program): boolean {
+  const scope = createAstScope(null);
+  collectDirectScopeBindings(program, scope);
+  collectVarScopeBindings(program, scope);
+  return scope.bindings.has("globalThis");
 }
 
 export function createTrackDynamicImportsPlugin(isCacheComponents: () => boolean): Plugin {
@@ -76,7 +92,8 @@ export function trackDynamicImports(code: string, id: string): MagicStringTransf
     if (node.type === "Identifier" || node.type === "JSXIdentifier") names.add(node.name);
     else if (node.type === "ImportExpression") imports.push(node);
   });
-  if (imports.length === 0) return null;
+  // A module with its own `globalThis` stays as it was, untracked.
+  if (imports.length === 0 || bindsGlobalThis(ast)) return null;
   // Like Next.js's transform, which binds its helper to a fresh private name.
   let helper = TRACK_HELPER;
   for (let suffix = 1; names.has(helper); suffix++) helper = `${TRACK_HELPER}${suffix}`;

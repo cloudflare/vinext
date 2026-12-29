@@ -97,13 +97,14 @@ export function createDynamicImportTracker(): DynamicImportTracker {
 }
 
 // The code the import tracking transform writes can't import this module, so
-// the tracker is published on a global symbol: one per isolate, whichever
+// the tracker is published on the global object: one per isolate, whichever
 // instance of this module (re-evaluated by HMR, or another app's build) reads
-// or reports to it. Keep the key in sync with plugins/track-dynamic-imports.ts.
-const DYNAMIC_IMPORT_TRACKER_KEY = Symbol.for("vinext.dynamicImportTracker");
+// or reports to it. Its key is a string, so the code the transform writes
+// needs no global but `globalThis`. Keep the key in sync with
+// plugins/track-dynamic-imports.ts.
 const dynamicImportTracker = ((
-  globalThis as { [DYNAMIC_IMPORT_TRACKER_KEY]?: DynamicImportTracker }
-)[DYNAMIC_IMPORT_TRACKER_KEY] ??= createDynamicImportTracker());
+  globalThis as { __vinext_dynamicImportTracker?: DynamicImportTracker }
+).__vinext_dynamicImportTracker ??= createDynamicImportTracker());
 
 /**
  * Calls `callback` a task after the render's work settles, and once no dynamic

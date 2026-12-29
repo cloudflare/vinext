@@ -27,7 +27,34 @@ describe("trackDynamicImports", () => {
     expect(output).toContain('import { lazy } from "react";');
     expect(output).toContain('lazy(() => __vinext_trackDynamicImport(import("./a")))');
     expect(output).toContain("lazy(() => __vinext_trackDynamicImport(import(`./${name}`)))");
-    expect(output).toContain('globalThis[Symbol.for("vinext.dynamicImportTracker")]?.track(load)');
+    expect(output).toContain("globalThis.__vinext_dynamicImportTracker?.track(load)");
+  });
+
+  it("writes a helper whose only free name is globalThis", () => {
+    // A module may shadow any other global, such as a polyfill's own `Symbol`.
+    const code = 'const Symbol = null;\nconst Object = null;\nimport("./a");';
+    const output = trackDynamicImports(code, "/app/a.js")!.code;
+    const helper = output.slice(output.indexOf("function __vinext_trackDynamicImport("));
+    expect(helper).not.toContain("Symbol");
+    expect(helper).not.toContain("Object");
+  });
+
+  it("leaves a module that declares its own globalThis untracked", () => {
+    // The helper couldn't reach the global object from it.
+    for (const declaration of [
+      "const globalThis = {};",
+      "var globalThis = {};",
+      "if (ok) { var globalThis = {}; }",
+      'import globalThis from "./g";',
+      "export function globalThis() {}",
+    ]) {
+      expect(trackDynamicImports(`${declaration}\nimport("./a");`, "/app/a.js")).toBeNull();
+    }
+    // A binding in a nested scope doesn't shadow the helper's globalThis.
+    const nested = 'function f(globalThis) {}\n{ const globalThis = 1; }\nimport("./a");';
+    expect(trackDynamicImports(nested, "/app/a.js")?.code).toContain(
+      '__vinext_trackDynamicImport(import("./a"))',
+    );
   });
 
   it("keeps the directive prologue first", () => {
@@ -102,12 +129,9 @@ type AppSsrWorkUnitModule = typeof import("../packages/vinext/src/server/app-ssr
 type DynamicImportTracker =
   import("../packages/vinext/src/server/app-ssr-work-unit.js").DynamicImportTracker;
 
-const DYNAMIC_IMPORT_TRACKER_KEY = Symbol.for("vinext.dynamicImportTracker");
-
 function globalTracker(): DynamicImportTracker {
-  return (globalThis as { [DYNAMIC_IMPORT_TRACKER_KEY]?: DynamicImportTracker })[
-    DYNAMIC_IMPORT_TRACKER_KEY
-  ]!;
+  return (globalThis as { __vinext_dynamicImportTracker?: DynamicImportTracker })
+    .__vinext_dynamicImportTracker!;
 }
 
 async function freshAppSsrWorkUnitModule(): Promise<AppSsrWorkUnitModule> {
@@ -142,6 +166,22 @@ async function waitTasks(count: number): Promise<void> {
 }
 
 describe("the client prerender's import tracking", () => {
+  it("reports the imports the transform wraps to the tracker the module installs", async () => {
+    const mod = await freshAppSsrWorkUnitModule();
+    const output = trackDynamicImports('import("./a");', "/app/a.js")!.code;
+    const declaration = output.slice(output.indexOf("function __vinext_trackDynamicImport("));
+    const trackDynamicImport = new Function(
+      `${declaration}\nreturn __vinext_trackDynamicImport;`,
+    )() as (load: Promise<unknown>) => Promise<unknown>;
+    const load = deferred();
+    trackDynamicImport(load.promise);
+    const signal = await startClientPrerender(mod, () => {});
+    await waitTasks(10);
+    expect(signal.aborted).toBe(false);
+    load.resolve();
+    await vi.waitFor(() => expect(signal.aborted).toBe(true));
+  });
+
   it("shares one tracker between instances of the module", async () => {
     // HMR re-evaluates the module: imports reported to the tracker the first
     // instance published still hold the second instance's prerender.
