@@ -891,6 +891,30 @@ export default function Home() {
     );
   }, 180_000);
 
+  it("answers a data request with _error's document after an HTML render stored its entry", async () => {
+    await withCloudflareDevServer(
+      "cf-pages-invalid-global-css-error-static-props",
+      async (_root, baseUrl) => {
+        // The first render stores `_error`'s getStaticProps entry.
+        const page = await fetchPage(baseUrl, "/invalid");
+        expect(page.status).toBe(500);
+        expect(renderedPage(page.html)).toBe("/_error");
+
+        // Next.js never answers `_error` with its page props, cached or not
+        // (pages-handler.ts: `isNextDataRequest && !isErrorPage && !is500Page`).
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const data = await fetchData(baseUrl, "test-build-id/invalid.json");
+          expect(data.status, `attempt ${attempt}`).toBe(500);
+          expect(data.headers.get("content-type"), `attempt ${attempt}`).toContain("text/html");
+          expect(renderedPage(data.body), `attempt ${attempt}`).toBe("/_error");
+          expect(renderedErrorMessage(data.body), `attempt ${attempt}`).toContain(
+            "Location: components/theme.js",
+          );
+        }
+      },
+    );
+  }, 180_000);
+
   // With a basePath and i18n, the final pathname `next dev` reads keeps both
   // prefixes (resolve-routes.ts), so the request's own /favicon.ico compiles
   // /404 once the catch-all rejects it (router-server.ts).

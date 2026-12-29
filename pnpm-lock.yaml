@@ -1857,6 +1857,8 @@ importers:
 
   tests/fixtures/cf-pages-invalid-global-css: {}
 
+  tests/fixtures/cf-pages-invalid-global-css-error-static-props: {}
+
   tests/fixtures/cf-pages-invalid-global-css-middleware: {}
 
   tests/fixtures/cf-sentry-app:
