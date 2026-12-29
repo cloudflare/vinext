@@ -714,16 +714,40 @@ describe("vinext:require-condition-resolution", () => {
 
       const module = { exports: undefined as unknown };
       const requireFake = vi.fn();
-      // This realm's error classes, so instanceof checks hold.
-      vm.runInNewContext(transformed, { module, require: requireFake, Error, TypeError });
+      const context = vm.createContext({ module, require: requireFake });
+      // The context's own intrinsic class, which the error is made from.
+      const intrinsic: unknown = vm.runInContext(errorClass.name, context);
+      vm.runInContext(transformed, context);
       // Nothing throws until the call runs.
       expect(typeof module.exports).toBe("function");
       const error = (module.exports as () => unknown)();
-      expect(error).toBeInstanceOf(errorClass);
+      expect(Object.getPrototypeOf(error).constructor).toBe(intrinsic);
       expect(error).toMatchObject({ message, code });
       expect(requireFake).not.toHaveBeenCalled();
     },
   );
+
+  // A failure Node's error can't be told for (a malformed package.json, which
+  // Vite reports as a JSON parse error) keeps its specifier, and the
+  // converter's import, as before.
+  it("keeps the specifier of a require that fails in another way, in modules the caller names", async () => {
+    const resolve = vi.fn(async (specifier: string, _importer: string, isRequire: boolean) => {
+      if (isRequire) throw new Error("Unexpected token } in JSON at position 12");
+      return `/app/node_modules/${specifier}/index.js`;
+    });
+    const plugin = createPlugin(
+      resolve,
+      () => true,
+      () => true,
+      undefined,
+      () => true,
+    );
+    const result = await getTransform(plugin)(
+      `try { require("malformed"); } catch {}`,
+      "/app/node_modules/dependency/index.js",
+    );
+    expect(result).toBeNull();
+  });
 
   // The call's own scope may bind the error class's name, and `globalThis`
   // too; the error is still the intrinsic class.
@@ -765,6 +789,22 @@ describe("vinext:require-condition-resolution", () => {
       const error = (module.exports as (value: unknown) => unknown)("not a class");
       expect(Object.getPrototypeOf(error).constructor).toBe(intrinsic);
       expect(error).toMatchObject({ message });
+
+      // A global replaced at runtime doesn't intercept it either.
+      const replaced = vm.createContext({ module });
+      const replacedIntrinsic: unknown = vm.runInContext(errorClass.name, replaced);
+      vm.runInContext(
+        `globalThis.Error = function FakeError() {}; globalThis.TypeError = function FakeTypeError() {};`,
+        replaced,
+      );
+      const plain = await getTransform(plugin)(
+        `module.exports = () => { try { return require("import-only"); } catch (error) { return error; } };`,
+        "/app/node_modules/dependency/index.js",
+      );
+      vm.runInContext(String(plain?.code ?? ""), replaced);
+      const replacedError = (module.exports as () => unknown)();
+      expect(Object.getPrototypeOf(replacedError).constructor).toBe(replacedIntrinsic);
+      expect(replacedError).toMatchObject({ message });
     },
   );
 

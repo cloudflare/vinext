@@ -48,8 +48,6 @@ type LiteralRequire = {
   /** The whole call expression. */
   call: ESTree.Node;
   specifier: string;
-  /** Whether a local binding at the call shadows the global `name`. */
-  shadows: (name: string) => boolean;
 };
 
 type SyntheticModuleType = "js" | "jsx" | "json" | "ts" | "tsx";
@@ -110,8 +108,9 @@ function nodeResolutionErrorCode(message: string): string | undefined {
 }
 
 // The intrinsic error classes, reached through syntax rather than a name a
-// local binding could shadow (`Error`, `globalThis`): reading a property of
-// `null` throws a TypeError, and Error is its constructor's prototype.
+// binding of the module, or a change to the global, could replace (`Error`,
+// `globalThis.Error`): reading a property of `null` throws a TypeError, and
+// Error is its constructor's prototype.
 const INTRINSIC_TYPE_ERROR =
   "(() => { try { null.x; } catch (typeError) { return typeError.constructor; } })()";
 const INTRINSIC_ERROR = `({}).constructor.getPrototypeOf(${INTRINSIC_TYPE_ERROR})`;
@@ -123,14 +122,14 @@ const INTRINSIC_ERROR = `({}).constructor.getPrototypeOf(${INTRINSIC_TYPE_ERROR}
 function resolutionErrorStatements(
   message: string,
   code: string | undefined,
-  // Where the statements go into an existing module, whether a local binding
-  // there shadows a global, so the intrinsic error class is used instead.
-  shadows: (name: string) => boolean = () => false,
+  // Where the statements go into a dependency's own code, the intrinsic error
+  // class is used, whatever the module or the global scope binds.
+  intrinsic = false,
 ): string {
   // Node throws ERR_PACKAGE_IMPORT_NOT_DEFINED as a TypeError, and
   // ERR_PACKAGE_PATH_NOT_EXPORTED as a plain Error.
   const errorClassName = code === "ERR_PACKAGE_IMPORT_NOT_DEFINED" ? "TypeError" : "Error";
-  const errorClass = !shadows(errorClassName)
+  const errorClass = !intrinsic
     ? errorClassName
     : `(${errorClassName === "TypeError" ? INTRINSIC_TYPE_ERROR : INTRINSIC_ERROR})`;
   const setCode = code ? ` error.code = ${JSON.stringify(code)};` : "";
@@ -311,12 +310,7 @@ function collectLiteralRequireSites(
         specifier !== null &&
         isPackageSpecifier(specifier)
       ) {
-        requires.push({
-          argument,
-          call: node,
-          specifier,
-          shadows: (name) => hasAstBinding(scope, name),
-        });
+        requires.push({ argument, call: node, specifier });
         return;
       }
     }
@@ -510,7 +504,7 @@ export function createRequireConditionResolutionPlugin(
         };
         // Synthetic script modules intentionally pass through this transform
         // again so nested package require() calls retain their own conditions.
-        for (const { argument, call, specifier, shadows } of requires) {
+        for (const { argument, call, specifier } of requires) {
           // Where errors are deferred, an import branch that doesn't resolve
           // is absent: an exports map with only a `require` condition throws
           // on the import side. A require-side error stays an error where the
@@ -534,16 +528,15 @@ export function createRequireConditionResolutionPlugin(
           // The converter may hoist an import out of a `try` or a function,
           // where a module that throws would fail its importer as a whole, so
           // the call itself throws Node's error where it runs, and imports
-          // nothing.
+          // nothing. Only a failure Node's error can be told for (its code);
+          // any other keeps its specifier, and the converter's import, as
+          // before.
           if (toRealTarget && "error" in requireResult) {
+            const message = errorMessage(requireResult.error);
+            const code = nodeResolutionErrorCode(message);
+            if (code === undefined) continue;
             if (await resolvedByPlugin(specifier, importResolution, importError)) continue;
-            const { error } = requireResult;
-            const message = error instanceof Error ? error.message : String(error);
-            const statements = resolutionErrorStatements(
-              message,
-              nodeResolutionErrorCode(message),
-              shadows,
-            );
+            const statements = resolutionErrorStatements(message, code, true);
             output.overwrite(call.start, call.end, `(() => { ${statements} throw error; })()`);
             changed = true;
             continue;
