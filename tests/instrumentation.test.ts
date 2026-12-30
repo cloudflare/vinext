@@ -71,7 +71,12 @@ function runTransform(
   const hook =
     typeof plugin.transform === "function" ? plugin.transform : plugin.transform?.handler;
   if (!hook) throw new Error("transform hook missing");
-  return hook.call({} as never, code, id, { moduleType: "ts", rawId: id, attributes: {} });
+  return hook.call({} as never, code, id, {
+    moduleType: "ts",
+    rawId: id,
+    attributes: {},
+    phase: "evaluation",
+  });
 }
 
 function setupInjectProject(options: {

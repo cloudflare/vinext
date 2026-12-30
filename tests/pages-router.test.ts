@@ -1617,16 +1617,16 @@ describe("Pages Router integration", () => {
     expect(staleData.status).toBe(404);
     expect(staleData.headers.get("content-type")).toContain("application/json");
 
-    // Vite dev only: its asset plugin answers a script request for an asset
-    // extension with the asset's URL module before vinext sees it. It renders
-    // no page; production sends the plain-text 404 (production server test).
+    // Vite dev only: its asset plugin takes a script request for an asset
+    // extension before vinext sees it. The file is missing, so Vite answers
+    // with its error page and vinext renders nothing. Production sends the
+    // plain-text 404 (production server test).
     const viteAsset = await fetch(`${baseUrl}/subresource-404/missing.png`, {
       headers: { "sec-fetch-dest": "script" },
     });
-    expect(viteAsset.status).toBe(200);
-    expect(viteAsset.headers.get("content-type")).toBe("text/javascript");
-    expect(await viteAsset.text()).toMatch(
-      /^export default "\/@fs\/subresource-404\/missing\.png"/,
+    expect(viteAsset.status).toBe(500);
+    expect(await viteAsset.text()).toContain(
+      String.raw`Failed to resolve import \"/subresource-404/missing.png\"`,
     );
 
     // A matched route is not affected.

@@ -37,7 +37,12 @@ function getScanTransform(plugins: readonly Plugin[]) {
   }
   const { handler } = plugin.transform;
   return function (this: ThisParameterType<typeof handler>, code: string, id: string) {
-    return handler.call(this, code, id, { moduleType: "js", rawId: id, attributes: {} });
+    return handler.call(this, code, id, {
+      moduleType: "js",
+      rawId: id,
+      attributes: {},
+      phase: "evaluation",
+    });
   };
 }
 
