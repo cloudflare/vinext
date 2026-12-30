@@ -146,10 +146,23 @@ describe.each([
   });
 
   // Unlike next/image, the legacy component stays lazy without a src, so it
-  // still renders its <noscript> fallback.
-  it("next/legacy/image keeps its lazy <noscript> fallback", () => {
-    expect(renderLegacyImage({ src })).toMatch(/<noscript><img[^>]*\sloading="lazy"/);
-    expect(renderLegacyImage({ src, priority: true })).not.toContain("<noscript>");
+  // also renders its <noscript> fallback.
+  it.each([
+    ["no other props", {}],
+    ["unoptimized", { unoptimized: true }],
+    ["layout=fill", { layout: "fill", width: undefined, height: undefined }],
+  ])("next/legacy/image and its <noscript> fallback stay lazy with %s", (_props, props) => {
+    const html = renderLegacyImage({ src, ...props });
+    expect(html).toMatch(/^<img[^>]*\sloading="lazy"/);
+    expect(html).toMatch(/<noscript><img[^>]*\sloading="lazy"/);
+  });
+
+  it("next/legacy/image is not lazy with priority or loading=eager", () => {
+    for (const props of [{ priority: true }, { loading: "eager" }]) {
+      const html = renderLegacyImage({ src, ...props });
+      expect(html).toMatch(/^<img[^>]*\sloading="eager"/);
+      expect(html).not.toContain("<noscript>");
+    }
   });
 
   it("renders without a source in production, except for next/legacy/image", async () => {
