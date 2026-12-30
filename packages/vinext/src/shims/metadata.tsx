@@ -323,7 +323,7 @@ export type Metadata = {
     windows?: AppLinksWindows | AppLinksWindows[];
     windows_universal?: AppLinksWindows | AppLinksWindows[];
     web?: AppLinksWeb | AppLinksWeb[];
-  };
+  } | null;
   other?: Record<string, string | string[]>;
   [key: string]: unknown;
 };
@@ -477,6 +477,23 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 function resolveAsArrayOrUndefined<T>(value: T | T[] | null | undefined): T[] | undefined {
   if (value === undefined || value === null) return undefined;
   return Array.isArray(value) ? value : [value];
+}
+
+// Next.js runs resolveAppLinks and convertUrlsToStrings before a child reads
+// its parent. App link URLs are stringified as-is, without metadataBase.
+function resolveAppLinks(links: Metadata["appLinks"]): Metadata["appLinks"] {
+  if (!links) return null;
+  return Object.fromEntries(
+    Object.entries(links).map(([platform, value]) => {
+      const entries = resolveAsArrayOrUndefined(value);
+      return [
+        platform,
+        entries?.map((link) =>
+          link.url instanceof URL ? { ...link, url: link.url.toString() } : { ...link },
+        ),
+      ];
+    }),
+  );
 }
 
 function isOtherMetadata(value: unknown): value is NonNullable<Metadata["other"]> {
@@ -749,6 +766,8 @@ function mergeEntries(
         merged.pagination = resolvePagination(meta.pagination, url);
       } else if (url && key === "itunes") {
         merged.itunes = resolveItunes(meta.itunes, url);
+      } else if (url && key === "appLinks") {
+        merged.appLinks = resolveAppLinks(meta.appLinks);
       } else if (key === "archives" || key === "assets" || key === "bookmarks") {
         // Next.js resolves these to arrays as it accumulates, so a later
         // segment's `parent` always sees arrays.
@@ -1800,10 +1819,8 @@ export function MetadataHead({ metadata, streamedIconKey }: MetadataHeadProps) {
       const list = Array.isArray(entries) ? entries : [entries];
       for (const entry of list) {
         for (const [k, v] of Object.entries(entry)) {
-          if (v === undefined || v === null) continue;
-          const str = String(v);
-          const content = k === "url" ? resolveUrl(str) : str;
-          elements.push(<meta key={key++} property={`al:${platform}:${k}`} content={content} />);
+          if (k === "should_fallback" ? v == null : !v) continue;
+          elements.push(<meta key={key++} property={`al:${platform}:${k}`} content={String(v)} />);
         }
       }
     }

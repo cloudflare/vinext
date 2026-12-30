@@ -2703,6 +2703,30 @@ describe("metadata segment merge", () => {
     ).toBeNull();
   });
 
+  it("resolves each app links platform before passing it to a child", async () => {
+    const { mergeParentMetadataEntries } = await import("../packages/vinext/src/shims/metadata.js");
+    // Ported from Next.js: app-links in test/e2e/app-dir/metadata-options/cases.ts
+    // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/metadata-options/cases.ts
+    const appLinks = {
+      ios: { url: new URL("https://example.com/ios"), app_store_id: 123 },
+      iphone: [{ url: "https://example.com/iphone" }],
+      android: [{ package: "com.example.first" }, { package: "com.example.second" }],
+      web: { url: "/web", should_fallback: false },
+    };
+    const parent = mergeParentMetadataEntries([{ metadata: { appLinks } }]);
+    expect(parent.appLinks).toEqual({
+      ios: [{ url: "https://example.com/ios", app_store_id: 123 }],
+      iphone: appLinks.iphone,
+      android: appLinks.android,
+      web: [{ url: "/web", should_fallback: false }],
+    });
+    expect(appLinks.ios.url).toBeInstanceOf(URL);
+    expect(mergeMetadata([{ appLinks }, { appLinks: { ipad: [] } }]).appLinks).toEqual({
+      ipad: [],
+    });
+    expect(mergeMetadata([{ appLinks }, { appLinks: null }]).appLinks).toBeNull();
+  });
+
   it("replaces robots instead of deep-merging subkeys", () => {
     const result = mergeMetadata([
       { robots: { index: true, follow: true, googleBot: { index: true } } },
@@ -3713,6 +3737,20 @@ describe("MetadataHead rendering", () => {
     expect(
       renderResolvedMetadata({ alternates: { canonical: "https://example.com/page" } }, "/docs"),
     ).toContain('<link rel="canonical" href="https://example.com/page">');
+  });
+
+  it("renders app links without resolving their URLs against metadataBase", () => {
+    const html = renderResolvedMetadata({
+      metadataBase: new URL("https://example.com"),
+      appLinks: {
+        android: { package: "com.example.app", url: "" },
+        web: { url: "/web", should_fallback: false },
+      },
+    });
+    expect(html).toContain('<meta property="al:android:package" content="com.example.app">');
+    expect(html).not.toContain('property="al:android:url"');
+    expect(html).toContain('<meta property="al:web:url" content="/web">');
+    expect(html).toContain('<meta property="al:web:should_fallback" content="false">');
   });
 
   it("resolves pagination like alternates and renders facebook and pinterest", () => {

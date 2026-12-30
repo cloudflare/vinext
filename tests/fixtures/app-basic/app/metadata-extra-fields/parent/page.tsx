@@ -10,6 +10,7 @@ export async function generateMetadata(
     other: {
       "parent-assets": resolved.assets?.join(",") ?? "",
       "parent-facebook-admins": resolved.facebook?.admins?.join(",") ?? "",
+      "parent-ios-links": resolved.appLinks?.ios?.map((link) => link.url).join(",") ?? "",
     },
   };
 }
