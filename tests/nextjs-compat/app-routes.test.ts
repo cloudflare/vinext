@@ -510,6 +510,26 @@ describe("Next.js compat: app-routes", () => {
     expect(data.slugs).toEqual(["foo-bar", "baz-qux"]);
   });
 
+  // Ported from Next.js: test/e2e/app-dir/app-routes/app-custom-routes.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/app-routes/app-custom-routes.test.ts
+  it("preserves bracketed route placeholders in query values on dynamic routes", async () => {
+    const res = await fetch(`${baseUrl}/nextjs-compat/api/basic/123/search?search=[tenantID]`);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      params: { tenantID: "123" },
+      search: "[tenantID]",
+    });
+
+    const resWithInternalParam = await fetch(
+      `${baseUrl}/nextjs-compat/api/basic/123/search?nxtPtenantID=123&search=[tenantID]`,
+    );
+    expect(resWithInternalParam.status).toBe(200);
+    expect(await resWithInternalParam.json()).toEqual({
+      params: { tenantID: "123" },
+      search: "[tenantID]",
+    });
+  });
+
   // ── Documented skips ─────────────────────────────────────────
   //
   // N/A: 'statically generates correctly with no dynamic usage'

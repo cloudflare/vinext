@@ -2769,6 +2769,26 @@ describe("App Router Production server (startProdServer)", () => {
   });
 
   // Ported from Next.js: test/e2e/app-dir/app-routes/app-custom-routes.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/app-routes/app-custom-routes.test.ts
+  it("preserves bracketed route placeholders in query values on dynamic routes in production", async () => {
+    const res = await fetch(`${baseUrl}/nextjs-compat/api/basic/123/search?search=[tenantID]`);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      params: { tenantID: "123" },
+      search: "[tenantID]",
+    });
+
+    const resWithInternalParam = await fetch(
+      `${baseUrl}/nextjs-compat/api/basic/123/search?nxtPtenantID=123&search=[tenantID]`,
+    );
+    expect(resWithInternalParam.status).toBe(200);
+    expect(await resWithInternalParam.json()).toEqual({
+      params: { tenantID: "123" },
+      search: "[tenantID]",
+    });
+  });
+
+  // Ported from Next.js: test/e2e/app-dir/app-routes/app-custom-routes.test.ts
   // https://github.com/vercel/next.js/pull/102709
   // fetch() forbids TRACE, so the request goes through node:http.
   it("responds with 405 for TRACE to a route handler before constructing a Fetch request", async () => {

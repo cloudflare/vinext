@@ -3588,7 +3588,7 @@ async function performNavigation(
   // params throws Next.js's canonical interpolation error. UrlObjects that
   // merely inherit the current pathname keep their existing display fallback.
   let interpolatedRoute = resolvedRoute;
-  if (resolvedRoute.includes("[")) {
+  if (stripHash(resolvedRoute).split("?", 1)[0].includes("[")) {
     const projection = interpolateDynamicRouteHref(
       resolvedRoute,
       resolved,

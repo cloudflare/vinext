@@ -1094,6 +1094,44 @@ describe("handleApiRoute", () => {
       expect(capturedQuery.fields).toBe("name,email");
     });
 
+    it("preserves bracketed route placeholders in query values for Node and Edge dynamic API routes", async () => {
+      for (const qs of ["search=[id]", "nxtPid=42&search=[id]"]) {
+        let capturedQuery: Record<string, string | string[]> = {};
+        const nodeHandler = vi.fn((req: any) => {
+          capturedQuery = req.query;
+        });
+        const nodeServer = mockServer({ default: nodeHandler });
+        const nodeUrl = `/api/users/42?${qs}`;
+        await handleApiRoute(nodeServer, mockReq("GET", nodeUrl), mockRes(), nodeUrl, [
+          route("/api/users/:id"),
+        ]);
+        expect(capturedQuery.id).toBe("42");
+        expect(capturedQuery.search).toBe("[id]");
+
+        const edgeHandler = vi.fn((request: Request) => {
+          const url = new URL(request.url);
+          return Response.json({
+            id: url.searchParams.get("id"),
+            search: url.searchParams.get("search"),
+          });
+        });
+        const edgeServer = mockServer({ config: { runtime: "edge" }, default: edgeHandler });
+        const edgeRes = mockRes();
+        await handleApiRoute(
+          edgeServer,
+          mockReq("GET", nodeUrl, undefined, { host: "example.com" }),
+          edgeRes,
+          nodeUrl,
+          [route("/api/users/:id")],
+        );
+        expect(edgeRes._statusCode).toBe(200);
+        expect(JSON.parse(edgeRes._body.toString())).toEqual({
+          id: "42",
+          search: "[id]",
+        });
+      }
+    });
+
     it("promotes duplicate query keys to arrays", async () => {
       let capturedQuery: Record<string, string | string[]> = {};
       const handler = vi.fn((req: any) => {
