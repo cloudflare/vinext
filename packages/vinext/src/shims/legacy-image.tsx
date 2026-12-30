@@ -176,6 +176,9 @@ function LegacyImage(props: ImageProps): React.ReactElement {
     unoptimized = true;
     isLazy = false;
   }
+  // Next.js only does this in development, and the image stays lazy. In
+  // production the loader receives the empty source.
+  if (__isDev && !src) unoptimized = true;
   const attributes = generateLegacyImgAttrs({
     src,
     unoptimized,
