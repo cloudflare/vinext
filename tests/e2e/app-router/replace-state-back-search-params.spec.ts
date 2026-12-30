@@ -47,7 +47,7 @@ test("Back during a pending navigation to an entry changed with history.replaceS
       page.evaluate(
         () =>
           (
-            globalThis as unknown as Record<
+            document as unknown as Record<
               symbol,
               { navigationSnapshotActiveCount: number } | undefined
             >
