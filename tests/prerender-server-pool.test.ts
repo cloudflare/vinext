@@ -206,21 +206,26 @@ describe("prerender server pool sizing", () => {
     }
   });
 
-  it("fails assertHealthy after close() for a worker killed by another signal", async () => {
-    const { dir, entry } = writeWorkerEntry(`
-      process.send({ type: "vinext:prerender-server-ready", port: 4129 });
-      setTimeout(() => process.kill(process.pid, "SIGTERM"), 10);
-    `);
+  // Windows has no signals: a worker that signals itself exits with code 1
+  // there, like the worker above that exited on its own.
+  it.skipIf(process.platform === "win32")(
+    "fails assertHealthy after close() for a worker killed by another signal",
+    async () => {
+      const { dir, entry } = writeWorkerEntry(`
+        process.send({ type: "vinext:prerender-server-ready", port: 4129 });
+        setTimeout(() => process.kill(process.pid, "SIGTERM"), 10);
+      `);
 
-    try {
-      const pool = await startPrerenderServerPool(dir, 1, { entry });
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
-      await pool.close();
-      expect(() => pool.assertHealthy()).toThrow(/signal SIGTERM/);
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
+      try {
+        const pool = await startPrerenderServerPool(dir, 1, { entry });
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+        await pool.close();
+        expect(() => pool.assertHealthy()).toThrow(/signal SIGTERM/);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("doesn't fail assertHealthy for workers that close() kills", async () => {
     const { dir, entry } = writeWorkerEntry(`
@@ -258,17 +263,43 @@ describe("prerender server pool sizing", () => {
     }
   });
 
-  it("suggests an out-of-memory kill for a worker killed by a signal", async () => {
+  // Windows has no signals or OOM killer. The next two tests cover how a
+  // worker that aborts or crashes ends there.
+  it.skipIf(process.platform === "win32")(
+    "suggests an out-of-memory kill for a worker killed by a signal",
+    async () => {
+      const { dir, entry } = writeWorkerEntry(`
+        process.send({ type: "vinext:prerender-server-ready", port: 4126 });
+        setTimeout(() => process.kill(process.pid, "SIGKILL"), 25);
+      `);
+
+      try {
+        const pool = await startPrerenderServerPool(dir, 1, { entry });
+        try {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          expect(() => pool.assertHealthy()).toThrow(/signal SIGKILL.*out-of-memory kill/);
+        } finally {
+          await pool.close();
+        }
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  // On Windows, Node ends an aborted process (V8's heap-limit abort included)
+  // with exit code 134 instead of SIGABRT.
+  it("suggests an out-of-memory kill for a worker that aborts", async () => {
     const { dir, entry } = writeWorkerEntry(`
-      process.send({ type: "vinext:prerender-server-ready", port: 4126 });
-      setTimeout(() => process.kill(process.pid, "SIGKILL"), 25);
+      process.send({ type: "vinext:prerender-server-ready", port: 4131 });
+      setTimeout(() => process.exit(134), 25);
     `);
 
     try {
       const pool = await startPrerenderServerPool(dir, 1, { entry });
       try {
         await new Promise((resolve) => setTimeout(resolve, 100));
-        expect(() => pool.assertHealthy()).toThrow(/signal SIGKILL.*out-of-memory kill/);
+        expect(() => pool.assertHealthy()).toThrow(/code 134, signal null.*out-of-memory kill/);
       } finally {
         await pool.close();
       }
@@ -276,6 +307,33 @@ describe("prerender server pool sizing", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  // Windows ends a crashed process with its NTSTATUS error as the exit code,
+  // here STATUS_STACK_OVERFLOW. POSIX exit codes stop at 255, and a crash
+  // there is a signal, which the signal test above covers.
+  it.runIf(process.platform === "win32")(
+    "suggests an out-of-memory kill for a worker that crashes",
+    async () => {
+      const { dir, entry } = writeWorkerEntry(`
+        process.send({ type: "vinext:prerender-server-ready", port: 4132 });
+        setTimeout(() => process.exit(0xc00000fd), 25);
+      `);
+
+      try {
+        const pool = await startPrerenderServerPool(dir, 1, { entry });
+        try {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          expect(() => pool.assertHealthy()).toThrow(
+            /code 3221225725, signal null.*out-of-memory kill/,
+          );
+        } finally {
+          await pool.close();
+        }
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("rejects when a worker exits before reporting ready", async () => {
     const { dir, entry } = writeWorkerEntry("process.exit(0);");
