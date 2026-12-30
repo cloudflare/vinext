@@ -1000,11 +1000,10 @@ const TRAILING_SLASH_FILE_REGEX =
   /^(?:\/((?!\.well-known(?:\/.*)?)((?:[^/]+\/)*)([^/]+\.\w+)))(\/?|$)/i;
 
 function parseAbsoluteUrl(value: string): URL | null {
-  try {
-    return new URL(value);
-  } catch {
-    return null;
-  }
+  // Relative values (`/og.png`) are the common case. Rejecting them with
+  // URL.canParse avoids a thrown TypeError per value, which costs tens of
+  // microseconds in workerd, where URL.parse is no cheaper.
+  return URL.canParse(value) ? new URL(value) : null;
 }
 
 function resolveMetadataUrl(
