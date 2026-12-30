@@ -337,7 +337,7 @@ function parseArgs(args: string[]): ParsedArgs {
       parsed.yes = true;
       continue;
     }
-    if (arg in packageManagerFlags) {
+    if (Object.hasOwn(packageManagerFlags, arg)) {
       parsed.packageManager = packageManagerFlags[arg];
       continue;
     }

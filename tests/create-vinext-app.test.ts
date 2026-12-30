@@ -488,6 +488,29 @@ describe("create-vinext-app CLI", () => {
     expect(fs.existsSync(path.join(appPath, "wrangler.response-store.jsonc"))).toBe(false);
   });
 
+  it("treats constructor as a project directory, not a package manager flag", async () => {
+    const testCwd = process.cwd();
+    const cwdSpy = vi.spyOn(process, "cwd").mockReturnValue(tmpDir);
+    try {
+      await withQuietConsole(() =>
+        runCreateVinextAppCli([
+          "constructor",
+          "--platform=node",
+          "--skip-install",
+          "--disable-git",
+          "--use-npm",
+          "--yes",
+        ]),
+      );
+
+      expect(readPkg(path.join(tmpDir, "constructor")).packageManager).toMatch(/^npm(?:@|$)/);
+      expect(fs.existsSync(path.join(tmpDir, "my-vinext-app"))).toBe(false);
+    } finally {
+      cwdSpy.mockRestore();
+      process.chdir(testCwd);
+    }
+  });
+
   it("accepts a space-separated Worker name before the app directory", async () => {
     const appPath = path.join(tmpDir, "named-app");
     // Resolve a misparsed "storefront" directory inside tmpDir, not the repo root.
