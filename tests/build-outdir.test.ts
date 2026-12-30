@@ -336,8 +336,9 @@ describe("build.outDir", () => {
       logLevel: "silent",
     });
 
-    // vinext resolves the root through symlinks (macOS's /var is /private/var).
-    const realRoot = fs.realpathSync(fixtureDir);
+    // vinext resolves the root natively, through symlinks (macOS's /var is
+    // /private/var) and Windows 8.3 short names.
+    const realRoot = fs.realpathSync.native(fixtureDir);
     const outDirs = Object.fromEntries(
       ["rsc", "ssr", "client"].map((name) => [
         name,
