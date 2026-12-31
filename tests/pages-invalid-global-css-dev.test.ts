@@ -586,6 +586,23 @@ describe("Invalid Global CSS in an app with middleware and instrumentation (vine
     );
   }, 60_000);
 
+  // Middleware's status is the response's status until the page sets its
+  // own (resolve-routes.ts), and `next dev` sets 500 for a page that fails to
+  // compile (base-server.ts), for the page and its data request.
+  it("answers with 500 over a middleware status", async () => {
+    await withIsolatedDevServer("pages-invalid-global-css-middleware", async (_server, baseUrl) => {
+      const page = await fetchPage(baseUrl, "/invalid?middleware-status");
+      expect(page.status).toBe(500);
+      expect(reportedError(page.html)).toContain("Location: pages/invalid.js");
+      const data = await fetch(
+        `${baseUrl}/_next/data/test-build-id/invalid.json?middleware-status`,
+        { headers: { "x-nextjs-data": "1" } },
+      );
+      expect(data.status).toBe(500);
+      expect(await data.text()).toContain("Location: pages/invalid.js");
+    });
+  }, 60_000);
+
   // With i18n, `next dev`'s favicon short-circuit reads the final pathname,
   // which a middleware rewrite to a bare /favicon.ico leaves unprefixed, so it
   // answers with an empty 404 without building /404, also when the request
@@ -815,12 +832,20 @@ describe("Invalid Global CSS (Cloudflare dev)", () => {
       expect(errorNotFound.status).toBe(404);
       expect(JSON.parse(errorNotFound.body)).toEqual({ notFound: true });
 
-      // Without middleware, Next.js answers each of these by rendering /404.
+      // Without middleware, Next.js answers each of these by rendering /404:
+      // a path no page matches, a path a `fallback: false` page doesn't list
+      // (Next.js's NoFallbackError, which routes on to /404), and a stale
+      // build ID.
       const missing = await fetchPage(baseUrl, "/missing");
       expect(missing.status).toBe(500);
       expect(renderedPage(missing.html)).toBe("/_error");
       expect(renderedErrorMessage(missing.html)).toContain("Location: pages/404.js");
-      for (const dataPath of ["test-build-id/missing.json", "stale-build-id/missing.json"]) {
+      expect((await fetchData(baseUrl, "test-build-id/posts/1.json")).status).toBe(200);
+      for (const dataPath of [
+        "test-build-id/missing.json",
+        "test-build-id/posts/2.json",
+        "stale-build-id/missing.json",
+      ]) {
         const dataMiss = await fetchData(baseUrl, dataPath);
         expect(dataMiss.status, dataPath).toBe(500);
         expect(dataMiss.body, dataPath).toContain("Location: pages/404.js");
@@ -931,6 +956,23 @@ export default function Home() {
         expect(prefetch.headers.get("x-from-middleware")).toBe("1");
         expect(renderedPage(prefetch.body)).toBe("/_error");
         expect(renderedErrorMessage(prefetch.body)).toContain("Location: components/theme.js");
+
+        // `next dev` sets 500 for a page that fails to compile after
+        // middleware's status (resolve-routes.ts, base-server.ts).
+        for (const pathname of [
+          "/invalid?middleware-status",
+          "/_next/data/test-build-id/invalid.json?middleware-status",
+        ]) {
+          const response = await fetch(`${baseUrl}${pathname}`, {
+            headers: pathname.startsWith("/_next/data/") ? { "x-nextjs-data": "1" } : {},
+          });
+          const body = await response.text();
+          expect(response.status, pathname).toBe(500);
+          expect(response.headers.get("x-from-middleware"), pathname).toBe("1");
+          expect(response.headers.get("x-vinext-pages-dev-compile-error"), pathname).toBeNull();
+          expect(renderedPage(body), pathname).toBe("/_error");
+          expect(renderedErrorMessage(body), pathname).toContain("Location: components/theme.js");
+        }
 
         // The root catch-all rejects /favicon.ico, and routing finds nothing
         // else: `next dev` still answers the empty 404 without /404.

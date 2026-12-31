@@ -169,6 +169,15 @@ export const VINEXT_PAGES_NO_FALLBACK_HEADER = "x-vinext-pages-no-fallback";
  */
 export const VINEXT_PAGES_NOT_FOUND_RENDER_HEADER = "x-vinext-pages-not-found-render";
 
+/**
+ * Development: Pages page handler → request pipeline marker on the response
+ * for a page that fails to compile (its css-global error). Next.js sets that
+ * response's 500 after middleware's status (base-server.ts), so the pipeline
+ * keeps the response's status, and strips the marker. Its value is the
+ * handler's marker token, which page code can't know.
+ */
+export const VINEXT_PAGES_DEV_COMPILE_ERROR_HEADER = "x-vinext-pages-dev-compile-error";
+
 /** Marks a local prerender-server 500 that originated from a thrown render error. */
 export const VINEXT_PRERENDER_RENDER_ERROR_HEADER = "x-vinext-prerender-render-error";
 

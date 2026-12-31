@@ -5,7 +5,7 @@ import { notFoundStaticAssetResponse } from "./http-error-responses.js";
 type StreamedHtmlResponse = Response & { __vinextStreamedHtmlResponse?: boolean };
 
 /** Copy a response whose headers are immutable (from fetch()), keeping its streamed HTML flag. */
-function withHeaders(response: Response, edit: (headers: Headers) => void): Response {
+export function withHeaders(response: Response, edit: (headers: Headers) => void): Response {
   try {
     edit(response.headers);
     return response;

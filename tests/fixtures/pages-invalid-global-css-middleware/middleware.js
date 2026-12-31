@@ -13,8 +13,12 @@ export function middleware(request) {
     return NextResponse.rewrite(new URL("/favicon.ico", request.url));
   }
   // Response headers that must reach the page's css-global error response.
+  // A middleware status, which the page's 500 replaces, as `next dev` sets it
+  // after middleware's (base-server.ts).
   if (request.nextUrl.pathname === "/invalid") {
-    const response = NextResponse.next();
+    const response = request.nextUrl.searchParams.has("middleware-status")
+      ? NextResponse.next({ status: 201 })
+      : NextResponse.next();
     response.headers.set("x-from-middleware", "1");
     response.cookies.set("from-middleware", "1");
     return response;

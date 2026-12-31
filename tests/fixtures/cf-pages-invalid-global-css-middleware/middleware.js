@@ -11,7 +11,11 @@ export function middleware(request) {
   ) {
     return NextResponse.rewrite(new URL("/favicon.ico", request.url));
   }
-  const response = NextResponse.next();
+  // A status a failed page's 500 replaces, as `next dev` sets it after
+  // middleware's (base-server.ts).
+  const response = request.nextUrl.searchParams.has("middleware-status")
+    ? NextResponse.next({ status: 201 })
+    : NextResponse.next();
   response.headers.set("x-from-middleware", "1");
   return response;
 }

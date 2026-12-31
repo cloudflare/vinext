@@ -99,6 +99,7 @@ import {
   withoutStoredPagesRenderHeaders,
 } from "./pages-not-found-render.js";
 import { pagesNoFallbackHeaderValue, withoutPagesNoFallbackHeader } from "./pages-no-fallback.js";
+import { takePagesDevCompileErrorMarker } from "./pages-dev-compile-error.js";
 import { isPrerenderNotFoundPathname, isPrerenderNotFoundRequest } from "./prerender-not-found.js";
 import {
   MIDDLEWARE_OVERRIDE_HEADERS,
@@ -1596,7 +1597,10 @@ export async function runPagesRequest(
     // document request, so the check runs again here, past the cache.
     const notFoundRender = takePagesNotFoundRenderMarker(response);
     response = notFoundRender.response;
-
+    // Development: a page that fails to compile answers with 500, which
+    // Next.js sets after middleware's status (base-server.ts).
+    const devCompileError = takePagesDevCompileErrorMarker(response);
+    response = devCompileError.response;
     // The page handler answers a subresource that reaches Next.js's 404 case,
     // or the `is404Page` check, with the plain-text 404. Next.js sets that
     // status and content type after middleware's, so keep middleware's other
@@ -1628,9 +1632,10 @@ export async function runPagesRequest(
     // 404 after middleware's status (resolve-routes.ts, then pages-handler.ts
     // `res.statusCode = 404`), so a marked notFound render keeps its own.
     const responseMiddlewareStatus =
-      notFoundRender.notFoundRender !== null &&
-      renderPageMatch !== null &&
-      renderPageMatch.route.pattern !== "/404"
+      devCompileError.compileError ||
+      (notFoundRender.notFoundRender !== null &&
+        renderPageMatch !== null &&
+        renderPageMatch.route.pattern !== "/404")
         ? undefined
         : middlewareStatus;
 

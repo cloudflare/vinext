@@ -42,6 +42,10 @@ import {
 import { resolvePagesPageMethodResponse } from "./pages-page-method.js";
 import { pagesNoFallbackHeaderValue, withoutPagesNoFallbackHeader } from "./pages-no-fallback.js";
 import { isPagesDevOwnFaviconRequest } from "./pages-dev-favicon.js";
+import {
+  markPagesDevCompileError,
+  settlePagesDevCompileErrorMarker,
+} from "./pages-dev-compile-error.js";
 import { pagesDevCacheControl } from "./pages-dev-cache-control.js";
 import {
   applyPagesPrerenderRevalidateHeader,
@@ -658,8 +662,9 @@ export function createPagesPageHandler(
   // sent on a page's `res`, a redirect result, a `notFound` data response.
   // The caller of a recursive 404 render reads it off the response it gets.
   const ownPolicyResponses = new WeakSet<Response>();
-  // The value the handler marks its own /404 and `notFound` renders with (see
-  // the returned wrapper). Made on first use, inside a request.
+  // The value the handler marks its own /404 and `notFound` renders, and its
+  // development compile errors, with (see the returned wrapper). Made on
+  // first use, inside a request.
   let notFoundRenderToken: string | undefined;
   const getNotFoundRenderToken = (): string =>
     (notFoundRenderToken ??= createPagesNotFoundRenderToken());
@@ -895,6 +900,17 @@ export function createPagesPageHandler(
       });
     };
 
+    // Dev: without middleware, `next dev` answers a `_next/data` request no
+    // page answers (no page matches, or a `fallback: false` page doesn't list
+    // the path: Next.js's NoFallbackError) by rendering /404
+    // (router-server.ts `invokeRender`), so the 404 page's css-global error
+    // answers it. With middleware, it answers `{}` first.
+    const devDataMissGlobalCssImportError = async (): Promise<Response | null> => {
+      if (!getDevGlobalCssImportError || hasMiddleware) return null;
+      const message = await getDevGlobalCssImportError(findNotFoundRoute()?.filePath ?? null);
+      return message === null ? null : pagesDevGlobalCssImportErrorResponse(message);
+    };
+
     let renderStatusCodeOverride = statusCode;
     let renderAsPath = asPath;
 
@@ -907,13 +923,8 @@ export function createPagesPageHandler(
         return notFoundStaticAssetResponse(undefined, request.method);
       }
       if (isDataReq) {
-        // Without middleware, `next dev` answers a `_next/data` miss by
-        // rendering /404 (router-server.ts `invokeRender`), so the 404 page's
-        // css-global error answers it. With middleware, it answers `{}` first.
-        if (getDevGlobalCssImportError && !hasMiddleware) {
-          const message = await getDevGlobalCssImportError(findNotFoundRoute()?.filePath ?? null);
-          if (message !== null) return pagesDevGlobalCssImportErrorResponse(message);
-        }
+        const notFoundPageError = await devDataMissGlobalCssImportError();
+        if (notFoundPageError) return notFoundPageError;
         return withDevCacheControl(buildNextDataNotFoundResponse());
       }
       if (!renderErrorPageOnMiss) {
@@ -1053,7 +1064,11 @@ export function createPagesPageHandler(
         const errorResponse = !isInternalErrorRender
           ? await renderServerErrorPage(error, undefined, true, true, true)
           : null;
-        return errorResponse ?? pagesDevGlobalCssImportErrorResponse(message);
+        // Its 500 holds over middleware's status (see the marker).
+        return markPagesDevCompileError(
+          errorResponse ?? pagesDevGlobalCssImportErrorResponse(message),
+          getNotFoundRenderToken(),
+        );
       }
     }
     // A page or custom `_app` getInitialProps runs on every request with the
@@ -1825,6 +1840,11 @@ export function createPagesPageHandler(
         if (pageDataResult.kind === "response") {
           // The visitor already has the response user code sent; leave it as is.
           if (sendsEarly && pageResponseSent()) return pageDataResult.response;
+          // A `fallback: false` data miss nothing else answered.
+          if (isDataReq && pageDataResult.noFallback) {
+            const notFoundPageError = await devDataMissGlobalCssImportError();
+            if (notFoundPageError) return notFoundPageError;
+          }
           let response =
             isOnDemandRevalidate && pageDataResult.onDemandRevalidateSuccess !== false
               ? withPagesCacheState(pageDataResult.response, "REVALIDATED", isrCachePathname)
@@ -2088,9 +2108,10 @@ export function createPagesPageHandler(
     return closeResponse(settled.response);
   }
 
-  // The request pipeline resumes routing on the `fallback: false` marker, and
+  // The request pipeline resumes routing on the `fallback: false` marker,
   // answers a subresource with the plain-text 404 on the /404 and `notFound`
-  // marker, so only the handler's own responses may carry them. A copy that
+  // marker, and keeps a development compile error's 500 over middleware's
+  // status on its marker, so only the handler's own responses may carry them. A copy that
   // user code set (through getServerSideProps or getInitialProps response
   // headers) is dropped.
   return async (...args: Parameters<typeof renderPage>): Promise<Response> => {
@@ -2106,7 +2127,10 @@ export function createPagesPageHandler(
     if (is404PageRender) {
       rendered = markPagesNotFoundRender(rendered, getNotFoundRenderToken());
     }
-    const response = settlePagesNotFoundRenderMarker(rendered, notFoundRenderToken);
+    const response = settlePagesDevCompileErrorMarker(
+      settlePagesNotFoundRenderMarker(rendered, notFoundRenderToken),
+      notFoundRenderToken,
+    );
     if (
       noFallbackRejections.has(response) ||
       !response.headers.has(VINEXT_PAGES_NO_FALLBACK_HEADER)
