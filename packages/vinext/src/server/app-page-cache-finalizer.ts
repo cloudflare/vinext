@@ -275,6 +275,19 @@ function settleAdmittedDocument(
   }
 }
 
+/**
+ * A failed render classifies nothing, as a route 5xx doesn't, so a probe fails
+ * rather than recording the route as dynamic. Next.js fails the build there
+ * (app-render.tsx rethrows a build-time render error).
+ */
+function renderErrorOutcome(): RouteCacheabilityOutcome {
+  return {
+    cacheable: false,
+    classificationFailure: true,
+    reason: CACHEABILITY_RENDER_ERROR_REASON,
+  };
+}
+
 function finalizeEvaluatedAppPageResponse(
   response: Response,
   options: FinalizeAppPageCacheabilityEvaluationOptions,
@@ -335,14 +348,7 @@ function finalizeEvaluatedAppPageResponse(
       options.capturedDynamicUsageBeforeContextCleanup?.() === true ||
       options.consumeDynamicUsage();
     if (options.hasCapturedRenderError?.() === true) {
-      // A failed render classifies nothing, as a route 5xx doesn't, so a probe
-      // fails rather than recording the route as dynamic. Next.js fails the
-      // build there (app-render.tsx rethrows a build-time render error).
-      ineligible = {
-        cacheable: false,
-        classificationFailure: true,
-        reason: CACHEABILITY_RENDER_ERROR_REASON,
-      };
+      ineligible = renderErrorOutcome();
     } else if (usedDynamicApi) {
       ineligible = {
         cacheable: false,
@@ -370,11 +376,23 @@ function finalizeEvaluatedAppPageResponse(
     // The document renders before the render's cacheLife and observations are
     // consumed, which its navigation cache metadata reads as an HTML request's
     // does.
-    void options.resolveRscRenderStatus().then(admit, () => {
+    const reject = (outcome: RouteCacheabilityOutcome): void => {
       options.consumeRenderObservationState?.();
       settleAdmittedDocument(options.captureAdmittedDocument, null);
-      complete({ cacheable: false, reason: "render status could not be resolved" });
-    });
+      complete(outcome);
+    };
+    void options.resolveRscRenderStatus().then(
+      (renderStatus) => {
+        // The page's document, rendered from the payload, reports its own SSR
+        // errors, which fail the render too.
+        if (options.hasCapturedRenderError?.() === true) {
+          reject(renderErrorOutcome());
+          return;
+        }
+        admit(renderStatus);
+      },
+      () => reject({ cacheable: false, reason: "render status could not be resolved" }),
+    );
   };
 
   if (!response.body) {
@@ -637,6 +655,12 @@ export function scheduleAppPageRscCacheWrite(
       // consumed, which its navigation cache metadata reads as an HTML
       // request's does.
       const renderStatus = (await options.resolveRscRenderStatus?.()) ?? { kind: "page" };
+      // The page's document, rendered from the payload, reports its own SSR
+      // errors, which fail the render too.
+      if (options.hasCapturedRenderError?.() === true) {
+        options.isrDebug?.("RSC cache write skipped (render error)", rscKey);
+        return;
+      }
       const cacheControl = resolveAppPageCacheControl({
         expireSeconds: options.expireSeconds,
         requestCacheLife: options.getRequestCacheLife?.(),

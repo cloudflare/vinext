@@ -3,6 +3,7 @@ import {
   canonicalizeAppPageParams,
   resolveAppPagePatternStateKey,
   resolveAppPageRouteStateKey,
+  resolveAppPageLoadingStateKey,
   resolveAppPageSegmentStateKey,
   resolveAppPageTemplateStateKey,
 } from "../packages/vinext/src/server/app-page-segment-state.js";
@@ -35,6 +36,17 @@ describe("app page segment state keys", () => {
         slug: "launch",
       }),
     ).toBe("slug|launch|d");
+  });
+
+  // Next.js keys a loading boundary by createSegmentKey(activeSegment) of the
+  // segment directly below the loading.tsx, and route groups are segments of
+  // their own there (layout-router.tsx).
+  it("keys a loading boundary by the segment directly below it, route groups included", () => {
+    const segments = ["(marketing)", "blog", "[slug]"];
+    expect(resolveAppPageLoadingStateKey(segments, 0, { slug: "launch" })).toBe("(marketing)");
+    expect(resolveAppPageLoadingStateKey(segments, 1, { slug: "launch" })).toBe("blog");
+    expect(resolveAppPageLoadingStateKey(segments, 2, { slug: "launch" })).toBe("slug|launch|d");
+    expect(resolveAppPageLoadingStateKey(segments, 3, { slug: "launch" })).toBe("");
   });
 
   it("uses the full visible segment-state path for route-wide reset keys", () => {

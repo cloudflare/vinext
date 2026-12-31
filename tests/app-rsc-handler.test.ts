@@ -16849,7 +16849,7 @@ describe("createAppRscHandler", () => {
     expect(miss.headers.get("cloudflare-cdn-cache-control")).toBeNull();
 
     const softMiss = await createDataMissHandler(true, true)(new Request(dataUrl), null);
-    expect(softMiss.status).toBe(200);
+    expect(softMiss.status).toBe(404);
     expect(await softMiss.text()).toBe("{}");
     expect(softMiss.headers.get("cache-control")).toBe(
       "private, no-cache, no-store, max-age=0, must-revalidate",
@@ -16876,7 +16876,7 @@ describe("createAppRscHandler", () => {
       null,
     );
 
-    expect(response.status).toBe(200);
+    expect(response.status).toBe(404);
     expect(response.headers.get("content-type")).toContain("application/json");
     expect(response.headers.get("x-nextjs-matched-path")).toBe("/missing");
     expect(await response.text()).toBe("{}");

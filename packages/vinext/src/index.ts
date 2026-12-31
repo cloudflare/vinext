@@ -489,6 +489,7 @@ import {
   runsOnModuleRunner,
 } from "./plugins/commonjs-module-runner.js";
 import { commonJsProloguePlugin } from "./plugins/commonjs-prologue.js";
+import { createDevNativeAddonExternalsPlugin } from "./plugins/dev-native-addon-externals.js";
 import {
   classifyCommonJsClientModule,
   type CommonJsClientModule,
@@ -3884,6 +3885,17 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     // Next.js ignores requests without any statically known path component
     // during graph analysis and leaves a deterministic runtime failure.
     createIgnoreDynamicRequestsPlugin(() => nextConfig?.turbopackTranspilePackages ?? []),
+    // Node dev: load a dependency that finds its native addon from its own
+    // installed location (`bindings` and the like) with Node's require,
+    // instead of evaluating it in the module runner. Bundled runtimes
+    // (Cloudflare/Nitro) don't run dev on Node, and keep bundling it.
+    createDevNativeAddonExternalsPlugin({
+      getRoot: () => root,
+      isEnabled: () => !hasCloudflarePlugin && !hasNitroPlugin,
+      getBundledPackages: () => pagesBundledPackages,
+      isCommonJsDependency: (id) => importMetaUrlCapability.isBundledCommonJsDependencyId(id),
+      conditionalRequireTargetFile: conditionalRequireTargets.targetFile,
+    }),
     // Transform CJS require()/module.exports to ESM before other plugins
     // analyze imports (RSC directive scanning, shim resolution, etc.)
     //

@@ -17,6 +17,7 @@ import { isAppRenderAbortError } from "./app-render-abort-error.js";
 import { getDigestForWellKnownError } from "./app-rsc-errors.js";
 import { isInsideUnifiedScope } from "vinext/shims/unified-request-context";
 import { isStaticGenerationAccessError } from "vinext/shims/internal/headers-state";
+import { isBailoutToCSRError } from "vinext/shims/navigation-errors";
 
 export { deferUntilStreamConsumed } from "./defer-until-stream-consumed.js";
 
@@ -328,6 +329,13 @@ type AppPageRscErrorTracker = {
    * A boundary that catches it in the document doesn't change that.
    * Ported from Next.js: packages/next/src/server/app-render/create-error-handler.tsx
    * (`renderErrorsByDigest`), read by app-render.tsx's prerenderToStream.
+   *
+   * Without one, the first userland error the document's SSR render reported
+   * (a client component that threw, even one React recovered by rendering it
+   * on the client): anything but a cancellation, a bail-out to client
+   * rendering, a navigation signal or an error the RSC render reported.
+   * Ported from Next.js: app-render.tsx (`response.ssrErrors` filtered with
+   * create-error-handler.tsx's `isUserLandError`).
    */
   getCapturedRenderError: () => { thrownValue: unknown } | null;
   /**
@@ -355,15 +363,27 @@ type AppPageRscErrorTracker = {
    */
   isStaticGenerationError: (error: unknown) => boolean;
   onRenderError: (error: unknown, requestInfo: unknown, errorContext: unknown) => unknown;
+  /**
+   * Record an error the document's SSR render reported. A userland one fails
+   * the render when no RSC error did (see `getCapturedRenderError`).
+   */
+  onSsrRenderError: (error: unknown) => void;
 };
+
+/** What an SSR error handler reads and records on the RSC render's tracker. */
+export type AppPageSsrErrorTracker = Pick<
+  AppPageRscErrorTracker,
+  "isCapturedError" | "onSsrRenderError"
+>;
 
 export function createAppPageSsrErrorHandler(
   baseOnError: (error: unknown, requestInfo: unknown, errorContext: unknown) => unknown,
-  isCapturedRscError: (error: unknown) => boolean,
+  rscErrorTracker: AppPageSsrErrorTracker,
 ): (error: unknown) => unknown {
   return (error) => {
     if (isAppRenderAbortError(error)) return undefined;
-    if (isCapturedRscError(error)) return getNextErrorDigest(error) ?? undefined;
+    if (rscErrorTracker.isCapturedError(error)) return getNextErrorDigest(error) ?? undefined;
+    rscErrorTracker.onSsrRenderError(error);
     return baseOnError(error, undefined, undefined);
   };
 }
@@ -593,6 +613,54 @@ function isRenderFailure(error: unknown): boolean {
   return isNavigationSignalError(error) && !isValidNavigationSignalError(error);
 }
 
+const NEXT_ROUTER_HTTP_ACCESS_FALLBACK_STATUSES = new Set([401, 403, 404]);
+const NEXT_ROUTER_REDIRECT_STATUSES = new Set([303, 307, 308]);
+
+/**
+ * Next.js's strict `isNextRouterError`: a well-formed
+ * `NEXT_HTTP_ERROR_FALLBACK;<401|403|404>` or
+ * `NEXT_REDIRECT;<push|replace>;<url>;<303|307|308>;` digest. Unlike
+ * `isValidNavigationSignalError`, it accepts neither the legacy
+ * `NEXT_NOT_FOUND` digest nor a redirect without a type.
+ * Ported from Next.js: packages/next/src/client/components/is-next-router-error.ts
+ * (`isHTTPAccessFallbackError`, `isRedirectError`).
+ */
+function isStrictNextRouterError(error: unknown): boolean {
+  if (
+    typeof error !== "object" ||
+    error === null ||
+    !("digest" in error) ||
+    typeof error.digest !== "string"
+  ) {
+    return false;
+  }
+  const parts = error.digest.split(";");
+  const [code, second] = parts;
+  if (code === "NEXT_HTTP_ERROR_FALLBACK") {
+    return NEXT_ROUTER_HTTP_ACCESS_FALLBACK_STATUSES.has(Number(second));
+  }
+  return (
+    code === "NEXT_REDIRECT" &&
+    (second === "push" || second === "replace") &&
+    NEXT_ROUTER_REDIRECT_STATUSES.has(Number(parts.at(-2)))
+  );
+}
+
+/**
+ * Whether an SSR error is the app's own, as Next.js's `isUserLandError`
+ * decides which of the document's errors fails a static generation. React's
+ * large-document diagnostic never reaches that list.
+ * Ported from Next.js: packages/next/src/server/app-render/create-error-handler.tsx
+ */
+function isUserLandSsrError(error: unknown): boolean {
+  return (
+    !isAppRenderAbortError(error) &&
+    !isReactLargeShellError(error) &&
+    !isBailoutToCSRError(error) &&
+    !isStrictNextRouterError(error)
+  );
+}
+
 export function createAppPageRscErrorTracker(
   baseOnError: (error: unknown, requestInfo: unknown, errorContext: unknown) => unknown,
   /** Told of the render's first failure (see `getCapturedRenderError`). */
@@ -601,18 +669,24 @@ export function createAppPageRscErrorTracker(
   let capturedError: unknown = null;
   let capturedSpecialError: unknown = null;
   let capturedRenderError: { thrownValue: unknown } | null = null;
+  let capturedSsrRenderError: { thrownValue: unknown } | null = null;
   const capturedErrors = new Set<unknown>();
   const capturedDigests = new Set<string>();
   const staticGenerationErrors = new Set<unknown>();
   const staticGenerationDigests = new Set<string>();
   const specialErrorsByDigest = new Map<string, unknown[]>();
+  const isCapturedError = (error: unknown): boolean => {
+    if (capturedErrors.has(error)) return true;
+    const digest = getNextErrorDigest(error);
+    return digest !== null && capturedDigests.has(digest);
+  };
 
   return {
     getCapturedError() {
       return capturedError;
     },
     getCapturedRenderError() {
-      return capturedRenderError;
+      return capturedRenderError ?? capturedSsrRenderError;
     },
     getCapturedSpecialError() {
       return capturedSpecialError;
@@ -626,11 +700,7 @@ export function createAppPageRscErrorTracker(
         parseNextHttpErrorDigest(digest) ? errors : [],
       );
     },
-    isCapturedError(error) {
-      if (capturedErrors.has(error)) return true;
-      const digest = getNextErrorDigest(error);
-      return digest !== null && capturedDigests.has(digest);
-    },
+    isCapturedError,
     isStaticGenerationError(error) {
       if (staticGenerationErrors.has(error)) return true;
       const digest = getNextErrorDigest(error);
@@ -654,7 +724,7 @@ export function createAppPageRscErrorTracker(
       }
       if (capturedRenderError === null && isRenderFailure(error)) {
         capturedRenderError = { thrownValue: error };
-        onRenderFailure?.(error);
+        if (capturedSsrRenderError === null) onRenderFailure?.(error);
       }
       const result = baseOnError(error, requestInfo, errorContext);
       const digest = typeof result === "string" ? result : getNextErrorDigest(error);
@@ -665,6 +735,12 @@ export function createAppPageRscErrorTracker(
         specialErrorsByDigest.set(digest, [...(specialErrorsByDigest.get(digest) ?? []), error]);
       }
       return result;
+    },
+    onSsrRenderError(error) {
+      if (capturedSsrRenderError !== null || !isUserLandSsrError(error)) return;
+      if (isCapturedError(error)) return;
+      capturedSsrRenderError = { thrownValue: error };
+      if (capturedRenderError === null) onRenderFailure?.(error);
     },
   };
 }

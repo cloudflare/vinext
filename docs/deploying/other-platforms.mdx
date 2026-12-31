@@ -70,6 +70,14 @@ Proxy trust trusts all of these headers, so your proxy must overwrite or strip a
 
 On Cloudflare Workers, neither variable is needed. `request.ip` comes from `CF-Connecting-IP`, which Cloudflare sets, and `request.geo` comes from the request's `cf` metadata.
 
+### Route handler compression
+
+Like current Next.js, the Node server (`vinext dev`, `vinext start`, standalone output, and custom entries that call `startProdServer`) removes the `Content-Length`, `Content-Encoding` and `Transfer-Encoding` headers from App Router route handler and metadata route responses. The server frames the body itself, and the production server may then compress it, as `next start` does, unless `next.config` sets `compress: false`.
+
+So a route handler that compresses its own body and sets `Content-Encoding: gzip` may be compressed a second time, depending on its content type and size and the client's `Accept-Encoding`. With `compress: false`, the client gets the compressed bytes without a `Content-Encoding` header. Return the body uncompressed, and let the server negotiate compression. vinext 1.4.3 and earlier, and Next.js before 16.4.5, forwarded these headers.
+
+On Cloudflare Workers, a route handler keeps its `Content-Encoding`; see [Route handler compression](/docs/deploying/cloudflare#route-handler-compression) in the Workers guide.
+
 ### Custom standalone entries
 
 The generated `server.js` is a small wrapper around `startProdServer` from `vinext/server/prod-server`. To control where the server loads the build output from, write your own entry and call `startProdServer` directly. All options are optional:

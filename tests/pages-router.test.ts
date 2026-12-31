@@ -1591,6 +1591,9 @@ describe("Pages Router integration", () => {
     expect(dataMiss.headers.get("content-type")).toBe("text/plain; charset=utf-8");
     expect(await dataMiss.text()).toBe("Not Found");
     const fetchedDataMiss = await fetch(dataUrl, { headers: { "sec-fetch-dest": "empty" } });
+    // With middleware, Next.js's router-server.ts `invokeRender` answers the
+    // miss with status 404 and `{}`.
+    expect(fetchedDataMiss.status).toBe(404);
     expect(fetchedDataMiss.headers.get("content-type")).toContain("application/json");
     expect(await fetchedDataMiss.text()).toBe("{}");
 
@@ -4131,9 +4134,9 @@ export const config = { matcher: "${matcher}" };
       });
     });
 
-    it("returns the middleware data-miss protocol for an unknown page", async () => {
+    it("returns the middleware data miss as a JSON 404 for an unknown page", async () => {
       const res = await fetch(`${baseUrl}/_next/data/${BUILD_ID}/totally-missing-page.json`);
-      expect(res.status).toBe(200);
+      expect(res.status).toBe(404);
       expect(res.headers.get("content-type")).toContain("application/json");
       expect(res.headers.get("x-nextjs-matched-path")).toBe("/totally-missing-page");
       // Body must still be valid JSON so naive clients calling `.json()` do
@@ -4237,7 +4240,7 @@ export const config = { matcher: "${matcher}" };
         // data fetch must still see the header to hard-navigate.
         await withDeploymentId(async () => {
           const res = await fetch(`${baseUrl}/_next/data/${BUILD_ID}/totally-missing-page.json`);
-          expect(res.status).toBe(200);
+          expect(res.status).toBe(404);
           expect(res.headers.get("content-type")).toContain("application/json");
           expect(res.headers.get("x-nextjs-deployment-id")).toBe(DEPLOYMENT_ID);
           expect(res.headers.get("x-nextjs-matched-path")).toBe("/totally-missing-page");
@@ -4276,7 +4279,7 @@ export const config = { matcher: "${matcher}" };
         expect(staleRes.headers.get("x-nextjs-deployment-id")).toBeNull();
 
         const missRes = await fetch(`${baseUrl}/_next/data/${BUILD_ID}/totally-missing-page.json`);
-        expect(missRes.status).toBe(200);
+        expect(missRes.status).toBe(404);
         expect(missRes.headers.get("x-nextjs-deployment-id")).toBeNull();
         expect(missRes.headers.get("x-nextjs-matched-path")).toBe("/totally-missing-page");
 
@@ -9939,6 +9942,9 @@ describe("Production server middleware (Pages Router)", () => {
     expect(dataMiss.headers.get("content-type")).toBe("text/plain; charset=utf-8");
     expect(await dataMiss.text()).toBe("Not Found");
     const fetchedDataMiss = await fetch(dataUrl, { headers: { "sec-fetch-dest": "empty" } });
+    // With middleware, Next.js's router-server.ts `invokeRender` answers the
+    // miss with status 404 and `{}`.
+    expect(fetchedDataMiss.status).toBe(404);
     expect(fetchedDataMiss.headers.get("content-type")).toContain("application/json");
     expect(await fetchedDataMiss.text()).toBe("{}");
 
@@ -10259,9 +10265,9 @@ describe("Production server middleware (Pages Router)", () => {
       });
     });
 
-    it("returns the middleware data-miss protocol for an unknown page", async () => {
+    it("returns the middleware data miss as a JSON 404 for an unknown page", async () => {
       const res = await fetch(`${prodUrl}/_next/data/${BUILD_ID}/totally-missing-page.json`);
-      expect(res.status).toBe(200);
+      expect(res.status).toBe(404);
       expect(res.headers.get("content-type")).toContain("application/json");
       expect(res.headers.get("x-nextjs-matched-path")).toBe("/totally-missing-page");
       expect(await res.json()).toEqual({});

@@ -223,6 +223,10 @@ Workers also expose string bindings on `process.env` with Node.js compatibility 
 
 Pages that vinext prerenders at build time, with the `prerender` option, the Static Assets cache, or a static export, render on the build machine. Reading `env` there throws, and `process.env` holds the build machine's variables, so a value read during prerendering is baked into the page.
 
+## Route handler compression
+
+On Workers, a route handler's `Content-Encoding` header is kept, unlike on the [Node server](/docs/deploying/other-platforms#route-handler-compression). With the default automatic encoding, workerd compresses the response body to match it, as Cloudflare's [`Response` reference](https://developers.cloudflare.com/workers/runtime-apis/response/) describes. To serve a compressed response, return the body uncompressed and set `Content-Encoding` to the encoding you want. A response returned from `fetch()` unchanged passes through still encoded, but a body the handler compressed itself is compressed again under automatic encoding.
+
 ## Middleware and static files
 
 In Next.js, middleware runs for every path its `matcher` matches, including files in `public/`. Workers Static Assets can serve a file before the Worker runs, and then middleware does not run for it. The config that `vinext init` generates routes every request except the build output through the Worker:
