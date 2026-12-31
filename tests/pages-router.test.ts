@@ -1591,6 +1591,9 @@ describe("Pages Router integration", () => {
     expect(dataMiss.headers.get("content-type")).toBe("text/plain; charset=utf-8");
     expect(await dataMiss.text()).toBe("Not Found");
     const fetchedDataMiss = await fetch(dataUrl, { headers: { "sec-fetch-dest": "empty" } });
+    // With middleware, Next.js's router-server.ts `invokeRender` answers the
+    // miss with status 404 and `{}`.
+    expect(fetchedDataMiss.status).toBe(404);
     expect(fetchedDataMiss.headers.get("content-type")).toContain("application/json");
     expect(await fetchedDataMiss.text()).toBe("{}");
 
@@ -9939,6 +9942,9 @@ describe("Production server middleware (Pages Router)", () => {
     expect(dataMiss.headers.get("content-type")).toBe("text/plain; charset=utf-8");
     expect(await dataMiss.text()).toBe("Not Found");
     const fetchedDataMiss = await fetch(dataUrl, { headers: { "sec-fetch-dest": "empty" } });
+    // With middleware, Next.js's router-server.ts `invokeRender` answers the
+    // miss with status 404 and `{}`.
+    expect(fetchedDataMiss.status).toBe(404);
     expect(fetchedDataMiss.headers.get("content-type")).toContain("application/json");
     expect(await fetchedDataMiss.text()).toBe("{}");
 

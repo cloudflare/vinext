@@ -97,6 +97,7 @@ describe("dev Cache-Control (Pages Router)", () => {
         headers: { "x-nextjs-data": "1" },
       });
       expect(await res.text()).toBe("{}");
+      expect(res.status).toBe(404);
       expect(res.headers.get("x-nextjs-matched-path")).toBe("/does-not-exist");
       expect(res.headers.get("cache-control")).toBe(PRIVATE_NEVER_CACHE);
     },
