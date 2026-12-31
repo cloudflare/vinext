@@ -1561,15 +1561,19 @@ export function MetadataHead({ metadata, streamedIconKey }: MetadataHeadProps) {
         }
       }
     }
-    // Twitter player cards
+    // Next.js resolves Twitter images against metadataBase but emits player and app URLs as written.
     if (tw.card === "player" && tw.players) {
       const players = Array.isArray(tw.players) ? tw.players : [tw.players];
       for (const player of players) {
-        const playerUrl = player.playerUrl.toString();
-        const streamUrl = player.streamUrl.toString();
-        elements.push(<meta key={key++} name="twitter:player" content={resolveUrl(playerUrl)} />);
         elements.push(
-          <meta key={key++} name="twitter:player:stream" content={resolveUrl(streamUrl)} />,
+          <meta key={key++} name="twitter:player" content={stringifyUrl(player.playerUrl)} />,
+        );
+        elements.push(
+          <meta
+            key={key++}
+            name="twitter:player:stream"
+            content={stringifyUrl(player.streamUrl)}
+          />,
         );
         elements.push(
           <meta key={key++} name="twitter:player:width" content={String(player.width)} />,
@@ -1597,10 +1601,14 @@ export function MetadataHead({ metadata, streamedIconKey }: MetadataHeadProps) {
             />,
           );
         }
-        if (app.url?.[platform]) {
-          const appUrl = app.url[platform]!.toString();
+        const appUrl = app.url?.[platform];
+        if (appUrl) {
           elements.push(
-            <meta key={key++} name={`twitter:app:url:${platform}`} content={resolveUrl(appUrl)} />,
+            <meta
+              key={key++}
+              name={`twitter:app:url:${platform}`}
+              content={stringifyUrl(appUrl)}
+            />,
           );
         }
       }
