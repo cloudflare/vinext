@@ -129,11 +129,7 @@ import {
   resolveAppPageNavigationParams,
   type AppPageNavigationParamSlot,
 } from "./app-page-navigation-params.js";
-import {
-  buildNextDataNotFoundResponse,
-  nextDataRouteHandlerRequest,
-  normalizePagesDataRequest,
-} from "./pages-data-route.js";
+import { buildNextDataNotFoundResponse, normalizePagesDataRequest } from "./pages-data-route.js";
 import {
   detectPathnameLocale,
   isLocaleRedirect,
@@ -1161,6 +1157,16 @@ function markDevPageResponse(response: Response): void {
 // headers like a development page response's.
 const devPagesDataMissPolicies = new WeakMap<Response, string>();
 
+/** Mark stage props whose request carries `x-nextjs-data` past middleware. */
+function withNextDataHeaderProp<TProps extends { nextDataHeader?: true }>(
+  stageRequest: Request,
+  props: TProps,
+): TProps {
+  return stageRequest.headers.get("x-nextjs-data") === "1"
+    ? { ...props, nextDataHeader: true }
+    : props;
+}
+
 // The `x-nextjs-matched-path` of a hybrid Pages `_next/data` request an App
 // route answered, set once every response policy has settled.
 const pagesDataAppMatchedPaths = new WeakMap<Response, string>();
@@ -1459,15 +1465,41 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     excludedPatterns: ReadonlySet<string> = rejectedRoutePatterns,
   ): TMatch | null =>
     routeMatch !== null && excludedPatterns.has(routeMatch.route.pattern) ? null : routeMatch;
-  const matchCleanPathname = (excludedPatterns: ReadonlySet<string> = rejectedRoutePatterns) =>
-    isUnrewrittenPrerenderNotFound()
-      ? null
-      : withoutRejectedRoute(
-          cleanPathnameIsRequestPathname && options.matchRequestRoute
-            ? matchWithout(options.matchRequestRoute, requestPathname, excludedPatterns)
-            : matchWithout(options.matchRoute, cleanPathname, excludedPatterns),
-          excludedPatterns,
-        );
+  // In an app with middleware and i18n, resolve-routes.ts
+  // `middleware_next_data` adds the default locale to a current build's data
+  // path that has none, before the filesystem check, and since the original
+  // `/_next/` path did not infer a locale, App routes match that literal
+  // pathname: `app/[lang]/posts/[slug]` owns
+  // `/_next/data/<id>/posts/hello.json`, and `app/posts/hello` does not, so
+  // Pages arbitration sees the App match of the locale-prefixed path. Pages
+  // routes keep matching the unprefixed path, as Next.js matches them by
+  // their locale-normalized pathname.
+  const localizesPagesDataAppMatch = (): boolean =>
+    pagesDataRequest !== null &&
+    options.i18nConfig != null &&
+    typeof options.runMiddleware === "function" &&
+    cleanPathnameIsRequestPathname &&
+    detectPathnameLocale(cleanPathname, options.i18nConfig.locales) === undefined;
+  const pagesDataAppPathname = (pathname: string): string =>
+    normalizeDefaultLocalePathname(pathname, options.i18nConfig, { hostname: url.hostname });
+  const matchCleanPathname = (excludedPatterns: ReadonlySet<string> = rejectedRoutePatterns) => {
+    if (isUnrewrittenPrerenderNotFound()) return null;
+    const localized = localizesPagesDataAppMatch();
+    return withoutRejectedRoute(
+      cleanPathnameIsRequestPathname && options.matchRequestRoute
+        ? matchWithout(
+            options.matchRequestRoute,
+            localized ? pagesDataAppPathname(requestPathname) : requestPathname,
+            excludedPatterns,
+          )
+        : matchWithout(
+            options.matchRoute,
+            localized ? pagesDataAppPathname(cleanPathname) : cleanPathname,
+            excludedPatterns,
+          ),
+      excludedPatterns,
+    );
+  };
 
   if (
     interceptionIdHeader !== null &&
@@ -1825,7 +1857,8 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
   );
   const transportedResponseStage: RenderAppWorkerResponseStageLocally | undefined =
     dispatchResponseStage
-      ? async (stageRequest, props) => {
+      ? async (stageRequest, transportedProps) => {
+          const props = withNextDataHeaderProp(stageRequest, transportedProps);
           const responseStagePolicy = await loadResponseStagePolicy();
           const cache =
             responseStageProbeMode ||
@@ -2793,7 +2826,10 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
   const isActiveDraftMode = () =>
     getActiveDraftModeState() ?? isDraftModeRequest(request, options.draftModeSecret);
   const usesRawRequestMatch = () =>
-    rendersRawRequestMatch && cleanPathnameIsRequestPathname && !isInterceptionMatch;
+    rendersRawRequestMatch &&
+    cleanPathnameIsRequestPathname &&
+    !isInterceptionMatch &&
+    !localizesPagesDataAppMatch();
   const renderedRouteMatch = <TMatch extends AppRscRouteMatch<TRoute> | null>(
     routeMatch: TMatch,
   ): TMatch =>
@@ -3022,39 +3058,42 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
             resourceKind === "page" &&
             pagesPageSharesAcrossHosts({ dataKind, runsInitialProps }) &&
             adapterUsesSharedCacheIdentity();
-          const hybridProps: HybridPagesWorkerResponseStageProps = {
-            kind: "hybrid-pages",
-            buildId: options.buildId,
-            cacheability: {
-              ...responseStageCacheability(resolvedUrl),
-              policyHeaders: await loadResponseStagePolicy(),
-              ...(isDataRequest ? { representation: "pages-data" as const } : {}),
+          const hybridProps = withNextDataHeaderProp<HybridPagesWorkerResponseStageProps>(
+            renderRequest,
+            {
+              kind: "hybrid-pages",
+              buildId: options.buildId,
+              cacheability: {
+                ...responseStageCacheability(resolvedUrl),
+                policyHeaders: await loadResponseStagePolicy(),
+                ...(isDataRequest ? { representation: "pages-data" as const } : {}),
+              },
+              allowRscDocumentFallback:
+                didMiddlewareRewritePathname || allowInternalRscDocumentFallback,
+              appRouteMatch: match
+                ? { isDynamic: match.route.isDynamic, pattern: match.route.pattern }
+                : null,
+              canonicalPathname,
+              cleanPathname,
+              draftModeCookie,
+              isDataRequest,
+              isRscRequest,
+              matchKind,
+              middlewareCookieOverlay,
+              ...(noFallback ? { noFallbackRoutes: [...noFallback.routes] } : {}),
+              preHandlerHeaders:
+                cache === "shared" && resourceKind === "page" && dataKind === "static"
+                  ? null
+                  : [...(await loadPreHandlerResponseHeaders())],
+              protocolVersion: APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION,
+              requestOrigin: url.origin,
+              resourceKind,
+              requestUrl: request.url,
+              resolvedUrl: pagesRouteUrl,
+              scriptNonce: scriptNonce ?? null,
+              sharedAcrossHosts,
             },
-            allowRscDocumentFallback:
-              didMiddlewareRewritePathname || allowInternalRscDocumentFallback,
-            appRouteMatch: match
-              ? { isDynamic: match.route.isDynamic, pattern: match.route.pattern }
-              : null,
-            canonicalPathname,
-            cleanPathname,
-            draftModeCookie,
-            isDataRequest,
-            isRscRequest,
-            matchKind,
-            middlewareCookieOverlay,
-            ...(noFallback ? { noFallbackRoutes: [...noFallback.routes] } : {}),
-            preHandlerHeaders:
-              cache === "shared" && resourceKind === "page" && dataKind === "static"
-                ? null
-                : [...(await loadPreHandlerResponseHeaders())],
-            protocolVersion: APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION,
-            requestOrigin: url.origin,
-            resourceKind,
-            requestUrl: request.url,
-            resolvedUrl: pagesRouteUrl,
-            scriptNonce: scriptNonce ?? null,
-            sharedAcrossHosts,
-          };
+          );
           let response = await dispatchResponseStage(
             renderRequest,
             hybridProps,
@@ -3487,24 +3526,11 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       setInterceptionResponseUncacheable(bypassInterceptionContextCache);
     }
 
-    // In an app with middleware and i18n, resolve-routes.ts
-    // `middleware_next_data` adds the default locale to a current build's
-    // data path that has none, and since the original `/_next/` path did not
-    // infer a locale, App routes match that literal pathname in the dynamic
-    // route scan: `app/[lang]/posts/[slug]` owns
-    // `/_next/data/<id>/posts/hello.json`, and `app/posts/[slug]` does not.
-    // The request then routes as the document request for that pathname.
-    if (
-      pagesDataRequest &&
-      options.i18nConfig &&
-      typeof options.runMiddleware === "function" &&
-      filesystemRouteEligible &&
-      pagesNoFallbackRoutes.size === 0 &&
-      resolvedUrl === originalResolvedUrl &&
-      cleanPathnameIsRequestPathname &&
-      detectPathnameLocale(cleanPathname, options.i18nConfig.locales) === undefined
-    ) {
-      cleanPathname = matchPathname(cleanPathname);
+    // An unprefixed i18n data path that App routes matched with the default
+    // locale routes on as the document request for that pathname, under its
+    // cache identity (see `localizesPagesDataAppMatch`).
+    if (localizesPagesDataAppMatch()) {
+      cleanPathname = pagesDataAppPathname(cleanPathname);
       cleanPathnameIsRequestPathname = false;
       match = matchCleanPathname();
     }
@@ -3964,12 +3990,15 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           internalRscValue,
         );
       }
-      // A Pages data request this handler answers keeps its data URL and
-      // `x-nextjs-data` header, as Next.js hands them to the handler.
+      // resolve-routes.ts normalizes a data path only for routing: a Node
+      // handler that answers a Pages data request sees the raw data URL, which
+      // NextRequestAdapter builds from `initURL`, while an edge handler sees
+      // the page URL (next-server.ts `runEdgeFunction`, web/adapter.ts).
       const pagesDataPathname =
-        pagesDataAppMatch !== null && pagesDataRequest
+        pagesDataAppMatch !== null && pagesDataRequest && routeHandlerRuntime === "node"
           ? restoreBasePath(new URL(pagesDataRequest.url).pathname, options.basePath)
           : undefined;
+      if (pagesDataPathname !== undefined) routeHandlerUrl.pathname = pagesDataPathname;
       if (matchedResponseStage) {
         const response = await matchedResponseStage(responseStageRequest(), {
           kind: "app-route-handler",
@@ -4039,15 +4068,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
             setRootParams({});
             return renderUnmatchedRoute();
           },
-          request:
-            pagesDataPathname === undefined
-              ? cloneRequestWithUrl(routeHandlerRequest, routeHandlerUrl.toString())
-              : nextDataRouteHandlerRequest(
-                  routeHandlerRequest,
-                  routeHandlerUrl,
-                  pagesDataPathname,
-                  routeHandlerRuntime,
-                ),
+          request: cloneRequestWithUrl(routeHandlerRequest, routeHandlerUrl.toString()),
           route,
           resumeRoutingAfterMiss,
           searchParams: resolvedSearchParams,
@@ -4404,6 +4425,13 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
       ? new Headers(rawRequest.headers)
       : filterInternalHeaders(rawRequest.headers);
     filteredHeaders.delete(VINEXT_REVALIDATE_HOST_HEADER);
+    if (isPagesDataRequest && typeof options.runMiddleware === "function") {
+      // resolve-routes.ts `middleware_next_data` marks a data request before
+      // middleware runs (`setIsNextDataRequest`), so middleware, its
+      // request-header override and every route after it see the header, as
+      // the request stage hands it to a response stage.
+      filteredHeaders.set("x-nextjs-data", "1");
+    }
     if (isForwardedActionContext(ctx)) {
       filteredHeaders.set("x-action-forwarded", "1");
     }

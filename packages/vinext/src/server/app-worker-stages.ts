@@ -29,6 +29,12 @@ type AppWorkerResponseStageEnvelope = {
   cacheability: VinextResponseStageCacheability;
   draftModeCookie: string | null;
   middlewareCookieOverlay: string | null;
+  /**
+   * Present when the request still carries `x-nextjs-data` after middleware:
+   * the response stage strips internal headers from what it receives, so it
+   * puts the marker of a Pages `_next/data` request back.
+   */
+  nextDataHeader?: true;
   protocolVersion: typeof APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION;
   /** Canonical public request origin used to partition and validate shared renders. */
   requestOrigin: string;
@@ -68,8 +74,8 @@ export type AppMatchedWorkerResponseStageProps = AppWorkerResponseStageEnvelope 
   matchKind: "interception" | "raw-request" | "request" | "resolved";
   mountedSlotsHeader: string | null;
   /**
-   * Present when a Route Handler answers a Pages `_next/data` request: its raw
-   * data pathname (`nextDataRouteHandlerRequest`).
+   * Present when a Node Route Handler answers a Pages `_next/data` request:
+   * its raw data pathname, which the handler sees in request.url.
    */
   pagesDataPathname?: string;
   params: AppPageParams;
@@ -361,6 +367,7 @@ export function isAppWorkerResponseStageProps(
     !isResponseStageCacheability(props.cacheability) ||
     (props.draftModeCookie !== null && typeof props.draftModeCookie !== "string") ||
     (props.middlewareCookieOverlay !== null && typeof props.middlewareCookieOverlay !== "string") ||
+    (props.nextDataHeader !== undefined && props.nextDataHeader !== true) ||
     !isCanonicalHttpOrigin(props.requestOrigin) ||
     (props.scriptNonce !== null && typeof props.scriptNonce !== "string")
   ) {

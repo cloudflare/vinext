@@ -25,11 +25,7 @@ import {
 } from "./http-error-responses.js";
 import { hasBasePath, restoreBasePath, stripBasePath } from "../utils/base-path.js";
 import { MIDDLEWARE_SKIP_HEADER } from "../utils/protocol-headers.js";
-import {
-  cloneRequestWithHeaders,
-  cloneRequestWithUrl,
-  hasUrlParserDotSegment,
-} from "./request-pipeline.js";
+import { cloneRequestWithUrl, hasUrlParserDotSegment } from "./request-pipeline.js";
 
 const NEXT_DATA_PREFIX = "/_next/data/";
 const NEXT_DATA_SUFFIX = ".json";
@@ -257,27 +253,6 @@ export function buildStaleNextDataNotFoundResponse(
   return isNonHtmlSubresourceRequest(method, secFetchDest)
     ? notFoundStaticAssetResponse(undefined, method)
     : buildNextDataNotFoundResponse();
-}
-
-/**
- * The request a Route Handler sees for a `_next/data` request it answers.
- * resolve-routes.ts normalizes the data path only for routing and sets
- * `x-nextjs-data` on the request. A Node handler's request.url is the raw
- * data URL (NextRequestAdapter builds it from `initURL`), while an edge
- * handler sees the normalized page URL (next-server.ts `runEdgeFunction`, then
- * web/adapter.ts). `dataPathname` is the raw data pathname.
- */
-export function nextDataRouteHandlerRequest(
-  request: Request,
-  routeHandlerUrl: URL,
-  dataPathname: string,
-  runtime: "edge" | "node",
-): Request {
-  const url = new URL(routeHandlerUrl);
-  if (runtime === "node") url.pathname = dataPathname;
-  const headers = new Headers(request.headers);
-  headers.set("x-nextjs-data", "1");
-  return cloneRequestWithHeaders(cloneRequestWithUrl(request, url.href), headers);
 }
 
 export function buildMiddlewarePrefetchSkipResponse(matchedPathname: string): Response {

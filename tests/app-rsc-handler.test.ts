@@ -60,6 +60,7 @@ import { mergeMiddlewareResponseHeaders } from "../packages/vinext/src/server/mi
 import { CloudflareCdnCacheAdapter } from "../packages/cloudflare/src/cache/cdn-adapter.runtime.js";
 import { sealForwardedMiddlewareContext } from "../packages/vinext/src/server/forwarded-middleware-context.js";
 import { NextResponse, type NextRequest } from "../packages/vinext/src/shims/server.js";
+import { buildRequestHeadersFromMiddlewareResponse } from "../packages/vinext/src/utils/middleware-request-headers.js";
 import { hashMountedLayoutIdentity } from "../packages/vinext/src/server/app-mounted-layouts.js";
 import {
   handleMetadataRouteRequest,
@@ -16985,6 +16986,43 @@ describe("createAppRscHandler", () => {
     expect(await response.text()).toBe("{}");
   });
 
+  // resolve-routes.ts adds the default locale in `middleware_next_data`,
+  // before its filesystem check, so a static `app/posts/hello` does not own
+  // the unprefixed data path (`/en/posts/hello`), and a dynamic Pages route
+  // such as `pages/[...slug]`, which matches the locale-normalized pathname,
+  // answers it.
+  it("lets a dynamic Pages route answer an unprefixed i18n data path a static App route owns only without the locale", async () => {
+    const route = createPageRoute({ pattern: "/posts/hello", routeSegments: ["posts", "hello"] });
+    const dispatchMatchedPage = vi.fn(async () => new Response("<p>app page</p>"));
+    const renderPagesFallback = vi.fn(async ({ matchKind }) =>
+      matchKind === "dynamic" ? new Response('{"pageProps":{}}') : null,
+    );
+    const handler = createHandler({
+      configHeaders: [],
+      dispatchMatchedPage,
+      i18nConfig: { defaultLocale: "en", locales: ["en", "fr"] },
+      matchRoute: (pathname) => (pathname === "/posts/hello" ? { params: {}, route } : null),
+      middlewareModule: {
+        default: () => new Response(null, { headers: { "x-middleware-next": "1" } }),
+      },
+      renderPagesFallback,
+    });
+
+    const response = await handler(
+      new Request("https://example.test/docs/_next/data/build-id/posts/hello.json", {
+        headers: { "x-nextjs-data": "1" },
+      }),
+      null,
+    );
+
+    expect(dispatchMatchedPage).not.toHaveBeenCalled();
+    expect(renderPagesFallback).toHaveBeenCalledWith(
+      expect.objectContaining({ appRouteMatch: null, matchKind: "dynamic" }),
+    );
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe('{"pageProps":{}}');
+  });
+
   // An App route with its own locale segment owns a locale-prefixed data
   // path, and route-module.ts `prepare()` puts the request's locale before its
   // page name. An unprefixed data path gets the default locale from
@@ -17132,17 +17170,19 @@ describe("createAppRscHandler", () => {
   // Probed on Next.js 16.2.7 (`next build --webpack` and Turbopack, `next
   // start`) with a passthrough middleware: `GET /_next/data/<id>/posts/hello.json?q=1`
   // that only `app/posts/[slug]/route.js` matches hands the Node handler the
-  // raw data URL as request.url, and `x-nextjs-data: 1` (set by
-  // resolve-routes.ts even when the client sent none). An edge handler
-  // (webpack) sees the normalized page URL, with the same header.
-  it.each([
-    { mode: "single-stage", runtime: "nodejs" },
-    { mode: "single-stage", runtime: "edge" },
-    { mode: "response-stage", runtime: "nodejs" },
-    { mode: "response-stage", runtime: "edge" },
-  ] as const)(
-    "hands a Route Handler a Pages data request as Next.js does ($mode, $runtime)",
-    async ({ mode, runtime }) => {
+  // raw data URL as request.url, and `x-nextjs-data: 1` even when the client
+  // sent none. An edge handler (webpack) sees the normalized page URL, with the
+  // same header. resolve-routes.ts sets the header before middleware runs, so
+  // middleware sees it and its request-header override keeps or removes it.
+  it.each(
+    (["single-stage", "response-stage"] as const).flatMap((mode) =>
+      (["nodejs", "edge"] as const).flatMap((runtime) =>
+        (["none", "copy", "delete"] as const).map((override) => ({ mode, runtime, override })),
+      ),
+    ),
+  )(
+    "hands a Route Handler a Pages data request as Next.js does ($mode, $runtime, override: $override)",
+    async ({ mode, runtime, override }) => {
       const route = createPageRoute({
         __loadPage: undefined,
         page: null,
@@ -17152,17 +17192,39 @@ describe("createAppRscHandler", () => {
         routeHandler: { GET: () => new Response("route"), runtime },
         routeSegments: ["posts", "[slug]"],
       });
-      const seen: Array<{ url: string; data: string | null }> = [];
+      const seen: Array<{ url: string; data: string | null; middlewareData: string | null }> = [];
+      let middlewareData: string | null = null;
       const options = {
         configHeaders: [],
-        dispatchMatchedRouteHandler: async ({ request }: { request: Request }) => {
-          seen.push({ url: request.url, data: request.headers.get("x-nextjs-data") });
+        // Applies middleware's request-header override as the generated entry's
+        // dispatchAppRouteHandler does.
+        dispatchMatchedRouteHandler: async ({
+          middlewareContext,
+          request,
+        }: {
+          middlewareContext: { requestHeaders?: Headers | null };
+          request: Request;
+        }) => {
+          const headers =
+            (middlewareContext.requestHeaders &&
+              buildRequestHeadersFromMiddlewareResponse(
+                request.headers,
+                middlewareContext.requestHeaders,
+              )) ||
+            request.headers;
+          seen.push({ url: request.url, data: headers.get("x-nextjs-data"), middlewareData });
           return new Response("route");
         },
         matchRoute: (pathname: string) =>
           pathname.startsWith("/posts/") ? { params: { slug: pathname.slice(7) }, route } : null,
         middlewareModule: {
-          default: () => new Response(null, { headers: { "x-middleware-next": "1" } }),
+          default: (request: Request) => {
+            middlewareData = request.headers.get("x-nextjs-data");
+            if (override === "none") return NextResponse.next();
+            const headers = new Headers(request.headers);
+            if (override === "delete") headers.delete("x-nextjs-data");
+            return NextResponse.next({ request: { headers } });
+          },
         },
         renderPagesFallback: async () => null,
       } satisfies Partial<TestHandlerOptions>;
@@ -17175,7 +17237,10 @@ describe("createAppRscHandler", () => {
       ) => responseStageHandler.handleResponseStage(request, null, props, stageOptions);
 
       const response = await handler(
-        new Request("https://example.test/docs/_next/data/build-id/posts/hello.json?q=1"),
+        // An override that lists no header at all is ignored, in Next.js too.
+        new Request("https://example.test/docs/_next/data/build-id/posts/hello.json?q=1", {
+          headers: { "x-client": "1" },
+        }),
         null,
         false,
         mode === "response-stage" ? dispatchResponseStage : undefined,
@@ -17190,7 +17255,8 @@ describe("createAppRscHandler", () => {
             runtime === "edge"
               ? "https://example.test/docs/posts/hello?q=1"
               : "https://example.test/docs/_next/data/build-id/posts/hello.json?q=1",
-          data: "1",
+          data: override === "delete" ? null : "1",
+          middlewareData: "1",
         },
       ]);
     },

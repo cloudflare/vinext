@@ -42,7 +42,6 @@ import {
   PRERENDER_REVALIDATE_HEADER,
 } from "./revalidation-request.js";
 import { buildPageCacheTags } from "./implicit-tags.js";
-import { nextDataRouteHandlerRequest } from "./pages-data-route.js";
 import { markRouteMissResponse } from "./route-miss-response.js";
 import { traceAppPageRender } from "./app-page-tracing.js";
 import { getRenderedConcreteUrlPathsForRoute } from "./pregenerated-concrete-paths.js";
@@ -184,6 +183,7 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
     ? new Headers(rawRequest.headers)
     : filterInternalHeaders(rawRequest.headers);
   filteredHeaders.delete(VINEXT_REVALIDATE_HOST_HEADER);
+  if (props.nextDataHeader === true) filteredHeaders.set("x-nextjs-data", "1");
   const request = cloneRequestWithHeaders(rawRequest, filteredHeaders);
   if (props.kind === "hybrid-pages") {
     try {
@@ -436,6 +436,10 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
               ? []
               : routeHandlerUrl.searchParams.getAll(VINEXT_RSC_CACHE_BUSTING_SEARCH_PARAM);
           routeHandlerUrl.search = searchParams.toString();
+          // A Node handler that answers a Pages data request sees its data URL.
+          if (props.pagesDataPathname !== undefined && routeHandlerRuntime === "node") {
+            routeHandlerUrl.pathname = props.pagesDataPathname;
+          }
           for (const internalRscValue of internalRscValues) {
             routeHandlerUrl.searchParams.append(
               VINEXT_RSC_CACHE_BUSTING_SEARCH_PARAM,
@@ -450,15 +454,7 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
               middlewareContext,
               params: route.isDynamic ? renderParams : null,
               renderNotFound,
-              request:
-                props.pagesDataPathname === undefined
-                  ? cloneRequestWithUrl(routeHandlerRequest, routeHandlerUrl.toString())
-                  : nextDataRouteHandlerRequest(
-                      routeHandlerRequest,
-                      routeHandlerUrl,
-                      props.pagesDataPathname,
-                      routeHandlerRuntime,
-                    ),
+              request: cloneRequestWithUrl(routeHandlerRequest, routeHandlerUrl.toString()),
               route,
               resumeRoutingAfterMiss,
               searchParams,
