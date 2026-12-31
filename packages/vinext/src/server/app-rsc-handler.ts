@@ -3532,7 +3532,10 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         if (resolvedUrl !== originalResolvedUrl) {
           headers.set("x-nextjs-rewrite", resolvedUrl);
         }
-        return labelRequestStageAnswer(new Response("{}", { status: 200, headers }));
+        // With no route for the path, Next.js's router-server.ts
+        // `invokeRender` answers the miss with 404. An App route that owns
+        // the path keeps the placeholder the client hard-navigates on.
+        return labelRequestStageAnswer(new Response("{}", { status: match ? 200 : 404, headers }));
       }
       return labelRequestStageAnswer(buildNextDataNotFoundResponse());
     }

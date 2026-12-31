@@ -1576,7 +1576,7 @@ export async function runPagesRequest(
       const headers = new Headers(response.headers);
       headers.set("content-type", "application/json");
       headers.set("x-nextjs-matched-path", matchResolvedPathname(pathname));
-      const notFoundResponse = new Response("{}", { status: 200, headers });
+      const notFoundResponse = new Response("{}", { status: 404, headers });
       const softMiss = mergeHeaders(notFoundResponse, matchedPathHeaders, undefined);
       // Next.js's router-server.ts sets its never-cache 404 policy and answers
       // this soft miss before any page renders, so in development it doesn't

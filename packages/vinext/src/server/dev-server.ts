@@ -1000,9 +1000,10 @@ export function createSSRHandler(
         return;
       }
       if (isDataReq) {
-        // Middleware data misses use Next.js's soft-miss protocol so the
-        // client router can distinguish them from stale-build deployment skew.
-        // Without middleware, preserve the JSON 404 hard-navigation response.
+        // A data miss is a JSON 404, which the client router answers with a
+        // hard navigation. With middleware, Next.js's router-server.ts
+        // `invokeRender` answers it with `{}` and the requested matched path
+        // before any page renders; without, it renders /404.
         // Mirror Next.js pages-handler.ts: set x-nextjs-deployment-id on
         // `_next/data` notFound exits for deployment-skew protection. Fixes #1829.
         const deploymentId = process.env.__VINEXT_DEPLOYMENT_ID || process.env.NEXT_DEPLOYMENT_ID;
@@ -1020,7 +1021,7 @@ export function createSSRHandler(
           notFoundHeaders["Cache-Control"] = devPagesErrorCacheControl(req);
         }
         if (deploymentId) notFoundHeaders[NEXTJS_DEPLOYMENT_ID_HEADER] = deploymentId;
-        res.writeHead(hasMiddleware ? 200 : 404, notFoundHeaders);
+        res.writeHead(404, notFoundHeaders);
         res.end("{}");
         return;
       }
