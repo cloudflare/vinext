@@ -179,6 +179,63 @@ for (const { label, prefix } of [
       expect(currentUrl(page).pathname).toBe(homePath);
     });
 
+    // Not ported from Next.js. Next.js checks for a missed traversal right
+    // before its first history write, at commit; vinext checks at bootstrap
+    // and again at commit. A traversal between the two must leave the
+    // traversed-to entry's state alone, as one before bootstrap does.
+    test("replays a traversal made after bootstrap, before hydration commits", async ({ page }) => {
+      const releaseScripts = await clickThenReloadStalled(page, homePath, "to-post", "#post");
+      await page.evaluate(() => {
+        (window as Window & { __armHydrationHold?: boolean }).__armHydrationHold = true;
+      });
+      releaseScripts();
+      // The hydration render is held, after bootstrap's history write.
+      await page.waitForFunction(
+        () =>
+          typeof (window as Window & { __releaseHydrationHold?: () => void })
+            .__releaseHydrationHold === "function",
+        null,
+        { timeout: 10_000 },
+      );
+      const postHistoryIndex = await page.evaluate(
+        () => (window.history.state as { __vinext_historyIndex?: number }).__vinext_historyIndex,
+      );
+
+      await page.goBack({ waitUntil: "commit" });
+      expect(currentUrl(page).pathname).toBe(homePath);
+      const homeHistoryIndex = await page.evaluate(
+        () => (window.history.state as { __vinext_historyIndex?: number }).__vinext_historyIndex,
+      );
+      expect(homeHistoryIndex).not.toBe(postHistoryIndex);
+
+      await page.evaluate(() => {
+        (window as Window & { __releaseHydrationHold?: () => void }).__releaseHydrationHold?.();
+      });
+
+      await waitForPage(page, "#home");
+      expect(currentUrl(page).pathname).toBe(homePath);
+      expect(await readStayed(page)).toBe(true);
+      // The hydration commit didn't stamp the post entry's metadata onto it.
+      expect(
+        await page.evaluate(
+          () => (window.history.state as { __vinext_historyIndex?: number }).__vinext_historyIndex,
+        ),
+      ).toBe(homeHistoryIndex);
+
+      await page.goForward();
+      await waitForPage(page, "#post");
+      expect(currentUrl(page).pathname).toBe(postPath);
+      expect(
+        await page.evaluate(
+          () => (window.history.state as { __vinext_historyIndex?: number }).__vinext_historyIndex,
+        ),
+      ).toBe(postHistoryIndex);
+
+      await page.goBack();
+      await waitForPage(page, "#home");
+      expect(currentUrl(page).pathname).toBe(homePath);
+    });
+
     test("reconciles when the traversed entry differs only in search params", async ({ page }) => {
       const releaseScripts = await clickThenReloadStalled(
         page,

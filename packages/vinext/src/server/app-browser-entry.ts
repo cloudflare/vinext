@@ -6,6 +6,7 @@ import {
   startTransition,
   use,
   useEffect,
+  useInsertionEffect,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -1657,6 +1658,26 @@ function BrowserRoot({
     committedStateRef.current = treeState;
   }, [treeState]);
 
+  // Bootstrap checked for a missed traversal before hydration started, but the
+  // popstate listener only exists once the replay effect below runs, so a
+  // Back/Forward press in between goes unheard too. Like Next.js's
+  // checkedMissedTraversalBeforeHistoryWrite in HistoryUpdater's insertion
+  // effect, check again at commit, before any layout effect, so the initial
+  // render's history writes skip the traversed-to entry as they do after a
+  // traversal before bootstrap. The router's traversal index is still the
+  // activation entry's, which bootstrap wrote, so the initial tree is
+  // remembered for that entry.
+  const skipInitialHistoryWriteRef = useRef(skipInitialHistoryWrite);
+  useInsertionEffect(() => {
+    if (
+      !checkedMissedTraversalBeforeReplay &&
+      !skipInitialHistoryWriteRef.current &&
+      hasMissedTraversal()
+    ) {
+      skipInitialHistoryWriteRef.current = true;
+    }
+  }, []);
+
   // Publish the stable ref object and dispatch during layout commit. This keeps
   // the module-level escape hatches aligned with React's committed tree without
   // performing module writes during render. The navigation runtime is registered
@@ -1736,10 +1757,11 @@ function BrowserRoot({
         // snapshot to restore: the replay goes straight to the RSC traversal,
         // synchronously, like Next.js's.
         handleAppRouterPopstate?.(window.history.state, false);
-      } else if (skipInitialHistoryWrite) {
+      } else if (skipInitialHistoryWriteRef.current) {
         // A history write during hydration turned the replay off, so the
         // router stays on the entry the browser is on: adopt its traversal
-        // index, which bootstrap left unset, so later router writes keep it.
+        // index, which the initial render didn't, so later router writes keep
+        // it.
         historyController.commitTraversalIndexFromHistoryState(window.history.state);
       }
     }
@@ -1749,7 +1771,7 @@ function BrowserRoot({
     return () => {
       window.removeEventListener("popstate", onPopState);
     };
-  }, [skipInitialHistoryWrite]);
+  }, []);
 
   // Next.js publishes its deploy-test hydration marker from a passive effect in
   // app-index's Root wrapper. Keep the same timing: route client effects have
@@ -1765,9 +1787,10 @@ function BrowserRoot({
   }, [hydrationCachePublication]);
 
   // This effect snapshots treeState against the controller's current traversal
-  // index but only depends on treeState (skipInitialHistoryWrite is fixed for
-  // the document). The ordering works because the traversal-index commit runs
-  // inside the navigation commit effect (before setTreeStateValue fires), so
+  // index but only depends on treeState (skipInitialHistoryWriteRef is settled
+  // before the first layout effect and only read for the initial render). The
+  // ordering works because the traversal-index commit runs inside the
+  // navigation commit effect (before setTreeStateValue fires), so
   // the index is already current when this layout effect runs for the new
   // treeState. If the commit ordering ever changes, the snapshot index may not
   // match the traversed history entry, causing resolveRestore to read the wrong
@@ -1778,9 +1801,9 @@ function BrowserRoot({
   // writes (see writeHydratedHistoryMetadata below).
   useLayoutEffect(() => {
     historyController.rememberHistoryStateSnapshot(treeState, {
-      writeHistoryState: treeState.renderId !== 0 || !skipInitialHistoryWrite,
+      writeHistoryState: treeState.renderId !== 0 || !skipInitialHistoryWriteRef.current,
     });
-  }, [skipInitialHistoryWrite, treeState]);
+  }, [treeState]);
 
   useEffect(() => {
     setWindowNextInternalSourcePage(AppElementsWire.readMetadata(treeState.elements).sourcePage);
@@ -1803,7 +1826,7 @@ function BrowserRoot({
   }, [treeState.elements]);
 
   useLayoutEffect(() => {
-    if (treeState.renderId !== 0 || skipInitialHistoryWrite) {
+    if (treeState.renderId !== 0 || skipInitialHistoryWriteRef.current) {
       return;
     }
 
@@ -1812,13 +1835,7 @@ function BrowserRoot({
       bfcacheIds: treeState.bfcacheIds,
       previousNextUrl: treeState.previousNextUrl,
     });
-  }, [
-    skipInitialHistoryWrite,
-    treeState.bfcacheIds,
-    treeState.previousNextUrl,
-    treeState.renderId,
-    treeState.slotBindings,
-  ]);
+  }, [treeState.bfcacheIds, treeState.previousNextUrl, treeState.renderId, treeState.slotBindings]);
 
   const routeTree = createElement(
     RedirectBoundary,
