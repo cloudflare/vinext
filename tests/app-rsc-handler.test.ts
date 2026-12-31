@@ -17016,41 +17016,66 @@ describe("createAppRscHandler", () => {
   });
 
   // app-route.ts prepares its route module too, so a Route Handler that owns
-  // the page path answers, and its immutable response still gets the header.
-  it("names a Route Handler that answers a Pages data request with an immutable response", async () => {
-    const route = createPageRoute({
-      page: null,
-      pattern: "/posts/:slug",
-      isDynamic: true,
-      params: ["slug"],
-      routeHandler: { GET: () => new Response("route") },
-      routeSegments: ["posts", "[slug]"],
-    });
-    const dispatchMatchedRouteHandler = vi.fn(async () =>
-      Response.redirect("https://example.test/docs/elsewhere", 307),
-    );
-    const handler = createHandler({
-      configHeaders: [],
-      dispatchMatchedRouteHandler,
-      matchRoute: (pathname) =>
-        pathname.startsWith("/posts/") ? { params: { slug: pathname.slice(7) }, route } : null,
-      middlewareModule: {
-        default: () => new Response(null, { headers: { "x-middleware-next": "1" } }),
-      },
-      renderPagesFallback: async () => null,
-    });
+  // the page path answers. Its Workers upgrade keeps immutable headers past
+  // finalization, so the header goes on a copy that keeps its webSocket.
+  it("names a Route Handler that answers a Pages data request with a Workers upgrade", async () => {
+    const OriginalResponse = Response;
+    const webSocket = {} as WebSocket;
+    class WorkersResponse extends OriginalResponse {
+      readonly webSocket: WebSocket | null;
+      readonly #workersStatus: number;
 
-    const response = await handler(
-      new Request("https://example.test/docs/_next/data/build-id/posts/hello.json", {
-        headers: { "x-nextjs-data": "1" },
-      }),
-      null,
-    );
+      constructor(body?: BodyInit | null, init?: ResponseInit & { webSocket?: WebSocket | null }) {
+        const status = init?.status ?? 200;
+        super(body, { ...init, status: status === 101 ? 200 : status });
+        this.#workersStatus = status;
+        this.webSocket = init?.webSocket ?? null;
+      }
 
-    expect(dispatchMatchedRouteHandler).toHaveBeenCalledOnce();
-    expect(response.status).toBe(307);
-    expect(response.headers.get("location")).toBe("https://example.test/docs/elsewhere");
-    expect(response.headers.get("x-nextjs-matched-path")).toBe("/posts/[slug]");
+      override get status(): number {
+        return this.#workersStatus;
+      }
+    }
+    vi.stubGlobal("Response", WorkersResponse);
+    try {
+      const upgrade = new WorkersResponse(null, { status: 101, webSocket });
+      vi.spyOn(upgrade.headers, "set").mockImplementation(() => {
+        throw new TypeError("Cannot modify immutable headers");
+      });
+      const route = createPageRoute({
+        page: null,
+        pattern: "/posts/:slug",
+        isDynamic: true,
+        params: ["slug"],
+        routeHandler: { GET: () => upgrade },
+        routeSegments: ["posts", "[slug]"],
+      });
+      const dispatchMatchedRouteHandler = vi.fn(async () => upgrade);
+      const handler = createHandler({
+        configHeaders: [],
+        dispatchMatchedRouteHandler,
+        matchRoute: (pathname) =>
+          pathname.startsWith("/posts/") ? { params: { slug: pathname.slice(7) }, route } : null,
+        middlewareModule: {
+          default: () => new Response(null, { headers: { "x-middleware-next": "1" } }),
+        },
+        renderPagesFallback: async () => null,
+      });
+
+      const response = (await handler(
+        new Request("https://example.test/docs/_next/data/build-id/posts/hello.json", {
+          headers: { "x-nextjs-data": "1" },
+        }),
+        null,
+      )) as WorkersResponse;
+
+      expect(dispatchMatchedRouteHandler).toHaveBeenCalledOnce();
+      expect(response.status).toBe(101);
+      expect(response.webSocket).toBe(webSocket);
+      expect(response.headers.get("x-nextjs-matched-path")).toBe("/posts/[slug]");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   // route-module.ts names the route it prepared: in draft mode, the raw-matched
