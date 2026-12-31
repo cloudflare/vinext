@@ -25,6 +25,12 @@ export type ClientEntryManifest = {
   appRouteManifest?: string;
   /** What each App Router client reference loads in the browser. */
   appClientReferenceChunks?: ClientReferenceChunks;
+  /**
+   * Emitted CSS asset filenames in the client bundle that belong to cross-env
+   * shared stylesheets (`scanRscCssIds ∩ scanSsrCssIds`), used during SSR to
+   * assign `vite-rsc/importer-resources` precedence for `next/dynamic` CSS.
+   */
+  crossEnvCssAssets?: string[];
 };
 
 export function readClientEntryManifest(clientDir: string): ClientEntryManifest | undefined {
@@ -51,6 +57,14 @@ export function readClientEntryManifest(clientDir: string): ClientEntryManifest 
     if (isUnknownRecord(value.appClientReferenceChunks)) {
       // Written by vinext:client-entry-manifest in the same build.
       manifest.appClientReferenceChunks = value.appClientReferenceChunks as ClientReferenceChunks;
+    }
+    if (Array.isArray(value.crossEnvCssAssets)) {
+      const assets = value.crossEnvCssAssets.filter(
+        (item): item is string => typeof item === "string" && item.length > 0,
+      );
+      if (assets.length > 0) {
+        manifest.crossEnvCssAssets = assets;
+      }
     }
 
     return manifest.pagesClientEntry || manifest.appBrowserEntry ? manifest : undefined;

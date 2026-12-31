@@ -13,6 +13,10 @@ import {
   walkAst,
 } from "./ast-utils.js";
 import { magicStringTransformResult } from "./transform-result.js";
+import { DEV_DYNAMIC_CSS_VIRTUAL_PREFIX } from "./dev-dynamic-css.js";
+
+export const BUILD_DYNAMIC_CSS_PLACEHOLDER_PREFIX = "__VINEXT_DYNAMIC_CSS_B64__:";
+export const BUILD_DYNAMIC_SHARED_CSS_PLACEHOLDER_PREFIX = "__VINEXT_DYNAMIC_SHARED_CSS_B64__:";
 
 type TransformResult = {
   code: string;
@@ -408,24 +412,29 @@ export function toManifestModuleId(root: string, resolvedId: string): string | n
   return relativeToRoot(root, cleaned) || null;
 }
 
-async function resolveManifestModuleIds(
+type ResolvedDynamicModule = {
+  moduleId: string;
+  resolvedId: string;
+};
+
+async function resolveManifestModules(
   specifiers: readonly string[],
   importer: string,
   root: string,
   resolveDynamicImport: ResolveDynamicImport,
-): Promise<string[]> {
-  const resolvedIds: string[] = [];
+): Promise<ResolvedDynamicModule[]> {
+  const resolvedModules: ResolvedDynamicModule[] = [];
   const seen = new Set<string>();
 
   for (const specifier of specifiers) {
     const resolved = await resolveDynamicImport(specifier, importer);
     const moduleId = resolved ? toManifestModuleId(root, resolved) : null;
-    if (!moduleId || seen.has(moduleId)) continue;
+    if (!resolved || !moduleId || seen.has(moduleId)) continue;
     seen.add(moduleId);
-    resolvedIds.push(moduleId);
+    resolvedModules.push({ moduleId, resolvedId: resolved });
   }
 
-  return resolvedIds;
+  return resolvedModules;
 }
 
 function shouldSkipCall(firstArg: ESTree.Node, secondArg: ESTree.Node | undefined): boolean {
@@ -433,11 +442,33 @@ function shouldSkipCall(firstArg: ESTree.Node, secondArg: ESTree.Node | undefine
   return hasObjectProperty(secondArg, "loadableGenerated");
 }
 
+function findDevCssImportInsertionPoint(ast: ESTree.Program): number {
+  let offset = 0;
+  for (const statement of ast.body) {
+    if (
+      statement.type === "ExpressionStatement" &&
+      statement.expression.type === "Literal" &&
+      typeof statement.expression.value === "string"
+    ) {
+      offset = statement.end;
+      continue;
+    }
+    if (statement.type === "ImportDeclaration") {
+      offset = statement.end;
+      continue;
+    }
+    break;
+  }
+  return offset;
+}
+
 function applyLoadableGenerated(
   output: MagicString,
   code: string,
   callNode: ESTree.CallExpression,
   moduleIds: readonly string[],
+  cssExpression?: string,
+  sharedCssExpression?: string,
 ): boolean {
   const args = callNode.arguments;
   const firstArg = args[0];
@@ -445,7 +476,9 @@ function applyLoadableGenerated(
   if (!firstArg) return false;
   if (shouldSkipCall(firstArg, secondArg)) return false;
 
-  const property = `loadableGenerated: { modules: ${JSON.stringify(moduleIds)} }`;
+  const cssProp = cssExpression ? `, css: ${cssExpression}` : "";
+  const sharedCssProp = sharedCssExpression ? `, sharedCss: ${sharedCssExpression}` : "";
+  const property = `loadableGenerated: { modules: ${JSON.stringify(moduleIds)}${cssProp}${sharedCssProp} }`;
   const firstArgIsObject = firstArg.type === "ObjectExpression";
   if (firstArgIsObject) {
     return appendObjectProperty(output, firstArg, property);
@@ -467,6 +500,7 @@ export async function transformNextDynamicPreloadMetadata(
   id: string,
   root: string,
   resolveDynamicImport: ResolveDynamicImport,
+  options?: { injectDevCss?: boolean; injectBuildCssPlaceholder?: boolean },
 ): Promise<TransformResult | null> {
   if (!code.includes("next/dynamic")) return null;
 
@@ -498,6 +532,9 @@ export async function transformNextDynamicPreloadMetadata(
   const output = new MagicString(code);
   let changed = false;
   const pending: Promise<void>[] = [];
+  const devCssImportByResolvedId = new Map<string, string>();
+  const injectDevCss = options?.injectDevCss === true;
+  const injectBuildCssPlaceholder = options?.injectBuildCssPlaceholder === true;
 
   // MagicString edits are safe to issue from out-of-order `.then()` callbacks:
   // every edit addresses ORIGINAL source offsets (not the evolving output) and
@@ -517,9 +554,38 @@ export async function transformNextDynamicPreloadMetadata(
     if (specifiers.length === 0) return;
 
     pending.push(
-      resolveManifestModuleIds(specifiers, id, root, resolveDynamicImport).then((moduleIds) => {
-        if (moduleIds.length === 0) return;
-        if (applyLoadableGenerated(output, code, node, moduleIds)) {
+      resolveManifestModules(specifiers, id, root, resolveDynamicImport).then((resolvedModules) => {
+        if (resolvedModules.length === 0) return;
+        const moduleIds = resolvedModules.map((entry) => entry.moduleId);
+        let cssExpression: string | undefined;
+        let sharedCssExpression: string | undefined;
+        if (injectDevCss) {
+          const cssIdents = resolvedModules.map(({ resolvedId }) => {
+            let ident = devCssImportByResolvedId.get(resolvedId);
+            if (!ident) {
+              ident = `__vinext_dyn_css_${devCssImportByResolvedId.size}`;
+              devCssImportByResolvedId.set(resolvedId, ident);
+            }
+            return ident;
+          });
+          cssExpression =
+            cssIdents.length === 1
+              ? `${cssIdents[0]}.css`
+              : `[${cssIdents.map((n) => `...${n}.css`).join(", ")}]`;
+          sharedCssExpression =
+            cssIdents.length === 1
+              ? `${cssIdents[0]}.sharedCss`
+              : `[${cssIdents.map((n) => `...${n}.sharedCss`).join(", ")}]`;
+        } else if (injectBuildCssPlaceholder) {
+          const encoded = Buffer.from(JSON.stringify(moduleIds)).toString("base64url");
+          cssExpression = JSON.stringify(`${BUILD_DYNAMIC_CSS_PLACEHOLDER_PREFIX}${encoded}`);
+          sharedCssExpression = JSON.stringify(
+            `${BUILD_DYNAMIC_SHARED_CSS_PLACEHOLDER_PREFIX}${encoded}`,
+          );
+        }
+        if (
+          applyLoadableGenerated(output, code, node, moduleIds, cssExpression, sharedCssExpression)
+        ) {
           changed = true;
         }
       }),
@@ -529,11 +595,26 @@ export async function transformNextDynamicPreloadMetadata(
   await Promise.all(pending);
 
   if (!changed) return null;
+  if (devCssImportByResolvedId.size > 0) {
+    const imports = [...devCssImportByResolvedId.entries()]
+      .map(
+        ([resolvedId, ident]) =>
+          `import * as ${ident} from ${JSON.stringify(DEV_DYNAMIC_CSS_VIRTUAL_PREFIX + encodeURIComponent(resolvedId))};`,
+      )
+      .join("\n");
+    const insertAt = findDevCssImportInsertionPoint(ast);
+    if (insertAt > 0) {
+      output.appendLeft(insertAt, `\n${imports}\n`);
+    } else {
+      output.prepend(`${imports}\n`);
+    }
+  }
   return magicStringTransformResult(output);
 }
 
 export function createDynamicPreloadMetadataPlugin(
   getTranspiledPackages: () => readonly string[],
+  isAppRouterEnabled: () => boolean = () => false,
 ): Plugin {
   let root = toSlash(process.cwd());
   let isBuild = false;
@@ -561,12 +642,14 @@ export function createDynamicPreloadMetadataPlugin(
         if (!/\.(tsx?|jsx?|mjs)$/.test(id)) return null;
         // Like Turbopack (Next.js 16's default bundler), only transform
         // dependencies listed in `transpilePackages`; other node_modules code is
-        // foreign and keeps its dynamic() calls untouched. In dev, skip every
-        // dependency (including pre-bundled ones): the preload map only exists
-        // in production builds, so the metadata would be unused.
+        // foreign and keeps its dynamic() calls untouched. In Pages Router dev
+        // (no App Router dev CSS and no build preload map), skip all
+        // dependencies; in App Router dev, still transform `transpilePackages`
+        // so dynamic boundaries inside transpiled packages get dev CSS metadata.
+        const injectDevCss = !isBuild && isAppRouterEnabled();
         if (
           id.includes("node_modules") &&
-          (!isBuild || isForeignNodeModule(id, getTranspiledPackages()))
+          ((!isBuild && !injectDevCss) || isForeignNodeModule(id, getTranspiledPackages()))
         ) {
           return null;
         }
@@ -577,11 +660,16 @@ export function createDynamicPreloadMetadataPlugin(
           root,
           async (specifier, importer) => {
             // Honor the `importer` from ResolveDynamicImport rather than closing
-            // over `id`: resolveManifestModuleIds always passes the file being
+            // over `id`: resolveManifestModules always passes the file being
             // transformed, so this is equivalent today, but matching the
             // declared signature avoids a footgun if that ever changes.
             const resolved = await this.resolve(specifier, importer, { skipSelf: true });
             return resolved?.id ?? null;
+          },
+          {
+            injectDevCss,
+            injectBuildCssPlaceholder:
+              isBuild && isAppRouterEnabled() && this.environment?.name === "client",
           },
         );
         if (!result) return null;

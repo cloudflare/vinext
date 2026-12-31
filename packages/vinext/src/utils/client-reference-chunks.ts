@@ -20,6 +20,12 @@ export type ClientReferenceChunks = {
     file: string;
     imports: string[];
     css: string[];
+    /**
+     * Subset of `css` also imported by Server Components (`vite-rsc/importer-resources`).
+     * Encoded with `CLIENT_REFERENCE_SHARED_CSS_PREFIX` in Flight chunks so the
+     * client loader inserts them in `vite-rsc/importer-resources` precedence.
+     */
+    sharedCss?: string[];
     host?: { file: string; index: number };
   }[];
 };
@@ -47,6 +53,9 @@ export const CLIENT_REFERENCE_CHUNK_KIND = {
 /** Separates the URLs in a module chunk's id. A URL can't hold a raw newline. */
 export const CLIENT_REFERENCE_CHUNK_URL_SEPARATOR = "\n";
 
+/** Marks a CSS URL in a Flight chunk as shared with Server Components (`vite-rsc/importer-resources`). */
+export const CLIENT_REFERENCE_SHARED_CSS_PREFIX = "\t";
+
 /**
  * React's webpack Flight binding takes a client reference's chunks as
  * `[chunkId, filename, ...]` pairs. Only the id reaches the browser's chunk
@@ -55,14 +64,20 @@ export const CLIENT_REFERENCE_CHUNK_URL_SEPARATOR = "\n";
  * Vite's preload helper does.
  */
 export function toFlightChunks(module: ClientReferenceChunks["modules"][number]): string[] {
+  const sharedCss = module.sharedCss?.length ? new Set(module.sharedCss) : null;
+  const cssEntries = sharedCss
+    ? module.css.map((url) =>
+        sharedCss.has(url) ? `${CLIENT_REFERENCE_SHARED_CSS_PREFIX}${url}` : url,
+      )
+    : module.css;
   const chunks = [
     module.host
       ? CLIENT_REFERENCE_CHUNK_KIND.hosted +
-        [String(module.host.index), module.host.file, ...module.css].join(
+        [String(module.host.index), module.host.file, ...cssEntries].join(
           CLIENT_REFERENCE_CHUNK_URL_SEPARATOR,
         )
       : CLIENT_REFERENCE_CHUNK_KIND.module +
-        [module.file, ...module.css].join(CLIENT_REFERENCE_CHUNK_URL_SEPARATOR),
+        [module.file, ...cssEntries].join(CLIENT_REFERENCE_CHUNK_URL_SEPARATOR),
     "",
   ];
   for (const file of module.imports) chunks.push(CLIENT_REFERENCE_CHUNK_KIND.preload + file, "");

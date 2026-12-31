@@ -312,6 +312,8 @@ import {
 } from "./plugins/rsc-client-reference-loaders.js";
 import { createRscReferenceValidationNormalizerPlugin } from "./plugins/rsc-reference-validation-normalizer.js";
 import { createScanBuildCssPlugin } from "./plugins/scan-build-css.js";
+import { createCrossEnvCssPlugin } from "./plugins/cross-env-css.js";
+import { createDevDynamicCssPlugin } from "./plugins/dev-dynamic-css.js";
 import {
   createInstrumentationClientTransformPlugin,
   createInstrumentationServerTransformPlugin,
@@ -2629,6 +2631,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     }
     return values;
   };
+  const crossEnvCss = createCrossEnvCssPlugin(() => ({
+    basePath: nextConfig?.basePath ?? "",
+    assetPrefix: nextConfig?.assetPrefix ?? "",
+  }));
+
   // Per-plugin-instance binding of the Sass-aware CSS Modules Loader. The
   // `config` hook injects `Loader` as `css.modules.Loader` and
   // `configResolved` binds the resolved config, so multiple Vite builds in
@@ -5853,7 +5860,19 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                   // this, global-not-found inherits the layout's stylesheet and
                   // the route-miss 404 document resolves the cascade to the
                   // layout's rules instead of global-not-found's (issue #1549).
-                  output: createRscFrameworkChunkOutputConfig(),
+                  output: (() => {
+                    const rscOutput = createRscFrameworkChunkOutputConfig();
+                    return {
+                      ...rscOutput,
+                      codeSplitting: {
+                        ...rscOutput.codeSplitting,
+                        groups: [
+                          crossEnvCss.rscCodeSplittingGroup,
+                          ...rscOutput.codeSplitting.groups,
+                        ],
+                      },
+                    };
+                  })(),
                 }),
               },
             },
@@ -5990,7 +6009,19 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                 assetsInlineLimit: clientAssetsInlineLimit,
                 ...withBuildBundlerOptions({
                   input: appClientInput,
-                  output: getClientOutputConfig(true, hasPagesDir),
+                  output: (() => {
+                    const clientOutput = getClientOutputConfig(true, hasPagesDir);
+                    return {
+                      ...clientOutput,
+                      codeSplitting: {
+                        ...clientOutput.codeSplitting,
+                        groups: [
+                          crossEnvCss.codeSplittingGroup,
+                          ...clientOutput.codeSplitting.groups,
+                        ],
+                      },
+                    };
+                  })(),
                   treeshake: getClientTreeshakeConfig(),
                 }),
               },
@@ -7664,6 +7695,12 @@ export const loadServerActionClient = ${
         });
       },
     },
+    // Register cross-environment CSS coordination BEFORE `vinext:client-entry-manifest`
+    // and `@vitejs/plugin-rsc` so its `generateBundle` (post) hook reorders pure-CSS
+    // chunks, records cross-env CSS assets for client-reference loading, resolves
+    // client `next/dynamic` CSS placeholders, and deduplicates identical cross-env
+    // CSS assets right before downstream manifests and plugin-rsc run.
+    ...(earlyAppDirExists ? [crossEnvCss.plugin] : []),
     {
       name: "vinext:client-entry-manifest",
       apply: "build",
@@ -7701,13 +7738,18 @@ export const loadServerActionClient = ${
             const appBrowserEntry = manifest.appBrowserEntry
               ? bundle[manifest.appBrowserEntry]
               : undefined;
+            const crossEnvCssAssets = crossEnvCss.getCrossEnvCssAssets();
             manifest.appClientReferenceChunks = collectClientReferenceChunks(
               bundle,
               clientReferenceModules,
               appBrowserEntry?.type === "chunk" ? appBrowserEntry : undefined,
               this.environment.config.build.modulePreload,
               clientReferenceSharedRouteReferences,
+              crossEnvCssAssets,
             );
+            if (crossEnvCssAssets.size > 0) {
+              manifest.crossEnvCssAssets = [...crossEnvCssAssets];
+            }
             const sources = collectClientReferenceSources(
               bundle,
               (moduleId) => this.getModuleInfo(moduleId)?.importedIds,
@@ -10407,7 +10449,14 @@ export const loadServerActionClient = ${
     // module IDs belong to each dynamic() boundary. The runtime resolves those
     // IDs through Vite's build manifest so it can emit boundary-scoped preload
     // hints with the request CSP nonce.
-    createDynamicPreloadMetadataPlugin(() => nextConfig?.turbopackTranspilePackages ?? []),
+    createDynamicPreloadMetadataPlugin(
+      () => nextConfig?.turbopackTranspilePackages ?? [],
+      () => hasAppDir,
+    ),
+    createDevDynamicCssPlugin(
+      () => hasAppDir,
+      () => nextConfig?.turbopackTranspilePackages ?? [],
+    ),
     importMetaUrlCapability.vitePlugin,
     createExtensionlessDynamicImportPlugin(),
     // Expand Webpack's build-time `require.context(...)` into a static module
@@ -10914,6 +10963,7 @@ export const loadServerActionClient = ${
               sharedChunks: runtimeMetadata.sharedChunks,
               lazyChunks: runtimeMetadata.lazyChunks ?? undefined,
               dynamicPreloads: runtimeMetadata.dynamicPreloads ?? undefined,
+              crossEnvCssAssets: runtimeMetadata.crossEnvCssAssets,
               crossOrigin: nextConfig.crossOrigin ?? "",
               clientBuildFiles: clientBuildFiles.length > 0 ? clientBuildFiles : undefined,
               subresourceIntegrity: runtimeMetadata.subresourceIntegrity,
@@ -11334,6 +11384,7 @@ export const loadServerActionClient = ${
                 );
               },
               ownClientChunkGroups: new Set([
+                crossEnvCss.codeSplittingGroup,
                 ...appClientCodeSplittingConfig.groups,
                 ...appOnlyClientCodeSplittingConfig.groups,
                 ...clientCodeSplittingConfig.groups,

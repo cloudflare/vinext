@@ -188,6 +188,7 @@ describe("clientManualChunks", () => {
   it("leaves Pages Router page-owned client shims to the pages that import them", () => {
     expect(clientManualChunks("/vinext/shims/dynamic.js")).toBeUndefined();
     expect(clientManualChunks("/vinext/shims/dynamic-preload-chunks.tsx")).toBeUndefined();
+    expect(clientManualChunks("/vinext/shims/dynamic-style-helpers.ts")).toBeUndefined();
     expect(clientManualChunks("/vinext/shims/form.tsx")).toBeUndefined();
     expect(clientManualChunks("/vinext/shims/image.tsx?client")).toBeUndefined();
     expect(clientManualChunks("/vinext/shims/image-config.ts")).toBeUndefined();
@@ -260,6 +261,7 @@ describe("clientManualChunks", () => {
     expect(appClientManualChunks("/vinext/shims/app-router-tree-context.js")).toBeUndefined();
     expect(appClientManualChunks("/vinext/shims/compat-router.js")).toBeUndefined();
     expect(appClientManualChunks("/vinext/shims/dynamic.js")).toBeUndefined();
+    expect(appClientManualChunks("/vinext/shims/dynamic-style-helpers.js")).toBeUndefined();
     expect(appClientManualChunks("/vinext/shims/link.js")).toBeUndefined();
     expect(appClientManualChunks("/vinext/shims/router.ts")).toBeUndefined();
     expect(appClientManualChunks("/vinext/shims/image.tsx?client")).toBeUndefined();

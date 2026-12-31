@@ -17,6 +17,7 @@
 import {
   CLIENT_REFERENCE_CHUNK_KIND,
   CLIENT_REFERENCE_CHUNK_URL_SEPARATOR,
+  CLIENT_REFERENCE_SHARED_CSS_PREFIX,
 } from "../../utils/client-reference-chunks.js";
 
 type ClientReferenceExports = Record<string, unknown>;
@@ -53,7 +54,44 @@ export const clientReferences: Record<string, () => Promise<ClientReferenceExpor
 let linksByHref = new Map<string, HTMLLinkElement>();
 let stylesheetsByHref = new Map<string, HTMLLinkElement>();
 
+const IMPORTER_RESOURCES_PRECEDENCE = "vite-rsc/importer-resources";
+const CLIENT_REFERENCE_PRECEDENCE = "vite-rsc/client-reference";
+const NEXT_STATIC_PREFIX = "/_next/static/";
+
+function extractNextStaticPath(url: string): string | null {
+  try {
+    const pathname = new URL(url, document.baseURI).pathname;
+    const idx = pathname.indexOf(NEXT_STATIC_PREFIX);
+    return idx >= 0 ? pathname.slice(idx) : null;
+  } catch {
+    return null;
+  }
+}
+
+function isCoveredByInlineStyle(href: string): boolean {
+  if (typeof document.head.querySelectorAll !== "function") return false;
+  const hrefStaticPath = extractNextStaticPath(href);
+  for (const style of document.head.querySelectorAll<HTMLStyleElement>("style[data-href]")) {
+    const dataHref = style.getAttribute("data-href");
+    if (!dataHref) continue;
+    for (const token of dataHref.split(/\s+/)) {
+      if (!token) continue;
+      if (token === href) return true;
+      try {
+        if (new URL(token, document.baseURI).href === href) return true;
+      } catch {
+        // Ignore unparseable tokens.
+      }
+      if (hrefStaticPath !== null && extractNextStaticPath(token) === hrefStaticPath) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function isLinked(href: string, stylesheet: boolean): boolean {
+  if (stylesheet && isCoveredByInlineStyle(href)) return true;
   const cached = (stylesheet ? stylesheetsByHref : linksByHref).get(href);
   if (
     cached?.getRootNode() === document &&
@@ -72,7 +110,94 @@ function isLinked(href: string, stylesheet: boolean): boolean {
   return (stylesheet ? stylesheetsByHref : linksByHref).has(href);
 }
 
-function appendLink(url: string, stylesheet: boolean): HTMLLinkElement | null {
+/**
+ * Insert a client-reference stylesheet link into React's precedence ordering
+ * (`vite-rsc/importer-resources` < `vite-rsc/client-reference` < `dynamic`).
+ * Shared cross-env stylesheets (`isSharedWithRsc`) land in
+ * `vite-rsc/importer-resources` so decoding a Flight row ahead of RSC commits
+ * cannot place a shared global stylesheet after route-specific server CSS
+ * modules. On an SSR error shell, client references decode before React commits
+ * the route's Server Component stylesheets; inserting an empty
+ * `vite-rsc/importer-resources` anchor ahead of the first client-reference
+ * link ensures React inserts Server Component stylesheets before client ones.
+ */
+function insertClientReferenceStylesheet(
+  link: HTMLLinkElement,
+  isSharedWithRsc: boolean,
+  nonce?: string,
+): void {
+  if (typeof document.head.querySelectorAll !== "function") {
+    document.head.appendChild(link);
+    return;
+  }
+  const nodes = document.head.querySelectorAll<HTMLElement>(
+    'link[rel="stylesheet"][data-precedence],style[data-precedence]',
+  );
+  let lastClientRef: HTMLElement | null = null;
+  let lastImporterRes: HTMLElement | null = null;
+  for (const node of nodes) {
+    const prec = node.dataset.precedence;
+    if (prec === CLIENT_REFERENCE_PRECEDENCE) lastClientRef = node;
+    else if (prec === IMPORTER_RESOURCES_PRECEDENCE) lastImporterRes = node;
+  }
+  if (isSharedWithRsc) {
+    if (lastImporterRes) {
+      lastImporterRes.after(link);
+      return;
+    }
+    const firstPrecedence = nodes[0] ?? null;
+    if (firstPrecedence) {
+      firstPrecedence.before(link);
+    } else {
+      document.head.appendChild(link);
+    }
+    return;
+  }
+  if (lastClientRef) {
+    lastClientRef.after(link);
+    return;
+  }
+  if (lastImporterRes) {
+    lastImporterRes.after(link);
+    return;
+  }
+  // No Server Component stylesheets exist in <head> yet (e.g. CSR error shell).
+  // Anchor `vite-rsc/importer-resources` ahead of `vite-rsc/client-reference`
+  // so Server Component styles committed next still precede client ones.
+  const anchor = document.createElement("style");
+  anchor.setAttribute("data-precedence", IMPORTER_RESOURCES_PRECEDENCE);
+  if (nonce) anchor.setAttribute("nonce", nonce);
+  const firstPrecedence = nodes[0] ?? null;
+  if (firstPrecedence) {
+    firstPrecedence.before(anchor, link);
+  } else {
+    document.head.appendChild(anchor);
+    document.head.appendChild(link);
+  }
+}
+
+const CLIENT_NONCE_SELECTORS = [
+  "meta[property=csp-nonce]",
+  "style[data-vinext-fonts]",
+  "style[nonce]",
+  "script[nonce]",
+] as const;
+
+function readDocumentNonce(): string | undefined {
+  if (typeof document.querySelector !== "function") return undefined;
+  for (const selector of CLIENT_NONCE_SELECTORS) {
+    const el = document.querySelector<HTMLElement>(selector);
+    const nonce = el?.nonce || el?.getAttribute("nonce");
+    if (nonce) return nonce;
+  }
+  return undefined;
+}
+
+function appendLink(
+  url: string,
+  stylesheet: boolean,
+  isSharedWithRsc = false,
+): HTMLLinkElement | null {
   const href = new URL(url, document.baseURI).href;
   if (isLinked(href, stylesheet)) return null;
   const link = document.createElement("link");
@@ -80,10 +205,24 @@ function appendLink(url: string, stylesheet: boolean): HTMLLinkElement | null {
   if (!stylesheet) link.as = "script";
   link.crossOrigin = "";
   link.href = href;
-  const nonceMeta = document.querySelector<HTMLMetaElement>("meta[property=csp-nonce]");
-  const nonce = nonceMeta?.nonce || nonceMeta?.getAttribute("nonce");
+  if (stylesheet) {
+    // Preserve the exact `url` string as the `href` attribute so React's
+    // `link[rel="stylesheet"][href="..."]` selector matches both relative paths
+    // and absolute `assetPrefix` URLs, while `link.href` still reflects the
+    // resolved URL.
+    link.setAttribute("href", url);
+  }
+  const nonce = readDocumentNonce();
   if (nonce) link.setAttribute("nonce", nonce);
-  document.head.appendChild(link);
+  if (stylesheet) {
+    link.setAttribute(
+      "data-precedence",
+      isSharedWithRsc ? IMPORTER_RESOURCES_PRECEDENCE : CLIENT_REFERENCE_PRECEDENCE,
+    );
+    insertClientReferenceStylesheet(link, isSharedWithRsc, nonce);
+  } else {
+    document.head.appendChild(link);
+  }
   linksByHref.set(href, link);
   if (stylesheet) stylesheetsByHref.set(href, link);
   return link;
@@ -98,11 +237,13 @@ const stylesheets = new Map<string, Promise<void>>();
  * Next.js, a reference renders without a stylesheet that fails to load, and
  * `vite:preloadError` still lets the app reload the page.
  */
-function loadStylesheet(url: string): Promise<void> {
+function loadStylesheet(entry: string): Promise<void> {
+  const isSharedWithRsc = entry.startsWith(CLIENT_REFERENCE_SHARED_CSS_PREFIX);
+  const url = isSharedWithRsc ? entry.slice(CLIENT_REFERENCE_SHARED_CSS_PREFIX.length) : entry;
   const href = new URL(url, document.baseURI).href;
   let loaded = stylesheets.get(href);
   if (loaded) return loaded;
-  const link = appendLink(url, true);
+  const link = appendLink(url, true, isSharedWithRsc);
   loaded = link
     ? new Promise<void>((resolve) => {
         link.addEventListener("load", () => resolve());
