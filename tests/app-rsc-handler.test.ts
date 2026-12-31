@@ -16988,6 +16988,71 @@ describe("createAppRscHandler", () => {
     },
   );
 
+  // resolve-routes.ts normalizes the data path when the app has middleware,
+  // even for a request that skips it, such as an on-demand revalidation.
+  it("renders the App route for a Pages data revalidation that skips middleware", async () => {
+    const middleware = vi.fn(() => new Response(null, { headers: { "x-middleware-next": "1" } }));
+    const route = createPageRoute({ pattern: "/posts/hello", routeSegments: ["posts", "hello"] });
+    const dispatchMatchedPage = vi.fn(async () => new Response("<p>app page</p>"));
+    const handler = createHandler({
+      configHeaders: [],
+      dispatchMatchedPage,
+      matchRoute: (pathname) => (pathname === "/posts/hello" ? { params: {}, route } : null),
+      middlewareModule: { default: middleware },
+      renderPagesFallback: async () => null,
+    });
+
+    const response = await handler(
+      new Request("https://example.test/docs/_next/data/build-id/posts/hello.json", {
+        headers: { [PRERENDER_REVALIDATE_HEADER]: getRevalidateSecret(), "x-nextjs-data": "1" },
+      }),
+      null,
+    );
+
+    expect(middleware).not.toHaveBeenCalled();
+    expect(dispatchMatchedPage).toHaveBeenCalledOnce();
+    expect(response.headers.get("x-nextjs-matched-path")).toBe("/posts/hello");
+    expect(await response.text()).toBe("<p>app page</p>");
+  });
+
+  // route-module.ts names the route it prepared: in draft mode, the raw-matched
+  // dynamic route that renders an encoded path instead of its static page.
+  it("names the route draft mode renders for a Pages data request", async () => {
+    const staticRoute = createPageRoute();
+    const dynamicRoute = createPageRoute({
+      isDynamic: true,
+      params: ["slug"],
+      pattern: "/:slug",
+    });
+    const dispatchMatchedPage = vi.fn(async () => new Response("<p>app page</p>"));
+    const handler = createHandler({
+      configHeaders: [],
+      dispatchMatchedPage,
+      matchRoute: (pathname: string) =>
+        pathname === "/café" ? { params: {}, route: staticRoute } : null,
+      matchRequestRoute: (pathname: string) =>
+        pathname === "/caf%c3%a9" ? { params: {}, route: staticRoute } : null,
+      matchRawRequestRoute: (pathname: string) =>
+        pathname === "/caf%c3%a9" ? { params: { slug: "caf%c3%a9" }, route: dynamicRoute } : null,
+      middlewareModule: {
+        default: () => new Response(null, { headers: { "x-middleware-next": "1" } }),
+      },
+      renderPagesFallback: async () => null,
+    });
+
+    const response = await handler(
+      new Request("https://example.test/docs/_next/data/build-id/caf%c3%a9.json", {
+        headers: { Cookie: "__prerender_bypass=test-draft-secret", "x-nextjs-data": "1" },
+      }),
+      null,
+    );
+
+    expect(dispatchMatchedPage).toHaveBeenCalledWith(
+      expect.objectContaining({ route: dynamicRoute }),
+    );
+    expect(response.headers.get("x-nextjs-matched-path")).toBe("/[slug]");
+  });
+
   it("does not normalize hybrid Pages data requests outside basePath", async () => {
     const renderPagesFallback = vi.fn(async () => new Response("pages-data"));
     const handler = createHandler({

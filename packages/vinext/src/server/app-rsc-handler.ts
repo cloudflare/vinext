@@ -3530,15 +3530,18 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     // (`middleware_next_data`), so an App route that owns that path renders
     // as for a document request, and its route module names the route in
     // `x-nextjs-matched-path` (route-module.ts `prepare()`). Without
-    // middleware the data path is never normalized, so no route owns it.
+    // middleware the data path is never normalized, so no route owns it. The
+    // normalization depends on the app having middleware, not on whether
+    // this request runs it (an on-demand revalidation does not), and the
+    // header names the route that renders, which draft mode can replace.
     pagesDataAppMatch =
       pagesDataRequest &&
-      runMiddleware &&
+      typeof options.runMiddleware === "function" &&
       match &&
       pagesNoFallbackRoutes.size === 0 &&
       resolvedUrl === originalResolvedUrl
         ? pagesDataAppMatchedPath(
-            match.route.pattern,
+            renderedRouteMatch(match).route.pattern,
             options.i18nConfig
               ? detectPathnameLocale(matchPathname(canonicalPathname), options.i18nConfig.locales)
               : undefined,
