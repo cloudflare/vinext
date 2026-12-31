@@ -16945,48 +16945,83 @@ describe("createAppRscHandler", () => {
     },
   );
 
-  // route-module.ts `prepare()` puts the request's locale (the default one
-  // when the path has none) before the App route's page name.
-  it.each([
-    { dataPath: "posts/hello", matchedPath: "/en/posts/[slug]" },
-    { dataPath: "fr/posts/hello", matchedPath: "/fr/posts/[slug]" },
-  ])(
-    "names the locale of a Pages data request an App route answers ($dataPath)",
-    async ({ dataPath, matchedPath }) => {
-      const route = createPageRoute({
-        isDynamic: true,
-        params: ["slug"],
-        pattern: "/posts/:slug",
-        routeSegments: ["posts", "[slug]"],
-      });
-      const dispatchMatchedPage = vi.fn(async () => new Response("<p>app page</p>"));
-      const handler = createHandler({
-        configHeaders: [],
-        dispatchMatchedPage,
-        i18nConfig: { defaultLocale: "en", locales: ["en", "fr"] },
-        matchRoute: (pathname) => {
-          const slug = /^(?:\/fr)?\/posts\/([^/]+)$/.exec(pathname)?.[1];
-          return slug ? { params: { slug }, route } : null;
-        },
-        middlewareModule: {
-          default: () => new Response(null, { headers: { "x-middleware-next": "1" } }),
-        },
-        renderPagesFallback: async () => null,
-      });
+  // With i18n, resolve-routes.ts `middleware_next_data` adds the default
+  // locale to a data path that has none, and App routes match the literal
+  // path, so `/posts/[slug]` owns `/_next/data/<id>/posts/hello.json` no more
+  // than it owns `/en/posts/hello` (test/e2e/app-dir/i18n-hybrid): the data
+  // request is a miss, named by its normalized path.
+  it("answers an unprefixed Pages data request an App route owns only without the locale with 404 under i18n", async () => {
+    const route = createPageRoute({
+      isDynamic: true,
+      params: ["slug"],
+      pattern: "/posts/:slug",
+      routeSegments: ["posts", "[slug]"],
+    });
+    const dispatchMatchedPage = vi.fn(async () => new Response("<p>app page</p>"));
+    const handler = createHandler({
+      configHeaders: [],
+      dispatchMatchedPage,
+      i18nConfig: { defaultLocale: "en", locales: ["en", "fr"] },
+      matchRoute: (pathname) => {
+        const slug = /^\/posts\/([^/]+)$/.exec(pathname)?.[1];
+        return slug ? { params: { slug }, route } : null;
+      },
+      middlewareModule: {
+        default: () => new Response(null, { headers: { "x-middleware-next": "1" } }),
+      },
+      renderPagesFallback: async () => null,
+    });
 
-      const response = await handler(
-        new Request(`https://example.test/docs/_next/data/build-id/${dataPath}.json`, {
-          headers: { "x-nextjs-data": "1" },
-        }),
-        null,
-      );
+    const response = await handler(
+      new Request("https://example.test/docs/_next/data/build-id/posts/hello.json", {
+        headers: { "x-nextjs-data": "1" },
+      }),
+      null,
+    );
 
-      expect(response.status).toBe(200);
-      expect(dispatchMatchedPage).toHaveBeenCalledOnce();
-      expect(response.headers.get("x-nextjs-matched-path")).toBe(matchedPath);
-      expect(await response.text()).toBe("<p>app page</p>");
-    },
-  );
+    expect(response.status).toBe(404);
+    expect(dispatchMatchedPage).not.toHaveBeenCalled();
+    expect(response.headers.get("x-nextjs-matched-path")).toBe("/en/posts/hello");
+    expect(await response.text()).toBe("{}");
+  });
+
+  // An App route with its own locale segment owns a locale-prefixed data
+  // path, and route-module.ts `prepare()` puts the request's locale before its
+  // page name.
+  it("names the locale of a Pages data request an App route answers under i18n", async () => {
+    const route = createPageRoute({
+      isDynamic: true,
+      params: ["lang", "slug"],
+      pattern: "/:lang/posts/:slug",
+      routeSegments: ["[lang]", "posts", "[slug]"],
+    });
+    const dispatchMatchedPage = vi.fn(async () => new Response("<p>app page</p>"));
+    const handler = createHandler({
+      configHeaders: [],
+      dispatchMatchedPage,
+      i18nConfig: { defaultLocale: "en", locales: ["en", "fr"] },
+      matchRoute: (pathname) => {
+        const found = /^\/([^/]+)\/posts\/([^/]+)$/.exec(pathname);
+        return found ? { params: { lang: found[1], slug: found[2] }, route } : null;
+      },
+      middlewareModule: {
+        default: () => new Response(null, { headers: { "x-middleware-next": "1" } }),
+      },
+      renderPagesFallback: async () => null,
+    });
+
+    const response = await handler(
+      new Request("https://example.test/docs/_next/data/build-id/fr/posts/hello.json", {
+        headers: { "x-nextjs-data": "1" },
+      }),
+      null,
+    );
+
+    expect(response.status).toBe(200);
+    expect(dispatchMatchedPage).toHaveBeenCalledOnce();
+    expect(response.headers.get("x-nextjs-matched-path")).toBe("/fr/[lang]/posts/[slug]");
+    expect(await response.text()).toBe("<p>app page</p>");
+  });
 
   // resolve-routes.ts normalizes the data path when the app has middleware,
   // even for a request that skips it, such as an on-demand revalidation.
