@@ -1,6 +1,16 @@
 "use client";
 
-import * as React from "react";
+import {
+  Activity,
+  createContext,
+  Fragment,
+  useContext,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type Context,
+  type ReactNode,
+} from "react";
 import {
   APP_BFCACHE_SEGMENT_IDENTITIES_KEY,
   APP_RETAINED_ELEMENT_IDS_KEY,
@@ -41,18 +51,18 @@ export { UNMATCHED_SLOT };
  * hydration triggers "async Client Component" for native Promises that lack
  * React's internal .status property. Storing resolved values sidesteps this.
  */
-export const ElementsContext = React.createContext<AppElements>(EMPTY_ELEMENTS);
+export const ElementsContext = createContext<AppElements>(EMPTY_ELEMENTS);
 
-export const ChildrenContext = React.createContext<React.ReactNode>(null);
+export const ChildrenContext = createContext<ReactNode>(null);
 
 /**
  * During SSR, renders the stylesheets of the client references the files a
  * Slot's element renders import, beside the element (see
  * `renderElementStylesheets`). Unset in the browser.
  */
-export const ElementStylesheetsContext = React.createContext<
-  ((elementId: string) => React.ReactNode) | null
->(null);
+export const ElementStylesheetsContext = createContext<((elementId: string) => ReactNode) | null>(
+  null,
+);
 
 /**
  * Beside a segment rendered inside a Slot's element (a parallel slot's
@@ -61,13 +71,11 @@ export const ElementStylesheetsContext = React.createContext<
  * `ElementStylesheetsContext`). Renders nothing in the browser.
  */
 export function SegmentStylesheets({ id }: { id: string }) {
-  const renderStylesheets = React.useContext(ElementStylesheetsContext);
+  const renderStylesheets = useContext(ElementStylesheetsContext);
   return renderStylesheets?.(id) ?? null;
 }
 
-export const ParallelSlotsContext = React.createContext<Readonly<
-  Record<string, React.ReactNode>
-> | null>(null);
+export const ParallelSlotsContext = createContext<Readonly<Record<string, ReactNode>> | null>(null);
 
 /**
  * The query the server rendered a Slot's element with. Client pages read it
@@ -76,7 +84,7 @@ export const ParallelSlotsContext = React.createContext<Readonly<
  * streaming when an intercepted navigation keeps it) reads its own response's
  * query.
  */
-export const RenderedSearchContext = React.createContext<string | undefined>(undefined);
+export const RenderedSearchContext = createContext<string | undefined>(undefined);
 
 type RenderedSearchSource =
   | string
@@ -164,7 +172,7 @@ function hasBfcacheRetainedKey(reports: BfcacheRetainedKeysReports, identity: st
 // list's effects the same way, so its report stays too, until it remounts or
 // its entry is evicted. Its keys then count as retained a while longer, which
 // only skips learned shells.
-const BfcacheRetainedKeysContext = React.createContext<BfcacheRetainedKeysReports>(
+const BfcacheRetainedKeysContext = createContext<BfcacheRetainedKeysReports>(
   rootBfcacheRetainedKeysReports,
 );
 
@@ -177,10 +185,10 @@ function collectBfcacheRetainedKeys(reports: BfcacheRetainedKeysReports, keys: S
 }
 
 export const BfcacheIdentityMapContext =
-  React.createContext<Readonly<Record<string, string>>>(EMPTY_BFCACHE_STATE_KEYS);
+  createContext<Readonly<Record<string, string>>>(EMPTY_BFCACHE_STATE_KEYS);
 
 export type BfcacheSlotEntry = {
-  content: React.ReactNode;
+  content: ReactNode;
   elements?: AppElements;
   /** Every entry key inside a hidden entry, its own included. */
   retainedKeys?: readonly string[];
@@ -394,7 +402,7 @@ function BfcacheEntryProviders({
   fallbackSegmentId: string;
   fallbackStateKeyMap: Readonly<Record<string, string>>;
   retainedKeysReports: BfcacheRetainedKeysReports;
-  SegmentContext: React.Context<string | null>;
+  SegmentContext: Context<string | null>;
 }) {
   return (
     <BfcacheIdentityMapContext.Provider value={entry.stateKeyMap ?? fallbackStateKeyMap}>
@@ -422,10 +430,10 @@ function useBfcacheSlotEntries(
   entries: BfcacheSlotEntry[];
   getRetainedKeysReports: (stateKey: string) => BfcacheRetainedKeysReports;
 } {
-  const snapshotsByStateKey = React.useRef(new Map<string, BfcacheSlotEntry>());
-  const [entryOrder, setEntryOrder] = React.useState<string[]>(() => [activeEntry.stateKey]);
+  const snapshotsByStateKey = useRef(new Map<string, BfcacheSlotEntry>());
+  const [entryOrder, setEntryOrder] = useState<string[]>(() => [activeEntry.stateKey]);
   // One report map per entry key, kept until the entry is evicted.
-  const [retainedKeysReportsByStateKey] = React.useState(
+  const [retainedKeysReportsByStateKey] = useState(
     () => new Map<string, BfcacheRetainedKeysReports>(),
   );
   const getRetainedKeysReports = (stateKey: string): BfcacheRetainedKeysReports => {
@@ -458,7 +466,7 @@ function useBfcacheSlotEntries(
   // Ref writes survive discarded renders. Publish the cloned snapshot set only
   // after React commits this render so speculative eviction or replacement
   // cannot mutate the previous committed entries.
-  React.useLayoutEffect(() => {
+  useLayoutEffect(() => {
     snapshotsByStateKey.current = staged.snapshots;
     for (const stateKey of retainedKeysReportsByStateKey.keys()) {
       if (!staged.snapshots.has(stateKey)) retainedKeysReportsByStateKey.delete(stateKey);
@@ -468,14 +476,14 @@ function useBfcacheSlotEntries(
   const hiddenKeys = [...new Set(staged.entries.flatMap((entry) => entry.retainedKeys ?? []))];
   // Report to the entry this list is in, so hiding that entry retains these
   // too, or to the root outside any entry.
-  const enclosingReports = React.useContext(BfcacheRetainedKeysContext);
+  const enclosingReports = useContext(BfcacheRetainedKeysContext);
   const activeReports = getRetainedKeysReports(activeEntry.stateKey);
   const report: BfcacheRetainedKeysReport = {
     activeReports,
     hiddenKeys,
     keys: staged.entries.map((entry) => entry.stateKey),
   };
-  React.useLayoutEffect(() => {
+  useLayoutEffect(() => {
     enclosingReports.set(listId, report);
   });
 
@@ -500,10 +508,10 @@ function BfcacheActivitySlotBoundary({
   stateKeyMap,
 }: {
   activeStateKey: string;
-  content: React.ReactNode;
+  content: ReactNode;
   elements: AppElements;
   id: string;
-  SegmentContext: React.Context<string | null>;
+  SegmentContext: Context<string | null>;
   stateKeyMap: Readonly<Record<string, string>>;
 }) {
   const latestActiveEntry: BfcacheSlotEntry = {
@@ -524,7 +532,7 @@ function BfcacheActivitySlotBoundary({
         // Hidden Activity entries keep their DOM mounted, so duplicate userland
         // ids can exist under cacheComponents. Consumers should query by visible
         // scope when that distinction matters.
-        <React.Activity
+        <Activity
           key={entry.stateKey}
           mode={entry.stateKey === activeStateKey ? "visible" : "hidden"}
         >
@@ -536,7 +544,7 @@ function BfcacheActivitySlotBoundary({
             retainedKeysReports={getRetainedKeysReports(entry.stateKey)}
             SegmentContext={SegmentContext}
           />
-        </React.Activity>
+        </Activity>
       ))}
     </>
   );
@@ -553,17 +561,17 @@ export function BfcacheSegmentBoundary({
   id,
   stateKey,
 }: {
-  children: React.ReactNode;
+  children: ReactNode;
   id: string;
   stateKey: string;
 }) {
-  const elements = React.useContext(ElementsContext);
-  const identityMap = React.useContext(BfcacheIdentityMapContext);
-  const bfcacheIdMap = React.useContext(BfcacheIdMapContext!);
+  const elements = useContext(ElementsContext);
+  const identityMap = useContext(BfcacheIdentityMapContext);
+  const bfcacheIdMap = useContext(BfcacheIdMapContext!);
   const activeStateKey = resolveBfcacheSegmentStateKey(id, identityMap, bfcacheIdMap);
 
   if (!BfcacheSegmentIdContext || activeStateKey === undefined) {
-    return <React.Fragment key={stateKey}>{children}</React.Fragment>;
+    return <Fragment key={stateKey}>{children}</Fragment>;
   }
   if (!isCacheComponentsEnabled()) {
     return (
@@ -598,7 +606,7 @@ export function BfcacheChildrenBoundary({
   id,
   stateKey,
 }: {
-  children: React.ReactNode;
+  children: ReactNode;
   /** The child element whose identity keys the entries. */
   id?: string;
   /** A fixed key, for a segment level with no element of its own. */
@@ -626,17 +634,17 @@ function BfcacheChildrenActivityBoundary({
   SegmentContext,
   stateKey,
 }: {
-  children: React.ReactNode;
+  children: ReactNode;
   id: string | undefined;
-  IdMapContext: React.Context<Readonly<Record<string, string>> | null>;
-  SegmentContext: React.Context<string | null>;
+  IdMapContext: Context<Readonly<Record<string, string>> | null>;
+  SegmentContext: Context<string | null>;
   stateKey: string | undefined;
 }) {
-  const elements = React.useContext(ElementsContext);
-  const identityMap = React.useContext(BfcacheIdentityMapContext);
-  const bfcacheIdMap = React.useContext(IdMapContext);
+  const elements = useContext(ElementsContext);
+  const identityMap = useContext(BfcacheIdentityMapContext);
+  const bfcacheIdMap = useContext(IdMapContext);
   // The children keep the segment id of the layout that renders them.
-  const segmentId = React.useContext(SegmentContext);
+  const segmentId = useContext(SegmentContext);
   // A fixed key is baked into the tree an optimistic shell reuses, so it names
   // the URL the shell was learned from until the shell rebinds it.
   const rebindStateKey = readOptimisticStateKeyRebinder(elements);
@@ -678,11 +686,11 @@ export function resolveBfcacheSegmentStateKey(
   return identityMap[id] ?? bfcacheIdMap?.[id];
 }
 
-function BfcacheSlotBoundary({ content, id }: { content: React.ReactNode; id: string }) {
+function BfcacheSlotBoundary({ content, id }: { content: ReactNode; id: string }) {
   const SegmentContext = BfcacheSegmentIdContext;
-  const elements = React.useContext(ElementsContext);
-  const identityMap = React.useContext(BfcacheIdentityMapContext);
-  const bfcacheIdMap = React.useContext(BfcacheIdMapContext!);
+  const elements = useContext(ElementsContext);
+  const identityMap = useContext(BfcacheIdentityMapContext);
+  const bfcacheIdMap = useContext(BfcacheIdMapContext!);
   const activeStateKey = resolveBfcacheSegmentStateKey(id, identityMap, bfcacheIdMap);
   if (!SegmentContext) return <>{content}</>;
   // Missing or rejected identity metadata must not leave a segment unkeyed:
@@ -864,14 +872,14 @@ export function Slot({
   page,
 }: {
   id: string;
-  children?: React.ReactNode;
-  parallelSlots?: Readonly<Record<string, React.ReactNode>>;
+  children?: ReactNode;
+  parallelSlots?: Readonly<Record<string, ReactNode>>;
   /** Whether this renders the route's page entry, which the document records. */
   page?: boolean;
 }) {
-  const elements = React.useContext(ElementsContext);
-  const renderStylesheets = React.useContext(ElementStylesheetsContext);
-  const recordPageEntry = React.useContext(RenderedPageEntryContext!);
+  const elements = useContext(ElementsContext);
+  const renderStylesheets = useContext(ElementStylesheetsContext);
+  const recordPageEntry = useContext(RenderedPageEntryContext!);
 
   if (!Object.hasOwn(elements, id)) {
     // A head whose render placed its streamed tags in the head leaves no body
@@ -936,7 +944,7 @@ export function Slot({
  * One the client doesn't hold passes the signal up to the next boundary.
  */
 export function HttpAccessFallbackSlot({ id, status }: { id: string; status: 401 | 403 | 404 }) {
-  const elements = React.useContext(ElementsContext);
+  const elements = useContext(ElementsContext);
   const element = Object.hasOwn(elements, id) ? elements[id] : undefined;
   if (
     element === undefined ||
@@ -955,10 +963,10 @@ export function HttpAccessFallbackSlot({ id, status }: { id: string; status: 401
 }
 
 export function Children() {
-  return React.useContext(ChildrenContext);
+  return useContext(ChildrenContext);
 }
 
 export function ParallelSlot({ name }: { name: string }) {
-  const slots = React.useContext(ParallelSlotsContext);
+  const slots = useContext(ParallelSlotsContext);
   return slots?.[name] ?? null;
 }

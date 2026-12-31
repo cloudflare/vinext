@@ -1,7 +1,5 @@
 "use client";
 
-import React from "react";
-
 /**
  * Ported from Next.js's built-in default global error component:
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/client/components/builtin/global-error.tsx

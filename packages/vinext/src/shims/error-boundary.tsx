@@ -1,6 +1,6 @@
 "use client";
 
-import React from "react";
+import { Component, startTransition, useEffect, type ComponentType, type ReactNode } from "react";
 import { decodeRedirectError, isRedirectError } from "./navigation-server.js";
 import {
   isRedirectToCurrentUrl,
@@ -19,8 +19,8 @@ import {
 } from "./caught-not-found-boundaries.js";
 
 export type ErrorBoundaryProps = {
-  fallback: React.ComponentType<{ error: unknown; reset: () => void }>;
-  children: React.ReactNode;
+  fallback: ComponentType<{ error: unknown; reset: () => void }>;
+  children: ReactNode;
   /** Whether this boundary renders global-error, at the root of the page. */
   isGlobalErrorBoundary?: boolean;
   resetKey?: string | null;
@@ -37,7 +37,7 @@ export function SerializedErrorBoundary({
   fallback: Fallback,
   error,
 }: {
-  fallback: React.ComponentType<{ error: Error & { digest?: string }; reset: () => void }>;
+  fallback: ComponentType<{ error: Error & { digest?: string }; reset: () => void }>;
   error: SerializedBoundaryError;
 }) {
   const reconstructedError = Object.assign(new Error(error.message), {
@@ -69,7 +69,7 @@ type FollowedRedirect = {
 };
 
 type RedirectBoundaryProps = {
-  children?: React.ReactNode;
+  children?: ReactNode;
   /** The committed route tree's id, which changes each time a navigation commits. */
   commitId?: number | null;
   resetKey?: string | null;
@@ -148,7 +148,7 @@ function HandleRedirect({
 }) {
   const router = useErrorBoundaryRouter();
 
-  React.useEffect(() => {
+  useEffect(() => {
     if (stopsSelfRedirect && isRedirectToCurrentUrl(redirect)) {
       // Following it would refetch the same page forever, as Next.js does.
       console.error(
@@ -156,7 +156,7 @@ function HandleRedirect({
       );
       return;
     }
-    React.startTransition(() => {
+    startTransition(() => {
       if (redirectType === "push") {
         router.push(redirect);
       } else {
@@ -169,10 +169,7 @@ function HandleRedirect({
   return null;
 }
 
-export class RedirectErrorBoundary extends React.Component<
-  RedirectBoundaryProps,
-  RedirectBoundaryState
-> {
+export class RedirectErrorBoundary extends Component<RedirectBoundaryProps, RedirectBoundaryState> {
   /**
    * The redirect this boundary last followed, and the committed tree it was
    * followed from.
@@ -322,10 +319,7 @@ export function RedirectBoundary({ children, resetKey }: RedirectBoundaryProps) 
  * This must be a client component since error boundaries use
  * componentDidCatch / getDerivedStateFromError.
  */
-export class ErrorBoundaryInner extends React.Component<
-  ErrorBoundaryInnerProps,
-  ErrorBoundaryState
-> {
+export class ErrorBoundaryInner extends Component<ErrorBoundaryInnerProps, ErrorBoundaryState> {
   constructor(props: ErrorBoundaryInnerProps) {
     super(props);
     this.state = {
@@ -426,8 +420,8 @@ export function GlobalErrorBoundary({
   children,
   wrapsGlobalErrorBoundary,
 }: {
-  fallback: React.ComponentType<{ error: unknown; reset: () => void }>;
-  children: React.ReactNode;
+  fallback: ComponentType<{ error: unknown; reset: () => void }>;
+  children: ReactNode;
   // Set when the children are the user's global-error boundary, so a catch
   // here means that boundary's fallback threw.
   wrapsGlobalErrorBoundary?: boolean;
@@ -453,8 +447,8 @@ export function GlobalErrorBoundary({
 // ---------------------------------------------------------------------------
 
 type NotFoundBoundaryProps = {
-  fallback: React.ReactNode;
-  children: React.ReactNode;
+  fallback: ReactNode;
+  children: ReactNode;
   resetKey?: string | null;
   /** A parallel slot boundary's or the page catcher's id, which the document may render caught. */
   caughtId?: string;
@@ -479,7 +473,7 @@ type NotFoundBoundaryState = {
  * The ErrorBoundary above re-throws notFound errors so they propagate up to this
  * boundary. This must be placed above the ErrorBoundary in the component tree.
  */
-export class NotFoundBoundaryInner extends React.Component<
+export class NotFoundBoundaryInner extends Component<
   NotFoundBoundaryInnerProps,
   NotFoundBoundaryState
 > {
@@ -569,8 +563,8 @@ export function NotFoundBoundary({
 // ---------------------------------------------------------------------------
 
 type ForbiddenBoundaryProps = {
-  fallback: React.ReactNode;
-  children: React.ReactNode;
+  fallback: ReactNode;
+  children: ReactNode;
   resetKey?: string | null;
   /** The page catcher's id, which the document may render caught. */
   caughtId?: string;
@@ -587,7 +581,7 @@ type ForbiddenBoundaryState = {
   previousResetKey: string | null;
 };
 
-export class ForbiddenBoundaryInner extends React.Component<
+export class ForbiddenBoundaryInner extends Component<
   ForbiddenBoundaryInnerProps,
   ForbiddenBoundaryState
 > {
@@ -663,8 +657,8 @@ export function ForbiddenBoundary({
 // ---------------------------------------------------------------------------
 
 type UnauthorizedBoundaryProps = {
-  fallback: React.ReactNode;
-  children: React.ReactNode;
+  fallback: ReactNode;
+  children: ReactNode;
   resetKey?: string | null;
   /** The page catcher's id, which the document may render caught. */
   caughtId?: string;
@@ -681,7 +675,7 @@ type UnauthorizedBoundaryState = {
   previousResetKey: string | null;
 };
 
-export class UnauthorizedBoundaryInner extends React.Component<
+export class UnauthorizedBoundaryInner extends Component<
   UnauthorizedBoundaryInnerProps,
   UnauthorizedBoundaryState
 > {
@@ -778,10 +772,10 @@ export type DevRecoveryBoundaryProps = {
   // already routes the error to the dev overlay, so this callback is only for
   // commit-side effects keyed by resetKey.
   onCatch?: (resetKey: number) => void;
-  // Children come through React.Component's PropsWithChildren default; declared
+  // Children come through Component's PropsWithChildren default; declared
   // optional so callers can pass them positionally to createElement without
   // tripping the eslint no-children-prop rule.
-  children?: React.ReactNode;
+  children?: ReactNode;
 };
 
 type DevRecoveryBoundaryState = {
@@ -789,7 +783,7 @@ type DevRecoveryBoundaryState = {
   previousResetKey: number;
 };
 
-export class DevRecoveryBoundary extends React.Component<
+export class DevRecoveryBoundary extends Component<
   DevRecoveryBoundaryProps,
   DevRecoveryBoundaryState
 > {

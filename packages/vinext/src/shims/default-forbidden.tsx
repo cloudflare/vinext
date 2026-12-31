@@ -5,11 +5,11 @@
  * Rendered when `forbidden()` is called and no `app/forbidden.tsx` boundary
  * catches it.
  */
-import React from "react";
+import { createElement, type ReactElement } from "react";
 import { HTTPAccessErrorFallback } from "./http-access-error-fallback.js";
 
-export default function DefaultForbidden(): React.ReactElement {
-  return React.createElement(HTTPAccessErrorFallback, {
+export default function DefaultForbidden(): ReactElement {
+  return createElement(HTTPAccessErrorFallback, {
     status: 403,
     message: "This page could not be accessed.",
   });
