@@ -17015,6 +17015,44 @@ describe("createAppRscHandler", () => {
     expect(await response.text()).toBe("<p>app page</p>");
   });
 
+  // app-route.ts prepares its route module too, so a Route Handler that owns
+  // the page path answers, and its immutable response still gets the header.
+  it("names a Route Handler that answers a Pages data request with an immutable response", async () => {
+    const route = createPageRoute({
+      page: null,
+      pattern: "/posts/:slug",
+      isDynamic: true,
+      params: ["slug"],
+      routeHandler: { GET: () => new Response("route") },
+      routeSegments: ["posts", "[slug]"],
+    });
+    const dispatchMatchedRouteHandler = vi.fn(async () =>
+      Response.redirect("https://example.test/docs/elsewhere", 307),
+    );
+    const handler = createHandler({
+      configHeaders: [],
+      dispatchMatchedRouteHandler,
+      matchRoute: (pathname) =>
+        pathname.startsWith("/posts/") ? { params: { slug: pathname.slice(7) }, route } : null,
+      middlewareModule: {
+        default: () => new Response(null, { headers: { "x-middleware-next": "1" } }),
+      },
+      renderPagesFallback: async () => null,
+    });
+
+    const response = await handler(
+      new Request("https://example.test/docs/_next/data/build-id/posts/hello.json", {
+        headers: { "x-nextjs-data": "1" },
+      }),
+      null,
+    );
+
+    expect(dispatchMatchedRouteHandler).toHaveBeenCalledOnce();
+    expect(response.status).toBe(307);
+    expect(response.headers.get("location")).toBe("https://example.test/docs/elsewhere");
+    expect(response.headers.get("x-nextjs-matched-path")).toBe("/posts/[slug]");
+  });
+
   // route-module.ts names the route it prepared: in draft mode, the raw-matched
   // dynamic route that renders an encoded path instead of its static page.
   it("names the route draft mode renders for a Pages data request", async () => {

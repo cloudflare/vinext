@@ -1175,17 +1175,14 @@ function withResponseHeader(response: Response, name: string, value: string): Re
     return response;
   } catch {
     // Response.redirect() and fetch() responses expose immutable headers.
-    const headers = new Headers(response.headers);
-    headers.set(name, value);
+    // Workerd copies cf, webSocket and encodeBody from a Response init, and
+    // a 101 upgrade cannot be constructed without its webSocket.
     const rebuilt = preserveFullyBufferedBodyMetadata(
       response,
-      new Response(response.body, {
-        headers,
-        status: response.status,
-        statusText: response.statusText,
-      }),
+      new Response(response.body, response as ResponseInit),
     );
     copyLinkHeaderProvenance(response.headers, rebuilt.headers);
+    rebuilt.headers.set(name, value);
     return rebuilt;
   }
 }
