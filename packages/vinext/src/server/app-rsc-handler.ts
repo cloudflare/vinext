@@ -129,7 +129,11 @@ import {
   resolveAppPageNavigationParams,
   type AppPageNavigationParamSlot,
 } from "./app-page-navigation-params.js";
-import { buildNextDataNotFoundResponse, normalizePagesDataRequest } from "./pages-data-route.js";
+import {
+  buildNextDataNotFoundResponse,
+  nextDataRouteHandlerRequest,
+  normalizePagesDataRequest,
+} from "./pages-data-route.js";
 import {
   detectPathnameLocale,
   isLocaleRedirect,
@@ -3483,6 +3487,28 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       setInterceptionResponseUncacheable(bypassInterceptionContextCache);
     }
 
+    // In an app with middleware and i18n, resolve-routes.ts
+    // `middleware_next_data` adds the default locale to a current build's
+    // data path that has none, and since the original `/_next/` path did not
+    // infer a locale, App routes match that literal pathname in the dynamic
+    // route scan: `app/[lang]/posts/[slug]` owns
+    // `/_next/data/<id>/posts/hello.json`, and `app/posts/[slug]` does not.
+    // The request then routes as the document request for that pathname.
+    if (
+      pagesDataRequest &&
+      options.i18nConfig &&
+      typeof options.runMiddleware === "function" &&
+      filesystemRouteEligible &&
+      pagesNoFallbackRoutes.size === 0 &&
+      resolvedUrl === originalResolvedUrl &&
+      cleanPathnameIsRequestPathname &&
+      detectPathnameLocale(cleanPathname, options.i18nConfig.locales) === undefined
+    ) {
+      cleanPathname = matchPathname(cleanPathname);
+      cleanPathnameIsRequestPathname = false;
+      match = matchCleanPathname();
+    }
+
     // Classify the resolved, unmatched path after middleware and rewrites.
     // An explicit middleware/route 404 or a rewrite to a missing page keeps its
     // own response, matching Next.js's router-server.ts static-asset fallback.
@@ -3531,22 +3557,9 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     // normalization depends on the app having middleware, not on whether
     // this request runs it (an on-demand revalidation does not), and the
     // header names the route that renders, which draft mode can replace.
-    // With i18n, that normalization adds the default locale to a data path
-    // that has none, and App routes match the literal path, so an App match
-    // for the unprefixed path owns nothing (resolve-routes.ts, the
-    // `middleware_next_data` locale branch and the dynamic-route scan).
-    const pagesDataPathMatch =
-      pagesDataRequest &&
-      match &&
-      options.i18nConfig &&
-      resolvedUrl === originalResolvedUrl &&
-      detectPathnameLocale(canonicalPathname, options.i18nConfig.locales) === undefined
-        ? null
-        : match;
     pagesDataAppMatch =
       pagesDataRequest &&
       typeof options.runMiddleware === "function" &&
-      pagesDataPathMatch &&
       match &&
       pagesNoFallbackRoutes.size === 0 &&
       resolvedUrl === originalResolvedUrl
@@ -3605,9 +3618,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         // With no route for the path, Next.js's router-server.ts
         // `invokeRender` answers the miss with 404. An App route a rewrite
         // reached keeps the placeholder the client hard-navigates on.
-        return labelRequestStageAnswer(
-          new Response("{}", { status: pagesDataPathMatch ? 200 : 404, headers }),
-        );
+        return labelRequestStageAnswer(new Response("{}", { status: match ? 200 : 404, headers }));
       }
       return labelRequestStageAnswer(buildNextDataNotFoundResponse());
     }
@@ -3953,6 +3964,12 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           internalRscValue,
         );
       }
+      // A Pages data request this handler answers keeps its data URL and
+      // `x-nextjs-data` header, as Next.js hands them to the handler.
+      const pagesDataPathname =
+        pagesDataAppMatch !== null && pagesDataRequest
+          ? restoreBasePath(new URL(pagesDataRequest.url).pathname, options.basePath)
+          : undefined;
       if (matchedResponseStage) {
         const response = await matchedResponseStage(responseStageRequest(), {
           kind: "app-route-handler",
@@ -3971,6 +3988,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           matchKind: responseStageMatchKind,
           middlewareCookieOverlay,
           mountedSlotsHeader,
+          ...(pagesDataPathname !== undefined ? { pagesDataPathname } : {}),
           params,
           protocolVersion: APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION,
           requestOrigin: url.origin,
@@ -4021,7 +4039,15 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
             setRootParams({});
             return renderUnmatchedRoute();
           },
-          request: cloneRequestWithUrl(routeHandlerRequest, routeHandlerUrl.toString()),
+          request:
+            pagesDataPathname === undefined
+              ? cloneRequestWithUrl(routeHandlerRequest, routeHandlerUrl.toString())
+              : nextDataRouteHandlerRequest(
+                  routeHandlerRequest,
+                  routeHandlerUrl,
+                  pagesDataPathname,
+                  routeHandlerRuntime,
+                ),
           route,
           resumeRoutingAfterMiss,
           searchParams: resolvedSearchParams,

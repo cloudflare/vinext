@@ -17,7 +17,7 @@ import {
 import { VINEXT_ROUTE_MISS_HEADER } from "./headers.js";
 import { isTrustedPrerenderState, type TrustedPrerenderState } from "./prerender-route-params.js";
 
-export const APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION = 16;
+export const APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION = 17;
 export const APP_METADATA_RESPONSE_STAGE_NO_MATCH_HEADER = "x-vinext-app-metadata-stage-no-match";
 const STATIC_FILE_SIGNAL_TOKEN_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -67,6 +67,11 @@ export type AppMatchedWorkerResponseStageProps = AppWorkerResponseStageEnvelope 
   isRscRequest: boolean;
   matchKind: "interception" | "raw-request" | "request" | "resolved";
   mountedSlotsHeader: string | null;
+  /**
+   * Present when a Route Handler answers a Pages `_next/data` request: its raw
+   * data pathname (`nextDataRouteHandlerRequest`).
+   */
+  pagesDataPathname?: string;
   params: AppPageParams;
   /**
    * Present when routing would resume past a dynamicParams = false rejection
@@ -444,6 +449,10 @@ export function isAppWorkerResponseStageProps(
       props.matchKind === "request" ||
       props.matchKind === "resolved") &&
     (props.mountedSlotsHeader === null || typeof props.mountedSlotsHeader === "string") &&
+    (props.pagesDataPathname === undefined ||
+      (props.kind === "app-route-handler" &&
+        typeof props.pagesDataPathname === "string" &&
+        props.pagesDataPathname.startsWith("/"))) &&
     isAppPageParams(props.params) &&
     (props.reportRouteMiss === undefined || props.reportRouteMiss === true) &&
     typeof props.resolvedUrl === "string" &&

@@ -42,6 +42,7 @@ import {
   PRERENDER_REVALIDATE_HEADER,
 } from "./revalidation-request.js";
 import { buildPageCacheTags } from "./implicit-tags.js";
+import { nextDataRouteHandlerRequest } from "./pages-data-route.js";
 import { markRouteMissResponse } from "./route-miss-response.js";
 import { traceAppPageRender } from "./app-page-tracing.js";
 import { getRenderedConcreteUrlPathsForRoute } from "./pregenerated-concrete-paths.js";
@@ -427,13 +428,13 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
             buildPageCacheTags(props.cleanPathname, [], [...route.routeSegments], "route"),
           );
           const userlandRequest = requestWithoutRscCacheBustingSearchParam(request);
-          const routeHandlerRequest = isEdgeRouteHandler(route.routeHandler)
-            ? userlandRequest
-            : request;
+          const routeHandlerRuntime = isEdgeRouteHandler(route.routeHandler) ? "edge" : "node";
+          const routeHandlerRequest = routeHandlerRuntime === "edge" ? userlandRequest : request;
           const routeHandlerUrl = new URL(routeHandlerRequest.url);
-          const internalRscValues = isEdgeRouteHandler(route.routeHandler)
-            ? []
-            : routeHandlerUrl.searchParams.getAll(VINEXT_RSC_CACHE_BUSTING_SEARCH_PARAM);
+          const internalRscValues =
+            routeHandlerRuntime === "edge"
+              ? []
+              : routeHandlerUrl.searchParams.getAll(VINEXT_RSC_CACHE_BUSTING_SEARCH_PARAM);
           routeHandlerUrl.search = searchParams.toString();
           for (const internalRscValue of internalRscValues) {
             routeHandlerUrl.searchParams.append(
@@ -449,7 +450,15 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
               middlewareContext,
               params: route.isDynamic ? renderParams : null,
               renderNotFound,
-              request: cloneRequestWithUrl(routeHandlerRequest, routeHandlerUrl.toString()),
+              request:
+                props.pagesDataPathname === undefined
+                  ? cloneRequestWithUrl(routeHandlerRequest, routeHandlerUrl.toString())
+                  : nextDataRouteHandlerRequest(
+                      routeHandlerRequest,
+                      routeHandlerUrl,
+                      props.pagesDataPathname,
+                      routeHandlerRuntime,
+                    ),
               route,
               resumeRoutingAfterMiss,
               searchParams,
