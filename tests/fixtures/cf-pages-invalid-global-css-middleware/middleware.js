@@ -17,5 +17,10 @@ export function middleware(request) {
     ? NextResponse.next({ status: 201 })
     : NextResponse.next();
   response.headers.set("x-from-middleware", "1");
+  // A copy of vinext's internal compile-error marker, which must neither keep
+  // a page's status nor reach the response.
+  if (request.nextUrl.searchParams.has("marker-copy")) {
+    response.headers.set("x-vinext-pages-dev-compile-error", "1");
+  }
   return response;
 }

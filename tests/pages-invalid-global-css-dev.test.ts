@@ -942,6 +942,34 @@ export default function Home() {
     );
   }, 180_000);
 
+  // Next.js stops at the first fallback rewrite whose target is a page
+  // (resolve-routes.ts checks the filesystem), so that page's compilation
+  // failure answers, also when the `_error` that reports it returns
+  // `notFound`: the later fallback rewrite of /invalid doesn't render instead.
+  it("answers a fallback rewrite to a failing page with its error render", async () => {
+    await withCloudflareDevServer(
+      "cf-pages-invalid-global-css",
+      async (_root, baseUrl) => {
+        const direct = await fetchPage(baseUrl, "/invalid?error-not-found");
+        expect(direct.status).toBe(404);
+        const rewritten = await fetchPage(baseUrl, "/fallback-target?error-not-found");
+        expect(rewritten.status).toBe(404);
+        expect(rewritten.html).not.toContain("This page imports no global CSS.");
+      },
+      {
+        ...NEXT_CONFIG,
+        rewrites: async () => ({
+          beforeFiles: [],
+          afterFiles: [],
+          fallback: [
+            { source: "/fallback-target", destination: "/invalid" },
+            { source: "/invalid", destination: "/" },
+          ],
+        }),
+      },
+    );
+  }, 180_000);
+
   it("answers a middleware prefetch and keeps the empty favicon 404 past a fallback: false page", async () => {
     await withCloudflareDevServer(
       "cf-pages-invalid-global-css-middleware",
@@ -973,6 +1001,13 @@ export default function Home() {
           expect(renderedPage(body), pathname).toBe("/_error");
           expect(renderedErrorMessage(body), pathname).toContain("Location: components/theme.js");
         }
+
+        // A copy of the internal marker that middleware sets keeps neither
+        // the page's own status nor its place in the response.
+        const markerCopy = await fetch(`${baseUrl}/?marker-copy&middleware-status`);
+        expect(markerCopy.status).toBe(201);
+        expect(markerCopy.headers.get("x-vinext-pages-dev-compile-error")).toBeNull();
+        expect(await markerCopy.text()).toContain("This page imports no global CSS.");
 
         // The root catch-all rejects /favicon.ico, and routing finds nothing
         // else: `next dev` still answers the empty 404 without /404.

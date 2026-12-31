@@ -88,6 +88,7 @@ import {
 } from "./request-tracing.js";
 import {
   FLIGHT_HEADERS,
+  VINEXT_PAGES_DEV_COMPILE_ERROR_HEADER,
   VINEXT_PAGES_NO_FALLBACK_HEADER,
   VINEXT_PAGES_NOT_FOUND_RENDER_HEADER,
   VINEXT_PRERENDER_NOT_FOUND_HEADER,
@@ -1067,13 +1068,14 @@ export async function runPagesRequest(
       recordCacheability: deps.recordCacheability,
     });
   }
-  // Only the page handler's own `fallback: false` rejection and `notFound`
-  // 404 carry these internal markers; a copy middleware or config headers
-  // staged is dropped here, so it never reaches the page render or any
-  // response produced after this point (middleware's own terminal responses
-  // returned earlier).
+  // Only the page handler's own `fallback: false` rejection, `notFound` 404
+  // and development compile error carry these internal markers; a copy
+  // middleware or config headers staged is dropped here, so it never reaches
+  // the page render or any response produced after this point (middleware's
+  // own terminal responses returned earlier).
   delete middlewareHeaders[VINEXT_PAGES_NO_FALLBACK_HEADER];
   delete middlewareHeaders[VINEXT_PAGES_NOT_FOUND_RENDER_HEADER];
+  delete middlewareHeaders[VINEXT_PAGES_DEV_COMPILE_ERROR_HEADER];
 
   // Next.js proxies a next.config external rewrite without the config and
   // middleware headers it staged (resolve-routes returns no resHeaders for
@@ -1510,7 +1512,14 @@ export async function runPagesRequest(
           stagedHeaders,
         );
         matchedFallbackRewrite = true;
-        if (response.status !== 404 || response.headers.has(VINEXT_PAGES_NO_FALLBACK_HEADER)) {
+        // Development: a target page that fails to compile answers, even with
+        // a 404 (its `_error` returned `notFound`), as Next.js stops at the
+        // first fallback rewrite that resolves to a page.
+        if (
+          response.status !== 404 ||
+          response.headers.has(VINEXT_PAGES_NO_FALLBACK_HEADER) ||
+          response.headers.has(VINEXT_PAGES_DEV_COMPILE_ERROR_HEADER)
+        ) {
           break;
         }
       }

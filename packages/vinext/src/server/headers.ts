@@ -244,6 +244,7 @@ export const VINEXT_INTERNAL_RESPONSE_MARKERS: ReadonlySet<string> = new Set([
   VINEXT_PRERENDER_REWRITTEN_HEADER,
   VINEXT_ROUTE_HANDLER_CACHE_POLICY_HEADER,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+  VINEXT_PAGES_DEV_COMPILE_ERROR_HEADER,
 ]);
 
 /** Internal marker persisted only inside metadata-route APP_ROUTE cache values. */
