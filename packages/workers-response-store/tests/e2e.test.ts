@@ -83,6 +83,12 @@ beforeEach(async () => {
                 10058: "Reduce your concurrent request rate for the same object.",
               };
               let r2ErrorCode = 10058;
+              let errorLogs = [];
+              const logError = console.error.bind(console);
+              console.error = (...args) => {
+                errorLogs.push(args.join(" "));
+                logError(...args);
+              };
               const r2Error = () => new Error(\`put: \${R2_ERROR_MESSAGES[r2ErrorCode]} (\${r2ErrorCode})\`);
               let purgeMode;
               let metadataR2DelayMs = 0;
@@ -216,8 +222,12 @@ beforeEach(async () => {
                       new URL(request.url).searchParams.get("delay-first-ms") ?? 0,
                     );
                     edgeCalls = [];
+                    errorLogs = [];
                     r2Gets = 0;
                     return new Response("ok");
+                  }
+                  if (new URL(request.url).pathname === "/admin/error-logs") {
+                    return Response.json(errorLogs);
                   }
                   if (new URL(request.url).pathname === "/admin/edge-calls") {
                     return Response.json(edgeCalls);
@@ -3582,8 +3592,9 @@ test("a failed R2 purge remains queued and retryable after SQLite is tombstoned"
   assert.equal((await read("/retry-purge")).status, 404);
 });
 
-test("autonomous cleanup retains edge work when cache purge is unavailable", async () => {
+test("autonomous cleanup retains edge work when Workers Cache refuses its purge", async () => {
   await put("/alarm-purge", "old", { tags: ["alarm-purge"] });
+  await worker.fetch("https://user.test/admin/edge-purge?mode=rate");
   const stub = await metadataStub();
   const reserved = await stub.purgeMatching({ tags: ["alarm-purge"] });
   assert.equal(reserved.pendingTombstones, 1);
@@ -3614,6 +3625,51 @@ test("purge retains edge work when cache purge is unavailable", async () => {
 
   const stub = await metadataStub();
   await stub.markTombstonesEdgePurged(await stub.listPendingEdgePurges(2));
+});
+
+// Local `wrangler dev` has no `ctx.cache`, as here without an edge-purge mode: the alarm can't
+// send the queued edge work, so it keeps it queued and logs once, without retrying every minute.
+test("without ctx.cache the metadata alarm keeps queued edge work, logs once and doesn't retry", async () => {
+  await put("/no-edge-cache-purge", "v1", { tags: ["no-edge-cache"] });
+  await put("/no-edge-cache-batched", "v1", { tags: ["no-edge-cache-batched"] });
+  assert.deepEqual((await purge({ tags: ["no-edge-cache"] })).json, {
+    backingStoreUpdated: true,
+    edgePurgeAccepted: false,
+  });
+  assert.deepEqual(await batchedMutation("purge", { tags: ["no-edge-cache-batched"] }), {
+    backingStoreUpdated: true,
+    edgePurgeAccepted: true,
+  });
+  assert.equal(await metadataRowCount("pending_r2_tombstones"), 2);
+
+  const stub = await metadataStub();
+  await stub.deleteAlarmForTest();
+  const logsBefore = (await (await worker.fetch("https://user.test/admin/error-logs")).json())
+    .length;
+  await stub.runAlarmForTest();
+
+  const logs = (
+    (await (await worker.fetch("https://user.test/admin/error-logs")).json()) as string[]
+  ).slice(logsBefore);
+  assert.deepEqual(logs, [
+    JSON.stringify({
+      message: "Workers Response Store queued edge updates were not sent",
+      reason: "ctx.cache is absent",
+      pending: 2,
+    }),
+  ]);
+  assert.equal(await metadataRowCount("pending_r2_tombstones"), 2);
+  assert.equal((await stub.listPendingEdgePurges(400)).length, 2);
+  const alarm = await stub.getAlarmForTest();
+  assert.ok(alarm === null || alarm > Date.now() + 60_000, `alarm retries at ${alarm}`);
+  assert.equal((await read("/no-edge-cache-purge")).status, 404);
+  assert.equal((await read("/no-edge-cache-batched")).status, 404);
+
+  // The kept work is sent by a later run that can send it.
+  await worker.fetch("https://user.test/admin/edge-purge?mode=success");
+  await stub.runAlarmForTest();
+  assert.equal(await metadataRowCount("pending_r2_tombstones"), 0);
+  assert.deepEqual(await edgeCallSizes(), ["purge 2"]);
 });
 
 test("a broad purge only acknowledges tombstones in its snapshot", async () => {

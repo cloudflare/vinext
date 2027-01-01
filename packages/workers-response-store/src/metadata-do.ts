@@ -3,6 +3,7 @@ import { DurableObject } from "cloudflare:workers";
 import type {
   CandidateMetadata,
   PurgedEntry,
+  R2TombstoneEdgeFlush,
   RefreshCandidate,
   ResponseStoreInvalidateOptions,
   ResponseStoreRefreshOptions,
@@ -80,7 +81,7 @@ export type TombstoneDrainResult = {
 };
 
 type R2TombstoneEdgePurger = {
-  purgeR2TombstoneEdges(entries: PurgedEntry[]): Promise<PurgedEntry[]>;
+  flushR2TombstoneEdges(entries: PurgedEntry[]): Promise<R2TombstoneEdgeFlush>;
 };
 
 export type CacheMetadataStub = DurableObjectStub & {
@@ -911,17 +912,22 @@ export class CacheMetadata extends DurableObject<CacheMetadataEnv> {
         .map(pendingEntryFromRow),
     );
     const edgeEntries = edgeBatches.flat();
+    let edgeCacheUnavailable = false;
     if (edgeEntries.length) {
-      const accepted = await this.getR2TombstoneEdgePurger().purgeR2TombstoneEdges(edgeEntries);
+      const flush = await this.getR2TombstoneEdgePurger().flushR2TombstoneEdges(edgeEntries);
       // The retry sends only the requests that weren't accepted.
-      if (accepted.length) this.markTombstonesEdgePurged(accepted);
-      if (accepted.length < edgeEntries.length) {
+      if (flush.accepted.length) this.markTombstonesEdgePurged(flush.accepted);
+      // Without `ctx.cache` a retry within the minute can't send the work either, so it stays
+      // queued for the alarm's next run instead.
+      if (flush.edgeCacheUnavailable) edgeCacheUnavailable = true;
+      else if (flush.accepted.length < edgeEntries.length) {
         throw new Error("Workers Response Store cache purge is unavailable");
       }
     }
     if (
       drained.pending.length === PENDING_TOMBSTONE_FLUSH_LIMIT ||
-      edgeBatches.some((batch) => batch.length === PENDING_TOMBSTONE_FLUSH_LIMIT)
+      (!edgeCacheUnavailable &&
+        edgeBatches.some((batch) => batch.length === PENDING_TOMBSTONE_FLUSH_LIMIT))
     ) {
       // The backlog's rerun replaces any flush that work queued during this run scheduled.
       const scheduled = (await this.ctx.storage.getAlarm()) ?? Infinity;
@@ -933,11 +939,19 @@ export class CacheMetadata extends DurableObject<CacheMetadataEnv> {
       return { state: "backlog" };
     }
     if (backlog) await this.ctx.storage.delete(EDGE_FLUSH_BACKLOG_KEY);
+    // Edge work this run couldn't send for want of `ctx.cache` doesn't count: it waits for a later
+    // run, which reports it again.
     const queued =
       this.ctx.storage.sql
         .exec<{
           pending: number;
-        }>("SELECT EXISTS(SELECT 1 FROM pending_r2_tombstones) AS pending")
+        }>(
+          `SELECT EXISTS(SELECT 1 FROM pending_r2_tombstones
+          WHERE NOT (? AND r2_complete = 1 AND edge_purge_complete = 0
+            AND tombstone_sequence <= ?)) AS pending`,
+          Number(edgeCacheUnavailable),
+          queuedThrough,
+        )
         .one().pending === 1;
     return {
       state: queued ? "queued" : "none",
