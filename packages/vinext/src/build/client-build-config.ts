@@ -16,6 +16,7 @@ const ROUTE_OWNED_CLIENT_SHIMS = new Set([
   "compat-router",
   "dynamic",
   "dynamic-preload-chunks",
+  "dynamic-style-helpers",
   "form",
   "image",
   // Only image-props imports it. A group also takes in its modules'
@@ -41,6 +42,7 @@ const ROUTE_OWNED_CLIENT_SHIMS = new Set([
 const PAGE_OWNED_CLIENT_SHIMS = new Set([
   "dynamic",
   "dynamic-preload-chunks",
+  "dynamic-style-helpers",
   "form",
   "image",
   "image-config",

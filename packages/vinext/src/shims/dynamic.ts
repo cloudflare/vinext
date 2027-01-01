@@ -24,6 +24,11 @@
 import React, { type ComponentType } from "react";
 import { useIsAppRouterTree } from "./app-router-tree-context.js";
 import { DynamicPreloadChunks } from "./dynamic-preload-chunks.js";
+import {
+  cleanupInlineCssDuplicateLinks,
+  resolveDynamicSharedStyleHrefs,
+  resolveDynamicStyleHrefs,
+} from "./dynamic-style-helpers.js";
 import type {
   DynamicOptions,
   DynamicOptionsLoadingProps,
@@ -223,10 +228,11 @@ const getClientSnapshot = () => true;
 const getServerSnapshot = () => false;
 
 /**
- * The element tree around an SSR-enabled dynamic() component. The client
- * renders empty slots where the server renders the preload chunks, so both
- * sides render the same shape and useId values inside the dynamic component
- * match on hydration.
+ * The element tree around an SSR-enabled dynamic() component. `stylePreloads`
+ * renders `DynamicPreloadChunks` (`assets: "styles"`) on both server and
+ * client (returning `null` on Pages Router clients), while `scriptPreloads` is
+ * server-only (an empty slot on the client), so both sides keep the same tree
+ * shape and `useId` values inside the dynamic component match on hydration.
  *
  * Match Next.js App Router Loadable: the component only gets a Suspense
  * boundary when it has a `loading` component. Without one, the lazy component
@@ -251,26 +257,30 @@ function createDynamicBoundary(
   fallback: React.ReactNode,
   content: React.ReactNode,
   preloadModuleIds: readonly string[] | undefined,
+  preloadCss: readonly string[] | undefined,
+  preloadSharedCss: readonly string[] | undefined,
   hasBoundary: boolean,
 ): React.ReactElement {
-  const preloadChunks = (assets: "styles" | "scripts") =>
-    isServer
-      ? React.createElement(DynamicPreloadChunks, { moduleIds: preloadModuleIds, assets })
-      : null;
+  const stylePreloads = React.createElement(DynamicPreloadChunks, {
+    moduleIds: preloadModuleIds,
+    css: preloadCss,
+    sharedCss: preloadSharedCss,
+    assets: "styles",
+  });
+  const scriptPreloads = isServer
+    ? React.createElement(DynamicPreloadChunks, {
+        moduleIds: preloadModuleIds,
+        assets: "scripts",
+      })
+    : null;
   if (!hasBoundary) {
-    return React.createElement(
-      React.Fragment,
-      null,
-      preloadChunks("styles"),
-      content,
-      preloadChunks("scripts"),
-    );
+    return React.createElement(React.Fragment, null, stylePreloads, content, scriptPreloads);
   }
   return React.createElement(
     React.Fragment,
     null,
-    preloadChunks("styles"),
-    React.createElement(React.Suspense, { fallback }, preloadChunks("scripts"), content),
+    stylePreloads,
+    React.createElement(React.Suspense, { fallback }, scriptPreloads, content),
   );
 }
 
@@ -300,14 +310,29 @@ function dynamic<P = {}>(
   const loader = dynamicLoader ? normalizeLoader(dynamicLoader) : () => Promise.resolve(() => null);
   // vinext's transform emits the already-resolved module id array, while
   // Next's public type also permits the legacy modules() loader map.
-  const generatedModules = (
-    loadableGenerated as unknown as { modules?: VinextLoadableModules } | undefined
-  )?.modules;
+  const loadableMeta = loadableGenerated as unknown as
+    | {
+        modules?: VinextLoadableModules;
+        css?: readonly string[];
+        sharedCss?: readonly string[];
+      }
+    | undefined;
+  const generatedModules = loadableMeta?.modules;
+  const preloadCss = loadableMeta?.css;
+  const preloadSharedCss = loadableMeta?.sharedCss;
   const optionModules = (normalizedOptions as unknown as { modules?: VinextLoadableModules })
     .modules;
   const configuredModules = generatedModules ?? optionModules;
   const preloadModuleIds =
     typeof configuredModules === "function" ? Object.keys(configuredModules()) : configuredModules;
+
+  const clientLoader: LoaderFn<P> = isServer
+    ? loader
+    : () =>
+        Promise.resolve(loader()).finally(() => {
+          const hrefs = resolveDynamicStyleHrefs(preloadModuleIds, preloadCss);
+          cleanupInlineCssDuplicateLinks(hrefs);
+        });
 
   // ssr: false — render nothing on the server, lazy-load on client
   if (!ssr) {
@@ -327,7 +352,7 @@ function dynamic<P = {}>(
       return SSRFalse;
     }
 
-    const InitialLazyComponent = createLazyComponent(loader);
+    const InitialLazyComponent = createLazyComponent(clientLoader);
 
     const ClientSSRFalse = (props: P) => {
       const isAppRouterTree = useIsAppRouterTree();
@@ -343,7 +368,7 @@ function dynamic<P = {}>(
         getServerSnapshot,
       );
       const { LazyComponent, retry, retryKey } = useRetryableLazyComponent(
-        loader,
+        clientLoader,
         InitialLazyComponent,
       );
 
@@ -356,6 +381,12 @@ function dynamic<P = {}>(
       const fallback = LoadingComponent
         ? React.createElement(LoadingComponent, createDynamicLoadingProps({ retry }))
         : null;
+      const stylePreloads = React.createElement(DynamicPreloadChunks, {
+        moduleIds: preloadModuleIds,
+        css: preloadCss,
+        sharedCss: preloadSharedCss,
+        assets: "styles",
+      });
       const lazyElement = createElementWithProps(LazyComponent, props);
       let content: React.ReactNode = lazyElement;
       if (LoadingComponent && !isAppRouterTree) {
@@ -368,7 +399,12 @@ function dynamic<P = {}>(
           );
         }
       }
-      return React.createElement(React.Suspense, { fallback }, content);
+      return React.createElement(
+        React.Fragment,
+        null,
+        stylePreloads,
+        React.createElement(React.Suspense, { fallback }, content),
+      );
     };
 
     ClientSSRFalse.displayName = "DynamicClientSSRFalse";
@@ -423,10 +459,23 @@ function dynamic<P = {}>(
           );
         }
       }
+      const resolvedPreloadCss =
+        preloadCss && preloadCss.length > 0
+          ? preloadCss
+          : (() => {
+              const hrefs = resolveDynamicStyleHrefs(preloadModuleIds);
+              return hrefs.length > 0 ? hrefs : undefined;
+            })();
+      const resolvedPreloadSharedCss = resolveDynamicSharedStyleHrefs(
+        resolvedPreloadCss,
+        preloadSharedCss,
+      );
       return createDynamicBoundary(
         fallback,
         content,
         preloadModuleIds,
+        resolvedPreloadCss,
+        resolvedPreloadSharedCss,
         LoadingComponent != null || !isAppRouterTree,
       );
     };
@@ -435,11 +484,11 @@ function dynamic<P = {}>(
     return ServerDynamic;
   }
 
-  const InitialLazyComponent = createLazyComponent(loader);
+  const InitialLazyComponent = createLazyComponent(clientLoader);
 
   const ClientDynamic = (props: P) => {
     const { LazyComponent, retry, retryKey } = useRetryableLazyComponent(
-      loader,
+      clientLoader,
       InitialLazyComponent,
     );
     const isAppRouterTree = useIsAppRouterTree();
@@ -462,6 +511,8 @@ function dynamic<P = {}>(
       fallback,
       content,
       preloadModuleIds,
+      preloadCss,
+      preloadSharedCss,
       LoadingComponent != null || !isAppRouterTree,
     );
   };

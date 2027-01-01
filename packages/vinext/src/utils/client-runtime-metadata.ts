@@ -39,6 +39,7 @@ type ClientRuntimeMetadata = {
   cssGraph?: Record<string, { imports?: string[]; css?: string[] }>;
   lazyChunks?: string[];
   dynamicPreloads?: Record<string, string[]>;
+  crossEnvCssAssets?: string[];
   sharedChunks?: string[];
   subresourceIntegrity?: SubresourceIntegrityManifest;
 };
@@ -213,6 +214,10 @@ export function computeClientRuntimeMetadata(opts: {
     const url = manifestFileWithAssetPrefix(file, opts.assetBase, opts.assetPrefix);
     return isAbsoluteAssetPrefix(opts.assetPrefix) ? url : "/" + url;
   };
+  const appStylesheetUrl = (file: string): string => {
+    const url = appAssetUrl(file);
+    return opts.deploymentId ? appendDeploymentIdQuery(url, opts.deploymentId) : url;
+  };
   // Hydration needs them, so they don't depend on Vite's build manifest.
   const referenceChunks = clientEntryManifest?.appClientReferenceChunks;
   if (referenceChunks) {
@@ -224,15 +229,19 @@ export function computeClientRuntimeMetadata(opts: {
         // The server links a stylesheet with the deployment query, and the
         // loader only skips one whose `<link>` has the same href. Its chunks
         // stay unversioned for their module identity.
-        css: module.css.map((file) => {
-          const url = appAssetUrl(file);
-          return opts.deploymentId ? appendDeploymentIdQuery(url, opts.deploymentId) : url;
-        }),
+        css: module.css.map(appStylesheetUrl),
+        ...(module.sharedCss && module.sharedCss.length > 0
+          ? { sharedCss: module.sharedCss.map(appStylesheetUrl) }
+          : {}),
         ...(module.host
           ? { host: { file: appAssetUrl(module.host.file), index: module.host.index } }
           : {}),
       })),
     };
+  }
+  const crossEnvCssAssets = clientEntryManifest?.crossEnvCssAssets;
+  if (crossEnvCssAssets && crossEnvCssAssets.length > 0) {
+    metadata.crossEnvCssAssets = crossEnvCssAssets.map(appStylesheetUrl);
   }
 
   if (!buildManifest) return metadata;

@@ -82,6 +82,7 @@ export default {
         // Runtime helpers imported by generated virtual entries. The imports
         // are emitted as strings, so knip cannot trace them statically.
         "src/client/canonical-location.ts",
+        "src/client/dev-css-update.ts",
         "src/client/react-instance-bootstrap.ts",
         "src/client/route-announcer.ts",
         "src/server/app-middleware.ts",

@@ -47,6 +47,7 @@ export function collectClientReferenceChunks(
   appBrowserEntry: Rollup.OutputChunk | undefined,
   modulePreload?: ResolvedConfig["build"]["modulePreload"],
   sharedRouteReferences?: SharedRouteClientReferences,
+  crossEnvCssAssets?: ReadonlySet<string>,
 ): ClientReferenceChunks | undefined {
   const chunks = new Map<string, Rollup.OutputChunk>();
   let host: Rollup.OutputChunk | undefined;
@@ -130,6 +131,10 @@ export function collectClientReferenceChunks(
     // decodes. The loader imports the chunk once its stylesheets load, so
     // preloading it only helps while it waits for them.
     const notEager = (file: string) => !eager.has(file);
+    const sharedStylesheets =
+      crossEnvCssAssets && crossEnvCssAssets.size > 0
+        ? stylesheets.filter((file) => crossEnvCssAssets.has(file))
+        : [];
     if (keys.length > 0) {
       const index =
         result.modules.push({
@@ -138,6 +143,7 @@ export function collectClientReferenceChunks(
             (file) => notEager(file) && (file !== chunk.fileName || stylesheets.length > 0),
           ),
           css: stylesheets,
+          ...(sharedStylesheets.length > 0 ? { sharedCss: sharedStylesheets } : {}),
         }) - 1;
       for (const key of keys) result.references[key] = index;
     }
@@ -160,6 +166,7 @@ export function collectClientReferenceChunks(
           file: chunk.fileName,
           imports: hostedPreloads,
           css: stylesheets,
+          ...(sharedStylesheets.length > 0 ? { sharedCss: sharedStylesheets } : {}),
           host: { file: host!.fileName, index: hostIndex },
         }) - 1;
       for (const key of hostedKeys) result.references[key] = index;
@@ -184,7 +191,13 @@ export function collectClientReferenceChunks(
       if (carrier && !merged.has(carrier)) merged.set(carrier, css);
     });
   }
-  for (const [module, css] of merged) module.css = css;
+  for (const [module, css] of merged) {
+    module.css = css;
+    if (crossEnvCssAssets && crossEnvCssAssets.size > 0) {
+      const mergedShared = css.filter((file) => crossEnvCssAssets.has(file));
+      if (mergedShared.length > 0) module.sharedCss = mergedShared;
+    }
+  }
   return result.modules.length > 0 ? result : undefined;
 }
 

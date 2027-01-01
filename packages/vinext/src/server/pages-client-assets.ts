@@ -18,6 +18,12 @@ export type PagesClientAssets = {
   cssGraph?: Record<string, { imports?: string[]; css?: string[] }>;
   lazyChunks?: string[];
   dynamicPreloads?: Record<string, string[]>;
+  /**
+   * Cross-environment shared CSS asset URLs (`scanRscCssIds ∩ scanSsrCssIds`)
+   * from the client build, used by SSR `DynamicPreloadChunks` to assign
+   * `vite-rsc/importer-resources` precedence.
+   */
+  crossEnvCssAssets?: string[];
   /** next.config crossOrigin, defaulting to anonymous for Vite's CORS-fetched assets. */
   crossOrigin?: AssetCrossOrigin;
   /** Client bundle files outside `_next/static`, as URL pathnames. */

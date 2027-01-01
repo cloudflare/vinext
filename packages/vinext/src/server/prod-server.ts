@@ -669,6 +669,7 @@ function installClientBuildManifestGlobals(
     appRouteManifestModule: metadata.appRouteManifestModule,
     lazyChunks: metadata.lazyChunks,
     dynamicPreloads: metadata.dynamicPreloads,
+    crossEnvCssAssets: metadata.crossEnvCssAssets,
     crossOrigin,
   });
 }
@@ -2273,6 +2274,7 @@ function installPagesClientAssets(options: {
     cssGraph: metadata.cssGraph,
     lazyChunks: metadata.lazyChunks,
     dynamicPreloads: metadata.dynamicPreloads,
+    crossEnvCssAssets: metadata.crossEnvCssAssets,
     crossOrigin: options.crossOrigin,
   });
 
