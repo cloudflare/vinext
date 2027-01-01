@@ -419,9 +419,12 @@ export async function renderWithPrerenderRetry<T>(options: {
   const stopWatchingLiveReads = keepAttemptOnLiveRequestRead(attempt, keepOnDynamicStore);
   // A consumed fetch with no cache config is recorded as uncached rather than
   // marked dynamic. Next.js leaves it hanging in the prospective pass, so an
-  // App Route's attempt that made one is kept too.
+  // App Route's attempt that made one is kept too. The request records each
+  // URL once, so the attempt records into a set of its own: a URL an earlier
+  // phase of the request (such as middleware) fetched still counts.
   const requestContext = options.keepOnDynamicUsage === true ? getRequestContext() : undefined;
-  const uncachedFetchesBefore = requestContext?.uncachedFetchUrls.size ?? 0;
+  const requestUncachedFetches = requestContext?.uncachedFetchUrls;
+  if (requestContext) requestContext.uncachedFetchUrls = new Set<string>();
   const attemptRun = runWithDetachableRequestContext(
     async (): Promise<{ value: T } | { error: unknown }> => {
       try {
@@ -440,8 +443,12 @@ export async function renderWithPrerenderRetry<T>(options: {
   if (
     ("value" in result && !attempt.hasRenderError) ||
     isAttemptKept(attempt, keepOnDynamicStore) ||
-    (requestContext !== undefined && requestContext.uncachedFetchUrls.size > uncachedFetchesBefore)
+    (requestContext !== undefined && requestContext.uncachedFetchUrls.size > 0)
   ) {
+    // The kept attempt's set stays the request's, with what it had before.
+    if (requestContext && requestUncachedFetches) {
+      for (const url of requestUncachedFetches) requestContext.uncachedFetchUrls.add(url);
+    }
     keepAttempt(attempt);
     if ("error" in result) throw result.error;
     return result.value;
@@ -452,6 +459,11 @@ export async function renderWithPrerenderRetry<T>(options: {
   // read, so its later work never gets request data for the next call to
   // return.
   attemptRun.detach(discardedAttemptDetachOptions(keepOnDynamicStore));
+  // The discarded attempt recorded no uncached fetch, and what its later work
+  // records goes to its detached copy.
+  if (requestContext && requestUncachedFetches) {
+    requestContext.uncachedFetchUrls = requestUncachedFetches;
+  }
   discardAttempt(attempt, options.routePattern, "error" in result ? result : undefined);
   await waitForAttemptCacheReads(work.cacheReads);
   work.detached = true;

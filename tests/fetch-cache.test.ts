@@ -3525,6 +3525,46 @@ describe("fetch cache shim", () => {
       expect(peekUncachedFetchObservation()).toBe(false);
     });
 
+    it("keeps an App Route attempt that fetched with no cache config a URL the request already fetched", async () => {
+      // An earlier phase of the request, such as middleware, fetched the same
+      // URL. Next.js leaves the attempt's own fetch hanging in the prospective
+      // pass, so the attempt is kept, and a second call never returns what the
+      // first one saved as static (`prerenderToResponse` in
+      // route-modules/app-route/module.ts).
+      const { renderWithPrerenderRetry } =
+        await import("../packages/vinext/src/server/app-page-prerender-retry.js");
+      const url = "https://api.example.com/no-cache-config-seen";
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        await runWithRequestContext(createRequestContext(), async () => {
+          await (await fetch(url)).text();
+          expect(peekUncachedFetchObservation()).toBe(true);
+
+          let calls = 0;
+          const attempt = renderWithPrerenderRetry({
+            keepOnDynamicUsage: true,
+            async render() {
+              calls += 1;
+              if (calls === 1) {
+                await (await fetch(url)).text();
+                throw new Error("BOOM (first call)");
+              }
+              return "second call";
+            },
+            resetRenderState() {},
+            routePattern: "/api/seen",
+          });
+
+          await expect(attempt).rejects.toThrow("BOOM (first call)");
+          expect(calls).toBe(1);
+          // The request still records what its earlier phase fetched.
+          expect(consumeDynamicFetchObservations()).toEqual([url]);
+        });
+      } finally {
+        consoleError.mockRestore();
+      }
+    });
+
     it("records a fetch with no cache config as uncached only once its promise is consumed", async () => {
       // With cacheComponents, Next.js returns a hanging promise for this fetch
       // in a prerender (`makeDynamicHangingPromise` in patch-fetch.ts), so a
