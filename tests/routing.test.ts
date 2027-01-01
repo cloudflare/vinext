@@ -2200,6 +2200,26 @@ describe("matchAppRoute - URL matching", () => {
     expect(membersRoute!.layouts).toEqual(dashboardRoute!.layouts);
   });
 
+  // The page and the slot-only URL must share the layout's children slot, so
+  // a soft navigation between them can keep the page in that slot.
+  it("binds a layout's own page to the children slot its slot-only URLs leave unmatched", async () => {
+    invalidateAppRouteCache();
+    const routes = await appRouter(APP_FIXTURE_DIR);
+    const pageRoute = routes.find((r) => r.pattern === "/slot-subpage-children");
+    const drawerRoute = routes.find((r) => r.pattern === "/slot-subpage-children/drawer");
+
+    expect(pageRoute?.childrenSlot).toEqual({
+      id: "slot:children:/slot-subpage-children",
+      ownerTreePath: "/slot-subpage-children",
+      state: "active",
+    });
+    expect(drawerRoute?.childrenSlot).toMatchObject({
+      id: "slot:children:/slot-subpage-children",
+      state: "unmatched",
+      synthetic: true,
+    });
+  });
+
   it("discovers layout routes whose own content is parallel slot pages", async () => {
     await withTempDir("vinext-app-layout-parallel-slot-route-", async (tmpDir) => {
       const appDir = path.join(tmpDir, "app");
