@@ -1872,10 +1872,13 @@ export class CacheMetadata extends DurableObject<CacheMetadataEnv> {
           !tombstoned &&
           currentRevision !== undefined &&
           currentRevision >= stale.sourceRevision;
-        // A source R2 cannot copy is tombstoned too.
+        // A malformed source is tombstoned instead; a transient R2 error is retried.
         const copy =
           restale && object
-            ? await staleCopy(object, entry.revision, stale).catch(() => null)
+            ? await staleCopy(object, entry.revision, stale).catch((error: unknown) => {
+                if (isRetryableR2Error(error)) throw error;
+                return null;
+              })
             : null;
         if (object && !copy && !object.body.locked) await object.body.cancel();
 
