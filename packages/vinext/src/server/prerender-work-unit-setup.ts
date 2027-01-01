@@ -290,8 +290,37 @@ async function runWithPrerenderWorkUnitOwner(
       inputReadyListeners.push(resolve);
       if (pendingLookups === 0) checkInputReady();
     });
+  // Ported from Next.js: the final prerender runs in sequential tasks, and one
+  // still pending in the last "we have blocked for longer than a Task and we
+  // assume there is something unfinished" (`prerenderToStream` in
+  // app-render.tsx). The check's timer is queued before the render starts any
+  // timer of its own, so work that waits on a timer is unfinished by then,
+  // while work on microtasks and React's immediates is not.
+  const boundPrerenderToTask = (finished: Promise<unknown>) => {
+    let isFinished = false;
+    const markFinished = () => void (isFinished = true);
+    const timer = setTimeout(() => {
+      void (async () => {
+        if (isFinished) return;
+        // Cache work under way finishes first, then the work it resumes gets
+        // a task, as after Next.js's `cacheSignal.cacheReady()`.
+        if (pendingReads.size > 0) {
+          while (pendingReads.size > 0) await Promise.all(pendingReads);
+          await waitForImmediateThenTimer();
+          if (isFinished) return;
+        }
+        signalBailout("work that outlasts a task");
+      })();
+    }, 0);
+    const clear = () => {
+      markFinished();
+      clearTimeout(timer);
+    };
+    void finished.then(clear, clear);
+  };
   const store = {
     type: "prerender" as const,
+    boundPrerenderToTask,
     renderSignal: controller.signal,
     route,
     signalPrerenderBailout: signalBailout,

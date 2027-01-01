@@ -85,6 +85,12 @@ export type PrerenderStore = {
    * after a microtask and a tick, like Next.js's `cacheSignal.inputReady()`.
    */
   readonly prerenderCacheInputReady?: () => Promise<void>;
+  /**
+   * Ends the prerender as dynamic unless `finished` settles within the first
+   * task, once the cache work under way is done, like Next.js, which aborts a
+   * prerender still pending after a task and leaves the rest to request time.
+   */
+  readonly boundPrerenderToTask?: (finished: Promise<unknown>) => void;
 };
 
 export type CacheStore = {
