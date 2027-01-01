@@ -324,11 +324,14 @@ export async function renderAppPagePrerenderWithRetry(
   let result: PrerenderAttemptResult;
   // The attempt reads and writes the request's state until it is discarded.
   let detachAttempt: (options?: DetachRequestContextOptions) => void = () => {};
+  let readAttemptUncachedFetches: () => readonly string[] = () => [];
   try {
-    const attemptRun = runWithDetachableRequestContext(() =>
-      runWithPrerenderAttemptErrors(attempt, () => readAttempt(store, options.render, work)),
+    const attemptRun = runWithDetachableRequestContext(
+      () => runWithPrerenderAttemptErrors(attempt, () => readAttempt(store, options.render, work)),
+      { ownUncachedFetchUrls: true },
     );
     detachAttempt = attemptRun.detach;
+    readAttemptUncachedFetches = attemptRun.uncachedFetchUrls;
     result = await attemptRun.result;
   } catch (error) {
     restoreMarker();
@@ -345,7 +348,9 @@ export async function renderAppPagePrerenderWithRetry(
   // Next.js ignores a prospective render's rejected result.
   const failure =
     result.kind === "error" ? result : result.kind === "response" ? result.bodyError : undefined;
+  const attemptUncachedFetches = readAttemptUncachedFetches();
   if ((!attempt.hasRenderError && !failure) || isAttemptKept(attempt, store)) {
+    recordAttemptUncachedFetches(attemptUncachedFetches);
     // What the attempt reports from here on, such as a sibling's error after
     // a request API read ended it, is logged and reported at once.
     keepAttempt(attempt);
@@ -372,7 +377,25 @@ export async function renderAppPagePrerenderWithRetry(
   // Its `"use cache"` calls from here on stay apart from the next render's.
   work.detached = true;
   options.resetRenderState();
+  // Next.js leaves a fetch with no cache config hanging in the prospective
+  // render, so the page can't return its value as static: the next render
+  // counts the attempt's such fetches as its own, whatever it fetches itself.
+  recordAttemptUncachedFetches(attemptUncachedFetches);
   return options.render();
+}
+
+/**
+ * Records the fetches with no cache config an attempt consumed as the
+ * request's. An attempt records them in a set of its own
+ * (`ownUncachedFetchUrls`): the request records each URL once, so a URL an
+ * earlier phase of the request, such as middleware, fetched wouldn't show the
+ * attempt's fetch, and work the request runs beside the attempt, such as
+ * middleware's `waitUntil` work, would count as the attempt's.
+ */
+function recordAttemptUncachedFetches(urls: readonly string[]): void {
+  if (urls.length === 0) return;
+  const requestUncachedFetches = getRequestContext().uncachedFetchUrls;
+  for (const url of urls) requestUncachedFetches.add(url);
 }
 
 /**
@@ -419,12 +442,8 @@ export async function renderWithPrerenderRetry<T>(options: {
   const stopWatchingLiveReads = keepAttemptOnLiveRequestRead(attempt, keepOnDynamicStore);
   // A consumed fetch with no cache config is recorded as uncached rather than
   // marked dynamic. Next.js leaves it hanging in the prospective pass, so an
-  // App Route's attempt that made one is kept too. The request records each
-  // URL once, so the attempt records into a set of its own: a URL an earlier
-  // phase of the request (such as middleware) fetched still counts.
-  const requestContext = options.keepOnDynamicUsage === true ? getRequestContext() : undefined;
-  const requestUncachedFetches = requestContext?.uncachedFetchUrls;
-  if (requestContext) requestContext.uncachedFetchUrls = new Set<string>();
+  // App Route's attempt that made one is kept too. The attempt records its
+  // own (see `recordAttemptUncachedFetches`).
   const attemptRun = runWithDetachableRequestContext(
     async (): Promise<{ value: T } | { error: unknown }> => {
       try {
@@ -433,6 +452,7 @@ export async function renderWithPrerenderRetry<T>(options: {
         return { error };
       }
     },
+    { ownUncachedFetchUrls: options.keepOnDynamicUsage === true },
   );
   let result: { value: T } | { error: unknown };
   try {
@@ -440,15 +460,13 @@ export async function renderWithPrerenderRetry<T>(options: {
   } finally {
     stopWatchingLiveReads();
   }
+  const attemptUncachedFetches = attemptRun.uncachedFetchUrls();
   if (
     ("value" in result && !attempt.hasRenderError) ||
     isAttemptKept(attempt, keepOnDynamicStore) ||
-    (requestContext !== undefined && requestContext.uncachedFetchUrls.size > 0)
+    attemptUncachedFetches.length > 0
   ) {
-    // The kept attempt's set stays the request's, with what it had before.
-    if (requestContext && requestUncachedFetches) {
-      for (const url of requestUncachedFetches) requestContext.uncachedFetchUrls.add(url);
-    }
+    recordAttemptUncachedFetches(attemptUncachedFetches);
     keepAttempt(attempt);
     if ("error" in result) throw result.error;
     return result.value;
@@ -459,11 +477,6 @@ export async function renderWithPrerenderRetry<T>(options: {
   // read, so its later work never gets request data for the next call to
   // return.
   attemptRun.detach(discardedAttemptDetachOptions(keepOnDynamicStore));
-  // The discarded attempt recorded no uncached fetch, and what its later work
-  // records goes to its detached copy.
-  if (requestContext && requestUncachedFetches) {
-    requestContext.uncachedFetchUrls = requestUncachedFetches;
-  }
   discardAttempt(attempt, options.routePattern, "error" in result ? result : undefined);
   await waitForAttemptCacheReads(work.cacheReads);
   work.detached = true;

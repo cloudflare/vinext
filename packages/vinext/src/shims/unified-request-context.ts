@@ -580,6 +580,16 @@ const _detachedFields = [
 ] as const satisfies readonly (keyof UnifiedRequestContext)[];
 
 /** @internal */
+export type DetachableRequestContextOptions = {
+  /**
+   * Gives the context a record of its own of the fetches with no cache config
+   * it consumes, while it reads and writes the current one. Work the request
+   * runs beside it, and what the request recorded before, stay out of it.
+   */
+  ownUncachedFetchUrls?: boolean;
+};
+
+/** @internal */
 export type DetachRequestContextOptions = {
   /** Hides the request from the detached work, which stays in this draft mode. */
   hideRequest?: { draftModeEnabled: boolean };
@@ -602,27 +612,53 @@ export type DetachRequestContextOptions = {
  *
  * @internal
  */
-export function runWithDetachableRequestContext<T>(fn: () => T): {
+export function runWithDetachableRequestContext<T>(
+  fn: () => T,
+  contextOptions?: DetachableRequestContextOptions,
+): {
   result: T;
   detach: (options?: DetachRequestContextOptions) => void;
+  /**
+   * With `ownUncachedFetchUrls`, the URLs it has recorded so far, including
+   * observations consumed since.
+   */
+  uncachedFetchUrls: () => readonly string[];
 } {
   const parentCtx = _als.getStore();
-  if (!parentCtx) return { result: fn(), detach() {} };
+  if (!parentCtx) return { result: fn(), detach() {}, uncachedFetchUrls: () => [] };
   ensureRenderDynamicLatch(parentCtx);
   let target: UnifiedRequestContext = parentCtx;
   const outer = _detachableScopes.get(parentCtx)?.detachments ?? [];
   const detachment: RequestContextDetachment = { detached: null, replaced: null };
+  // Until it is detached, when the detached copy has a copy of its own.
+  let ownUncachedFetchUrls =
+    contextOptions?.ownUncachedFetchUrls === true ? new Set<string>() : undefined;
+  // Every set it had: consuming the observations, as a page render does,
+  // replaces the set, and what it recorded before still counts.
+  const ownUncachedFetchUrlSets = ownUncachedFetchUrls ? [ownUncachedFetchUrls] : [];
+  const isOwn = (key: string | symbol) =>
+    key === "uncachedFetchUrls" && ownUncachedFetchUrls !== undefined && target === parentCtx;
   const ctx = new Proxy(parentCtx, {
-    get: (_parent, key) => followDetachedReference(Reflect.get(target, key), outer),
-    set: (_parent, key, value) => Reflect.set(target, key, value),
+    get: (_parent, key) =>
+      isOwn(key) ? ownUncachedFetchUrls : followDetachedReference(Reflect.get(target, key), outer),
+    set: (_parent, key, value) => {
+      if (!isOwn(key)) return Reflect.set(target, key, value);
+      ownUncachedFetchUrls = value as Set<string>;
+      ownUncachedFetchUrlSets.push(ownUncachedFetchUrls);
+      return true;
+    },
     has: (_parent, key) => Reflect.has(target, key),
     deleteProperty: (_parent, key) => Reflect.deleteProperty(target, key),
     defineProperty: (_parent, key, descriptor) => Reflect.defineProperty(target, key, descriptor),
     ownKeys: () => Reflect.ownKeys(target),
-    getOwnPropertyDescriptor: (_parent, key) => Reflect.getOwnPropertyDescriptor(target, key),
+    getOwnPropertyDescriptor: (_parent, key) => {
+      const descriptor = Reflect.getOwnPropertyDescriptor(target, key);
+      return descriptor && isOwn(key) ? { ...descriptor, value: ownUncachedFetchUrls } : descriptor;
+    },
   });
   const detach = (options?: DetachRequestContextOptions) => {
     if (target !== parentCtx) return;
+    const attemptUncachedFetchUrls = ownUncachedFetchUrls ?? parentCtx.uncachedFetchUrls;
     const hideRequest = options?.hideRequest;
     const detached: UnifiedRequestContext = {
       ...parentCtx,
@@ -643,7 +679,7 @@ export function runWithDetachableRequestContext<T>(fn: () => T): {
         : {}),
       currentRequestTags: [...parentCtx.currentRequestTags],
       dynamicFetchUrls: new Set(parentCtx.dynamicFetchUrls),
-      uncachedFetchUrls: new Set(parentCtx.uncachedFetchUrls),
+      uncachedFetchUrls: new Set(attemptUncachedFetchUrls),
       renderRequestApiUsage: new Set(parentCtx.renderRequestApiUsage),
       renderDynamicLatch: { dynamic: parentCtx.dynamicUsageDetected, listeners: new Set() },
       pendingSetCookies: [...parentCtx.pendingSetCookies],
@@ -653,7 +689,8 @@ export function runWithDetachableRequestContext<T>(fn: () => T): {
     };
     const replaced = new Map<unknown, unknown>();
     for (const field of _detachedFields) {
-      const original: unknown = parentCtx[field];
+      const original: unknown =
+        field === "uncachedFetchUrls" ? attemptUncachedFetchUrls : parentCtx[field];
       if (typeof original === "object" && original !== null && original !== detached[field]) {
         replaced.set(original, detached[field]);
       }
@@ -663,7 +700,11 @@ export function runWithDetachableRequestContext<T>(fn: () => T): {
     target = detached;
   };
   _detachableScopes.set(ctx, { detachments: [detachment, ...outer], inherited: null });
-  return { result: _als.run(ctx, fn), detach };
+  return {
+    result: _als.run(ctx, fn),
+    detach,
+    uncachedFetchUrls: () => [...new Set(ownUncachedFetchUrlSets.flatMap((urls) => [...urls]))],
+  };
 }
 
 /**
