@@ -276,6 +276,7 @@ import {
   type VisitedResponseCacheCandidateFacts,
 } from "./navigation-planner.js";
 import { hasServerActions, loadServerActionClient } from "virtual:vinext-app-capabilities";
+import { loadServerActionClientOrReload } from "./app-browser-action-client-loader.js";
 
 const HAS_CLIENT_REWRITES = process.env.__VINEXT_HAS_CLIENT_REWRITES !== "false";
 
@@ -2195,7 +2196,15 @@ function registerServerActionCallback(): void {
             serverActionQueue.scheduleRefresh();
           }
         };
-        return loadServerActionClient!().then(({ invokeClientServerAction }) =>
+        return loadServerActionClientOrReload(loadServerActionClient!, () => {
+          // A newer navigation owns the document: don't take it back to the
+          // page this action started from.
+          if (queue.isDiscarded()) return;
+          // Assigning the current URL with its hash only scrolls.
+          const url = new URL(actionInitiation.href, window.location.href);
+          url.hash = "";
+          browserNavigationController.performHardNavigation(url.href);
+        }).then(({ invokeClientServerAction }) =>
           invokeClientServerAction(id, args, actionInitiation, {
             basePath: __basePath,
             clearClientNavigationCaches,
