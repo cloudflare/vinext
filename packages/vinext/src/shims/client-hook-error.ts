@@ -14,15 +14,11 @@ export function buildClientHookErrorMessage(hookName: string): string {
   );
 }
 
-export function throwClientHookError(hookName: string): never {
-  throw new Error(buildClientHookErrorMessage(hookName));
-}
-
-// React client-only hooks that are absent from the `react-server` export
-// condition. When called in a Server Component they produce a TypeError like
-// "useState is not a function".
+// Client-only hooks that are absent from the `react-server` export condition of
+// `react` and of `next/navigation` (navigation.react-server). When called in a
+// Server Component they produce a TypeError like "useState is not a function".
 const clientHookPattern =
-  /\b(useState|useEffect|useReducer|useRef|useContext|useLayoutEffect|useInsertionEffect|useSyncExternalStore|useTransition|useImperativeHandle|useDeferredValue|useActionState|useOptimistic|useEffectEvent)\b.*is not a function/;
+  /\b(useState|useEffect|useReducer|useRef|useContext|useLayoutEffect|useInsertionEffect|useSyncExternalStore|useTransition|useImperativeHandle|useDeferredValue|useActionState|useOptimistic|useEffectEvent|useRouter|usePathname|useSearchParams|useParams|useSelectedLayoutSegments?|useServerInsertedHTML)\b.*is not a function/;
 
 /** Rewrites that TypeError into the actionable message, like Next.js's formatServerError. */
 export function rewriteClientHookError(error: Error): void {

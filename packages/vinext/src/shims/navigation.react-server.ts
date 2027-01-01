@@ -1,6 +1,10 @@
-import { throwClientHookError } from "./client-hook-error.js";
-
 // Keep the RSC surface independent from the browser navigation runtime.
+//
+// Like Next.js's navigation.react-server, this omits the client-only hooks
+// (useRouter, usePathname, useSearchParams, useParams,
+// useSelectedLayoutSegment(s), useServerInsertedHTML). A Server Component that
+// calls one gets the actionable "only works in Client Components" message from
+// rewriteClientHookError.
 export {
   // Types
   type NavigationContext,
@@ -49,39 +53,6 @@ export {
 } from "./navigation-server.js";
 
 export { ReadonlyURLSearchParams } from "./readonly-url-search-params.js";
-
-// These hooks are client-only. Exporting error-throwing stubs (rather than
-// omitting them entirely) gives developers a clear, actionable error message
-// instead of the cryptic "is not a function" that Vite's runtime module
-// system produces for missing exports.
-
-export function usePathname(): never {
-  throwClientHookError("usePathname()");
-}
-
-export function useSearchParams(): never {
-  throwClientHookError("useSearchParams()");
-}
-
-export function useParams(): never {
-  throwClientHookError("useParams()");
-}
-
-export function useRouter(): never {
-  throwClientHookError("useRouter()");
-}
-
-export function useSelectedLayoutSegment(): never {
-  throwClientHookError("useSelectedLayoutSegment()");
-}
-
-export function useSelectedLayoutSegments(): never {
-  throwClientHookError("useSelectedLayoutSegments()");
-}
-
-export function useServerInsertedHTML(): never {
-  throwClientHookError("useServerInsertedHTML()");
-}
 
 // `unstable_isUnrecognizedActionError` is client-only: server actions cannot
 // fail with "unrecognized action" inside the React-server render path because
