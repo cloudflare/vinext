@@ -187,7 +187,7 @@ describe("createVinextApp", () => {
     await withQuietConsole(() =>
       createVinextApp({
         appPath,
-        packageManager: "npm",
+        packageManager: "pnpm",
         install: false,
         git: false,
         initOptions: cloudflareInitOptions,
@@ -263,7 +263,7 @@ describe("createVinextApp", () => {
       }),
     );
 
-    expect(readFile(appPath, "app/page.tsx")).toContain("pnpm run deploy");
+    expect(readFile(appPath, "app/page.tsx")).toContain("npm run deploy");
     expect(readFile(appPath, "app/page.tsx")).not.toContain("--warm-cache");
     const pkg = readPkg(appPath);
     expect(pkg.scripts?.deploy).toBe("vinext-cloudflare deploy");
@@ -393,8 +393,8 @@ describe("createVinextApp", () => {
       .join("\n");
 
     expect(generatedCopy).not.toMatch(/Cloudflare|Workers|Worker|Wrangler|vinext-cloudflare/);
-    expect(generatedCopy).not.toMatch(/\bnpm\b|\bnpx\b/);
-    expect(generatedCopy).toContain("pnpm run dev");
+    expect(generatedCopy).not.toMatch(/\bpnpm\b|\bnpx\b/);
+    expect(generatedCopy).toContain("npm run dev");
     expect(generatedCopy).toContain("Build Next.js-style apps with Vite.");
     expect(generatedCopy).toContain("https://vite.dev/");
     expect(fs.existsSync(path.join(appPath, "wrangler.jsonc"))).toBe(false);
@@ -463,6 +463,37 @@ describe("create-vinext-app CLI", () => {
     } finally {
       logSpy.mockRestore();
     }
+  });
+
+  it.each([
+    ["npm", "cloudflare"],
+    ["pnpm", "node"],
+    ["yarn", "node"],
+    ["bun", "cloudflare"],
+  ])("uses %s in the %s starter's script instructions", async (manager, platform) => {
+    const appPath = path.join(tmpDir, "starter");
+    await withQuietConsole(() =>
+      runCreateVinextAppCli([
+        appPath,
+        `--use-${manager}`,
+        "--platform",
+        platform,
+        "--yes",
+        "--skip-install",
+        "--disable-git",
+      ]),
+    );
+
+    const scripts = ["dev", "build", "start"];
+    if (platform === "cloudflare") scripts.push("deploy");
+    const commands = (file: string) =>
+      readFile(appPath, file).match(/\b(?:npm|pnpm|yarn|bun) run \w+/g);
+    expect(commands("README.md")).toEqual(scripts.map((script) => `${manager} run ${script}`));
+    expect(commands("app/page.tsx")).toEqual(
+      ["dev", "build", platform === "cloudflare" ? "deploy" : "start"].map(
+        (script) => `${manager} run ${script}`,
+      ),
+    );
   });
 
   it("accepts a space-separated Response Store mode before the app directory", async () => {
