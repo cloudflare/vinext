@@ -384,6 +384,27 @@ describe("Script SSR rendering", () => {
     expect(appendedScripts[0]!.async).toBe(false);
     expect(appendedScripts[0]!.attrs).not.toHaveProperty("async");
   });
+
+  it("sets number attributes on client-loaded scripts", () => {
+    const attrs: Record<string, string> = {};
+    setGlobalValue("HTMLElement", class {});
+    setGlobalValue("window", {});
+    setGlobalValue("document", {
+      querySelector: () => null,
+      createElement: () => ({
+        setAttribute(name: string, value: string) {
+          attrs[name] = value;
+        },
+        getAttribute: (name: string) => attrs[name] ?? null,
+        addEventListener() {},
+      }),
+      body: { appendChild() {} },
+    });
+
+    handleClientScriptLoad({ src: "/number-attribute.js", "data-site-id": 42 } as any);
+
+    expect(attrs["data-site-id"]).toBe("42");
+  });
 });
 
 // ─── nonce resolution ───────────────────────────────────────────────────

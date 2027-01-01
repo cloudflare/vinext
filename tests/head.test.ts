@@ -470,6 +470,20 @@ describe("Head escaping", () => {
     expect(headHtml).toContain(" async ");
     expect(headHtml).toContain(" defer ");
   });
+
+  it("renders number attributes", () => {
+    ReactDOMServer.renderToString(
+      React.createElement(
+        Head,
+        null,
+        React.createElement("meta", { property: "og:image:width", content: 1200 } as any),
+        React.createElement("meta", { property: "og:price:amount", content: 0 } as any),
+      ),
+    );
+    const headHtml = getSSRHeadHTML();
+    expect(headHtml).toContain('<meta property="og:image:width" content="1200" ');
+    expect(headHtml).toContain('<meta property="og:price:amount" content="0" ');
+  });
 });
 
 describe("Head client sync", () => {
@@ -581,6 +595,14 @@ describe("Head client sync", () => {
     _applyHeadPropsToElement(element, { charSet: "utf-8" });
     expect(element.attributes.get("charset")).toBe("utf-8");
     expect(element.attributes.get("charSet")).toBeUndefined();
+  });
+
+  it("sets number attributes", () => {
+    // Next.js client reference:
+    // packages/next/src/client/set-attributes-from-props.ts stringifies every value.
+    const element = createElementDouble();
+    _applyHeadPropsToElement(element, { property: "og:image:width", content: 1200 });
+    expect(element.attributes.get("content")).toBe("1200");
   });
 });
 
