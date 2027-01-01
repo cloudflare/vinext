@@ -396,7 +396,7 @@ describe("Pages i18n domain routing with basePath (production)", () => {
     const res = await requestNodeServerWithHost(prodPort, "/app/about/", "example.com");
 
     expect(res.status).toBe(200);
-    expect(res.body).toContain('href="http://example.fr/app/about" id="switch-locale"');
+    expect(res.body).toContain('href="http://example.fr/app/about/" id="switch-locale"');
   });
 
   // Next.js renders the shared getStaticProps /404 for "/404", keeping the

@@ -84,10 +84,13 @@ export function getDomainLocaleUrl(
     basePath,
     currentHostname,
     domainItems,
+    normalizePath,
   }: {
     basePath?: string;
     currentHostname?: string | null;
     domainItems?: readonly DomainLocale[];
+    /** Applies the app's `trailingSlash` setting, which skips absolute URLs. */
+    normalizePath: (path: string) => string;
   },
 ): string | undefined {
   if (!domainItems?.length) return undefined;
@@ -113,5 +116,5 @@ export function getDomainLocaleUrl(
   }
 
   const scheme = `http${targetDomain.http ? "" : "s"}://`;
-  return `${scheme}${targetDomain.domain}${prefixBasePath(localizedPath, basePath)}`;
+  return `${scheme}${targetDomain.domain}${normalizePath(prefixBasePath(localizedPath, basePath))}`;
 }

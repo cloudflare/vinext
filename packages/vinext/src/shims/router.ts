@@ -828,6 +828,7 @@ function getDomainLocalePath(url: string, locale: string): string | undefined {
     basePath: __basePath,
     currentHostname: getCurrentHostname(),
     domainItems: getDomainLocales(),
+    normalizePath: (path) => normalizePathTrailingSlash(path, __trailingSlash),
   });
 }
 
