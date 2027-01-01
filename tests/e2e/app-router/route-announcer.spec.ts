@@ -7,9 +7,9 @@ const BASE = "http://localhost:4174";
 // (packages/next/src/client/components/app-router-announcer.tsx) and its
 // test/e2e/app-dir/app-a11y suite: a <next-route-announcer> element whose
 // shadow root holds a <div role="alert" aria-live="assertive">, which receives
-// the new document.title after each committed soft navigation, but not on
-// first load. The region holds the bare title, the innerHTML that app-a11y
-// checks.
+// the new announcement (document.title, first non-empty h1, or pathname) after
+// each committed soft navigation, but not on first load. The region holds the
+// bare announcement text, the innerHTML that app-a11y checks.
 async function readAnnouncer(page: Page) {
   return page.evaluate(() => {
     const host = document.getElementsByTagName("next-route-announcer")[0];
@@ -137,9 +137,7 @@ test.describe("App Router route announcer", () => {
     await expectSoftNavigations(page, errors);
   });
 
-  test("announces the h1 without a title, and empties the region with neither, after translation", async ({
-    page,
-  }) => {
+  test("falls back to h1, then pathname without heading, after translation", async ({ page }) => {
     const errors = await loadStartPage(page);
 
     await page.click("#to-destination");
@@ -152,17 +150,67 @@ test.describe("App Router route announcer", () => {
       .poll(() => readAnnouncer(page))
       .toEqual(announced("Route Announcer Untitled Heading"));
 
-    // With no title and no h1 the announcement is empty, and Next.js empties
-    // the region. After translation, React removing its own text node there
-    // throws removeChild and breaks navigation (vercel/next.js#99353).
+    // With no title and no h1, the announcer falls back to
+    // window.location.pathname. After translation reparents the text node
+    // (vercel/next.js#99353), updating via textContent must still replace it
+    // cleanly without throwing removeChild.
     await translateAnnouncement(page, "reparent");
     await page.click("#to-no-heading");
     await expect(page.getByText("Route Announcer No Heading")).toBeVisible();
-    await expect.poll(() => readAnnouncer(page)).toEqual(announced(""));
+    await expect(page).toHaveTitle("");
+    await expect
+      .poll(() => readAnnouncer(page))
+      .toEqual(announced("/route-announcer/untitled/no-heading"));
 
     await page.click("#to-start");
     await expect(page.locator("h1")).toHaveText("Route Announcer Start");
     await expect.poll(() => readAnnouncer(page)).toEqual(announced("Route Announcer Start"));
+
+    await expectSoftNavigations(page, errors);
+  });
+
+  // Ported from Next.js: test/e2e/app-dir/app-a11y/index.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/app-a11y/index.test.ts
+  test("announces pathname on untitled pages without a non-empty heading", async ({ page }) => {
+    test.setTimeout(90_000);
+    const errors: string[] = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+
+    await page.goto(`${BASE}/route-announcer/untitled/no-heading`);
+    await expect(page.getByText("Route Announcer No Heading")).toBeVisible();
+    await expect(page).toHaveTitle("");
+    await waitForAppRouterHydration(page);
+
+    // First load on an untitled page without a heading stays empty because
+    // screen readers announce the initial document automatically.
+    await expect.poll(() => readAnnouncer(page)).toEqual(announced(""));
+
+    await page.evaluate(() => {
+      (window as any).__ANNOUNCER_NAV_MARKER__ = true;
+    });
+
+    // Navigate to an untitled page with an empty h1, query string, and hash:
+    // the full URL updates while the announcer announces only the pathname.
+    await page.click("#to-empty-heading");
+    await expect(page).toHaveURL(
+      `${BASE}/route-announcer/untitled/empty-heading?from=link#empty-heading`,
+    );
+    await expect(page.getByText("Route Announcer Empty Heading")).toBeVisible();
+    await expect(page.locator("h1")).toHaveCount(1);
+    await expect(page.locator("h1")).toHaveText("");
+    await expect(page).toHaveTitle("");
+    await expect
+      .poll(() => readAnnouncer(page))
+      .toEqual(announced("/route-announcer/untitled/empty-heading"));
+
+    // Navigating back to the untitled no-heading page announces its pathname.
+    await page.click("#to-no-heading");
+    await expect(page).toHaveURL(`${BASE}/route-announcer/untitled/no-heading`);
+    await expect(page.getByText("Route Announcer No Heading")).toBeVisible();
+    await expect(page).toHaveTitle("");
+    await expect
+      .poll(() => readAnnouncer(page))
+      .toEqual(announced("/route-announcer/untitled/no-heading"));
 
     await expectSoftNavigations(page, errors);
   });
