@@ -688,21 +688,30 @@ describe("tryServeStatic (with StaticFileCache)", () => {
     expect(captured.body.toString()).toBe("Method Not Allowed");
   });
 
-  it("evaluates conditions against validators overridden by response headers", async () => {
-    await writeFile(clientDir, "custom-validator.txt", "cached content");
-    const cache = await StaticFileCache.create(clientDir);
-    const req = mockReq(undefined, { "if-none-match": '"custom"' });
-    const { res, captured } = mockRes();
+  it.each([true, false])(
+    "uses only the staged validators for public files (cache: %s)",
+    async (cached) => {
+      await writeFile(clientDir, "custom-validator.txt", "cached content");
+      const cache = cached ? await StaticFileCache.create(clientDir) : undefined;
+      const staged = { etag: '"custom"', "last-modified": "Wed, 21 Oct 2015 07:28:00 GMT" };
 
-    await tryServeStatic(req, res, clientDir, "/custom-validator.txt", true, cache, {
-      etag: '"custom"',
-    });
-    await captured.ended;
+      for (const status of [200, 304]) {
+        const req = mockReq(undefined, status === 304 ? { "if-none-match": staged.etag } : {});
+        const { res, captured } = mockRes();
+        await tryServeStatic(req, res, clientDir, "/custom-validator.txt", true, cache, staged);
+        await captured.ended;
 
-    expect(captured.status).toBe(304);
-    expect(captured.headers.etag).toBe('"custom"');
-    expect(captured.body).toHaveLength(0);
-  });
+        expect(captured.status).toBe(status);
+        if (status === 304) expect(captured.body).toHaveLength(0);
+        for (const [name, value] of Object.entries(staged)) {
+          const matches = Object.entries(captured.headers).filter(
+            ([key]) => key.toLowerCase() === name,
+          );
+          expect(matches.map(([, header]) => header)).toEqual([value]);
+        }
+      }
+    },
+  );
 
   it("ignores If-Unmodified-Since when a cached response overrides Last-Modified invalidly", async () => {
     await writeFile(clientDir, "invalid-last-modified.txt", "cached content");
