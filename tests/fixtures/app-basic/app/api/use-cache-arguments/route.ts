@@ -1,5 +1,7 @@
 import { getCacheHandler, setCacheHandler, MemoryCacheHandler } from "vinext/shims/cache";
 import { invokeCacheFunction } from "vinext/shims/cache-callable-runtime";
+// Internal test-only import — do not use in application code.
+import { createRequestContext, runWithRequestContext } from "vinext/unified-request-context";
 import { loadServerAction } from "@vitejs/plugin-rsc/react/rsc";
 import { createElement } from "react";
 
@@ -177,13 +179,24 @@ export async function GET(request: Request) {
       const invocation = writes[0]?.[2]?.cacheFunctionInvocation;
       if (!invocation) return Response.json({ hasReplay: false });
       forceMiss = true;
-      await invokeCacheFunction(invocation, loadServerAction);
+      // A Response Store replay runs in a request of its own
+      // (server/app-response-stage-entry.ts), and so does the request that
+      // reads its entry next: neither sees entries this request already read
+      // or stored.
+      const inNewRequest = <T>(fn: () => Promise<T>) =>
+        runWithRequestContext(
+          createRequestContext({
+            currentFetchSoftTags: invocation.softTags,
+            rootParams: invocation.rootParams,
+          }),
+          fn,
+        );
+      await inNewRequest(() => invokeCacheFunction(invocation, loadServerAction));
       forceMiss = false;
       // A new request supplies fresh promises. Reusing the settled graph can
       // change Flight part ordering, as it does in Next.js.
-      const after = await execute(
-        kind === "promise-order" ? createPromiseInput() : input,
-        partition,
+      const after = await inNewRequest(() =>
+        execute(kind === "promise-order" ? createPromiseInput() : input, partition),
       );
       return Response.json({
         hasReplay: true,

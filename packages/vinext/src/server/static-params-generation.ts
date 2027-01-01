@@ -95,9 +95,11 @@ export function runStaticParamsGeneration<T>(
     ctx.nextFetchId = 1;
     ctx.isOnDemandRevalidate = false;
     // `cacheForRequest()` and "use cache: private" values belong to the
-    // request, not the generator.
+    // request, not the generator, and so do the completed "use cache"
+    // invocations Next.js keeps on the request's work store.
     ctx.requestCache = new WeakMap();
     ctx._privateCache = new Map();
+    ctx.completedCacheInvocations = new Map();
     ctx.headersContext = {
       headers: new Headers(),
       cookies: new Map(),

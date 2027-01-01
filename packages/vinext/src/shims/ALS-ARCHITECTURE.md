@@ -26,6 +26,7 @@ that existed before.
 - `serverContext`, `serverInsertedHTMLCallbacks` - rsc server context (`navigation-state.ts`)
 - `requestScopedCacheLife` - per-request cache life override (`cache.ts`)
 - `_privateCache` - per-request private cache map (`cache-runtime.ts`)
+- `completedCacheInvocations` - shared `"use cache"` entries a request already read from or wrote to a data cache adapter, reused by later calls in the request (`cache-runtime.ts`)
 - `currentRequestTags` - revalidation tags (`fetch-cache-state.ts`)
 - `executionContext` - cloudflare workers execution context (`request-context.ts`)
 - `ssrContext` - pages router ssr context for `useRouter()` (`router-state.ts`)
