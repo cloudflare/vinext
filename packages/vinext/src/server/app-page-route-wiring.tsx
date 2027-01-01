@@ -718,12 +718,24 @@ function getPrefetchLoadingEntry<TModule extends AppPageModule>(
 }
 
 function createAppPageSlotLoadingEntries<TModule extends AppPageModule>(
-  slot: Pick<AppPageRouteWiringSlot<TModule>, "loading" | "loadings" | "loadingTreePositions">,
-  override: Pick<AppPageSlotOverride<TModule>, "loadingModules" | "loadingTreePositions"> | null,
+  slot: Pick<
+    AppPageRouteWiringSlot<TModule>,
+    "loading" | "loadings" | "loadingTreePositions" | "page"
+  >,
+  override: Pick<
+    AppPageSlotOverride<TModule>,
+    "loadingModules" | "loadingTreePositions" | "pageModule"
+  > | null,
   // Which loading files count, as for getPrefetchLoadingEntry.
   isLoadingModule: (module: TModule | null | undefined) => boolean = (module) =>
     Boolean(getDefaultExport(module)),
 ): AppPageLoadingEntry<TModule>[] {
+  // A slot's default.tsx is Next.js's lone `__DEFAULT__` segment, which holds
+  // none of the slot's loading.tsx files: they neither wrap it nor give a
+  // loading shell, or a route's prefetch plan, a boundary for it.
+  if (getDefaultExport(override?.pageModule) === null && getDefaultExport(slot.page) === null) {
+    return [];
+  }
   const entries: AppPageLoadingEntry<TModule>[] = [];
   const slotLoadingModules =
     (slot.loadings?.length ?? 0) > 0 ? slot.loadings! : slot.loading ? [slot.loading] : [];
@@ -1854,14 +1866,7 @@ export function buildAppPageElements<
     );
     const slotTreeOverride = getAppPageSlotTreeOverride(slotOverride);
     const hasSlotTreeOverride = slotTreeOverride !== null;
-    // A slot's default.tsx is Next.js's lone `__DEFAULT__` segment, which
-    // holds none of the slot's loading.tsx files: they neither wrap it nor
-    // give a loading shell a boundary for it.
-    const rendersSlotPage =
-      getDefaultExport(slotOverride?.pageModule) !== null || getDefaultExport(slot.page) !== null;
-    const slotLoadingEntries = rendersSlotPage
-      ? createAppPageSlotLoadingEntries(slot, slotTreeOverride)
-      : [];
+    const slotLoadingEntries = createAppPageSlotLoadingEntries(slot, slotTreeOverride);
     const prefetchSlotLoadingEntry = isOwnedAtRoutePrefetchCutoff
       ? prefetchLoadingEntry
       : isPrefetchLoadingShell
@@ -1878,9 +1883,11 @@ export function buildAppPageElements<
       const slotBaseTreePosition = ownerTreePosition + 1;
       // Every loading file the slot has, with or without a component, and the
       // loading shell's cutoff they give.
-      const reachedSlotLoadingEntries = rendersSlotPage
-        ? createAppPageSlotLoadingEntries(slot, slotTreeOverride, (module) => module != null)
-        : [];
+      const reachedSlotLoadingEntries = createAppPageSlotLoadingEntries(
+        slot,
+        slotTreeOverride,
+        (module) => module != null,
+      );
       const reachedPrefetchSlotLoadingEntry = isOwnedAtRoutePrefetchCutoff
         ? prefetchLoadingEntry
         : isPrefetchLoadingShell

@@ -1580,7 +1580,10 @@ describe("app page route wiring helpers", () => {
   it("keeps the slot's loading and error boundaries off its default.tsx", async () => {
     const SlotError = () => createElement("p", null, "Slot error");
     const SlotDefault = () => createElement("p", null, "Slot default");
-    const buildElements = (renderMode?: typeof APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL) =>
+    const buildElements = (
+      renderMode?: typeof APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+      routeTreeOnlyPrefetchShell?: boolean,
+    ) =>
       buildAppPageElements({
         element: createElement(PageProbe),
         makeThenableParams(params) {
@@ -1614,6 +1617,7 @@ describe("app page route wiring helpers", () => {
         routePath: "/dashboard",
         rootNotFoundModule: null,
         ...(renderMode ? { renderMode } : {}),
+        ...(routeTreeOnlyPrefetchShell ? { routeTreeOnlyPrefetchShell } : {}),
       });
 
     const elements = buildElements();
@@ -1626,6 +1630,12 @@ describe("app page route wiring helpers", () => {
     expect(shell["slot:sidebar:/"]).toBeUndefined();
     const html = await renderRouteEntry(shell, "route:/dashboard");
     expect(html).not.toContain("Slot loading");
+
+    // Nor does the route's prefetch plan count it as a loading boundary: with
+    // none on the route, the prefetch sends only the route tree.
+    const routeTreeOnly = buildElements(APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL, true);
+    expect(routeTreeOnly[APP_PREFETCH_LOADING_SHELL_MARKER_KEY]).toBeUndefined();
+    expect(routeTreeOnly["route:/dashboard"]).toBeNull();
   });
 
   it("applies an owning segment loading boundary to named parallel slots", () => {
