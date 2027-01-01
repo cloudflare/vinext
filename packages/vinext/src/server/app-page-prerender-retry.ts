@@ -430,6 +430,14 @@ export async function renderWithPrerenderRetry<T>(options: {
    * route-modules/app-route/module.ts).
    */
   keepOnDynamicUsage?: boolean;
+  /**
+   * Whether an attempt's value is one the caller rejects afterwards, such as
+   * an App Route handler's invalid return. Such an attempt is discarded
+   * without printing, as Next.js ignores its prospective pass's result, and
+   * only the kept attempt's value is checked (`prerenderToResponse` in
+   * route-modules/app-route/module.ts).
+   */
+  isRejectedValue?: (value: T) => boolean;
 }): Promise<T> {
   const attempt = createAttempt();
   const workUnit = workUnitAsyncStorage.getStore();
@@ -464,7 +472,7 @@ export async function renderWithPrerenderRetry<T>(options: {
   }
   const attemptUncachedFetches = attemptRun.uncachedFetchUrls();
   if (
-    ("value" in result && !attempt.hasRenderError) ||
+    ("value" in result && !attempt.hasRenderError && !options.isRejectedValue?.(result.value)) ||
     isAttemptKept(attempt, keepOnDynamicStore) ||
     attemptUncachedFetches.length > 0
   ) {
