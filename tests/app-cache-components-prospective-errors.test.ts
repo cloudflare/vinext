@@ -95,6 +95,18 @@ describe("cacheComponents prospective render errors (standard build)", () => {
     },
   );
 
+  it("prerenders a route handler whose first call's body fails", () => {
+    // Next.js reads only the final pass's body (prerenderToResponse in
+    // route-modules/app-route/module.ts).
+    expect(routes.find((r) => r.route === "/routes/body-error")).toMatchObject({
+      status: "rendered",
+    });
+    expect(fs.readFileSync(path.join(outDir, "routes/body-error.route"), "utf8")).toContain(
+      "body of the second call",
+    );
+    expect(logged).not.toContain("BOOM (body error route)");
+  });
+
   it("leaves dynamic a route handler whose first call reads the request before it throws", () => {
     // Next.js's prospective pass is aborted by the read, and the route is
     // dynamic without a final pass (prerenderToResponse in

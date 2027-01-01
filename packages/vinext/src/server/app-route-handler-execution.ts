@@ -163,7 +163,56 @@ type RunAppRouteHandlerResult = {
   /** False when `requiresTaskCompletion` and the handler settled after the next task. */
   handlerCompletedWithinTask: boolean;
   response: Response;
+  /**
+   * The kept prerender call's body, read within the task inside its attempt
+   * (`readAttemptBodyWithinTask`), which completing the response reuses
+   * rather than reading the body again.
+   */
+  bodyRead?: { completed: boolean; response: Response } | { error: unknown };
 };
+
+/**
+ * A prerender call's body that failed as it was read within its attempt,
+ * thrown so the attempt is discarded and the handler called again.
+ */
+class AppRouteAttemptBodyError extends Error {
+  constructor(
+    readonly bodyError: unknown,
+    readonly result: RunAppRouteHandlerResult,
+  ) {
+    super(bodyError instanceof Error ? bodyError.message : String(bodyError), {
+      cause: bodyError,
+    });
+  }
+}
+
+/**
+ * Reads a prerender call's body within the task, inside its attempt, so a
+ * body that fails only on the first call makes the handler run again, as
+ * Next.js's prospective pass never reads the body (`prerenderToResponse` in
+ * route-modules/app-route/module.ts reads only the final pass's). The body
+ * is read once, as completing the response would read it.
+ */
+async function readAttemptBodyWithinTask(
+  result: RunAppRouteHandlerResult,
+): Promise<RunAppRouteHandlerResult> {
+  const { response } = result;
+  if (
+    !result.handlerCompletedWithinTask ||
+    !(response instanceof Response) ||
+    response.body === null ||
+    isFullyBufferedBody(response)
+  ) {
+    return result;
+  }
+  let bodyRead: { completed: boolean; response: Response };
+  try {
+    bodyRead = await readAppRouteHandlerBodyWithinTask(response);
+  } catch (error) {
+    throw new AppRouteAttemptBodyError(error, result);
+  }
+  return { ...result, response: bodyRead.response, bodyRead };
+}
 
 type CompletedAppRouteHandlerResponse = {
   completed: boolean;
@@ -385,24 +434,45 @@ export async function runAppRouteHandler(
   ]);
   const restoreRenderState = captureRenderAttemptState();
   const fetchRevalidate = getCurrentFetchRevalidate();
-  return renderWithPrerenderRetry({
-    render: () => runAppRouteHandlerOnce(options),
-    // A call that read the request or made an uncached fetch is kept, even
-    // when it throws: calling the handler again could return what it got,
-    // kept in module state, without fetching or reading it, as static.
-    keepOnDynamicUsage: true,
-    resetRenderState() {
-      restoreRenderState();
-      // The route's tags, cache life and fetch revalidate are the kept call's
-      // alone, and it fetches anew rather than reusing the discarded call's
-      // fetches.
-      _consumeRequestScopedCacheLife();
-      discardCollectedFetchTags();
-      discardFetchDedupeEntries();
-      setCurrentFetchRevalidate(fetchRevalidate);
-    },
-    routePattern: options.routePattern ?? new URL(options.request.url).pathname,
-  });
+  try {
+    return await renderWithPrerenderRetry({
+      render: async () => readAttemptBodyWithinTask(await runAppRouteHandlerOnce(options)),
+      // A call that read the request or made an uncached fetch is kept, even
+      // when it throws: calling the handler again could return what it got,
+      // kept in module state, without fetching or reading it, as static.
+      keepOnDynamicUsage: true,
+      resetRenderState() {
+        restoreRenderState();
+        // The route's tags, cache life and fetch revalidate are the kept call's
+        // alone, and it fetches anew rather than reusing the discarded call's
+        // fetches.
+        _consumeRequestScopedCacheLife();
+        discardCollectedFetchTags();
+        discardFetchDedupeEntries();
+        setCurrentFetchRevalidate(fetchRevalidate);
+      },
+      routePattern: options.routePattern ?? new URL(options.request.url).pathname,
+    });
+  } catch (error) {
+    // The kept call's body failed: completing its response reports that, as
+    // for a single call.
+    if (error instanceof AppRouteAttemptBodyError) {
+      // Its body was read, so the response sent without completing it fails
+      // with the body's error too.
+      const { response } = error.result;
+      const failing = new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.error(error.bodyError);
+          },
+        }),
+        { headers: response.headers, status: response.status, statusText: response.statusText },
+      );
+      copyLinkHeaderProvenance(response.headers, failing.headers);
+      return { ...error.result, response: failing, bodyRead: { error: error.bodyError } };
+    }
+    throw error;
+  }
 }
 
 async function runAppRouteHandlerOnce(
@@ -680,9 +750,14 @@ async function executeAppRouteHandlerImpl(
         requiresCompletedResponseAdmission: isRouteCacheabilityEvaluation(),
       })
     ) {
-      const completing = requiresTaskCompletion
-        ? readAppRouteHandlerBodyWithinTask(response)
-        : completeAppRouteHandlerResponse(response);
+      const { bodyRead } = handlerResult;
+      const completing = bodyRead
+        ? "error" in bodyRead
+          ? Promise.reject(bodyRead.error)
+          : Promise.resolve(bodyRead)
+        : requiresTaskCompletion
+          ? readAppRouteHandlerBodyWithinTask(response)
+          : completeAppRouteHandlerResponse(response);
       const workUnit = workUnitAsyncStorage.getStore();
       if (workUnit?.type === "prerender") {
         // A body the capture gave up on at its deadline stays unfinished.
