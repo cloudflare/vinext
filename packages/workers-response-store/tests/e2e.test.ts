@@ -140,6 +140,7 @@ beforeEach(async () => {
               let delayFirstPurgeMs = 0;
               let acceptFirst = 0;
               let r2PutDelayMs = 0;
+              let delayedR2Puts = 0;
               export class ResponseStoreBinding extends BaseBinding {
                 constructor(ctx, env) {
                   super(ctx, {
@@ -159,6 +160,8 @@ beforeEach(async () => {
                         if (key === "put" && r2PutDelayMs) {
                           const delay = r2PutDelayMs;
                           return async (...args) => {
+                            // Counted once the writer has read the ETag it will PUT against.
+                            delayedR2Puts++;
                             await new Promise((resolve) => setTimeout(resolve, delay));
                             return value.apply(bucket, args);
                           };
@@ -228,6 +231,7 @@ beforeEach(async () => {
                     );
                     edgeCalls = [];
                     r2Gets = 0;
+                    delayedR2Puts = 0;
                     return new Response("ok");
                   }
                   if (new URL(request.url).pathname === "/admin/edge-calls") {
@@ -235,6 +239,9 @@ beforeEach(async () => {
                   }
                   if (new URL(request.url).pathname === "/admin/r2-gets") {
                     return Response.json(r2Gets);
+                  }
+                  if (new URL(request.url).pathname === "/admin/delayed-r2-puts") {
+                    return Response.json(delayedR2Puts);
                   }
                   return worker.fetch(request);
                 },
@@ -2574,12 +2581,14 @@ test("a late fill that read an older tombstone cannot overwrite a newer one", as
   // The fill publishes revision 3 and reads tombstone 2's ETag, but its R2 PUT is slow.
   await worker.fetch("https://user.test/admin/edge-purge?r2-put-delay-ms=1000");
   const fill = put(path, "late-fill");
-  for (let attempt = 0; attempt < 200; attempt++) {
-    if ((await metadata())[0]?.activeRevision === 3) break;
+  const delayedPuts = async () =>
+    (await (await worker.fetch("https://user.test/admin/delayed-r2-puts")).json()) as number;
+  for (let attempt = 0; attempt < 200 && (await delayedPuts()) === 0; attempt++) {
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
+  // The fill's PUT of revision 3 is held back, after its HEAD read tombstone 2.
+  assert.equal(await delayedPuts(), 1);
   assert.equal((await metadata())[0]?.activeRevision, 3);
-  await new Promise((resolve) => setTimeout(resolve, 200));
 
   // A purge tombstones revision 4 while the fill's PUT is still pending.
   await purge({ pathPrefixes: [path] });
