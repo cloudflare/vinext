@@ -1,13 +1,4 @@
-import Reporter from "./reporter";
-
+// Ported from Next.js: test/e2e/app-dir/app/app/report-web-vitals/page.js
 export default function ReportWebVitalsPage() {
-  return (
-    <main>
-      <h1>Report Web Vitals</h1>
-      <button id="web-vitals-interaction" type="button">
-        Trigger interaction
-      </button>
-      <Reporter />
-    </main>
-  );
+  return <h2 id="page">Test</h2>;
 }
