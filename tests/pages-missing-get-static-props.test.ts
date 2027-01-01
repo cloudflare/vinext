@@ -363,6 +363,28 @@ describe("data-method errors on an _error page shadowed by a catch-all redirect"
       "getStaticPaths is only allowed for dynamic SSG pages",
     );
   }, 120_000);
+
+  // An `_error` that inherits next/error's getInitialProps counts as having
+  // none (build/utils.ts `hasCustomGetInitialProps`), so `next build` still
+  // renders it as the static 404, and the render rejects getStaticPaths.
+  it("fails the build for an _error that inherits next/error's getInitialProps", async () => {
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+    const routes = await prerenderFixture(
+      path.resolve(import.meta.dirname, "fixtures/pages-error-extends-next-error"),
+    );
+    const logged = errorLog.mock.calls.map((args) => format(...args)).join("\n");
+    const error = "renderPage returned 500 for /404";
+    expect(routeErrors(routes, "/404")).toEqual([
+      expect.objectContaining({ status: "error", fatal: true, error }),
+    ]);
+    // The render's error reaches the build output through the server's log.
+    expect(logged).toContain(
+      "getStaticPaths is only allowed for dynamic SSG pages and was found on '/_error'.",
+    );
+    const { assertNoFatalPrerenderRoutes } =
+      await import("../packages/vinext/src/build/run-prerender.js");
+    expect(() => assertNoFatalPrerenderRoutes(routes)).toThrow(error);
+  }, 120_000);
 });
 
 // A non-dynamic page with both getStaticProps and getStaticPaths fails
@@ -422,5 +444,112 @@ describe("isPageStatic getStaticPaths check for non-dynamic SSG pages", () => {
         error: expect.stringContaining(isPageStaticError("/404")),
       }),
     ]);
+  }, 120_000);
+});
+
+// With a custom /404, `_error` is never rendered as the static 404, but
+// `next build` still checks a custom `_error`: isPageStatic runs on it
+// whatever the app's /404 and /500 (build/index.ts `errorPageStaticResult`),
+// and without a pages/500 it prerenders `_error` as the static /500
+// (build/index.ts `useDefaultStatic500`), whose render rejects getStaticPaths.
+// Probed with Next 16.2.7, `next build --webpack` and `--turbopack` alike.
+describe("data-method errors on a custom _error next to a custom /404", () => {
+  const fixture = (name: string) => path.resolve(import.meta.dirname, "fixtures", name);
+
+  it("fails the build for getStaticProps with getStaticPaths, even with a custom /500", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const routes = await prerenderFixture(fixture("pages-error-get-static-paths-404-500"));
+
+    const error = "getStaticPaths can only be used with dynamic pages, not '/_error'.";
+    expect(routeErrors(routes, "/_error")).toEqual([
+      expect.objectContaining({
+        status: "error",
+        fatal: true,
+        error: expect.stringContaining(error),
+      }),
+    ]);
+    // The custom /404 still renders.
+    expect(routeErrors(routes, "/404")).toEqual([{ status: "rendered" }]);
+    const { assertNoFatalPrerenderRoutes } =
+      await import("../packages/vinext/src/build/run-prerender.js");
+    expect(() => assertNoFatalPrerenderRoutes(routes)).toThrow(error);
+  }, 120_000);
+
+  it("fails the build for getStaticProps with revalidate: 0 and getStaticPaths", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const routes = await prerenderFixture(
+      fixture("pages-error-get-static-paths-revalidate-0-404-500"),
+    );
+
+    expect(routeErrors(routes, "/_error")).toEqual([
+      expect.objectContaining({
+        status: "error",
+        fatal: true,
+        error: expect.stringContaining(
+          "getStaticPaths can only be used with dynamic pages, not '/_error'.",
+        ),
+      }),
+    ]);
+  }, 120_000);
+
+  it("fails the build for getStaticPaths alone without a custom /500", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const routes = await prerenderFixture(fixture("pages-error-get-static-paths-only-404"));
+
+    expect(routeErrors(routes, "/_error")).toEqual([
+      expect.objectContaining({
+        status: "error",
+        fatal: true,
+        error: expect.stringContaining(
+          "getStaticPaths is only allowed for dynamic SSG pages and was found on '/_error'.",
+        ),
+      }),
+    ]);
+  }, 120_000);
+
+  it("fails the build for getStaticPaths on an _error that inherits next/error's getInitialProps", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const routes = await prerenderFixture(fixture("pages-error-extends-next-error-404"));
+
+    expect(routeErrors(routes, "/_error")).toEqual([
+      expect.objectContaining({
+        status: "error",
+        fatal: true,
+        error: expect.stringContaining(
+          "getStaticPaths is only allowed for dynamic SSG pages and was found on '/_error'.",
+        ),
+      }),
+    ]);
+  }, 120_000);
+
+  it("fails the build for getStaticPaths on an edge-runtime _error without a custom /500", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const routes = await prerenderFixture(fixture("pages-error-edge-get-static-paths-404"));
+
+    expect(routeErrors(routes, "/_error")).toEqual([
+      expect.objectContaining({
+        status: "error",
+        fatal: true,
+        error: expect.stringContaining(
+          "getStaticPaths is only allowed for dynamic SSG pages and was found on '/_error'.",
+        ),
+      }),
+    ]);
+  }, 120_000);
+
+  it("passes for a falsy getStaticProps export beside getStaticPaths with a custom /500", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const routes = await prerenderFixture(fixture("pages-error-falsy-get-static-props-404-500"));
+
+    expect(routeErrors(routes, "/_error")).toEqual([]);
+    expect(routes.filter((route) => route.status === "error")).toEqual([]);
+  }, 120_000);
+
+  it("passes for getStaticPaths alone when a custom /500 replaces _error's", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const routes = await prerenderFixture(fixture("pages-error-get-static-paths-only-404-500"));
+
+    expect(routeErrors(routes, "/_error")).toEqual([]);
+    expect(routes.filter((route) => route.status === "error")).toEqual([]);
   }, 120_000);
 });

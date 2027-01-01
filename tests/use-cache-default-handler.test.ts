@@ -126,23 +126,34 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
   });
 
   it("revalidateTag invalidates both the adapter and the default kind's memory", async () => {
-    let runs = 0;
-    const cached = registerCachedFunction(async () => {
-      cacheTag("default-kind-tag");
-      return `value-${++runs}`;
-    }, "test:default-kind-revalidate");
+    // A tag marks entries stale only when it is newer than them (`stale >
+    // lastModified`, as in Next.js's tags manifest), so the clock must move
+    // between the fill and the revalidation, or a fast run sees a fresh entry.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    try {
+      let runs = 0;
+      const cached = registerCachedFunction(async () => {
+        cacheTag("default-kind-tag");
+        return `value-${++runs}`;
+      }, "test:default-kind-revalidate");
 
-    const first = await inRequest(() => cached());
-    expect(await inRequest(() => cached())).toBe(first);
+      const first = await inRequest(() => cached());
+      expect(await inRequest(() => cached())).toBe(first);
 
-    await inRequest(async () => revalidateTag("default-kind-tag", "max"));
+      vi.setSystemTime(Date.now() + 10);
+      await inRequest(async () => revalidateTag("default-kind-tag", "max"));
+      vi.setSystemTime(Date.now() + 10);
 
-    expect(adapter.revalidatedTags).toContain("default-kind-tag");
-    const fresh = await inRequest(() => cached());
-    // Stale-while-revalidate may serve the old value once while it refreshes.
-    expect(fresh === first || fresh === "value-2").toBe(true);
-    expect(runs).toBe(2);
-    expect(adapter.calls).toEqual([]);
+      expect(adapter.revalidatedTags).toContain("default-kind-tag");
+      const fresh = await inRequest(() => cached());
+      // Stale-while-revalidate may serve the old value once while it refreshes.
+      expect(fresh === first || fresh === "value-2").toBe(true);
+      expect(runs).toBe(2);
+      expect(adapter.calls).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   // Next.js's default "use cache" handler treats an entry past its revalidate

@@ -1855,7 +1855,12 @@ export function createPagesPageHandler(
         // whatever answers it, so the prerender fails the build for it.
         const markDataMethodsError =
           e instanceof PagesStaticPathsUsageError &&
-          pagesStaticPathsUsageFailsBuild(pageModule, AppComponent, isEdgeRuntime)
+          pagesStaticPathsUsageFailsBuild(
+            pageModule,
+            AppComponent,
+            isEdgeRuntime,
+            routePattern === "/_error",
+          )
             ? markPagesPrerenderDataMethodsError
             : (response: Response) => response;
 

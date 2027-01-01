@@ -86,15 +86,28 @@ export function pagesStaticPathsUsageFailsBuild(
   pageModule: PagesStaticPathsUsageModule,
   appComponent: unknown,
   isEdgeRuntime: boolean,
+  isErrorPage = false,
 ): boolean {
   // The build's own predicates, which test exports for truthiness
   // (build/utils.ts `isPageStatic`: `hasStaticProps = !!getStaticProps`,
   // `!!getServerSideProps`, `!!Comp?.getInitialProps`; `hasCustomGetInitialProps`
   // compares a custom `_app`'s `getInitialProps` with `origGetInitialProps`).
   if (pageModule.getStaticProps) return true;
-  if (isEdgeRuntime || pageModule.getServerSideProps) return false;
-  const page = pageModule.default as { getInitialProps?: unknown } | null | undefined;
-  if (page?.getInitialProps) return false;
+  // `_error` is checked without its runtime (build/index.ts
+  // `errorPageStaticResult` passes no `pageRuntime`, and `useDefaultStatic500`
+  // ignores it), so an edge `_error` is still prerendered as the static /500.
+  if ((isEdgeRuntime && !isErrorPage) || pageModule.getServerSideProps) return false;
+  const page = pageModule.default as
+    | { getInitialProps?: unknown; origGetInitialProps?: unknown }
+    | null
+    | undefined;
+  // `_error` is prerendered unless its `getInitialProps` is its own: one
+  // inherited from next/error equals `origGetInitialProps` (build/index.ts
+  // `errorPageHasCustomGetInitialProps`, build/utils.ts
+  // `hasCustomGetInitialProps`). Other pages test it for truthiness.
+  if (isErrorPage ? page?.getInitialProps !== page?.origGetInitialProps : page?.getInitialProps) {
+    return false;
+  }
   const app = appComponent as { getInitialProps?: unknown; origGetInitialProps?: unknown } | null;
   return !app || app.getInitialProps === app.origGetInitialProps;
 }
@@ -136,7 +149,7 @@ export function callPagesStaticPaths<T = unknown>(
  * checks after `SERVER_PROPS_SSG_CONFLICT`).
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/build/utils.ts
  */
-function assertPagesStaticPathsBuildUsage(
+export function assertPagesStaticPathsBuildUsage(
   pageModule: PagesStaticPathsUsageModule,
   page: string,
   pageIsDynamic: boolean,
@@ -182,6 +195,7 @@ export function shouldCallPagesStaticPathsForBuild(
         pageModule,
         appComponent,
         isEdgeRuntimePageModule(pageModule),
+        pathname === "/_error",
       )
     ) {
       return false;
