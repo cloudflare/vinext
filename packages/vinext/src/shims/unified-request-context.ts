@@ -585,6 +585,7 @@ export type DetachableRequestContextOptions = {
    * Gives the context a record of its own of the fetches with no cache config
    * it consumes, while it reads and writes the current one. Work the request
    * runs beside it, and what the request recorded before, stay out of it.
+   * Once detached, its work records into the detached copy, which counts too.
    */
   ownUncachedFetchUrls?: boolean;
 };
@@ -620,7 +621,7 @@ export function runWithDetachableRequestContext<T>(
   detach: (options?: DetachRequestContextOptions) => void;
   /**
    * With `ownUncachedFetchUrls`, the URLs it has recorded so far, including
-   * observations consumed since.
+   * observations consumed since and what it recorded once detached.
    */
   uncachedFetchUrls: () => readonly string[];
 } {
@@ -633,8 +634,10 @@ export function runWithDetachableRequestContext<T>(
   // Until it is detached, when the detached copy has a copy of its own.
   let ownUncachedFetchUrls =
     contextOptions?.ownUncachedFetchUrls === true ? new Set<string>() : undefined;
-  // Every set it had: consuming the observations, as a page render does,
-  // replaces the set, and what it recorded before still counts.
+  // Every set it had, the detached copy's too: consuming the observations, as
+  // a page render does, replaces the set, and what it recorded before still
+  // counts.
+  const tracksOwnUncachedFetchUrls = ownUncachedFetchUrls !== undefined;
   const ownUncachedFetchUrlSets = ownUncachedFetchUrls ? [ownUncachedFetchUrls] : [];
   const isOwn = (key: string | symbol) =>
     key === "uncachedFetchUrls" && ownUncachedFetchUrls !== undefined && target === parentCtx;
@@ -642,9 +645,11 @@ export function runWithDetachableRequestContext<T>(
     get: (_parent, key) =>
       isOwn(key) ? ownUncachedFetchUrls : followDetachedReference(Reflect.get(target, key), outer),
     set: (_parent, key, value) => {
+      if (tracksOwnUncachedFetchUrls && key === "uncachedFetchUrls") {
+        ownUncachedFetchUrlSets.push(value as Set<string>);
+      }
       if (!isOwn(key)) return Reflect.set(target, key, value);
       ownUncachedFetchUrls = value as Set<string>;
-      ownUncachedFetchUrlSets.push(ownUncachedFetchUrls);
       return true;
     },
     has: (_parent, key) => Reflect.has(target, key),
@@ -698,6 +703,7 @@ export function runWithDetachableRequestContext<T>(
     detachment.replaced = replaced;
     detachment.detached = detached;
     target = detached;
+    if (tracksOwnUncachedFetchUrls) ownUncachedFetchUrlSets.push(detached.uncachedFetchUrls);
   };
   _detachableScopes.set(ctx, { detachments: [detachment, ...outer], inherited: null });
   return {

@@ -3641,6 +3641,43 @@ describe("fetch cache shim", () => {
       });
     });
 
+    it("counts a fetch a discarded page attempt's queued work consumes before the render after it", async () => {
+      // The attempt's work queued across an immediate runs once it is
+      // detached, while the retry waits on it, and could save what it fetched
+      // for the next render to return.
+      const { renderAppPagePrerenderWithRetry } =
+        await import("../packages/vinext/src/server/app-page-prerender-retry.js");
+      const url = "https://api.example.com/no-cache-config-page-queued";
+      await runWithRequestContext(createRequestContext(), async () => {
+        let renders = 0;
+        let queued: Promise<string> | undefined;
+        let uncachedInFinalRender: boolean | undefined;
+        const response = await renderAppPagePrerenderWithRetry({
+          async render() {
+            renders += 1;
+            if (renders === 1) {
+              queued = new Promise((resolve) => {
+                setImmediate(() => resolve(fetch(url).then((fetched) => fetched.text())));
+              });
+              throw new Error("BOOM (first render)");
+            }
+            uncachedInFinalRender = peekUncachedFetchObservation();
+            return new Response("second render");
+          },
+          resetRenderState() {
+            // As `discardAppPageRenderState` does.
+            consumeDynamicFetchObservations();
+          },
+          routePattern: "/page-queued",
+        });
+
+        expect(await response.text()).toBe("second render");
+        expect(renders).toBe(2);
+        await expect(queued).resolves.toEqual(expect.any(String));
+        expect(uncachedInFinalRender).toBe(true);
+      });
+    });
+
     it("records a fetch with no cache config as uncached only once its promise is consumed", async () => {
       // With cacheComponents, Next.js returns a hanging promise for this fetch
       // in a prerender (`makeDynamicHangingPromise` in patch-fetch.ts), so a

@@ -348,9 +348,8 @@ export async function renderAppPagePrerenderWithRetry(
   // Next.js ignores a prospective render's rejected result.
   const failure =
     result.kind === "error" ? result : result.kind === "response" ? result.bodyError : undefined;
-  const attemptUncachedFetches = readAttemptUncachedFetches();
   if ((!attempt.hasRenderError && !failure) || isAttemptKept(attempt, store)) {
-    recordAttemptUncachedFetches(attemptUncachedFetches);
+    recordAttemptUncachedFetches(readAttemptUncachedFetches());
     // What the attempt reports from here on, such as a sibling's error after
     // a request API read ended it, is logged and reported at once.
     keepAttempt(attempt);
@@ -376,6 +375,9 @@ export async function renderAppPagePrerenderWithRetry(
   await waitForAttemptCacheReads(work.cacheReads);
   // Its `"use cache"` calls from here on stay apart from the next render's.
   work.detached = true;
+  // Read once the wait is over, so what the attempt's queued work consumed
+  // during it counts too.
+  const attemptUncachedFetches = readAttemptUncachedFetches();
   options.resetRenderState();
   // Next.js leaves a fetch with no cache config hanging in the prospective
   // render, so the page can't return its value as static: the next render
