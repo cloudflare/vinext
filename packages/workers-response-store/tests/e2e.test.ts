@@ -139,8 +139,8 @@ beforeEach(async () => {
               let r2Gets = 0;
               let delayFirstPurgeMs = 0;
               let acceptFirst = 0;
-              let r2PutDelayMs = 0;
-              let delayedR2Puts = 0;
+              let holdR2Puts = false;
+              let heldR2Puts = 0;
               export class ResponseStoreBinding extends BaseBinding {
                 constructor(ctx, env) {
                   super(ctx, {
@@ -157,12 +157,14 @@ beforeEach(async () => {
                         }
                         const value = Reflect.get(bucket, key);
                         if (key === "get") r2Gets++;
-                        if (key === "put" && r2PutDelayMs) {
-                          const delay = r2PutDelayMs;
+                        if (key === "put" && holdR2Puts) {
                           return async (...args) => {
-                            // Counted once the writer has read the ETag it will PUT against.
-                            delayedR2Puts++;
-                            await new Promise((resolve) => setTimeout(resolve, delay));
+                            // Counted once the writer has read the ETag it will PUT against,
+                            // then held until the test releases it.
+                            heldR2Puts++;
+                            while (holdR2Puts) {
+                              await new Promise((resolve) => setTimeout(resolve, 5));
+                            }
                             return value.apply(bucket, args);
                           };
                         }
@@ -223,15 +225,13 @@ beforeEach(async () => {
                       new URL(request.url).searchParams.get("metadata-r2-delay-ms") ?? 0,
                     );
                     acceptFirst = Number(new URL(request.url).searchParams.get("accept-first") ?? 0);
-                    r2PutDelayMs = Number(
-                      new URL(request.url).searchParams.get("r2-put-delay-ms") ?? 0,
-                    );
+                    holdR2Puts = new URL(request.url).searchParams.has("hold-r2-puts");
                     delayFirstPurgeMs = Number(
                       new URL(request.url).searchParams.get("delay-first-ms") ?? 0,
                     );
                     edgeCalls = [];
                     r2Gets = 0;
-                    delayedR2Puts = 0;
+                    heldR2Puts = 0;
                     return new Response("ok");
                   }
                   if (new URL(request.url).pathname === "/admin/edge-calls") {
@@ -240,8 +240,12 @@ beforeEach(async () => {
                   if (new URL(request.url).pathname === "/admin/r2-gets") {
                     return Response.json(r2Gets);
                   }
-                  if (new URL(request.url).pathname === "/admin/delayed-r2-puts") {
-                    return Response.json(delayedR2Puts);
+                  if (new URL(request.url).pathname === "/admin/held-r2-puts") {
+                    return Response.json(heldR2Puts);
+                  }
+                  if (new URL(request.url).pathname === "/admin/release-r2-puts") {
+                    holdR2Puts = false;
+                    return new Response("ok");
                   }
                   return worker.fetch(request);
                 },
@@ -2578,24 +2582,24 @@ test("a late fill that read an older tombstone cannot overwrite a newer one", as
     tombstoned: "1",
   });
 
-  // The fill publishes revision 3 and reads tombstone 2's ETag, but its R2 PUT is slow.
-  await worker.fetch("https://user.test/admin/edge-purge?r2-put-delay-ms=1000");
+  // The fill publishes revision 3 and reads tombstone 2's ETag, then its R2 PUT is held.
+  await worker.fetch("https://user.test/admin/edge-purge?hold-r2-puts");
   const fill = put(path, "late-fill");
-  const delayedPuts = async () =>
-    (await (await worker.fetch("https://user.test/admin/delayed-r2-puts")).json()) as number;
-  for (let attempt = 0; attempt < 200 && (await delayedPuts()) === 0; attempt++) {
+  const heldPuts = async () =>
+    (await (await worker.fetch("https://user.test/admin/held-r2-puts")).json()) as number;
+  for (let attempt = 0; attempt < 200 && (await heldPuts()) === 0; attempt++) {
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
-  // The fill's PUT of revision 3 is held back, after its HEAD read tombstone 2.
-  assert.equal(await delayedPuts(), 1);
+  assert.equal(await heldPuts(), 1);
   assert.equal((await metadata())[0]?.activeRevision, 3);
 
-  // A purge tombstones revision 4 while the fill's PUT is still pending.
+  // A purge tombstones revision 4 while the fill's PUT is held, then the PUT goes ahead.
   await purge({ pathPrefixes: [path] });
   assert.deepEqual((await bucket.head(objectKey))?.customMetadata, {
     latestRevision: "4",
     tombstoned: "1",
   });
+  await worker.fetch("https://user.test/admin/release-r2-puts");
   await fill;
 
   assert.deepEqual((await bucket.head(objectKey))?.customMetadata, {
