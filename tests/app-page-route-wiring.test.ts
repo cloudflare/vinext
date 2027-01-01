@@ -1620,6 +1620,67 @@ describe("app page route wiring helpers", () => {
     ).toBe(true);
   });
 
+  it("wraps a named slot in its owning segment's error boundary", () => {
+    // Next.js passes a segment's error.tsx to the LayoutRouter of each of its
+    // parallel routes, not only `children` (create-component-tree.tsx).
+    function OwnerError() {
+      return createElement("p", null, "owner error");
+    }
+    function AboveOwnerError() {
+      return createElement("p", null, "above owner error");
+    }
+    const elements = buildAppPageElements({
+      element: createElement(PageProbe),
+      makeThenableParams(params) {
+        return Promise.resolve(params);
+      },
+      matchedParams: {},
+      route: {
+        error: null,
+        errors: [{ default: AboveOwnerError }, { default: OwnerError }],
+        errorTreePositions: [0, 1],
+        layoutTreePositions: [],
+        layouts: [],
+        loading: null,
+        notFound: null,
+        notFounds: [null],
+        routeSegments: ["dashboard"],
+        slots: {
+          sidebar: {
+            default: null,
+            error: null,
+            layout: null,
+            layoutIndex: -1,
+            loading: null,
+            name: "sidebar",
+            ownerTreePosition: 1,
+            page: { default: SlotPage },
+            routeSegments: [],
+          },
+        },
+        templateTreePositions: [],
+        templates: [],
+      },
+      routePath: "/dashboard",
+      rootNotFoundModule: null,
+    });
+
+    // Next.js's loader puts a virtual `(__SLOT__)` segment above the slot's
+    // own segments, and the owner's boundary sits in its entry, outside the
+    // slot's entry lists.
+    const spine: string[] = [];
+    findElement(elements[AppElementsWire.encodeSlotId("sidebar", "/")], (element) => {
+      const typeName = getElementTypeName(element.type);
+      if (typeName === "ErrorBoundary") {
+        spine.push(getElementTypeName(element.props.fallback));
+      } else if (typeName === "BfcacheSegmentBoundary") {
+        spine.push("entry");
+      }
+      return false;
+    });
+    expect(spine).toEqual(["OwnerError", "entry"]);
+  });
+
   it("applies the nearest loading boundary above a named-slot owner", () => {
     const elements = buildAppPageElements({
       element: createElement(PageProbe),
