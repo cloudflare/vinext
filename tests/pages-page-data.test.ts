@@ -315,6 +315,7 @@ describe("Pages redirect prerender envelope", () => {
       );
       expect(await result.response.json()).toEqual({
         appValue: "preserved",
+        __N_SSG: true,
         pageProps: {
           __N_REDIRECT: "/target",
           __N_REDIRECT_STATUS: 307,
@@ -1764,7 +1765,7 @@ describe("pages page data", () => {
     expect(renderIsrDocument).toHaveBeenCalledWith(
       expect.objectContaining({
         pageProps: { title: "fresh" },
-        props: { pageProps: { title: "fresh" } },
+        props: { pageProps: { title: "fresh" }, __N_SSG: true },
         revalidateSeconds: false,
       }),
     );
@@ -1839,7 +1840,7 @@ describe("pages page data", () => {
     expect(renderIsrDocument).toHaveBeenCalledWith(
       expect.objectContaining({
         pageProps: { pageProp: "from-page" },
-        props: { appProp: "from-app", pageProps: { pageProp: "from-page" } },
+        props: { appProp: "from-app", pageProps: { pageProp: "from-page" }, __N_SSG: true },
         revalidateSeconds: 60,
       }),
     );
@@ -2030,7 +2031,7 @@ describe("pages page data", () => {
       isrExpireSeconds: 300,
       isrRevalidateSeconds: 30,
       pageProps: { title: "hello" },
-      props: { pageProps: { title: "hello" } },
+      props: { pageProps: { title: "hello" }, __N_SSG: true },
       isFallback: false,
     });
   });
