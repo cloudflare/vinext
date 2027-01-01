@@ -3423,6 +3423,7 @@ describe("detectNextIntlConfig", () => {
       useCache: false,
       appNavFailHandling: false,
       gestureTransition: false,
+      turbopackImportTypeBytes: false,
       prefetchInlining: false,
       redirects: [],
       rewrites: { beforeFiles: [], afterFiles: [], fallback: [] },

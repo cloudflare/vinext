@@ -1572,6 +1572,8 @@ importers:
 
   tests/fixtures/app-global-error-with-style-import: {}
 
+  tests/fixtures/app-import-with-type: {}
+
   tests/fixtures/app-isr-post-shell-error: {}
 
   tests/fixtures/app-layout-error: {}

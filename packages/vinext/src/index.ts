@@ -493,6 +493,7 @@ import {
   isConditionalRequireScriptModuleId,
 } from "./plugins/require-condition-resolution.js";
 import { createExtensionlessDynamicImportPlugin } from "./plugins/extensionless-dynamic-import.js";
+import { createImportTypeAttributesPlugin } from "./plugins/import-type-attributes.js";
 import { createWasmModuleImportPlugin } from "./plugins/wasm-module-import.js";
 import {
   consumerEnvironmentConditionFilter,
@@ -2526,6 +2527,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // Synthetic `require`-condition ids, shared so the plugins below take a
   // synthetic module's identity and format from the file it loads.
   const conditionalRequireTargets = createConditionalRequireTargets();
+  const isImportTypeBytesEnabled = () => nextConfig?.turbopackImportTypeBytes ?? false;
+  const importTypeAttributesOptimizeDepsPlugin = createImportTypeAttributesPlugin(
+    isImportTypeBytesEnabled,
+    { optimizeDeps: true },
+  );
   const importMetaUrlCapability = createImportMetaUrlPlugin({
     getRoot: () => root,
     conditionalRequireTargetFile: conditionalRequireTargets.targetFile,
@@ -3853,6 +3859,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       },
     },
     createNitroDevDepsOptimizerGatePlugin(() => hasNitroPlugin),
+    // `with { type: "text" | "bytes" }` imports read the file instead of
+    // loading it by its extension. Runs before every other source transform,
+    // as Turbopack's attribute rules come before its other module rules.
+    createImportTypeAttributesPlugin(isImportTypeBytesEnabled),
     // Resolve tsconfig paths/baseUrl aliases so real-world Next.js repos
     // that use @/*, #/*, or baseUrl imports work out of the box.
     // Vite 8+ supports this natively via resolve.tsconfigPaths; from Vite 8.3
@@ -5263,6 +5273,8 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             // factories and legacy plugin arrays, so return only vinext's
             // plugin here rather than copying user plugins and duplicating them.
             plugins: () => [
+              // Turbopack's attribute rules apply to a worker's modules too.
+              createImportTypeAttributesPlugin(isImportTypeBytesEnabled),
               createWorkerImageImportsPlugin({ deploymentId: nextConfig.deploymentId }),
               createWorkerServerOnlyImportsPlugin(),
               ...createResolveAliasFalseWorkerPlugins(nextConfig.aliases),
@@ -6132,6 +6144,41 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             shimOptimizeDepsExclude,
           );
         }
+
+        // optimizeDeps runs its own Rolldown pipeline, outside Vite's plugin
+        // container, so a dependency's `with { type: "text" | "bytes" }`
+        // imports need the attribute plugin there too, in every environment,
+        // client included.
+        config.optimizeDeps ??= {};
+        config.optimizeDeps.rolldownOptions ??= {};
+        const optimizerPlugins = config.optimizeDeps.rolldownOptions.plugins;
+        // Vite keys a pre-bundle on its optimizer plugins' names only, so the
+        // name carries the bytes flag the plugin's output depends on: turning
+        // the flag on or off rebuilds the pre-bundle.
+        const importTypeOptimizer = isImportTypeBytesEnabled()
+          ? {
+              ...importTypeAttributesOptimizeDepsPlugin,
+              name: `${importTypeAttributesOptimizeDepsPlugin.name}:bytes`,
+            }
+          : importTypeAttributesOptimizeDepsPlugin;
+        // configEnvironment can run more than once for an environment.
+        config.optimizeDeps.rolldownOptions.plugins = [
+          importTypeOptimizer,
+          ...(Array.isArray(optimizerPlugins)
+            ? optimizerPlugins
+            : optimizerPlugins
+              ? [optimizerPlugins]
+              : []
+          ).filter(
+            (plugin) =>
+              !(
+                plugin &&
+                typeof plugin === "object" &&
+                "name" in plugin &&
+                String(plugin.name).startsWith(importTypeAttributesOptimizeDepsPlugin.name)
+              ),
+          ),
+        ];
 
         if (!isClientConsumer) {
           // optimizeDeps runs its own Rolldown pipeline, outside Vite's plugin
