@@ -2177,6 +2177,37 @@ export default defineConfig({
 // ─── CJS Config Renaming ────────────────────────────────────────────────────
 
 describe("init — CJS config renaming", () => {
+  it.each(["node", "cloudflare"] as const)(
+    "rejects a common CJS config collision before modifying a %s project",
+    async (platform) => {
+      setupProject(tmpDir, { router: "pages" });
+      writeFile(tmpDir, "postcss.config.js", "module.exports = { plugins: {} };\n");
+      writeFile(tmpDir, "tailwind.config.js", "module.exports = { content: ['old'] };\n");
+      writeFile(tmpDir, "tailwind.config.cjs", "module.exports = { content: ['existing'] };\n");
+      writeFile(tmpDir, "pages/card.module.css", ".card { color: red }");
+      writeFile(
+        tmpDir,
+        "vite.config.ts",
+        'import { defineConfig } from "vite"; import vinext from "vinext"; export default defineConfig({ plugins: [vinext()] });\n',
+      );
+      const packageBefore = readFile(tmpDir, "package.json");
+      const before = snapshotProject(tmpDir);
+
+      await expect(runInit(tmpDir, { platform, install: false })).rejects.toThrow(
+        "tailwind.config.cjs already exists",
+      );
+
+      expect(snapshotProject(tmpDir)).toBe(before);
+      expect(readFile(tmpDir, "package.json")).toBe(packageBefore);
+      expect(readFile(tmpDir, "tailwind.config.js")).toBe(
+        "module.exports = { content: ['old'] };\n",
+      );
+      expect(readFile(tmpDir, "tailwind.config.cjs")).toBe(
+        "module.exports = { content: ['existing'] };\n",
+      );
+    },
+  );
+
   it("renames CJS postcss.config.js to .cjs", async () => {
     setupProject(tmpDir, { router: "app" });
     writeFile(tmpDir, "postcss.config.js", "module.exports = { plugins: {} };");
@@ -3326,6 +3357,25 @@ describe("init — guard rails", () => {
     expect(readFile(tmpDir, "vite.config.cjs")).toContain("existing: true");
     expect(readFile(tmpDir, "package.json")).toBe(packageJsonBefore);
   });
+
+  it.skipIf(process.platform === "win32")(
+    "refuses to overwrite a dangling vite.config.cjs during CommonJS migration",
+    async () => {
+      setupProject(tmpDir);
+      writeFile(tmpDir, "vite.config.js", "module.exports = {};\n");
+      const destination = path.join(tmpDir, "vite.config.cjs");
+      fs.symlinkSync("missing-config.cjs", destination);
+      const packageBefore = readFile(tmpDir, "package.json");
+
+      await expect(runInit(tmpDir, { force: true, install: false })).rejects.toThrow(
+        "vite.config.cjs already exists",
+      );
+
+      expect(fs.readlinkSync(destination)).toBe("missing-config.cjs");
+      expect(readFile(tmpDir, "vite.config.js")).toBe("module.exports = {};\n");
+      expect(readFile(tmpDir, "package.json")).toBe(packageBefore);
+    },
+  );
 
   it("exits when no package.json exists", async () => {
     mkdir(tmpDir, "app");
