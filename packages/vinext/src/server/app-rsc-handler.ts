@@ -594,17 +594,24 @@ function withStoredSpecialErrorStatus(response: Response, isSegmentPrefetch: boo
 }
 
 /**
- * Drops the page-render mark from a page a rewrite reached at another path.
- * Next.js's export worker renders a prerendered path's own page, without
- * request rewrites, so the destination's render error isn't the path's, and
- * fails no build.
+ * Drops the page-render mark from a page a rewrite reached that isn't the
+ * request path's own route and params. Next.js's export worker renders a
+ * prerendered path's own page, without request rewrites, so the destination's
+ * render error isn't the path's, and fails no build. A rewrite that keeps the
+ * route and params (one that only changes the query, or adds a trailing slash
+ * that matching drops) renders the path's own page: a rewrite-added query
+ * reaches it only through a `searchParams` read, which marks the error as one
+ * after dynamic use, and the build leaves that page to runtime.
  */
-function withoutRewrittenPageRenderError(response: Response, isRewritten: boolean): Response {
-  if (!isRewritten) return response;
+function withoutRewrittenPageRenderError(
+  response: Response,
+  rendersRequestPathPage: () => boolean,
+): Response {
   const marker = response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER);
   if (
-    marker !== VINEXT_PRERENDER_PAGE_RENDER_ERROR &&
-    marker !== VINEXT_PRERENDER_PAGE_RENDER_ERROR_AFTER_DYNAMIC_USE
+    (marker !== VINEXT_PRERENDER_PAGE_RENDER_ERROR &&
+      marker !== VINEXT_PRERENDER_PAGE_RENDER_ERROR_AFTER_DYNAMIC_USE) ||
+    rendersRequestPathPage()
   ) {
     return response;
   }
@@ -4092,11 +4099,20 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     if (renderedPageResponse === null) return new Response(null, { status: 404 });
     const pageResponse = withStoredSpecialErrorStatus(
       withRouteMissCacheControl(
-        // A rewrite that only changes the query renders the path's own page.
-        withoutRewrittenPageRenderError(
-          renderedPageResponse,
-          pathnameForResolvedUrl(resolvedUrl) !== pathnameForResolvedUrl(originalResolvedUrl),
-        ),
+        withoutRewrittenPageRenderError(renderedPageResponse, () => {
+          if (pathnameForResolvedUrl(resolvedUrl) === pathnameForResolvedUrl(originalResolvedUrl)) {
+            return true;
+          }
+          // Match the request path as the first match did, before rewrites.
+          const requestPathMatch = options.matchRequestRoute
+            ? options.matchRequestRoute(requestPathname)
+            : options.matchRoute(pathname);
+          return (
+            requestPathMatch !== null &&
+            requestPathMatch.route.pattern === route.pattern &&
+            haveSamePageParams(requestPathMatch.params, params)
+          );
+        }),
         isNonHtmlSubresourceMiss,
         request.method,
       ),

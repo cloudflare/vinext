@@ -64,6 +64,7 @@ it("fails `vinext build` when a prerendered page throws while it renders (defaul
   expect(output).toContain('Error occurred prerendering page "/dynamic-error-binding"');
   expect(output).toContain('Error occurred prerendering page "/dynamic-error-no-store"');
   expect(output).toContain("boom from page behind a query-only rewrite");
+  expect(output).toContain("boom from page behind a trailing-slash rewrite");
   // ...and, as in `next build`, the build fails for each of them: a static
   // page, one whose error follows its shell, a generateStaticParams path, a
   // page without segment config (prerendered speculatively), a Pages Router
@@ -72,7 +73,7 @@ it("fails `vinext build` when a prerendered page throws while it renders (defaul
   // binding, a Pages page without a default export (even one `next build`
   // doesn't prerender), and both routers' 404 pages.
   expect(exitCode, `vinext build should fail like next build\n${output}`).not.toBe(0);
-  expect(output).toContain("Prerender failed: 15 routes errored during static generation.");
+  expect(output).toContain("Prerender failed: 16 routes errored during static generation.");
   const failedRoutes = [
     "/force-static",
     "/force-static-suspense",
@@ -84,8 +85,10 @@ it("fails `vinext build` when a prerendered page throws while it renders (defaul
     // `unstable_noStore()` under `dynamic = "error"` throws in Next.js, so it
     // doesn't leave the page's later error to runtime.
     "/dynamic-error-no-store",
-    // A rewrite that only adds a query renders the path's own page.
+    // A rewrite that only adds a query or a trailing slash renders the path's
+    // own page.
     "/query-rewrite",
+    "/trailing-slash-rewrite",
     "/force-static-revalidate-zero",
     "/app-initial-props-no-default",
     // Their slot renders only its default, so the slot's layout, which sets
@@ -120,6 +123,9 @@ it("fails `vinext build` when a prerendered page throws while it renders (defaul
   // rewrites, so the destination's error fails no build.
   expect(output).toContain("boom from rewrite destination");
   expect(output).not.toMatch(/\n\s+\/rewrite-source: /);
+  // A page that throws only for the query a rewrite added reads
+  // `searchParams` to see it, which leaves it dynamic in Next.js.
+  expect(output).not.toMatch(/\n\s+\/query-rewrite-reads-query: /);
 }, 120_000);
 
 it("fails a static export when a page without segment config throws while it renders", async () => {

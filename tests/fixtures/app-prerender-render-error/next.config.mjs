@@ -10,6 +10,14 @@ export default {
         // Only adds a query: the same page renders, and its error fails the
         // build.
         { source: "/query-rewrite", destination: "/query-rewrite?from=rewrite" },
+        // Only adds a trailing slash, which App Router matching drops: the
+        // same page renders, and its error fails the build.
+        { source: "/trailing-slash-rewrite", destination: "/trailing-slash-rewrite/" },
+        // Adds a query that the page reads, which leaves it dynamic.
+        {
+          source: "/query-rewrite-reads-query",
+          destination: "/query-rewrite-reads-query?from=rewrite",
+        },
       ],
     };
   },
