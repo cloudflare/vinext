@@ -14652,6 +14652,51 @@ describe("createAppRscHandler", () => {
     }
   });
 
+  // Issue #5577: hybrid Apps with Pages i18n config answer the root locale
+  // redirect before middleware, routing, and the cached Pages response stage.
+  it("answers the root locale redirect before middleware and the Hybrid Pages response stage", async () => {
+    const middleware = vi.fn(async () => {
+      throw new Error("middleware must not run for a root locale redirect");
+    });
+    const renderPagesFallback = vi.fn(async () => new Response("pages fallback"));
+    const dispatch = vi.fn<DispatchAppWorkerResponseStage>(
+      async () => new Response("pages response stage"),
+    );
+    const handler = createHandler({
+      basePath: "",
+      i18nConfig: { locales: ["en", "fr"], defaultLocale: "en" },
+      configHeaders: [{ source: "/:path*", headers: [{ key: "x-test-header", value: "applied" }] }],
+      matchRoute: () => null,
+      renderPagesFallback,
+      runMiddleware: middleware,
+    });
+
+    const localeHints: Array<Record<string, string>> = [
+      { "accept-language": "fr-FR,fr;q=0.9,en;q=0.8" },
+      { cookie: "NEXT_LOCALE=fr" },
+    ];
+    for (const headers of localeHints) {
+      for (const staged of [false, true]) {
+        dispatch.mockClear();
+        const response = await handler(
+          new Request("https://example.test/", { headers }),
+          null,
+          false,
+          staged ? dispatch : undefined,
+        );
+
+        expect(response.status).toBe(307);
+        expect(response.headers.get("location")).toBe("/fr");
+        expect(response.headers.get("x-test-header")).toBeNull();
+        expect(response.headers.get(VINEXT_CACHE_HEADER)).toBe(staged ? "BYPASS" : null);
+        expect(dispatch).not.toHaveBeenCalled();
+      }
+    }
+
+    expect(middleware).not.toHaveBeenCalled();
+    expect(renderPagesFallback).not.toHaveBeenCalled();
+  });
+
   it("lets next.config headers meet Route Handler headers like Next.js", async () => {
     // Next.js copies a Node Route Handler's header only where config left
     // none, and appends an edge handler's after config. A page keeps its own.

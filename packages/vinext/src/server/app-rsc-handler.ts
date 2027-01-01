@@ -131,7 +131,9 @@ import {
 } from "./app-page-navigation-params.js";
 import { buildNextDataNotFoundResponse, normalizePagesDataRequest } from "./pages-data-route.js";
 import {
+  getLocaleRedirect,
   isLocaleRedirect,
+  markLocaleRedirect,
   normalizeDefaultLocalePathname,
   shouldRestoreLocaleRootTrailingSlash,
 } from "./pages-i18n.js";
@@ -1383,6 +1385,30 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
   const interceptionContextHeader =
     isRscRequest && interceptionSourcePathname === null ? null : normalizedInterceptionContext;
   const { pathname, requestPathname } = normalized;
+  // Next.js runs Pages i18n root locale detection in router-server.ts before
+  // config redirects, middleware, routing, and any response cache. Pages data
+  // requests are addressed by their raw `/_next/data` path and never redirect.
+  if (options.i18nConfig && !isDataRequest && requestPathname === "/") {
+    const localeRedirect = getLocaleRedirect({
+      headers: request.headers,
+      nextConfig: {
+        basePath: options.basePath,
+        i18n: options.i18nConfig,
+        trailingSlash: options.trailingSlash,
+      },
+      urlParsed: {
+        hostname: url.hostname,
+        pathname: requestPathname,
+        search: url.search,
+      },
+    });
+    if (localeRedirect) {
+      const response = markLocaleRedirect(
+        new Response(null, { status: 307, headers: { Location: localeRedirect } }),
+      );
+      return dispatchResponseStage ? withRequestStageBypassCacheState(response) : response;
+    }
+  }
   let cleanPathname = pathname;
   let resolvedUrl = cleanPathname + url.search;
   // Compared with `resolvedUrl` only after it is serialized below, so keep the
