@@ -133,12 +133,63 @@ export type PagesNextDataExtras = Pick<
   | "__vinext"
   | "appGip"
   | "autoExport"
+  | "err"
   | "gip"
   | "gsp"
   | "gssp"
   | "isExperimentalCompile"
   | "nextExport"
 >;
+
+/**
+ * The production shape of a render error in `__NEXT_DATA__.err`: a generic
+ * error, so nothing of the thrown error reaches the page.
+ *
+ * Ported from Next.js: `serializeError(dev = false)` in
+ * `packages/next/src/server/render.tsx`. The development shape is
+ * `serializeDevPagesError` in `dev-server.ts`.
+ */
+export function serializePagesProductionError(): NonNullable<PagesNextDataExtras["err"]> {
+  return {
+    name: "Internal Server Error.",
+    message: "500 - Internal Server Error.",
+    statusCode: 500,
+  };
+}
+
+// The pattern Next.js's errorToJSON strips with `strip-ansi` (its compiled
+// strip-ansi 6, ansi-regex 5): CSI sequences and BEL-terminated OSC sequences
+// such as hyperlinks.
+const ANSI_ESCAPE_RE = new RegExp(
+  [
+    "[\\u001B\\u009B][[\\]()#;?]*(?:(?:(?:(?:;[-a-zA-Z\\d\\/#&.:=?%@~_]+)*|[a-zA-Z\\d]+(?:;[-a-zA-Z\\d\\/#&.:=?%@~_]*)*)?\\u0007)",
+    "(?:(?:\\d{1,4}(?:;\\d{0,4})*)?[\\dA-PR-TZcf-ntqry=><~]))",
+  ].join("|"),
+  "g",
+);
+
+/**
+ * The development shape of a render error in `__NEXT_DATA__.err`, for the
+ * Pages handler when it serves development (the Cloudflare dev Worker).
+ *
+ * Ported from Next.js: `errorToJSON` in `packages/next/src/server/render.tsx`,
+ * which `serializeError(dev = true)` returns. The Node dev server writes the
+ * same shape with `serializeDevPagesError` in `dev-server.ts`. `source` is
+ * what errorToJSON reads from the error (`getErrorSource`): `edge-server`
+ * for an edge-runtime page's error, which Next.js's dev sandbox tags.
+ */
+export function serializePagesDevelopmentError(
+  err: Error,
+  source: "server" | "edge-server",
+): NonNullable<PagesNextDataExtras["err"]> & { digest?: unknown } {
+  return {
+    name: err.name,
+    source,
+    message: err.message.replace(ANSI_ESCAPE_RE, ""),
+    stack: err.stack,
+    digest: (err as Error & { digest?: unknown }).digest,
+  };
+}
 
 export type PagesI18nRenderContext = {
   locale?: string;

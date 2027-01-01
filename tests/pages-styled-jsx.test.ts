@@ -100,6 +100,12 @@ async function render(
   return { status: res.status, html, head: html.slice(0, headEnd), body: html.slice(headEnd) };
 }
 
+function nextData(html: string): any {
+  const match = html.match(/<script id="__NEXT_DATA__"[^>]*>([^<]*)<\/script>/);
+  if (!match) throw new Error("Missing __NEXT_DATA__");
+  return JSON.parse(match[1]);
+}
+
 describe.each(targetsFor(FIXTURE_DIR))(
   "Pages Router: styled-jsx in server output (%s)",
   (_name, start) => {
@@ -234,6 +240,28 @@ describe.each(targetsFor(FIXTURE_DIR))(
       expect(html).toContain("styled-jsx server error");
       expect(head).toMatch(STYLED_JSX_RULE("h1", "firebrick"));
     });
+
+    // In production, Next.js serializes the generic error into the error
+    // page's __NEXT_DATA__.err for a Node.js page (render.tsx
+    // `serializeError`), but an edge page's entry renders its error page
+    // without `renderOpts.err` (build/templates/edge-ssr.ts).
+    it.runIf(_name === "production")(
+      "serializes err into the error page of a Node.js page only",
+      async () => {
+        const node = await render(target, "/node-throws");
+        expect(node.status).toBe(500);
+        expect(nextData(node.html).err).toEqual({
+          name: "Internal Server Error.",
+          message: "500 - Internal Server Error.",
+          statusCode: 500,
+        });
+
+        const edge = await render(target, "/edge-throws");
+        expect(edge.status).toBe(500);
+        expect(edge.html).toContain("styled-jsx server error");
+        expect(nextData(edge.html)).not.toHaveProperty("err");
+      },
+    );
 
     it("emits no styled-jsx styles for a page without them", async () => {
       // Render a styled-jsx page first, so its rules can't leak into the next render.
