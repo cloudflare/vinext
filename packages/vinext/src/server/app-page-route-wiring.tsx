@@ -1854,7 +1854,14 @@ export function buildAppPageElements<
     );
     const slotTreeOverride = getAppPageSlotTreeOverride(slotOverride);
     const hasSlotTreeOverride = slotTreeOverride !== null;
-    const slotLoadingEntries = createAppPageSlotLoadingEntries(slot, slotTreeOverride);
+    // A slot's default.tsx is Next.js's lone `__DEFAULT__` segment, which
+    // holds none of the slot's loading.tsx files: they neither wrap it nor
+    // give a loading shell a boundary for it.
+    const rendersSlotPage =
+      getDefaultExport(slotOverride?.pageModule) !== null || getDefaultExport(slot.page) !== null;
+    const slotLoadingEntries = rendersSlotPage
+      ? createAppPageSlotLoadingEntries(slot, slotTreeOverride)
+      : [];
     const prefetchSlotLoadingEntry = isOwnedAtRoutePrefetchCutoff
       ? prefetchLoadingEntry
       : isPrefetchLoadingShell
@@ -1871,11 +1878,9 @@ export function buildAppPageElements<
       const slotBaseTreePosition = ownerTreePosition + 1;
       // Every loading file the slot has, with or without a component, and the
       // loading shell's cutoff they give.
-      const reachedSlotLoadingEntries = createAppPageSlotLoadingEntries(
-        slot,
-        slotTreeOverride,
-        (module) => module != null,
-      );
+      const reachedSlotLoadingEntries = rendersSlotPage
+        ? createAppPageSlotLoadingEntries(slot, slotTreeOverride, (module) => module != null)
+        : [];
       const reachedPrefetchSlotLoadingEntry = isOwnedAtRoutePrefetchCutoff
         ? prefetchLoadingEntry
         : isPrefetchLoadingShell
@@ -2226,9 +2231,8 @@ export function buildAppPageElements<
     }
     const outermostSlotLayoutPosition = Math.min(...branchLayouts.keys());
 
-    // Nor is any of the slot's loading.tsx files on a default.tsx's branch.
     const branchLoadings = new Map<number, AppPageComponent[]>();
-    for (const entry of overrideOrPageComponent ? slotLoadingEntries : []) {
+    for (const entry of slotLoadingEntries) {
       const component = getDefaultExport(entry.loadingModule);
       if (!component) continue;
       const components = branchLoadings.get(entry.treePosition) ?? [];
