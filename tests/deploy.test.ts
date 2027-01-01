@@ -3701,6 +3701,59 @@ describe("renameCJSConfigs", () => {
     expect(renamed).toEqual([["tailwind.config.js", "tailwind.config.cjs"]]);
   });
 
+  it.each([
+    "postcss.config.js",
+    "tailwind.config.js",
+    ".eslintrc.js",
+    "prettier.config.js",
+    "stylelint.config.js",
+    "commitlint.config.js",
+    "jest.config.js",
+    "babel.config.js",
+    ".babelrc.js",
+  ])(
+    "refuses to overwrite an existing destination for %s before renaming any configs",
+    (source) => {
+      const destination = source.replace(/\.js$/, ".cjs");
+      const other = source === "postcss.config.js" ? "tailwind.config.js" : "postcss.config.js";
+      const sources = {
+        [source]: "module.exports = { original: true };\n",
+        [destination]: "module.exports = { existing: true };\n",
+        [other]: "module.exports = { unrelated: true };\n",
+      };
+      for (const [name, content] of Object.entries(sources)) writeFile(tmpDir, name, content);
+
+      expect(() => renameCJSConfigs(tmpDir)).toThrow(`${destination} already exists`);
+
+      expect(fs.readdirSync(tmpDir).sort()).toEqual(Object.keys(sources).sort());
+      for (const [name, content] of Object.entries(sources)) {
+        expect(fs.readFileSync(path.join(tmpDir, name), "utf-8")).toBe(content);
+      }
+    },
+  );
+
+  it.skipIf(process.platform === "win32")("preserves a dangling destination symlink", () => {
+    const source = "tailwind.config.js";
+    const destination = path.join(tmpDir, "tailwind.config.cjs");
+    writeFile(tmpDir, source, "module.exports = {};\n");
+    fs.symlinkSync("missing-config.cjs", destination);
+
+    expect(() => renameCJSConfigs(tmpDir)).toThrow("tailwind.config.cjs already exists");
+    expect(fs.readlinkSync(destination)).toBe("missing-config.cjs");
+    expect(fs.readFileSync(path.join(tmpDir, source), "utf-8")).toBe("module.exports = {};\n");
+  });
+
+  it("keeps an ESM source and an existing .cjs config when no rename is needed", () => {
+    const esm = "export default { plugins: {} };\n";
+    const cjs = "module.exports = { existing: true };\n";
+    writeFile(tmpDir, "postcss.config.js", esm);
+    writeFile(tmpDir, "postcss.config.cjs", cjs);
+
+    expect(renameCJSConfigs(tmpDir)).toEqual([]);
+    expect(fs.readFileSync(path.join(tmpDir, "postcss.config.js"), "utf-8")).toBe(esm);
+    expect(fs.readFileSync(path.join(tmpDir, "postcss.config.cjs"), "utf-8")).toBe(cjs);
+  });
+
   it("does not rename ESM config files", () => {
     writeFile(tmpDir, "postcss.config.js", "export default { plugins: {} };");
 

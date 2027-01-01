@@ -25,6 +25,7 @@ import {
   detectProject,
   ensureESModule,
   renameCJSConfigs,
+  assertNoCJSConfigRenameCollisions,
   detectPackageManager,
   detectPackageManagerName,
   findViteConfigPath,
@@ -929,12 +930,17 @@ export async function init(options: InitOptions): Promise<InitResult> {
     process.exit(1);
   }
 
+  assertNoCJSConfigRenameCollisions(root);
+
   // Check if vite.config already exists — skip generation later, but continue
   let existingViteConfigPath = findViteConfigPath(root);
   if (existingViteConfigPath?.endsWith("vite.config.js")) {
     const existingConfig = fs.readFileSync(existingViteConfigPath, "utf-8");
     const cjsPath = existingViteConfigPath.replace(/\.js$/, ".cjs");
-    if (usesCommonJsViteConfig(existingViteConfigPath, existingConfig) && fs.existsSync(cjsPath)) {
+    if (
+      usesCommonJsViteConfig(existingViteConfigPath, existingConfig) &&
+      fs.lstatSync(cjsPath, { throwIfNoEntry: false })
+    ) {
       throw new Error(
         "Cannot rename CommonJS vite.config.js because vite.config.cjs already exists. Remove or consolidate one of the files, then rerun vinext init.",
       );

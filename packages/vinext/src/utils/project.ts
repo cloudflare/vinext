@@ -47,12 +47,36 @@ export function ensureESModule(root: string): boolean {
   }
 }
 
+function usesCommonJsConfig(filePath: string): boolean {
+  const content = fs.readFileSync(filePath, "utf-8");
+  return /\bmodule\.exports\b|\brequire\s*\(/.test(content);
+}
+
+/** Check every destination before renaming any CommonJS configs. */
+export function assertNoCJSConfigRenameCollisions(root: string): void {
+  for (const fileName of CJS_CONFIG_FILES) {
+    const source = path.join(root, fileName);
+    const newName = fileName.replace(/\.js$/, ".cjs");
+    const destination = path.join(root, newName);
+    if (
+      fs.existsSync(source) &&
+      fs.lstatSync(destination, { throwIfNoEntry: false }) &&
+      usesCommonJsConfig(source)
+    ) {
+      throw new Error(
+        `Cannot rename CommonJS ${fileName} because ${newName} already exists. Remove or consolidate one of the files, then rerun vinext init.`,
+      );
+    }
+  }
+}
+
 /**
  * Rename CJS config files (that use `module.exports`) to .cjs
  * to avoid breakage when "type": "module" is added.
  * Returns array of [oldName, newName] pairs that were renamed.
  */
 export function renameCJSConfigs(root: string): Array<[string, string]> {
+  assertNoCJSConfigRenameCollisions(root);
   const renamed: Array<[string, string]> = [];
 
   for (const fileName of CJS_CONFIG_FILES) {
@@ -60,9 +84,8 @@ export function renameCJSConfigs(root: string): Array<[string, string]> {
     if (!fs.existsSync(filePath)) continue;
 
     try {
-      const content = fs.readFileSync(filePath, "utf-8");
       // Only rename if it actually uses CJS patterns
-      if (/\bmodule\.exports\b/.test(content) || /\brequire\s*\(/.test(content)) {
+      if (usesCommonJsConfig(filePath)) {
         const newName = fileName.replace(/\.js$/, ".cjs");
         const newPath = path.join(root, newName);
         fs.renameSync(filePath, newPath);
@@ -94,18 +117,6 @@ export function ensureViteConfigCompatibility(
       /\b(?:module\.exports|require\s*\()/.test(fs.readFileSync(config, "utf-8"))
     )
       return null;
-
-    // Don't replace an existing .cjs file while preserving legacy CommonJS configs.
-    for (const fileName of CJS_CONFIG_FILES) {
-      const source = path.join(root, fileName);
-      const destination = path.join(root, fileName.replace(/\.js$/, ".cjs"));
-      if (
-        fs.existsSync(source) &&
-        fs.existsSync(destination) &&
-        /\bmodule\.exports\b|\brequire\s*\(/.test(fs.readFileSync(source, "utf-8"))
-      )
-        return null;
-    }
 
     const renamed = renameCJSConfigs(root);
     pkg.type = "module";
