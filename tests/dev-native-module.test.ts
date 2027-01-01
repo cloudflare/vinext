@@ -74,6 +74,14 @@ for (const router of ["pages-router", "app-router"] as const) {
               }
             },
           },
+          {
+            // An auxiliary server environment, which the auto-injected
+            // @vitejs/plugin-rsc (and its CommonJS transform) doesn't apply to.
+            name: "test:auxiliary-environment",
+            config() {
+              return { environments: { auxiliary: { consumer: "server" } } };
+            },
+          },
         ],
       }));
     }, 60_000);
@@ -134,6 +142,18 @@ for (const router of ["pages-router", "app-router"] as const) {
         const html = await res.text();
         expect(res.status).toBe(200);
         expect(readProps(html)).toEqual({ linkedCondition: "require" });
+      });
+
+      // No CommonJS converter owns a node_modules dependency in an auxiliary
+      // server environment, so its require() calls stay as they are there.
+      it("leaves a dependency's require() alone in an auxiliary server environment", async () => {
+        const wrapper = path.join(
+          FIXTURE_DIR,
+          "node_modules/cjs-guarded-import-only-package/index.js",
+        );
+        const result = await server.environments.auxiliary.transformRequest(wrapper);
+        expect(result?.code).toContain('require("import-only-package")');
+        expect(result?.code).not.toContain("ERR_PACKAGE_PATH_NOT_EXPORTED");
       });
 
       // The converter's import of the specifier goes through the environment's

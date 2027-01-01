@@ -723,6 +723,7 @@ const DEV_SERVER_ENVIRONMENT_REFERENCE = "process.env.__VINEXT_DEV_SERVER_ENVIRO
 
 const ANSI_ESCAPE_RE = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g");
 const RSC_ENVIRONMENTS = new Set(["rsc", "ssr", "client"]);
+const RSC_SERVER_ENVIRONMENTS = new Set(["rsc", "ssr"]);
 const VINEXT_GENERATED_DIR_RE = /(?:^|[/\\])\.vinext(?:[/\\]|$)/;
 
 const FORWARDED_MIDDLEWARE_CONTEXT_HEADERS: ReadonlySet<string> = new Set([VINEXT_MW_CTX_HEADER]);
@@ -3439,6 +3440,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   ): boolean =>
     hasAppDir &&
     environment.mode === "dev" &&
+    // The environments the auto-injected plugin-rsc applies to
+    // (scopeRscPlugin); an auxiliary server environment keeps the handling
+    // it had before.
+    RSC_SERVER_ENVIRONMENTS.has(environment.name) &&
     runsOnModuleRunner(environment) &&
     !isPathInside(__dirname, toSlash(stripViteModuleQuery(id))) &&
     conditionalRequireTargets.targetFile(id) === undefined &&
