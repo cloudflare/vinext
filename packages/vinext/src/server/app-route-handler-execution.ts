@@ -387,11 +387,13 @@ export async function runAppRouteHandler(
   const fetchRevalidate = getCurrentFetchRevalidate();
   return renderWithPrerenderRetry({
     render: () => runAppRouteHandlerOnce(options),
-    // A first call that returns no valid response (undefined, or a middleware
-    // `NextResponse.next()`) is called again too: Next.js checks only the
-    // final pass's return. The kept call's return is checked once its work
+    // A first call that returns no valid response (anything but a Response,
+    // or a middleware `NextResponse.next()`) is called again too: Next.js
+    // checks only the final pass's return (`instanceof Response` in
+    // `finalizeResponse`). The kept call's return is checked once its work
     // drains, as for a single call.
-    isRejectedValue: (result) => !isSupportedAppRouteHandlerResponse(result.response),
+    isRejectedValue: ({ response }) =>
+      !(response instanceof Response) || !isSupportedAppRouteHandlerResponse(response),
     // A call that read the request or made an uncached fetch is kept, even
     // when it throws: calling the handler again could return what it got,
     // kept in module state, without fetching or reading it, as static.

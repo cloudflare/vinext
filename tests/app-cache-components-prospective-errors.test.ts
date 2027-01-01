@@ -95,17 +95,18 @@ describe("cacheComponents prospective render errors (standard build)", () => {
     },
   );
 
-  it("prerenders a route handler whose first call returns no response", () => {
-    // Next.js checks only the final pass's return (prerenderToResponse in
-    // route-modules/app-route/module.ts).
-    expect(routes.find((r) => r.route === "/routes/invalid-return")).toMatchObject({
-      status: "rendered",
-    });
-    expect(fs.readFileSync(path.join(outDir, "routes/invalid-return.route"), "utf8")).toContain(
-      "response of the second call",
-    );
-    expect(logged).not.toContain("/routes/invalid-return");
-  });
+  // Next.js checks only the final pass's return (prerenderToResponse in
+  // route-modules/app-route/module.ts).
+  it.each(["/routes/invalid-return", "/routes/non-response"])(
+    "prerenders the route handler %s whose first call returns no Response",
+    (route) => {
+      expect(routes.find((r) => r.route === route)).toMatchObject({ status: "rendered" });
+      expect(fs.readFileSync(path.join(outDir, `${route.slice(1)}.route`), "utf8")).toContain(
+        "response of the second call",
+      );
+      expect(logged).not.toContain(route);
+    },
+  );
 
   it("leaves dynamic a route handler whose first call reads the request before it throws", () => {
     // Next.js's prospective pass is aborted by the read, and the route is
