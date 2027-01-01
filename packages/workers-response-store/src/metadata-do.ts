@@ -10,6 +10,7 @@ import type {
   SerializableValue,
   StoredEntry,
 } from "./binding";
+import { isResponseMetadata, readBodyPrefix } from "./r2-body-prefix";
 import {
   MAX_R2_CAS_ATTEMPTS,
   isRetryableR2Error,
@@ -259,6 +260,71 @@ function metadataInteger(value: string | undefined): number | undefined {
   if (value === undefined || !/^\d+$/.test(value)) return undefined;
   const parsed = Number(value);
   return Number.isSafeInteger(parsed) ? parsed : undefined;
+}
+
+function parseJson(value: string | undefined): unknown {
+  try {
+    return value === undefined ? undefined : JSON.parse(value);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * A stale copy of `object` as `revision`. Writers compare ETags, which R2 derives from
+ * the body alone, so the copy moves the response metadata into the body envelope with
+ * its revision: a writer that read the source, or another revision with the same body,
+ * cannot replace it. Readers strip the envelope, so the response is unchanged. Call
+ * `cancel` when the copy was not stored, to release the source's body.
+ */
+async function staleCopy(
+  object: R2ObjectBody,
+  revision: number,
+  stale: NonNullable<PendingR2Update["stale"]>,
+): Promise<{
+  body: ReadableStream;
+  cancel(): Promise<void>;
+  customMetadata: Record<string, string>;
+}> {
+  const { responseMetadataBytes, statusText, responseHeaders, ...customMetadata } =
+    object.customMetadata ?? {};
+  const prefixBytes = metadataInteger(responseMetadataBytes);
+  let responseMetadata: unknown;
+  let body: ReadableStream<Uint8Array> = object.body;
+  let size = object.size;
+  if (prefixBytes === undefined) {
+    responseMetadata = { statusText, responseHeaders: parseJson(responseHeaders) };
+  } else {
+    const { prefix, remainder } = await readBodyPrefix(object.body, prefixBytes);
+    body = remainder;
+    size -= prefixBytes;
+    responseMetadata = parseJson(new TextDecoder().decode(prefix));
+  }
+  if (!isResponseMetadata(responseMetadata)) {
+    await body.cancel();
+    throw new Error("R2 response metadata is malformed");
+  }
+  const prefix = new TextEncoder().encode(JSON.stringify({ ...responseMetadata, revision }));
+  const { readable, writable } = new FixedLengthStream(prefix.byteLength + size);
+  // A failed copy errors the stream, which fails the put that reads it.
+  void (async () => {
+    const writer = writable.getWriter();
+    await writer.write(prefix);
+    writer.releaseLock();
+    await body.pipeTo(writable);
+  })().catch(() => body.cancel().catch(() => {}));
+  return {
+    body: readable,
+    // Canceling the copy errors the pipe above, which cancels the source's body.
+    cancel: () => readable.cancel().catch(() => {}),
+    customMetadata: {
+      ...customMetadata,
+      responseMetadataBytes: String(prefix.byteLength),
+      latestRevision: String(revision),
+      freshUntil: String(stale.freshUntil),
+      swrUntil: String(stale.swrUntil),
+    },
+  };
 }
 
 function normalizeTags(tags: string[]): string[] {
@@ -1798,6 +1864,7 @@ export class CacheMetadata extends DurableObject<CacheMetadataEnv> {
     for (let attempt = 0; attempt < MAX_R2_CAS_ATTEMPTS; attempt++) {
       if (attempt > 0) await waitBeforeR2Retry(attempt);
       let object: R2ObjectBody | null = null;
+      let copy: Awaited<ReturnType<typeof staleCopy>> | null = null;
       try {
         object = stale ? await this.env.CACHE_BODIES.get(entry.objectKey) : null;
         const current = stale ? object : await this.env.CACHE_BODIES.head(entry.objectKey);
@@ -1816,30 +1883,40 @@ export class CacheMetadata extends DurableObject<CacheMetadataEnv> {
           !tombstoned &&
           currentRevision !== undefined &&
           currentRevision >= stale.sourceRevision;
-        if (object && !restale) await object.body.cancel();
+        // A malformed source is tombstoned instead; a transient R2 error is retried.
+        copy =
+          restale && object
+            ? await staleCopy(object, entry.revision, stale).catch((error: unknown) => {
+                if (isRetryableR2Error(error)) throw error;
+                return null;
+              })
+            : null;
+        if (object && !copy && !object.body.locked) await object.body.cancel();
 
+        // Writers compare ETags, which R2 derives from the body alone. Each tombstone
+        // gets a body of its own, so a writer that read an older tombstone (or a
+        // response with the same body) cannot replace this one.
         const stored = await this.env.CACHE_BODIES.put(
           entry.objectKey,
-          restale && object ? object.body : new Uint8Array(),
+          copy
+            ? copy.body
+            : new TextEncoder().encode(`tombstone:${entry.revision}:${crypto.randomUUID()}`),
           {
             onlyIf: current ? { etagMatches: current.etag } : { etagDoesNotMatch: "*" },
-            customMetadata:
-              restale && object
-                ? {
-                    ...object.customMetadata,
-                    latestRevision: String(entry.revision),
-                    freshUntil: String(stale.freshUntil),
-                    swrUntil: String(stale.swrUntil),
-                  }
-                : { latestRevision: String(entry.revision), tombstoned: "1" },
+            customMetadata: copy
+              ? copy.customMetadata
+              : { latestRevision: String(entry.revision), tombstoned: "1" },
           },
         );
-        if (stored) return completed(!restale);
+        if (stored) return completed(!copy);
+        // A refused put can leave the stale copy's body unread, holding its R2 connection.
+        await copy?.cancel();
         failure = undefined;
       } catch (error) {
-        if (!isRetryableR2Error(error)) throw error;
         // A put that failed can leave the stale copy's body unread, holding its R2 connection.
+        await copy?.cancel();
         if (object && !object.body.locked) await object.body.cancel().catch(() => {});
+        if (!isRetryableR2Error(error)) throw error;
         failure = error;
       }
     }

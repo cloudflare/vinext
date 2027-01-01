@@ -88,6 +88,35 @@ beforeEach(async () => {
               let metadataR2DelayMs = 0;
               let failMetadataR2Write = false;
               let rateLimitedMetadataR2Writes = 0;
+              let refusedMetadataR2Writes = 0;
+              // With tracking, each body the metadata DO gets from R2: open, read or canceled.
+              let metadataR2Bodies = null;
+              const trackBody = (object) => {
+                const index = metadataR2Bodies.push("open") - 1;
+                const reader = object.body.getReader();
+                const body = new ReadableStream({
+                  async pull(controller) {
+                    const { done, value } = await reader.read();
+                    if (done) {
+                      metadataR2Bodies[index] = "read";
+                      controller.close();
+                    } else {
+                      controller.enqueue(value);
+                    }
+                  },
+                  cancel(reason) {
+                    metadataR2Bodies[index] = "canceled";
+                    return reader.cancel(reason);
+                  },
+                });
+                return new Proxy(object, {
+                  get(target, prop) {
+                    if (prop === "body") return body;
+                    const value = Reflect.get(target, prop);
+                    return typeof value === "function" ? value.bind(target) : value;
+                  },
+                });
+              };
               let failAlarm = false;
               export class CacheMetadata extends BaseMetadata {
                 constructor(ctx, env) {
@@ -102,6 +131,17 @@ beforeEach(async () => {
                         if (key === "put" && rateLimitedMetadataR2Writes > 0) {
                           rateLimitedMetadataR2Writes--;
                           return () => Promise.reject(r2Error());
+                        }
+                        // A conditional put R2 refuses, without reading its body.
+                        if (key === "put" && refusedMetadataR2Writes > 0) {
+                          refusedMetadataR2Writes--;
+                          return () => Promise.resolve(null);
+                        }
+                        if (key === "get" && metadataR2Bodies) {
+                          return async (...args) => {
+                            const object = await value.apply(bucket, args);
+                            return object ? trackBody(object) : object;
+                          };
                         }
                         if (["get", "head", "put"].includes(key) && metadataR2DelayMs) {
                           return async (...args) => {
@@ -139,6 +179,9 @@ beforeEach(async () => {
               let r2Gets = 0;
               let delayFirstPurgeMs = 0;
               let acceptFirst = 0;
+              let holdR2Puts = false;
+              let r2PutsToHold = 0;
+              let heldR2Puts = 0;
               export class ResponseStoreBinding extends BaseBinding {
                 constructor(ctx, env) {
                   super(ctx, {
@@ -155,6 +198,17 @@ beforeEach(async () => {
                         }
                         const value = Reflect.get(bucket, key);
                         if (key === "get") r2Gets++;
+                        if (key === "put" && holdR2Puts && heldR2Puts < r2PutsToHold) {
+                          return async (...args) => {
+                            // Counted once the writer has read the ETag it will PUT against,
+                            // then held until the test releases it.
+                            heldR2Puts++;
+                            while (holdR2Puts) {
+                              await new Promise((resolve) => setTimeout(resolve, 5));
+                            }
+                            return value.apply(bucket, args);
+                          };
+                        }
                         if (key === "put" && lostR2Responses > 0) {
                           lostR2Responses--;
                           return async (...args) => {
@@ -208,15 +262,28 @@ beforeEach(async () => {
                     rateLimitedMetadataR2Writes = Number(
                       new URL(request.url).searchParams.get("rate-limit-metadata-r2") ?? 0,
                     );
+                    refusedMetadataR2Writes = Number(
+                      new URL(request.url).searchParams.get("refuse-metadata-r2") ?? 0,
+                    );
+                    metadataR2Bodies = new URL(request.url).searchParams.has(
+                      "track-metadata-r2-bodies",
+                    )
+                      ? []
+                      : null;
                     metadataR2DelayMs = Number(
                       new URL(request.url).searchParams.get("metadata-r2-delay-ms") ?? 0,
                     );
                     acceptFirst = Number(new URL(request.url).searchParams.get("accept-first") ?? 0);
+                    holdR2Puts = new URL(request.url).searchParams.has("hold-r2-puts");
+                    r2PutsToHold = Number(
+                      new URL(request.url).searchParams.get("hold-r2-puts") || Infinity,
+                    );
                     delayFirstPurgeMs = Number(
                       new URL(request.url).searchParams.get("delay-first-ms") ?? 0,
                     );
                     edgeCalls = [];
                     r2Gets = 0;
+                    heldR2Puts = 0;
                     return new Response("ok");
                   }
                   if (new URL(request.url).pathname === "/admin/edge-calls") {
@@ -224,6 +291,16 @@ beforeEach(async () => {
                   }
                   if (new URL(request.url).pathname === "/admin/r2-gets") {
                     return Response.json(r2Gets);
+                  }
+                  if (new URL(request.url).pathname === "/admin/metadata-r2-bodies") {
+                    return Response.json(metadataR2Bodies);
+                  }
+                  if (new URL(request.url).pathname === "/admin/held-r2-puts") {
+                    return Response.json(heldR2Puts);
+                  }
+                  if (new URL(request.url).pathname === "/admin/release-r2-puts") {
+                    holdR2Puts = false;
+                    return new Response("ok");
                   }
                   return worker.fetch(request);
                 },
@@ -2413,6 +2490,24 @@ test("large response headers are stored in the R2 object body envelope", async (
   assert.equal(object?.customMetadata?.responseHeaders, undefined);
 });
 
+test("a stale copy of a response in the body envelope keeps its headers and body", async () => {
+  const options = { largeHeaderBytes: 9_000, tags: ["stale-envelope"] };
+  await put("/stale-envelope", "body", options);
+  const bucket = await mf.getR2Bucket("CACHE_BODIES", "user-worker");
+  const objectKey = (await r2Objects()).objects[0].key;
+  const source = await bucket.head(objectKey);
+
+  await invalidate({ tags: options.tags });
+  const copy = await bucket.head(objectKey);
+  assert.equal(copy?.customMetadata?.latestRevision, "2");
+  assert.notEqual(copy?.etag, source?.etag);
+
+  const stale = await read("/stale-envelope");
+  assert.equal(stale.headers.get("X-Workers-Response-Store"), "BLOB-STALE");
+  assert.equal(stale.headers.get("X-Large-Response-Header"), "x".repeat(9_000));
+  assert.equal(await stale.text(), "body");
+});
+
 test("default R2 keys fetch and miss without SQLite", async () => {
   const path = "/r2-native";
   const digest = await cacheKeyHash(path);
@@ -2540,7 +2635,6 @@ test("purge fences a default R2 key with a tombstone that a later put replaces",
     latestRevision: "2",
     tombstoned: "1",
   });
-  assert.equal(tombstone?.size, 0);
   assert.equal((await read(path)).status, 404);
 
   await put(path, "after-purge");
@@ -2548,6 +2642,103 @@ test("purge fences a default R2 key with a tombstone that a later put replaces",
   assert.equal(replacement?.customMetadata?.tombstoned, undefined);
   assert.equal(replacement?.customMetadata?.latestRevision, "3");
   assert.equal(await (await read(path)).text(), "after-purge");
+});
+
+test("a late fill that read an older tombstone cannot overwrite a newer one", async () => {
+  const path = "/tombstone-etag-race";
+  const objectKey = `${r2Root}/${await cacheKeyHash(path)}/active`;
+  const bucket = await mf.getR2Bucket("CACHE_BODIES", "user-worker");
+  await put(path, "first", { tags: ["tombstone-etag-race"] });
+  await purge({ tags: ["tombstone-etag-race"] });
+  assert.deepEqual((await bucket.head(objectKey))?.customMetadata, {
+    latestRevision: "2",
+    tombstoned: "1",
+  });
+
+  // The fill publishes revision 3 and reads tombstone 2's ETag, then its R2 PUT is held.
+  await worker.fetch("https://user.test/admin/edge-purge?hold-r2-puts");
+  const fill = put(path, "late-fill");
+  const heldPuts = async () =>
+    (await (await worker.fetch("https://user.test/admin/held-r2-puts")).json()) as number;
+  for (let attempt = 0; attempt < 200 && (await heldPuts()) === 0; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.equal(await heldPuts(), 1);
+  assert.equal((await metadata())[0]?.activeRevision, 3);
+
+  // A purge tombstones revision 4 while the fill's PUT is held, then the PUT goes ahead.
+  await purge({ pathPrefixes: [path] });
+  assert.deepEqual((await bucket.head(objectKey))?.customMetadata, {
+    latestRevision: "4",
+    tombstoned: "1",
+  });
+  await worker.fetch("https://user.test/admin/release-r2-puts");
+  await fill;
+
+  assert.deepEqual((await bucket.head(objectKey))?.customMetadata, {
+    latestRevision: "4",
+    tombstoned: "1",
+  });
+  assert.equal((await read(path)).status, 404);
+});
+
+test("a late fill that read an older stale copy cannot overwrite a newer one", async () => {
+  const path = "/stale-etag-race";
+  const objectKey = `${r2Root}/${await cacheKeyHash(path)}/active`;
+  const bucket = await mf.getR2Bucket("CACHE_BODIES", "user-worker");
+  const options = { tags: ["stale-etag-race"] };
+  await put(path, "same", options);
+  await invalidate({ tags: options.tags });
+  assert.equal((await bucket.head(objectKey))?.customMetadata?.latestRevision, "2");
+
+  // Fill A publishes revision 3 and reads stale copy 2's ETag, then its R2 PUT is held.
+  await worker.fetch("https://user.test/admin/edge-purge?hold-r2-puts=1");
+  const fill = put(path, "same", options);
+  const heldPuts = async () =>
+    (await (await worker.fetch("https://user.test/admin/held-r2-puts")).json()) as number;
+  for (let attempt = 0; attempt < 200 && (await heldPuts()) === 0; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.equal(await heldPuts(), 1);
+
+  // Fill B renders the same response as revision 4, and an invalidation rewrites it as
+  // stale copy 5: the same response as stale copy 2, under a newer revision.
+  await put(path, "same", options);
+  assert.equal((await bucket.head(objectKey))?.customMetadata?.latestRevision, "4");
+  await invalidate({ tags: options.tags });
+  const staleCopy = (await bucket.head(objectKey))?.customMetadata;
+  assert.equal(staleCopy?.latestRevision, "5");
+  assert.ok(Number(staleCopy?.freshUntil) <= Date.now());
+
+  await worker.fetch("https://user.test/admin/release-r2-puts");
+  await fill;
+
+  // Fill A's revision 3 must not replace stale copy 5 and make it fresh again.
+  assert.deepEqual((await bucket.head(objectKey))?.customMetadata, staleCopy);
+  const after = await read(path);
+  assert.equal(after.headers.get("X-Workers-Response-Store"), "BLOB-STALE");
+  assert.equal(after.headers.get("Content-Type"), "text/plain; charset=utf-8");
+  assert.equal(await after.text(), "same");
+});
+
+test("an invalidation tombstones a source whose response metadata is malformed", async () => {
+  const path = "/stale-malformed";
+  const objectKey = `${r2Root}/${await cacheKeyHash(path)}/active`;
+  const bucket = await mf.getR2Bucket("CACHE_BODIES", "user-worker");
+  const options = { tags: ["stale-malformed"] };
+  await put(path, "body", options);
+  const source = await bucket.get(objectKey);
+  assert.ok(source);
+  await bucket.put(objectKey, await source.text(), {
+    customMetadata: { ...source.customMetadata, responseHeaders: "null" },
+  });
+
+  await invalidate({ tags: options.tags });
+  assert.deepEqual((await bucket.head(objectKey))?.customMetadata, {
+    latestRevision: "2",
+    tombstoned: "1",
+  });
+  assert.equal((await read(path)).status, 404);
 });
 
 test("a reserved write cannot recreate a default R2 object after purge", async () => {
@@ -4891,16 +5082,35 @@ test("a purge whose R2 tombstone write is rate-limited backs off and completes",
 });
 
 test("an invalidation whose R2 stale rewrite is rate-limited backs off and completes", async () => {
-  await worker.fetch("https://user.test/admin/edge-purge?mode=success");
-  const options = {
-    cacheControl: "public, max-age=60, stale-while-revalidate=60",
-    tags: ["r2-rate-limited-invalidate"],
-  };
-  await put("/r2-rate-limited-invalidate", "first", options);
-  await worker.fetch("https://user.test/admin/edge-purge?mode=success&rate-limit-metadata-r2=2");
-  const result = await invalidate({ tags: options.tags });
-  assert.equal(result.response.status, 200, JSON.stringify(result.json));
-  const stale = await read("/r2-rate-limited-invalidate");
-  assert.equal(stale.headers.get("X-Workers-Response-Store"), "BLOB-STALE");
-  assert.equal(await stale.text(), "first");
+  // Larger than the copy's stream buffers, so an abandoned source body stays open.
+  const body = "x".repeat(1024 * 1024);
+  // The second source keeps its response metadata in the body envelope, which the copy rereads.
+  for (const largeHeaderBytes of [undefined, 9_000]) {
+    // Two puts rejected as rate-limited, or refused by their condition, before one is stored.
+    for (const failure of ["rate-limit-metadata-r2", "refuse-metadata-r2"]) {
+      const name = `r2-rate-limited-invalidate-${largeHeaderBytes ?? "plain"}-${failure}`;
+      const path = `/${name}`;
+      await worker.fetch("https://user.test/admin/edge-purge?mode=success");
+      const options = {
+        cacheControl: "public, max-age=60, stale-while-revalidate=60",
+        largeHeaderBytes,
+        tags: [name],
+      };
+      await put(path, body, options);
+      await worker.fetch(
+        `https://user.test/admin/edge-purge?mode=success&${failure}=2&track-metadata-r2-bodies`,
+      );
+      const result = await invalidate({ tags: options.tags });
+      assert.equal(result.response.status, 200, JSON.stringify(result.json));
+      // Each attempt that was not stored released the source body it read.
+      assert.deepEqual(
+        await (await worker.fetch("https://user.test/admin/metadata-r2-bodies")).json(),
+        ["canceled", "canceled", "read"],
+        path,
+      );
+      const stale = await read(path);
+      assert.equal(stale.headers.get("X-Workers-Response-Store"), "BLOB-STALE", path);
+      assert.equal(await stale.text(), body, path);
+    }
+  }
 });
