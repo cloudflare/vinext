@@ -2226,8 +2226,9 @@ export function buildAppPageElements<
     }
     const outermostSlotLayoutPosition = Math.min(...branchLayouts.keys());
 
+    // Nor is any of the slot's loading.tsx files on a default.tsx's branch.
     const branchLoadings = new Map<number, AppPageComponent[]>();
-    for (const entry of slotLoadingEntries) {
+    for (const entry of overrideOrPageComponent ? slotLoadingEntries : []) {
       const component = getDefaultExport(entry.loadingModule);
       if (!component) continue;
       const components = branchLoadings.get(entry.treePosition) ?? [];

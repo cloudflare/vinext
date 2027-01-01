@@ -1574,6 +1574,51 @@ describe("app page route wiring helpers", () => {
     expect(containsElementType(elements["slot:sidebar:/"], SlotLoadingProbe)).toBe(true);
   });
 
+  // An unmatched slot's default.tsx is next-app-loader's lone `__DEFAULT__`
+  // node, holding only its defaultPage: neither the slot's loading.tsx nor
+  // its error.tsx is on that branch.
+  it("keeps the slot's loading and error boundaries off its default.tsx", () => {
+    const SlotError = () => createElement("p", null, "Slot error");
+    const SlotDefault = () => createElement("p", null, "Slot default");
+    const elements = buildAppPageElements({
+      element: createElement(PageProbe),
+      makeThenableParams(params) {
+        return Promise.resolve(params);
+      },
+      matchedParams: {},
+      route: {
+        error: null,
+        errors: [],
+        layoutTreePositions: [],
+        layouts: [],
+        loading: null,
+        notFound: null,
+        notFounds: [],
+        routeSegments: ["dashboard"],
+        slots: {
+          sidebar: {
+            default: { default: SlotDefault },
+            error: { default: SlotError },
+            layout: null,
+            layoutIndex: -1,
+            loading: { default: SlotLoadingProbe },
+            name: "sidebar",
+            page: null,
+            routeSegments: ["members"],
+          },
+        },
+        templateTreePositions: [],
+        templates: [],
+      },
+      routePath: "/dashboard",
+      rootNotFoundModule: null,
+    });
+
+    expect(containsElementType(elements["slot:sidebar:/"], SlotDefault)).toBe(true);
+    expect(containsElementType(elements["slot:sidebar:/"], SlotLoadingProbe)).toBe(false);
+    expect(containsElementType(elements["slot:sidebar:/"], SlotError)).toBe(false);
+  });
+
   it("applies an owning segment loading boundary to named parallel slots", () => {
     const elements = buildAppPageElements({
       element: createElement(PageProbe),

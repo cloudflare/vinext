@@ -921,10 +921,14 @@ export async function renderAppPageHttpAccessFallback<TModule extends AppPageMod
       // it (app-page-element-builder).
       const { parallelHead } = headResolvers;
       // A slot sub-route without a page or default.tsx of its own renders
-      // Next.js's built-in default in `children`.
+      // Next.js's built-in default in `children`, and so does a whole
+      // intercepting route whose owner has no default.tsx: its route's page is
+      // the owner's default (toWholeInterceptingRouteRender).
       const childrenBuiltinFallback = () =>
-        options.route?.childrenSlot?.synthetic === true &&
-        options.route.childrenSlot.state === "unmatched";
+        rendersWholeInterceptingRoute
+          ? !options.route?.page
+          : options.route?.childrenSlot?.synthetic === true &&
+            options.route.childrenSlot.state === "unmatched";
       const mergedFallbackHeadOptions = {
         boundaryModule: headBoundaryModule,
         boundaryParams,

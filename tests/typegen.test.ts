@@ -133,8 +133,12 @@ import icon from "./icon.png";
 ${unsupportedRootValueImport}
 
 const metadata: Metadata = { title: "vinext" };
-// Next.js canary's experimental.useCacheTimeout, which vinext supports.
-const config: NextConfig = { reactStrictMode: true, experimental: { useCacheTimeout: 30 } };
+// Next.js canary's experimental.useCacheTimeout and parallelRouteMetadata,
+// which vinext supports.
+const config: NextConfig = {
+  reactStrictMode: true,
+  experimental: { parallelRouteMetadata: true, useCacheTimeout: 30 },
+};
 const route: Route = "/";
 const image: ImageProps = { src: icon, alt: "icon" };
 const link: LinkProps = { href: route };
@@ -154,6 +158,8 @@ const invalidMetadata: Metadata = { title: 42 };
 const invalidConfig: NextConfig = { reactStrictMode: "yes" };
 // @ts-expect-error useCacheTimeout is a number of seconds.
 const invalidUseCacheTimeout: NextConfig = { experimental: { useCacheTimeout: "30" } };
+// @ts-expect-error parallelRouteMetadata is a boolean.
+const invalidParallelRouteMetadata: NextConfig = { experimental: { parallelRouteMetadata: "on" } };
 // @ts-expect-error next/image requires alt text.
 const invalidImage: ImageProps = { src: icon };
 // @ts-expect-error next/link requires an href.

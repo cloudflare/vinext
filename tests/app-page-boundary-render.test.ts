@@ -2741,6 +2741,64 @@ describe("experimental.parallelRouteMetadata route head", () => {
   });
 });
 
+// A whole intercepting route whose slot owner has no default.tsx renders
+// Next.js's built-in default in `children` (toWholeInterceptingRouteRender
+// leaves the route's page empty). Next.js's selectDefaultMetadataBranch picks
+// a real branch over it first, so the head of a page a component's notFound()
+// renders follows the intercepted slot's branch, not the owner's convention.
+describe("experimental.parallelRouteMetadata whole intercepting route head", () => {
+  it("selects the intercepted slot over the built-in `children` default", async () => {
+    vi.stubEnv("__NEXT_PARALLEL_ROUTE_METADATA", "true");
+    try {
+      const response = await renderAppPageHttpAccessFallback<TestModule>({
+        ...createCommonOptions(),
+        // app/club/@modal/(.)pics/page.tsx, rendered as the whole
+        // intercepting route (the route as dispatch hands it over).
+        intercept: {
+          interceptLayouts: [],
+          interceptNotFound: {
+            default: NotFoundBoundary,
+            metadata: { title: "modal not found title" },
+          },
+          interceptNotFoundTreePosition: 0,
+          interceptPage: { default: () => null },
+          interceptParams: {},
+          interceptSlotKey: "modal",
+          interceptSourcePageSegments: ["club", "@modal", "(.)pics"],
+          rendersInterceptionSource: true,
+          rendersWholeInterceptingRoute: true,
+        },
+        matchedParams: {},
+        route: {
+          layoutTreePositions: [0, 1],
+          layouts: [rootLayoutModule, { default: RootLayout }],
+          notFound: { default: NotFoundBoundary, metadata: { title: "club not found title" } },
+          notFoundTreePosition: 1,
+          page: null,
+          pattern: "/club",
+          routeSegments: ["club"],
+          slots: {
+            modal: {
+              default: { default: () => null },
+              layoutIndex: 1,
+              name: "modal",
+              routeSegments: [],
+            },
+          },
+        },
+        statusCode: 404,
+      });
+
+      expect(response?.status).toBe(404);
+      const html = await response?.text();
+      expect(html).toContain("<title>modal not found title</title>");
+      expect(html).not.toContain("club not found title");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
+
 describe("experimental.parallelRouteMetadata sibling intercept route head", () => {
   it("recovers a sibling intercept's notFound() along its branch, down from its fork", async () => {
     vi.stubEnv("__NEXT_PARALLEL_ROUTE_METADATA", "true");
