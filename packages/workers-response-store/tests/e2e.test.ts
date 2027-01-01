@@ -139,6 +139,7 @@ beforeEach(async () => {
               let r2Gets = 0;
               let delayFirstPurgeMs = 0;
               let acceptFirst = 0;
+              let r2PutDelayMs = 0;
               export class ResponseStoreBinding extends BaseBinding {
                 constructor(ctx, env) {
                   super(ctx, {
@@ -155,6 +156,13 @@ beforeEach(async () => {
                         }
                         const value = Reflect.get(bucket, key);
                         if (key === "get") r2Gets++;
+                        if (key === "put" && r2PutDelayMs) {
+                          const delay = r2PutDelayMs;
+                          return async (...args) => {
+                            await new Promise((resolve) => setTimeout(resolve, delay));
+                            return value.apply(bucket, args);
+                          };
+                        }
                         if (key === "put" && lostR2Responses > 0) {
                           lostR2Responses--;
                           return async (...args) => {
@@ -212,6 +220,9 @@ beforeEach(async () => {
                       new URL(request.url).searchParams.get("metadata-r2-delay-ms") ?? 0,
                     );
                     acceptFirst = Number(new URL(request.url).searchParams.get("accept-first") ?? 0);
+                    r2PutDelayMs = Number(
+                      new URL(request.url).searchParams.get("r2-put-delay-ms") ?? 0,
+                    );
                     delayFirstPurgeMs = Number(
                       new URL(request.url).searchParams.get("delay-first-ms") ?? 0,
                     );
@@ -2540,7 +2551,6 @@ test("purge fences a default R2 key with a tombstone that a later put replaces",
     latestRevision: "2",
     tombstoned: "1",
   });
-  assert.equal(tombstone?.size, 0);
   assert.equal((await read(path)).status, 404);
 
   await put(path, "after-purge");
@@ -2548,6 +2558,42 @@ test("purge fences a default R2 key with a tombstone that a later put replaces",
   assert.equal(replacement?.customMetadata?.tombstoned, undefined);
   assert.equal(replacement?.customMetadata?.latestRevision, "3");
   assert.equal(await (await read(path)).text(), "after-purge");
+});
+
+test("a late fill that read an older tombstone cannot overwrite a newer one", async () => {
+  const path = "/tombstone-etag-race";
+  const objectKey = `${r2Root}/${await cacheKeyHash(path)}/active`;
+  const bucket = await mf.getR2Bucket("CACHE_BODIES", "user-worker");
+  await put(path, "first", { tags: ["tombstone-etag-race"] });
+  await purge({ tags: ["tombstone-etag-race"] });
+  assert.deepEqual((await bucket.head(objectKey))?.customMetadata, {
+    latestRevision: "2",
+    tombstoned: "1",
+  });
+
+  // The fill publishes revision 3 and reads tombstone 2's ETag, but its R2 PUT is slow.
+  await worker.fetch("https://user.test/admin/edge-purge?r2-put-delay-ms=1000");
+  const fill = put(path, "late-fill");
+  for (let attempt = 0; attempt < 200; attempt++) {
+    if ((await metadata())[0]?.activeRevision === 3) break;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.equal((await metadata())[0]?.activeRevision, 3);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+
+  // A purge tombstones revision 4 while the fill's PUT is still pending.
+  await purge({ pathPrefixes: [path] });
+  assert.deepEqual((await bucket.head(objectKey))?.customMetadata, {
+    latestRevision: "4",
+    tombstoned: "1",
+  });
+  await fill;
+
+  assert.deepEqual((await bucket.head(objectKey))?.customMetadata, {
+    latestRevision: "4",
+    tombstoned: "1",
+  });
+  assert.equal((await read(path)).status, 404);
 });
 
 test("a reserved write cannot recreate a default R2 object after purge", async () => {

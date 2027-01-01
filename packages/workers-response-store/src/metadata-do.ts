@@ -1818,9 +1818,14 @@ export class CacheMetadata extends DurableObject<CacheMetadataEnv> {
           currentRevision >= stale.sourceRevision;
         if (object && !restale) await object.body.cancel();
 
+        // Writers compare ETags, which R2 derives from the body alone. Each tombstone
+        // gets a body of its own, so a writer that read an older tombstone (or a
+        // response with the same body) cannot replace this one.
         const stored = await this.env.CACHE_BODIES.put(
           entry.objectKey,
-          restale && object ? object.body : new Uint8Array(),
+          restale && object
+            ? object.body
+            : new TextEncoder().encode(`tombstone:${entry.revision}:${crypto.randomUUID()}`),
           {
             onlyIf: current ? { etagMatches: current.etag } : { etagDoesNotMatch: "*" },
             customMetadata:
