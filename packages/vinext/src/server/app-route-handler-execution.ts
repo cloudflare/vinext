@@ -157,7 +157,7 @@ type RunAppRouteHandlerOptions = {
   isRevalidation?: boolean;
 };
 
-type RunAppRouteHandlerResult = {
+export type RunAppRouteHandlerResult = {
   didAccessDynamicRequest: () => boolean;
   dynamicUsedInHandler: boolean;
   /** False when `requiresTaskCompletion` and the handler settled after the next task. */
@@ -214,7 +214,7 @@ async function readAttemptBodyWithinTask(
   return { ...result, response: bodyRead.response, bodyRead };
 }
 
-type CompletedAppRouteHandlerResponse = {
+export type CompletedAppRouteHandlerResponse = {
   completed: boolean;
   response: Response;
 };
@@ -238,6 +238,24 @@ function isSupportedAppRouteHandlerResponse(response: Response): boolean {
 function markPrerenderAnswer(answer: "response" | "error"): void {
   const workUnit = workUnitAsyncStorage.getStore();
   if (workUnit?.type === "prerender") workUnit.markPrerenderAnswer?.(answer);
+}
+
+/**
+ * Reads the body of a handler's response, as completing it does: the read a
+ * prerender attempt already made within the task when it has one
+ * (`bodyRead`), so the body gets a single task to finish, or a read now.
+ */
+export function readAppRouteHandlerResultBody(
+  result: RunAppRouteHandlerResult,
+  requiresTaskCompletion: boolean,
+): Promise<CompletedAppRouteHandlerResponse> {
+  const { bodyRead, response } = result;
+  if (bodyRead) {
+    return "error" in bodyRead ? Promise.reject(bodyRead.error) : Promise.resolve(bodyRead);
+  }
+  return requiresTaskCompletion
+    ? readAppRouteHandlerBodyWithinTask(response)
+    : completeAppRouteHandlerResponse(response);
 }
 
 export async function completeAppRouteHandlerResponse(
@@ -750,14 +768,10 @@ async function executeAppRouteHandlerImpl(
         requiresCompletedResponseAdmission: isRouteCacheabilityEvaluation(),
       })
     ) {
-      const { bodyRead } = handlerResult;
-      const completing = bodyRead
-        ? "error" in bodyRead
-          ? Promise.reject(bodyRead.error)
-          : Promise.resolve(bodyRead)
-        : requiresTaskCompletion
-          ? readAppRouteHandlerBodyWithinTask(response)
-          : completeAppRouteHandlerResponse(response);
+      const completing = readAppRouteHandlerResultBody(
+        { ...handlerResult, response },
+        requiresTaskCompletion,
+      );
       const workUnit = workUnitAsyncStorage.getStore();
       if (workUnit?.type === "prerender") {
         // A body the capture gave up on at its deadline stays unfinished.

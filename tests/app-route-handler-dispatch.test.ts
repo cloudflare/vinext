@@ -2759,6 +2759,66 @@ describe("Cache Components Route Handler regeneration retry", () => {
     });
   });
 
+  it("doesn't store a background regeneration whose body finishes only after its task", async () => {
+    // Under Cache Components, the body gets one task to finish, as in
+    // Next.js's final pass (`prerenderToResponse` in
+    // route-modules/app-route/module.ts). The regeneration reuses the
+    // attempt's read of it rather than reading it again.
+    await withCacheComponents(async () => {
+      const isrSet = vi.fn(async (_key: string, _value: CachedRouteValue, _policy: unknown) => {});
+      let scheduledRender: (() => Promise<void>) | undefined;
+      await runWithRequestContext(createRequestContext(), async () => {
+        const response = await dispatchAppRouteHandler({
+          cleanPathname: "/api/late-body",
+          clearRequestContext() {},
+          draftModeSecret: "test-secret",
+          isDevelopment: false,
+          isProduction: true,
+          isrGet: async () => buildISRCacheEntry(buildCachedRouteValue("old"), true),
+          isrRouteKey: (path) => path,
+          isrSet,
+          middlewareContext: { headers: null, status: null },
+          params: null,
+          request: new Request("https://example.com/api/late-body"),
+          route: {
+            pattern: "/api/late-body",
+            routeSegments: ["api", "late-body"],
+            routeHandler: {
+              revalidate: 60,
+              GET() {
+                return new Response(
+                  new ReadableStream<Uint8Array>({
+                    start(controller) {
+                      controller.enqueue(new TextEncoder().encode("late"));
+                      // Closes after the read's one-task deadline, unless the
+                      // regeneration cancelled it by then.
+                      setImmediate(() =>
+                        setImmediate(() => {
+                          try {
+                            controller.close();
+                          } catch {}
+                        }),
+                      );
+                    },
+                  }),
+                );
+              },
+            },
+          },
+          scheduleBackgroundRegeneration(_key, renderFn) {
+            scheduledRender = renderFn;
+          },
+          searchParams: new URLSearchParams(),
+        });
+        expect(await response.text()).toBe("old");
+      });
+
+      if (!scheduledRender) throw new Error("expected a background regeneration");
+      await scheduledRender();
+      expect(isrSet).not.toHaveBeenCalled();
+    });
+  });
+
   it("keeps the request from a discarded on-demand call's queued work", async () => {
     // Work the first call queued runs once it is discarded. Reading the
     // request there could leave request data in module state for the second

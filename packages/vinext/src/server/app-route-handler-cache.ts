@@ -14,9 +14,8 @@ import { markKnownDynamicAppRoute } from "./app-route-handler-runtime.js";
 import { resolveAppRouteHandlerSpecialError } from "./app-route-handler-policy.js";
 import { makeThenableParams } from "vinext/shims/thenable-params";
 import { _consumeRequestScopedCacheLife } from "vinext/shims/cache-request-state";
-import { readAppRouteHandlerBodyWithinTask } from "./app-route-handler-task-completion.js";
 import {
-  completeAppRouteHandlerResponse,
+  readAppRouteHandlerResultBody,
   runAppRouteHandler,
   storableAppRouteSpecialErrorValue,
   traceAppRouteHandlerExecution,
@@ -186,12 +185,13 @@ export async function readAppRouteHandlerCacheResponse(
             if (!specialValue || !handlerSettledWithinTask) return;
             routeCacheValue = specialValue;
           } else {
+            const { handlerResult } = tracedResult;
             const {
               dynamicUsedInHandler,
               handlerCompletedWithinTask,
               response,
               didAccessDynamicRequest,
-            } = tracedResult.handlerResult;
+            } = handlerResult;
             assertSupportedAppRouteHandlerResponse(response);
 
             // Cache Components keeps only a handler and body that finish within
@@ -201,9 +201,12 @@ export async function readAppRouteHandlerCacheResponse(
               options.isrDebug?.("route regen skipped (incomplete task)", options.cleanPathname);
               return;
             }
-            const completed = options.requiresTaskCompletion
-              ? await readAppRouteHandlerBodyWithinTask(response)
-              : await completeAppRouteHandlerResponse(response);
+            // A prerender attempt's read within the task is reused, so the body
+            // gets a single task to finish.
+            const completed = await readAppRouteHandlerResultBody(
+              handlerResult,
+              options.requiresTaskCompletion === true,
+            );
             const lateDynamicUsage = options.consumeDynamicUsage();
             const becameDynamic =
               dynamicUsedInHandler || lateDynamicUsage || didAccessDynamicRequest();
