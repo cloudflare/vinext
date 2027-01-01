@@ -62,7 +62,7 @@ describe("startProdServer logging", () => {
     }
   });
 
-  it("keeps the generic production server log by default", async () => {
+  it.each(["127.0.0.1", "localhost"])("keeps the generic startup URL for %s", async (host) => {
     const root = createPagesBuild();
     roots.push(root);
     const messages: string[] = [];
@@ -73,15 +73,54 @@ describe("startProdServer logging", () => {
     const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
     const { server, port } = await startProdServer({
       port: 0,
-      host: "127.0.0.1",
+      host,
       outDir: path.join(root, "dist"),
       noCompression: true,
     });
 
     await new Promise<void>((resolve) => server.close(() => resolve()));
 
-    expect(messages).toEqual([`[vinext] Production server running at http://127.0.0.1:${port}`]);
+    expect(messages).toEqual([`[vinext] Production server running at http://${host}:${port}`]);
   });
+
+  // Ported from Next.js: test/e2e/cli/cli.test.ts ("should format IPv6 addresses correctly")
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/cli/cli.test.ts
+  it.each([
+    { router: "Pages", host: "::1", purpose: undefined },
+    { router: "App", host: "::", purpose: undefined },
+    { router: "Pages", host: "::", purpose: "prerender" as const },
+    { router: "App", host: "::1", purpose: "prerender" as const },
+  ])(
+    "formats IPv6 startup URLs ($router, host $host, purpose $purpose)",
+    async ({ router, host, purpose }) => {
+      const root = router === "App" ? createAppBuild() : createPagesBuild();
+      roots.push(root);
+      const messages: string[] = [];
+      vi.spyOn(console, "log").mockImplementation((message: string) => {
+        messages.push(message);
+      });
+
+      const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
+      const { server, port } = await startProdServer({
+        port: 0,
+        host,
+        outDir: path.join(root, "dist"),
+        noCompression: true,
+        purpose,
+      });
+      try {
+        const label = purpose === "prerender" ? " for prerendering" : "";
+        expect(messages).toEqual([
+          `[vinext] Production server${label} running at http://[${host}]:${port}`,
+        ]);
+        const url = new URL(messages[0].split("running at ")[1]);
+        expect(url.hostname).toBe(`[${host}]`);
+        expect(url.port).toBe(String(port));
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    },
+  );
 
   it("logs a prerender-specific production server URL when requested", async () => {
     const root = createPagesBuild();

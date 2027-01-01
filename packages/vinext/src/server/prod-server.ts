@@ -20,6 +20,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
+import { isIPv6 } from "node:net";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { Readable, pipeline } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -762,7 +763,8 @@ function listen(server: Server, port: number, host: string): Promise<number> {
 }
 
 function logProdServerStarted(host: string, port: number, purpose: ProdServerOptions["purpose"]) {
-  const url = `http://${host}:${port}`;
+  // IPv6 literals need brackets when used as a URL host. Keep the listen host unchanged.
+  const url = `http://${isIPv6(host) ? `[${host}]` : host}:${port}`;
   if (purpose === "prerender") {
     console.log(`[vinext] Production server for prerendering running at ${url}`);
     return;
