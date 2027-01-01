@@ -10,6 +10,7 @@ import type {
   SerializableValue,
   StoredEntry,
 } from "./binding";
+import { readBodyPrefix } from "./r2-body-prefix";
 import {
   MAX_R2_CAS_ATTEMPTS,
   isRetryableR2Error,
@@ -259,6 +260,61 @@ function metadataInteger(value: string | undefined): number | undefined {
   if (value === undefined || !/^\d+$/.test(value)) return undefined;
   const parsed = Number(value);
   return Number.isSafeInteger(parsed) ? parsed : undefined;
+}
+
+/**
+ * A stale copy of `object` as `revision`. Writers compare ETags, which R2 derives from
+ * the body alone, so the copy moves the response metadata into the body envelope with
+ * its revision: a writer that read the source, or another revision with the same body,
+ * cannot replace it. Readers strip the envelope, so the response is unchanged.
+ */
+async function staleCopy(
+  object: R2ObjectBody,
+  revision: number,
+  stale: NonNullable<PendingR2Update["stale"]>,
+): Promise<{ body: ReadableStream; customMetadata: Record<string, string> }> {
+  const { responseMetadataBytes, statusText, responseHeaders, ...customMetadata } =
+    object.customMetadata ?? {};
+  const prefixBytes = metadataInteger(responseMetadataBytes);
+  let responseMetadata: unknown;
+  let body: ReadableStream<Uint8Array> = object.body;
+  let size = object.size;
+  if (prefixBytes === undefined) {
+    responseMetadata = { statusText, responseHeaders: JSON.parse(responseHeaders ?? "") };
+  } else {
+    const { prefix, remainder } = await readBodyPrefix(object.body, prefixBytes);
+    body = remainder;
+    size -= prefixBytes;
+    try {
+      responseMetadata = JSON.parse(new TextDecoder().decode(prefix));
+    } catch (error) {
+      await remainder.cancel();
+      throw error;
+    }
+  }
+  if (typeof responseMetadata !== "object" || responseMetadata === null) {
+    await body.cancel();
+    throw new Error("R2 response metadata is malformed");
+  }
+  const prefix = new TextEncoder().encode(JSON.stringify({ ...responseMetadata, revision }));
+  const { readable, writable } = new FixedLengthStream(prefix.byteLength + size);
+  // A failed copy errors the stream, which fails the put that reads it.
+  void (async () => {
+    const writer = writable.getWriter();
+    await writer.write(prefix);
+    writer.releaseLock();
+    await body.pipeTo(writable);
+  })().catch(() => {});
+  return {
+    body: readable,
+    customMetadata: {
+      ...customMetadata,
+      responseMetadataBytes: String(prefix.byteLength),
+      latestRevision: String(revision),
+      freshUntil: String(stale.freshUntil),
+      swrUntil: String(stale.swrUntil),
+    },
+  };
 }
 
 function normalizeTags(tags: string[]): string[] {
@@ -1816,30 +1872,29 @@ export class CacheMetadata extends DurableObject<CacheMetadataEnv> {
           !tombstoned &&
           currentRevision !== undefined &&
           currentRevision >= stale.sourceRevision;
-        if (object && !restale) await object.body.cancel();
+        // A source R2 cannot copy is tombstoned too.
+        const copy =
+          restale && object
+            ? await staleCopy(object, entry.revision, stale).catch(() => null)
+            : null;
+        if (object && !copy && !object.body.locked) await object.body.cancel();
 
         // Writers compare ETags, which R2 derives from the body alone. Each tombstone
         // gets a body of its own, so a writer that read an older tombstone (or a
         // response with the same body) cannot replace this one.
         const stored = await this.env.CACHE_BODIES.put(
           entry.objectKey,
-          restale && object
-            ? object.body
+          copy
+            ? copy.body
             : new TextEncoder().encode(`tombstone:${entry.revision}:${crypto.randomUUID()}`),
           {
             onlyIf: current ? { etagMatches: current.etag } : { etagDoesNotMatch: "*" },
-            customMetadata:
-              restale && object
-                ? {
-                    ...object.customMetadata,
-                    latestRevision: String(entry.revision),
-                    freshUntil: String(stale.freshUntil),
-                    swrUntil: String(stale.swrUntil),
-                  }
-                : { latestRevision: String(entry.revision), tombstoned: "1" },
+            customMetadata: copy
+              ? copy.customMetadata
+              : { latestRevision: String(entry.revision), tombstoned: "1" },
           },
         );
-        if (stored) return completed(!restale);
+        if (stored) return completed(!copy);
         failure = undefined;
       } catch (error) {
         if (!isRetryableR2Error(error)) throw error;

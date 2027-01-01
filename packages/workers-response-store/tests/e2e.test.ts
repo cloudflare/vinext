@@ -140,6 +140,7 @@ beforeEach(async () => {
               let delayFirstPurgeMs = 0;
               let acceptFirst = 0;
               let holdR2Puts = false;
+              let r2PutsToHold = 0;
               let heldR2Puts = 0;
               export class ResponseStoreBinding extends BaseBinding {
                 constructor(ctx, env) {
@@ -157,7 +158,7 @@ beforeEach(async () => {
                         }
                         const value = Reflect.get(bucket, key);
                         if (key === "get") r2Gets++;
-                        if (key === "put" && holdR2Puts) {
+                        if (key === "put" && holdR2Puts && heldR2Puts < r2PutsToHold) {
                           return async (...args) => {
                             // Counted once the writer has read the ETag it will PUT against,
                             // then held until the test releases it.
@@ -226,6 +227,9 @@ beforeEach(async () => {
                     );
                     acceptFirst = Number(new URL(request.url).searchParams.get("accept-first") ?? 0);
                     holdR2Puts = new URL(request.url).searchParams.has("hold-r2-puts");
+                    r2PutsToHold = Number(
+                      new URL(request.url).searchParams.get("hold-r2-puts") || Infinity,
+                    );
                     delayFirstPurgeMs = Number(
                       new URL(request.url).searchParams.get("delay-first-ms") ?? 0,
                     );
@@ -2435,6 +2439,24 @@ test("large response headers are stored in the R2 object body envelope", async (
   assert.equal(object?.customMetadata?.responseHeaders, undefined);
 });
 
+test("a stale copy of a response in the body envelope keeps its headers and body", async () => {
+  const options = { largeHeaderBytes: 9_000, tags: ["stale-envelope"] };
+  await put("/stale-envelope", "body", options);
+  const bucket = await mf.getR2Bucket("CACHE_BODIES", "user-worker");
+  const objectKey = (await r2Objects()).objects[0].key;
+  const source = await bucket.head(objectKey);
+
+  await invalidate({ tags: options.tags });
+  const copy = await bucket.head(objectKey);
+  assert.equal(copy?.customMetadata?.latestRevision, "2");
+  assert.notEqual(copy?.etag, source?.etag);
+
+  const stale = await read("/stale-envelope");
+  assert.equal(stale.headers.get("X-Workers-Response-Store"), "BLOB-STALE");
+  assert.equal(stale.headers.get("X-Large-Response-Header"), "x".repeat(9_000));
+  assert.equal(await stale.text(), "body");
+});
+
 test("default R2 keys fetch and miss without SQLite", async () => {
   const path = "/r2-native";
   const digest = await cacheKeyHash(path);
@@ -2607,6 +2629,42 @@ test("a late fill that read an older tombstone cannot overwrite a newer one", as
     tombstoned: "1",
   });
   assert.equal((await read(path)).status, 404);
+});
+
+test("a late fill that read an identical body cannot overwrite a newer stale copy", async () => {
+  const path = "/stale-etag-race";
+  const objectKey = `${r2Root}/${await cacheKeyHash(path)}/active`;
+  const bucket = await mf.getR2Bucket("CACHE_BODIES", "user-worker");
+  const options = { tags: ["stale-etag-race"] };
+  await put(path, "same", options);
+
+  // Fill A publishes revision 2 and reads revision 1's ETag, then its R2 PUT is held.
+  await worker.fetch("https://user.test/admin/edge-purge?hold-r2-puts=1");
+  const fill = put(path, "same", options);
+  const heldPuts = async () =>
+    (await (await worker.fetch("https://user.test/admin/held-r2-puts")).json()) as number;
+  for (let attempt = 0; attempt < 200 && (await heldPuts()) === 0; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.equal(await heldPuts(), 1);
+
+  // Fill B renders the same body as revision 3, and an invalidation rewrites it as stale revision 4.
+  await put(path, "same", options);
+  assert.equal((await bucket.head(objectKey))?.customMetadata?.latestRevision, "3");
+  await invalidate({ tags: options.tags });
+  const staleCopy = (await bucket.head(objectKey))?.customMetadata;
+  assert.equal(staleCopy?.latestRevision, "4");
+  assert.ok(Number(staleCopy?.freshUntil) <= Date.now());
+
+  await worker.fetch("https://user.test/admin/release-r2-puts");
+  await fill;
+
+  // Fill A's revision 2 must not replace the stale copy and make it fresh again.
+  assert.deepEqual((await bucket.head(objectKey))?.customMetadata, staleCopy);
+  const after = await read(path);
+  assert.equal(after.headers.get("X-Workers-Response-Store"), "BLOB-STALE");
+  assert.equal(after.headers.get("Content-Type"), "text/plain; charset=utf-8");
+  assert.equal(await after.text(), "same");
 });
 
 test("a reserved write cannot recreate a default R2 object after purge", async () => {
