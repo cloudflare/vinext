@@ -70,7 +70,7 @@ export function matchesMiddleware(
       continue;
     }
 
-    if (!checkHasConditions(m.has, m.missing, requestContext)) {
+    if (!checkHasConditions(m.has, m.missing, requestContext, "every-value")) {
       continue;
     }
 
