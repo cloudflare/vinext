@@ -2,7 +2,7 @@ import { WorkerEntrypoint } from "cloudflare:workers";
 
 import { deriveCachePolicy, edgeCacheControl, representationAge } from "./cache-policy";
 import { IsolateNegativeCache } from "./isolate-negative-cache";
-import { readBodyPrefix } from "./r2-body-prefix";
+import { isHeaderEntries, isResponseMetadata, readBodyPrefix } from "./r2-body-prefix";
 import { MAX_R2_CAS_ATTEMPTS, isRetryableR2Error, waitBeforeR2Retry } from "./r2-concurrency";
 import type {
   CacheMetadataStub,
@@ -537,18 +537,6 @@ function metadataJson(value: string | undefined): unknown {
   } catch {
     return undefined;
   }
-}
-
-function isHeaderEntries(value: unknown): value is [string, string][] {
-  return (
-    Array.isArray(value) &&
-    value.every(
-      (entry) =>
-        Array.isArray(entry) &&
-        entry.length === 2 &&
-        entry.every((item) => typeof item === "string"),
-    )
-  );
 }
 
 function customMetadataSize(metadata: Record<string, string>): number {
@@ -1176,14 +1164,7 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
       try {
         const { prefix, remainder } = await readBodyPrefix(storedBody, responseMetadataBytes);
         const responseMetadata = metadataJson(new TextDecoder().decode(prefix));
-        if (
-          typeof responseMetadata !== "object" ||
-          responseMetadata === null ||
-          !("statusText" in responseMetadata) ||
-          typeof responseMetadata.statusText !== "string" ||
-          !("responseHeaders" in responseMetadata) ||
-          !isHeaderEntries(responseMetadata.responseHeaders)
-        ) {
+        if (!isResponseMetadata(responseMetadata)) {
           await remainder.cancel();
           return null;
         }

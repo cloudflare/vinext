@@ -1,3 +1,29 @@
+export function isHeaderEntries(value: unknown): value is [string, string][] {
+  return (
+    Array.isArray(value) &&
+    value.every(
+      (entry) =>
+        Array.isArray(entry) &&
+        entry.length === 2 &&
+        entry.every((item) => typeof item === "string"),
+    )
+  );
+}
+
+/** The response metadata a stored body's envelope prefix holds. */
+export function isResponseMetadata(
+  value: unknown,
+): value is { statusText: string; responseHeaders: [string, string][] } {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "statusText" in value &&
+    typeof value.statusText === "string" &&
+    "responseHeaders" in value &&
+    isHeaderEntries(value.responseHeaders)
+  );
+}
+
 // Splits a stored body into its response metadata prefix and the response body after it.
 export async function readBodyPrefix(
   body: ReadableStream<Uint8Array>,

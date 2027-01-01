@@ -2631,14 +2631,16 @@ test("a late fill that read an older tombstone cannot overwrite a newer one", as
   assert.equal((await read(path)).status, 404);
 });
 
-test("a late fill that read an identical body cannot overwrite a newer stale copy", async () => {
+test("a late fill that read an older stale copy cannot overwrite a newer one", async () => {
   const path = "/stale-etag-race";
   const objectKey = `${r2Root}/${await cacheKeyHash(path)}/active`;
   const bucket = await mf.getR2Bucket("CACHE_BODIES", "user-worker");
   const options = { tags: ["stale-etag-race"] };
   await put(path, "same", options);
+  await invalidate({ tags: options.tags });
+  assert.equal((await bucket.head(objectKey))?.customMetadata?.latestRevision, "2");
 
-  // Fill A publishes revision 2 and reads revision 1's ETag, then its R2 PUT is held.
+  // Fill A publishes revision 3 and reads stale copy 2's ETag, then its R2 PUT is held.
   await worker.fetch("https://user.test/admin/edge-purge?hold-r2-puts=1");
   const fill = put(path, "same", options);
   const heldPuts = async () =>
@@ -2648,23 +2650,44 @@ test("a late fill that read an identical body cannot overwrite a newer stale cop
   }
   assert.equal(await heldPuts(), 1);
 
-  // Fill B renders the same body as revision 3, and an invalidation rewrites it as stale revision 4.
+  // Fill B renders the same response as revision 4, and an invalidation rewrites it as
+  // stale copy 5: the same response as stale copy 2, under a newer revision.
   await put(path, "same", options);
-  assert.equal((await bucket.head(objectKey))?.customMetadata?.latestRevision, "3");
+  assert.equal((await bucket.head(objectKey))?.customMetadata?.latestRevision, "4");
   await invalidate({ tags: options.tags });
   const staleCopy = (await bucket.head(objectKey))?.customMetadata;
-  assert.equal(staleCopy?.latestRevision, "4");
+  assert.equal(staleCopy?.latestRevision, "5");
   assert.ok(Number(staleCopy?.freshUntil) <= Date.now());
 
   await worker.fetch("https://user.test/admin/release-r2-puts");
   await fill;
 
-  // Fill A's revision 2 must not replace the stale copy and make it fresh again.
+  // Fill A's revision 3 must not replace stale copy 5 and make it fresh again.
   assert.deepEqual((await bucket.head(objectKey))?.customMetadata, staleCopy);
   const after = await read(path);
   assert.equal(after.headers.get("X-Workers-Response-Store"), "BLOB-STALE");
   assert.equal(after.headers.get("Content-Type"), "text/plain; charset=utf-8");
   assert.equal(await after.text(), "same");
+});
+
+test("an invalidation tombstones a source whose response metadata is malformed", async () => {
+  const path = "/stale-malformed";
+  const objectKey = `${r2Root}/${await cacheKeyHash(path)}/active`;
+  const bucket = await mf.getR2Bucket("CACHE_BODIES", "user-worker");
+  const options = { tags: ["stale-malformed"] };
+  await put(path, "body", options);
+  const source = await bucket.get(objectKey);
+  assert.ok(source);
+  await bucket.put(objectKey, await source.text(), {
+    customMetadata: { ...source.customMetadata, responseHeaders: "null" },
+  });
+
+  await invalidate({ tags: options.tags });
+  assert.deepEqual((await bucket.head(objectKey))?.customMetadata, {
+    latestRevision: "2",
+    tombstoned: "1",
+  });
+  assert.equal((await read(path)).status, 404);
 });
 
 test("a reserved write cannot recreate a default R2 object after purge", async () => {
@@ -5008,16 +5031,21 @@ test("a purge whose R2 tombstone write is rate-limited backs off and completes",
 });
 
 test("an invalidation whose R2 stale rewrite is rate-limited backs off and completes", async () => {
-  await worker.fetch("https://user.test/admin/edge-purge?mode=success");
-  const options = {
-    cacheControl: "public, max-age=60, stale-while-revalidate=60",
-    tags: ["r2-rate-limited-invalidate"],
-  };
-  await put("/r2-rate-limited-invalidate", "first", options);
-  await worker.fetch("https://user.test/admin/edge-purge?mode=success&rate-limit-metadata-r2=2");
-  const result = await invalidate({ tags: options.tags });
-  assert.equal(result.response.status, 200, JSON.stringify(result.json));
-  const stale = await read("/r2-rate-limited-invalidate");
-  assert.equal(stale.headers.get("X-Workers-Response-Store"), "BLOB-STALE");
-  assert.equal(await stale.text(), "first");
+  // The second source keeps its response metadata in the body envelope, which the copy rereads.
+  for (const largeHeaderBytes of [undefined, 9_000]) {
+    const path = `/r2-rate-limited-invalidate-${largeHeaderBytes ?? "plain"}`;
+    await worker.fetch("https://user.test/admin/edge-purge?mode=success");
+    const options = {
+      cacheControl: "public, max-age=60, stale-while-revalidate=60",
+      largeHeaderBytes,
+      tags: [`r2-rate-limited-invalidate-${largeHeaderBytes ?? "plain"}`],
+    };
+    await put(path, "first", options);
+    await worker.fetch("https://user.test/admin/edge-purge?mode=success&rate-limit-metadata-r2=2");
+    const result = await invalidate({ tags: options.tags });
+    assert.equal(result.response.status, 200, JSON.stringify(result.json));
+    const stale = await read(path);
+    assert.equal(stale.headers.get("X-Workers-Response-Store"), "BLOB-STALE", path);
+    assert.equal(await stale.text(), "first", path);
+  }
 });
