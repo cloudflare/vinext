@@ -334,7 +334,7 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
   "experimental.parallelRouteMetadata": {
     status: "partial",
     detail:
-      "the head of a forbidden or unauthorized page takes no branch's own forbidden.tsx or unauthorized.tsx",
+      "the head of a forbidden or unauthorized page takes no branch's own forbidden.tsx or unauthorized.tsx; an intercepted slot's depth counts its layouts and page at the slot's root; and the head of an error page a slot's default.tsx heads leaves out the files of layoutless folders above the slot",
   },
   "experimental.rootParams": {
     status: "supported",
