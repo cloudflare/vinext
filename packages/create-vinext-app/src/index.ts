@@ -71,7 +71,11 @@ const packageManagerFlags: Record<string, PackageManagerName> = {
   "--use-bun": "bun",
 };
 
-function getTemplateFiles(initOptions: ResolvedInitOptions): Record<string, string> {
+function getTemplateFiles(
+  initOptions: ResolvedInitOptions,
+  packageManager: PackageManagerName,
+): Record<string, string> {
+  const run = `${packageManager} run`;
   const { platform } = initOptions;
   const isCloudflare = platform === "cloudflare";
   const useCf = isCloudflare && !initOptions.cloudflare?.legacyWrangler;
@@ -102,12 +106,12 @@ function getTemplateFiles(initOptions: ResolvedInitOptions): Record<string, stri
     ? `<div className="rounded-lg border border-slate-200 bg-white p-5">
             <h2 className="font-semibold">Deploy</h2>
             <p className="mt-2 text-sm leading-6 text-slate-600">Ship the generated Worker with ${useCf ? "cf" : "Wrangler"}.</p>
-            <code className="mt-4 block rounded bg-slate-100 px-3 py-2 text-sm">pnpm run deploy</code>
+            <code className="mt-4 block rounded bg-slate-100 px-3 py-2 text-sm">${run} deploy</code>
           </div>`
     : `<div className="rounded-lg border border-slate-200 bg-white p-5">
             <h2 className="font-semibold">Start</h2>
             <p className="mt-2 text-sm leading-6 text-slate-600">Start the vinext production server locally.</p>
-            <code className="mt-4 block rounded bg-slate-100 px-3 py-2 text-sm">pnpm run start</code>
+            <code className="mt-4 block rounded bg-slate-100 px-3 py-2 text-sm">${run} start</code>
           </div>`;
 
   return {
@@ -179,12 +183,12 @@ ${revalidate}export default function Home() {
           <div className="rounded-lg border border-slate-200 bg-white p-5">
             <h2 className="font-semibold">Develop</h2>
             <p className="mt-2 text-sm leading-6 text-slate-600">Run the vinext dev server locally.</p>
-            <code className="mt-4 block rounded bg-slate-100 px-3 py-2 text-sm">pnpm run dev</code>
+            <code className="mt-4 block rounded bg-slate-100 px-3 py-2 text-sm">${run} dev</code>
           </div>
           <div className="rounded-lg border border-slate-200 bg-white p-5">
             <h2 className="font-semibold">Build</h2>
             <p className="mt-2 text-sm leading-6 text-slate-600">Create ${buildOutput}.</p>
-            <code className="mt-4 block rounded bg-slate-100 px-3 py-2 text-sm">pnpm run build</code>
+            <code className="mt-4 block rounded bg-slate-100 px-3 py-2 text-sm">${run} build</code>
           </div>
           ${actionCard}
         </div>
@@ -238,10 +242,10 @@ This project was created with create-vinext-app.
 
 ## Scripts
 
-- \`pnpm run dev\` starts the vinext dev server.
-- \`pnpm run build\` builds ${isCloudflare ? "the Cloudflare Worker output" : "production output"}.
-- \`pnpm run start\` ${isCloudflare ? (useCf ? "previews the built Worker locally" : "starts the built Worker locally with Wrangler") : "starts the production server locally"}.
-${isCloudflare ? "- `pnpm run deploy` deploys the Cloudflare Worker.\n" : ""}
+- \`${run} dev\` starts the vinext dev server.
+- \`${run} build\` builds ${isCloudflare ? "the Cloudflare Worker output" : "production output"}.
+- \`${run} start\` ${isCloudflare ? (useCf ? "previews the built Worker locally" : "starts the built Worker locally with Wrangler") : "starts the production server locally"}.
+${isCloudflare ? `- \`${run} deploy\` deploys the Cloudflare Worker.\n` : ""}
 `,
     "tsconfig.json": `{
   "compilerOptions": {
@@ -444,7 +448,9 @@ function writeTemplate(
 ): void {
   fs.mkdirSync(root, { recursive: true });
   writePackageJson(root, appName, packageManager);
-  for (const [relativePath, content] of Object.entries(getTemplateFiles(initOptions))) {
+  for (const [relativePath, content] of Object.entries(
+    getTemplateFiles(initOptions, packageManager),
+  )) {
     writeFile(root, relativePath, content);
   }
 }
