@@ -132,14 +132,18 @@ server.listen(0, '127.0.0.1', () => {
 EOF
 }
 
-wait_for_http() {
-  local url="$1"
-  local attempts="${2:-120}"
+# Waits until the server accepts TCP connections without sending a request.
+# Like the Next.js harness, which waits for `next start`'s ready log, the tests
+# must see the server before any request has rendered app code: an HTTP probe
+# of `/` renders the app's not-found page inside its root layout, running the
+# module-level state a test reads on its own first request.
+wait_for_listener() {
+  local host="$1"
+  local port="$2"
+  local attempts="${3:-120}"
 
   for _ in $(seq 1 "${attempts}"); do
-    local status
-    status="$(curl -s -o /dev/null -w '%{http_code}' "${url}" || true)"
-    if [ -n "${status}" ] && [ "${status}" != "000" ]; then
+    if (exec 3<>"/dev/tcp/${host}/${port}") 2>/dev/null; then
       return 0
     fi
     sleep 1
@@ -789,7 +793,7 @@ echo "${PORT}" > "${PORT_FILE}"
 SERVER_PID="$!"
 echo "${SERVER_PID}" > "${PID_FILE}"
 
-if ! wait_for_http "${DEPLOYMENT_URL}" 120; then
+if ! wait_for_listener 127.0.0.1 "${PORT}" 120; then
   echo "Timed out waiting for vinext server at ${DEPLOYMENT_URL}" >&2
   exit 1
 fi
