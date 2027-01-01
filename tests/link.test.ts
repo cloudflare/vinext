@@ -1942,6 +1942,17 @@ describe("resolveRelativeHref", () => {
     );
   });
 
+  // The browser resolves these to a "//" pathname on the current origin. The
+  // returned href must resolve to that same URL, not to another host.
+  it.each([
+    ["..//evil.example/x?a=1#b", "http://localhost:3000/t/a", ""],
+    [".//evil.example/x", "http://localhost:3000/a", ""],
+    [".//evil.example/x", "http://localhost:3000/base/a", "/base"],
+  ])("keeps %s from %s on the current origin (basePath %j)", (href, currentUrl, basePath) => {
+    const browserHref = toBrowserNavigationHref(href, currentUrl, basePath);
+    expect(new URL(browserHref, currentUrl).href).toBe(new URL(href, currentUrl).href);
+  });
+
   it("leaves absolute paths unchanged", () => {
     expect(resolveRelativeHref("/about", "http://localhost:3000/posts/1")).toBe("/about");
   });
