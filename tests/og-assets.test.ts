@@ -246,6 +246,28 @@ describe("vinext:og-assets plugin", () => {
       expect(chunk.code).toContain('new URL("../../hb.wasm", import.meta.url)');
     });
 
+    it("rewrites a Nitro chunk and copies hb.wasm to the Nitro server root", async () => {
+      const plugin = createOgAssetsPlugin();
+      const generateBundle = unwrapHook(plugin.generateBundle);
+      const writeBundle = unwrapHook(plugin.writeBundle);
+      const chunk = {
+        type: "chunk",
+        fileName: "_ssr/index.node-AAA.mjs",
+        code: "new URL(`../../hb.wasm`, import.meta.url)",
+        map: null,
+      };
+      const bundle = { [chunk.fileName]: chunk };
+      const outDir = path.join(tmpDir, "nitro-output");
+      await fsp.mkdir(outDir, { recursive: true });
+      const nitroCtx = { environment: { name: "nitro" } };
+
+      generateBundle.call(nitroCtx, {}, bundle);
+      await writeBundle.call(nitroCtx, { dir: outDir }, bundle);
+
+      expect(chunk.code).toContain("new URL(`../hb.wasm`, import.meta.url)");
+      expect(fs.readFileSync(path.join(outDir, "hb.wasm"))).toEqual(harfbuzzWasm);
+    });
+
     // Tested via the pure helper with an injected source dir so the assertion
     // is hermetic — it does not depend on the real @vercel/og install (whose
     // yoga.wasm only exists as a side effect of the og-font-patch transform).

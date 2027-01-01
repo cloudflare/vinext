@@ -301,17 +301,31 @@ function isSameBytes(source: string | Uint8Array | undefined, expected: Uint8Arr
 }
 
 /**
+ * Environments whose output can contain @vercel/og.
+ *
+ * `rsc` and `ssr` are vinext's own server environments. Nitro builds a final
+ * server bundle from those environments' output and flattens their chunks
+ * into `_ssr/`, so their WASM fallback URLs no longer resolve from the Nitro
+ * output unless this plugin rewrites them and copies the binaries there too.
+ */
+function isOgAssetEnvironment(envName: string | undefined): envName is "rsc" | "ssr" | "nitro" {
+  return envName === "rsc" || envName === "ssr" || envName === "nitro";
+}
+
+/**
  * Build the regex that matches the Node.js fallback reference
  * `new URL("./<base>", import.meta.url)` for a given WASM base name.
  *
  * Handles all three quote styles ("'`) because the minifier may rewrite the
  * string literal (commonly to a template literal) by the time the chunk code
- * is available in generateBundle.
+ * is available in generateBundle. Also matches a relative path prefix, such
+ * as `../../hb.wasm`, which is what a prior server environment's output may
+ * contain when Nitro rebundles it.
  */
 function fallbackUrlRegex(baseName: string): RegExp {
   const escaped = baseName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return new RegExp(
-    String.raw`new URL\(\s*(["'\`])\.\/${escaped}\1\s*,\s*import\.meta\.url\s*\)`,
+    String.raw`new URL\(\s*(["'\`])(?:(?:\.\.?\/)+)?${escaped}\1\s*,\s*import\.meta\.url\s*\)`,
     "g",
   );
 }
@@ -377,7 +391,7 @@ export function createOgAssetsPlugin(): Plugin {
       order: "post",
       handler(_options, bundle) {
         const envName = this.environment?.name;
-        if (envName !== "rsc" && envName !== "ssr") return;
+        if (!isOgAssetEnvironment(envName)) return;
 
         const dedupedBases = new Set<string>();
         dedupedBasesByEnvironment.set(envName, dedupedBases);
@@ -454,7 +468,7 @@ export function createOgAssetsPlugin(): Plugin {
       order: "post",
       async handler(options, bundle) {
         const envName = this.environment?.name;
-        if (envName !== "rsc" && envName !== "ssr") return;
+        if (!isOgAssetEnvironment(envName)) return;
 
         const outDir = options.dir;
         if (!outDir) return;
