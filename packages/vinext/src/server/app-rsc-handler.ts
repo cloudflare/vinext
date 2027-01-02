@@ -2941,6 +2941,29 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
   // `fallback: false` pages that rejected the path. Next.js skips a route it
   // already invoked for the rest of the request, even after a rewrite.
   const pagesNoFallbackRoutes = new Set<string>();
+  // Whether the Pages page that answered past the rejecting pages is the one
+  // the build names as having listed the path in its getStaticPaths. The
+  // bridge renders the first page matching without the rejected ones, so the
+  // same match names it. Only asked for a build render past a rejection.
+  const rendersPrerenderListedPage = async (pagesRouteUrl: string): Promise<boolean> => {
+    const listedPage = (
+      readTrustedPrerenderRouteParams(request) ??
+      getRequestExecutionContext()?.prerenderRouteParams ??
+      null
+    )?.routePattern;
+    if (listedPage === undefined || pagesNoFallbackRoutes.has(listedPage)) return false;
+    if (!options.matchPagesRoute) return false;
+    const pagesMatch = await options.matchPagesRoute(
+      pathnameForResolvedUrl(pagesRouteUrl),
+      request,
+      pagesNoFallbackRoutes,
+    );
+    return (
+      pagesMatch !== null &&
+      pagesMatch !== "indeterminate" &&
+      pagesMatch.route.pattern === listedPage
+    );
+  };
   const renderPagesForMatchKind = async (
     matchKind: "dynamic" | "static",
   ): Promise<Response | null> => {
@@ -3182,10 +3205,14 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       // request-conditional rewrite that real visitors may not, so only an
       // unrewritten Pages render may become a snapshot. A page reached past a
       // `fallback: false` page that rejected the path is left to runtime like
-      // a rewrite, including its getStaticProps redirect or `notFound`.
+      // a rewrite, including its getStaticProps redirect or `notFound`, unless
+      // it is the page the build names as having listed the path: Next.js's
+      // export worker renders each listed path by its page, without routing.
       const status = response.status;
       const resumedResultForRuntime =
-        pagesNoFallbackRoutes.size > 0 && ((status >= 200 && status < 400) || status === 404);
+        pagesNoFallbackRoutes.size > 0 &&
+        ((status >= 200 && status < 400) || status === 404) &&
+        !(!isRewritten && (await rendersPrerenderListedPage(pagesRouteUrl)));
       headers.set(
         VINEXT_PRERENDER_REWRITTEN_HEADER,
         isRewritten || resumedResultForRuntime ? "1" : "0",

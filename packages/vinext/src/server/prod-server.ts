@@ -3369,11 +3369,10 @@ async function createPagesRouterRequestHandler(
         req.headers[VINEXT_PRERENDER_SECRET_HEADER] === prerenderSecret;
       // Only such a request keeps the page and params of the getStaticPaths
       // path it renders, re-serialized once verified, as nodeToWebRequest does.
-      const prerenderRouteParamsHeader = isBuildPrerender
-        ? serializePrerenderRouteParamsHeader(
-            readTrustedPrerenderRouteParamsFromHeaders(rawReqHeaders, prerenderSecret),
-          )
+      const prerenderRouteParams = isBuildPrerender
+        ? readTrustedPrerenderRouteParamsFromHeaders(rawReqHeaders, prerenderSecret)
         : null;
+      const prerenderRouteParamsHeader = serializePrerenderRouteParamsHeader(prerenderRouteParams);
       if (prerenderRouteParamsHeader !== null) {
         reqHeaders.set(VINEXT_PRERENDER_ROUTE_PARAMS_HEADER, prerenderRouteParamsHeader);
       }
@@ -3559,6 +3558,7 @@ async function createPagesRouterRequestHandler(
         isDataRequest,
         hasMiddleware,
         isBuildPrerender,
+        prerenderListedPage: prerenderRouteParams?.routePattern ?? null,
         isStaticExport: vinextConfig?.output === "export",
         middlewareRequest,
         dataNotFoundResponse,

@@ -366,6 +366,14 @@ export type PagesPipelineDeps = {
    */
   isBuildPrerender?: boolean;
   /**
+   * The dynamic page the build names as having listed this path in its
+   * getStaticPaths, from the trusted prerender payload the adapter verified.
+   * Next.js's export worker renders a listed path by that page, so its render
+   * is the page's own even when routing reaches it past a `fallback: false`
+   * page that rejects the path.
+   */
+  prerenderListedPage?: string | null;
+  /**
    * next.config `output: "export"`. Read from the embedded config: the
    * pipeline runs unbundled in the Node prod server, without the
    * `process.env.__NEXT_CONFIG_OUTPUT` define.
@@ -1601,11 +1609,17 @@ export async function runPagesRequest(
       // earlier filesystem, API, and proxy returns never carry this confirmation.
       // A page reached past a `fallback: false` page that rejected the path is
       // left to runtime like a rewrite, including its getStaticProps redirect
-      // or `notFound`; any other status still surfaces to the build.
+      // or `notFound`; any other status still surfaces to the build. The page
+      // the build names as having listed the path is the exception: Next.js's
+      // export worker renders each listed path by its page, without routing
+      // (build/utils.ts `buildPagesStaticPaths`), so that render is stored.
       // The public status, as `mergeHeaders` sets it.
       const status = response.status === 304 ? 304 : (responseMiddlewareStatus ?? response.status);
       const resumedResultForRuntime =
-        resumedPastNoFallback && ((status >= 200 && status < 400) || status === 404);
+        resumedPastNoFallback &&
+        (deps.prerenderListedPage == null ||
+          renderPageMatch?.route.pattern !== deps.prerenderListedPage) &&
+        ((status >= 200 && status < 400) || status === 404);
       matchedPathHeaders[VINEXT_PRERENDER_REWRITTEN_HEADER] =
         resolvedUrl === originalResolvedUrl && !resumedResultForRuntime ? "0" : "1";
     }

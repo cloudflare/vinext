@@ -624,6 +624,7 @@ async function handleRequestImpl(
       hasMiddleware,
       isDev: pagesEntry.isDev === true,
       isBuildPrerender,
+      prerenderListedPage: prerenderRouteParams?.routePattern ?? null,
       isStaticExport: vinextConfig?.output === "export",
       ctx,
       recordCacheability: forceCacheBypass,
