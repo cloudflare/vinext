@@ -6,7 +6,13 @@ import path from "node:path";
 
 const REPO_DIR = path.resolve(import.meta.dirname, "..");
 const FIXTURES = path.join(REPO_DIR, "tests/fixtures/nextjs-deploy-harness");
+const VERCEL_ONLY_FIXTURES = path.join(
+  REPO_DIR,
+  "tests/fixtures/nextjs-deploy-vercel-only-failures",
+);
 const NOT_FOUND_TEST = "test/e2e/app-dir/not-found-non-document/not-found-non-document.test.ts";
+const EXPIRE_TIME_TEST = "test/e2e/app-dir/expire-time/expire-time.test.ts";
+const PRERENDER_ENCODING_TEST = "test/e2e/app-dir/prerender-encoding/prerender-encoding.test.ts";
 
 const tempDirs: string[] = [];
 function makeTempDir(): string {
@@ -122,6 +128,11 @@ describe("run-nextjs-deploy-suite prepare-only mode", () => {
     const e2eUtils = path.join(nextjsDir, SKIP_DEPLOYMENT_FILE);
     fs.mkdirSync(path.dirname(e2eUtils), { recursive: true });
     fs.writeFileSync(e2eUtils, "if (options.skipDeployment) {\n}\n");
+    for (const suite of [EXPIRE_TIME_TEST, PRERENDER_ENCODING_TEST]) {
+      const target = path.join(nextjsDir, suite);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.copyFileSync(path.join(VERCEL_ONLY_FIXTURES, `${path.basename(suite)}.txt`), target);
+    }
 
     const vinextDir = makeTempDir();
     const react = path.join(vinextDir, "node_modules/react");
@@ -149,12 +160,18 @@ describe("run-nextjs-deploy-suite prepare-only mode", () => {
     const before = {
       notFound: fs.readFileSync(path.join(nextjsDir, NOT_FOUND_TEST), "utf8"),
       e2eUtils: fs.readFileSync(path.join(nextjsDir, SKIP_DEPLOYMENT_FILE), "utf8"),
+      expireTime: fs.readFileSync(path.join(nextjsDir, EXPIRE_TIME_TEST), "utf8"),
+      prerenderEncoding: fs.readFileSync(path.join(nextjsDir, PRERENDER_ENCODING_TEST), "utf8"),
     };
     prepareOnly(nextjsDir, vinextDir);
 
     expect(fs.readFileSync(path.join(nextjsDir, NOT_FOUND_TEST), "utf8")).toBe(before.notFound);
     expect(fs.readFileSync(path.join(nextjsDir, SKIP_DEPLOYMENT_FILE), "utf8")).toBe(
       before.e2eUtils,
+    );
+    expect(fs.readFileSync(path.join(nextjsDir, EXPIRE_TIME_TEST), "utf8")).toBe(before.expireTime);
+    expect(fs.readFileSync(path.join(nextjsDir, PRERENDER_ENCODING_TEST), "utf8")).toBe(
+      before.prerenderEncoding,
     );
   });
 
@@ -168,5 +185,14 @@ describe("run-nextjs-deploy-suite prepare-only mode", () => {
     expect(fs.readFileSync(path.join(nextjsDir, SKIP_DEPLOYMENT_FILE), "utf8")).toContain(
       "process.env.VINEXT_RUN_SKIPPED_DEPLOYMENT_TESTS !== '1'",
     );
+    expect(fs.readFileSync(path.join(nextjsDir, EXPIRE_TIME_TEST), "utf8")).not.toContain(
+      "isNextDeploy ? it.failing : it",
+    );
+    const prerenderEncoding = fs.readFileSync(
+      path.join(nextjsDir, PRERENDER_ENCODING_TEST),
+      "utf8",
+    );
+    expect(prerenderEncoding).not.toMatch(/\/\/ @gate !deploy\n/);
+    expect(prerenderEncoding).toContain("// @gate !deploy || !adapter");
   });
 });
