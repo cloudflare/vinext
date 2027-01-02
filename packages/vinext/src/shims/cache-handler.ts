@@ -127,11 +127,18 @@ const ISOLATE_LOCAL_HANDLER = Symbol.for("vinext.isolateLocalCacheHandler");
 type IsolateLocalStorage = "memory" | "none";
 
 /**
- * Marks the no-op handler prerendering installs, which turns plain "use cache"
- * off. A `Symbol.for` brand for the same reason as the one above; a memory
- * handler sized zero keeps nothing either, but an app's is an adapter.
+ * Marks a no-op handler, which turns plain "use cache" off when it is the data
+ * handler. A `Symbol.for` brand for the same reason as the one above.
  */
 const NO_OP_HANDLER = Symbol.for("vinext.noOpCacheHandler");
+
+/**
+ * Marks a no-op handler vinext made itself (the one prerendering installs, or
+ * plain "use cache"'s own store sized zero), as Next.js tells its built-in
+ * handlers apart by identity. `vinext/cache` exports `NoOpCacheHandler`, and
+ * one an app sets is an adapter, like a memory handler it sets.
+ */
+const FRAMEWORK_NO_OP_HANDLER = Symbol.for("vinext.frameworkNoOpCacheHandler");
 
 export class NoOpCacheHandler implements CacheHandler {
   readonly [ISOLATE_LOCAL_HANDLER]: IsolateLocalStorage = "none";
@@ -148,6 +155,26 @@ export class NoOpCacheHandler implements CacheHandler {
   ): Promise<void> {}
 
   async revalidateTag(_tags: string | string[], _durations?: { expire?: number }): Promise<void> {}
+}
+
+/**
+ * A no-op handler counted as vinext's own (see `FRAMEWORK_NO_OP_HANDLER`), for
+ * the handler prerendering installs.
+ *
+ * @internal
+ */
+export function createFrameworkNoOpCacheHandler(): NoOpCacheHandler {
+  const handler = new NoOpCacheHandler();
+  Object.defineProperty(handler, FRAMEWORK_NO_OP_HANDLER, { value: true });
+  return handler;
+}
+
+function isFrameworkNoOpHandler(handler: CacheHandler): boolean {
+  return (
+    (handler as Partial<Record<typeof FRAMEWORK_NO_OP_HANDLER, unknown>>)[
+      FRAMEWORK_NO_OP_HANDLER
+    ] === true
+  );
 }
 
 type MemoryEntry = {
@@ -296,6 +323,77 @@ export function hasPrerenderedPagesReader(): boolean {
   return getPrerenderedPagesReader() !== undefined;
 }
 
+/** A built-in handler's check that it still holds a value it was given. */
+const HOLDS_ENTRY = Symbol.for("vinext.cacheHandlerHoldsEntry");
+/** A built-in handler's count of the tag revalidations it has applied. */
+const REVALIDATION_COUNT = Symbol.for("vinext.cacheHandlerRevalidationCount");
+
+/** A lazy adapter proxy's handler, once it has loaded one. */
+const LOADED_HANDLER = Symbol.for("vinext.lazyCacheHandlerLoaded");
+
+/**
+ * `handler`, or the handler a lazy adapter proxy fell back to, when vinext made
+ * it itself: one of vinext's own no-op or memory handlers. `undefined` for a
+ * handler an app registered or set, a `NoOpCacheHandler` or
+ * `MemoryCacheHandler` included. Like Next.js's `isBuiltInCacheHandler`
+ * (server/use-cache/handlers.ts), which counts only the handlers
+ * `initializeCacheHandlers()` creates.
+ */
+function builtInUseCacheHandler(handler: CacheHandler): CacheHandler | undefined {
+  const loaded = (handler as Partial<Record<typeof LOADED_HANDLER, unknown>>)[LOADED_HANDLER];
+  const target =
+    typeof loaded === "function"
+      ? ((loaded.call(handler) as CacheHandler | undefined) ?? handler)
+      : handler;
+  return isFrameworkNoOpHandler(target) || isFrameworkMemoryHandler(target) ? target : undefined;
+}
+
+/**
+ * How many tag revalidations a built-in handler has applied so far, to order a
+ * fill that begins now after them (`holdsCacheEntry`), or `undefined` for a
+ * handler an app supplied, such as a remote adapter.
+ *
+ * @internal
+ */
+export function cacheHandlerRevalidationCount(handler: CacheHandler): number | undefined {
+  const builtIn = builtInUseCacheHandler(handler);
+  const count = (builtIn as Partial<Record<typeof REVALIDATION_COUNT, unknown>> | undefined)?.[
+    REVALIDATION_COUNT
+  ];
+  return typeof count === "function" ? Number(count.call(builtIn)) : undefined;
+}
+
+/**
+ * Whether a built-in `handler` still holds `value` under `key` as a fresh
+ * entry, counting the tag revalidations it applied after the fill that stored
+ * it began (after `since`, from `cacheHandlerRevalidationCount`). Those before
+ * are ordered before the fill, even when the clock gave them its date; only a
+ * future `expire` one of them set still applies, once it passes.
+ * `false` for a built-in handler that keeps nothing (the no-op handler, its
+ * memory handler sized zero), or a memory handler that dropped, evicted,
+ * expired or invalidated it. `undefined` for a handler an app supplied (a
+ * remote adapter, or a `MemoryCacheHandler` it registered or set), whose
+ * fills the request keeps whatever it stores, as Next.js retains completed
+ * invocations for every handler that isn't built in (`use-cache-wrapper.ts`).
+ *
+ * @internal
+ */
+export function holdsCacheEntry(
+  handler: CacheHandler,
+  key: string,
+  value: IncrementalCacheValue,
+  since: number | undefined,
+  softTags: readonly string[],
+): boolean | undefined {
+  const builtIn = builtInUseCacheHandler(handler);
+  if (!builtIn) return undefined;
+  if (isolateLocalStorage(builtIn) === "none") return false;
+  const holds = (builtIn as Partial<Record<typeof HOLDS_ENTRY, unknown>>)[HOLDS_ENTRY];
+  return typeof holds === "function"
+    ? Boolean(holds.call(builtIn, key, value, since ?? 0, softTags))
+    : false;
+}
+
 /** Whether `handler` is the built-in memory handler, from any module instance. */
 export function isBuiltInMemoryCacheHandler(handler: CacheHandler): boolean {
   return (handler as unknown as Record<PropertyKey, unknown>)[MEMORY_CACHE_HANDLER_BRAND] === true;
@@ -328,6 +426,9 @@ export class MemoryCacheHandler implements CacheHandler {
   readonly [MEMORY_CACHE_HANDLER_BRAND] = true;
   private store = new Map<string, MemoryEntry>();
   private tagsManifest = new Map<string, TagManifestEntry>();
+  /** The tag revalidations applied so far, and each tag's latest among them. */
+  private revalidationCount = 0;
+  private tagRevalidationOrder = new Map<string, number>();
   private readonly maxMemoryCacheSize: number;
   private currentMemoryCacheSize = 0;
 
@@ -336,6 +437,49 @@ export class MemoryCacheHandler implements CacheHandler {
     // At size zero nothing is stored, so it is a no-op store, as Next.js's
     // `createDefaultCacheHandler(0)` is.
     this[ISOLATE_LOCAL_HANDLER] = this.maxMemoryCacheSize === 0 ? "none" : "memory";
+  }
+
+  /** See `cacheHandlerRevalidationCount`. */
+  [REVALIDATION_COUNT](): number {
+    return this.revalidationCount;
+  }
+
+  /**
+   * See `holdsCacheEntry`. Like `readEntry`, but a tag revalidated before
+   * `since` counts only through a future `expire` that has since passed, and an
+   * entry `readEntry` would serve stale or not at all isn't held, so the read
+   * goes through `get()`. A held entry counts as read for eviction, as a `get()`
+   * hit does: the request reuses it in place of one.
+   */
+  [HOLDS_ENTRY](
+    key: string,
+    value: IncrementalCacheValue,
+    since: number,
+    softTags: readonly string[],
+  ): boolean {
+    const entry = this.store.get(key);
+    if (!entry || entry.value !== value) return false;
+    const now = Date.now();
+    if (
+      (entry.revalidateAt !== null && now > entry.revalidateAt) ||
+      (entry.expireAt !== null && now > entry.expireAt)
+    ) {
+      return false;
+    }
+    // A revalidation ordered before the fill is exempt only where the clock gave
+    // it the fill's date: an immediate expiry dated `lastModified` (the inclusive
+    // tie). A profiled one's future `expire` still takes effect once it passes,
+    // with Next.js's strict `expiredAt > timestamp` (`areTagsExpired` in
+    // tags-manifest.external.ts).
+    const isInvalidatedSince = (tag: string) =>
+      (this.tagRevalidationOrder.get(tag) ?? 0) > since
+        ? this.isTagExpired(tag, entry.lastModified, now) ||
+          this.isTagStale(tag, entry.lastModified)
+        : this.isTagExpired(tag, entry.lastModified, now) &&
+          this.tagsManifest.get(tag)?.expired !== entry.lastModified;
+    if (entry.tags.some(isInvalidatedSince) || softTags.some(isInvalidatedSince)) return false;
+    this.touchEntry(key, entry);
+    return true;
   }
 
   // Like Next.js's memory caches, the key counts too: "use cache" keys carry the
@@ -578,7 +722,9 @@ export class MemoryCacheHandler implements CacheHandler {
     // Invalidation is lazy, so a marker is the only thing keeping older
     // entries from being served. Like Next.js's tags manifest, markers are
     // never evicted: dropping one would revive every older entry it covers.
+    this.revalidationCount += 1;
     for (const tag of tagList) {
+      this.tagRevalidationOrder.set(tag, this.revalidationCount);
       const existing = this.tagsManifest.get(tag) ?? {};
       if (durations) {
         // A cacheLife profile serves older entries stale while they
@@ -626,8 +772,9 @@ function createFallbackMemoryHandler(): MemoryCacheHandler {
 }
 
 /**
- * Marks a memory handler vinext made itself (the fallback, or the one
- * `configureMemoryCacheHandler` installs), as Next.js tells its built-in
+ * Marks a memory handler vinext made itself (the fallback, the one
+ * `configureMemoryCacheHandler` installs, or plain "use cache"'s own store),
+ * as Next.js tells its built-in
  * handlers apart by identity. Plain "use cache" shares only these; a memory
  * handler an app registers or sets is a data cache adapter like any other. A
  * `Symbol.for` brand, so duplicated stage modules recognise each other's.
@@ -657,6 +804,11 @@ class LazyDataCacheHandler implements CacheHandler {
 
   constructor(private readonly load: () => Promise<void>) {}
 
+  /** See `builtInUseCacheHandler`. */
+  [LOADED_HANDLER](): CacheHandler | undefined {
+    return this.loadedHandler;
+  }
+
   private resolve(): Promise<CacheHandler> {
     return (this.resolved ??= shareIsolatePromise(
       this.load().then(() => {
@@ -685,7 +837,11 @@ class LazyDataCacheHandler implements CacheHandler {
     data: IncrementalCacheValue | null,
     ctx?: Record<string, unknown>,
   ): Promise<void> {
-    await (await this.resolve()).set(key, data, ctx);
+    // Once loaded, forward at once: a built-in handler then holds the entry
+    // when `set()` returns, as `holdsCacheEntry` expects of a call that
+    // captured this proxy before it fell back to memory.
+    const loaded = this.loadedHandler;
+    await (loaded ?? (await this.resolve())).set(key, data, ctx);
   }
 
   async revalidateTag(tags: string | string[], durations?: { expire?: number }): Promise<void> {
@@ -729,7 +885,9 @@ function isolateLocalStorage(handler: CacheHandler): IsolateLocalStorage | undef
 function getDefaultKindMemoryHandler(): CacheHandler {
   const maxSize = globalSizes[DEFAULT_KIND_MAX_SIZE_KEY];
   return (globalHandlers[DEFAULT_KIND_HANDLER_KEY] ??=
-    maxSize === 0 ? new NoOpCacheHandler() : new MemoryCacheHandler(maxSize));
+    maxSize === 0
+      ? createFrameworkNoOpCacheHandler()
+      : markFrameworkMemoryHandler(new MemoryCacheHandler(maxSize)));
 }
 
 /**
