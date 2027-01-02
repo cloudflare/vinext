@@ -407,6 +407,7 @@ import {
   type ModuleDependencyEntry,
 } from "./build/module-dependency-cache.js";
 import { resolvePostcssStringPlugins } from "./plugins/postcss.js";
+import { createCssImportNotFoundPlugin } from "./plugins/css-import-not-found.js";
 import {
   buildSassPreprocessorOptions,
   createSassCssUrlAssetImporter,
@@ -3667,6 +3668,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         if (searchPath === failure.searchPath) throw failure.error;
       },
     },
+    createCssImportNotFoundPlugin(),
     {
       // The main config hook runs early (enforce: "pre") and derives the
       // default output directories from the `build.outDir` it sees then. A
