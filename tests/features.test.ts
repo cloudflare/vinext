@@ -3296,6 +3296,43 @@ describe("MetadataHead rendering", () => {
     expect(html).toContain('href="https://example.com/rss"');
   });
 
+  it("preserves Twitter player and stream URLs even with a metadataBase", () => {
+    const html = renderResolvedMetadata({
+      metadataBase: new URL("https://example.com/blog/"),
+      twitter: {
+        card: "player",
+        players: {
+          playerUrl: "/player",
+          streamUrl: "./live.m3u8",
+          width: 640,
+          height: 360,
+        },
+      },
+    });
+    expect(html).toContain('name="twitter:player" content="/player"');
+    expect(html).toContain('name="twitter:player:stream" content="./live.m3u8"');
+  });
+
+  it("preserves Twitter app URLs even with a metadataBase", () => {
+    const html = renderResolvedMetadata({
+      metadataBase: new URL("https://example.com/blog/"),
+      twitter: {
+        card: "app",
+        app: {
+          id: { iphone: "123", ipad: "123", googleplay: "com.example" },
+          url: {
+            iphone: "/iphone",
+            ipad: new URL("https://example.com/"),
+            googleplay: "app://open",
+          },
+        },
+      },
+    });
+    expect(html).toContain('name="twitter:app:url:iphone" content="/iphone"');
+    expect(html).toContain('name="twitter:app:url:ipad" content="https://example.com/"');
+    expect(html).toContain('name="twitter:app:url:googleplay" content="app://open"');
+  });
+
   it("renders twitter:site and twitter:creator:id", () => {
     const html = renderToStaticMarkup(
       React.createElement(MetadataHead, {
