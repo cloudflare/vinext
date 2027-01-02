@@ -780,6 +780,7 @@ function __createRenderPage() {
     clientTraceMetadata: vinextConfig.clientTraceMetadata,
     disableOptimizedLoading: vinextConfig.disableOptimizedLoading,
     crossOrigin: vinextConfig.crossOrigin,
+    isStaticExport: vinextConfig.output === "export",
   },
   buildId,
   hasMiddleware,

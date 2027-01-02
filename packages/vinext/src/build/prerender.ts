@@ -64,6 +64,8 @@ import {
   VINEXT_PRERENDER_METADATA_ROUTES_PATH,
   VINEXT_PRERENDER_NOT_FOUND_HEADER,
   VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR,
+  VINEXT_PRERENDER_PAGE_RENDER_ERROR,
+  VINEXT_PRERENDER_PAGE_RENDER_ERROR_AFTER_DYNAMIC_USE,
   VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR,
   VINEXT_PRERENDER_NOT_FOUND_DYNAMIC,
   VINEXT_PRERENDER_NOT_FOUND_FORCE_DYNAMIC,
@@ -1400,6 +1402,19 @@ export async function prerenderPages({
       }
     }
 
+    /**
+     * Whether a page render's error mark counts for this path. Only the page
+     * render for this exact URL counts in a default build, which leaves a
+     * rewritten path to runtime. A static export writes what a rewritten path
+     * renders too, so a page render a rewrite reached counts there as well.
+     * A proxied, filesystem or API response never carries the rewritten
+     * header, and never counts.
+     */
+    function countsPagesRenderError(response: Response): boolean {
+      const rewritten = response.headers.get(VINEXT_PRERENDER_REWRITTEN_HEADER);
+      return rewritten === "0" || (mode === "export" && rewritten === "1");
+    }
+
     // ── Spread rendering across a pool of production servers ──────────────
     // Only when we own the server (not a hybrid shared server) and there are
     // enough routes to outweigh the fork/startup cost. The main thread keeps
@@ -1446,17 +1461,22 @@ export async function prerenderPages({
               : { [VINEXT_PRERENDER_ROUTE_PARAMS_HEADER]: routeParamsHeader },
           );
           // Checked before any status handling: whatever answers a marked
-          // render (an error page's 3xx, a `/500` page's 500) fails the build.
-          // Only the page render for this exact URL counts, not a proxied one.
+          // render (an error page's 2xx or 3xx, a `/500` page's 500) is an
+          // error, as a page's render error fails `next build`. It is fatal to
+          // a default build; a static export fails for every error route, with
+          // its own message. Only a page render counts, not a proxied one,
+          // and in a default build only the one for this exact URL.
+          const renderError = response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER);
           if (
-            response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) ===
-              VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR &&
-            response.headers.get(VINEXT_PRERENDER_REWRITTEN_HEADER) === "0"
+            (renderError === VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR ||
+              renderError === VINEXT_PRERENDER_PAGE_RENDER_ERROR) &&
+            countsPagesRenderError(response)
           ) {
-            await response.body?.cancel();
-            throw new PrerenderPagesRenderError(
-              `renderPage returned ${response.status} for ${urlPath}`,
-            );
+            void response.body?.cancel().catch(() => {});
+            const message = `renderPage returned ${response.status} for ${urlPath}`;
+            throw renderError === VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR || mode === "default"
+              ? new PrerenderPagesRenderError(message)
+              : new Error(message);
           }
           if (!route.isDynamic && response.headers.get(VINEXT_PRERENDER_REWRITTEN_HEADER) !== "0") {
             try {
@@ -1501,9 +1521,7 @@ export async function prerenderPages({
           // a rendered page. A marked render error means `/500` itself failed.
           const renderedOk =
             response.ok ||
-            (route.pattern === "/500" &&
-              response.status === 500 &&
-              response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) !== "1");
+            (route.pattern === "/500" && response.status === 500 && renderError === null);
           let redirectProps: object | undefined;
           if (redirect) {
             const props: unknown = await response.json();
@@ -1618,18 +1636,23 @@ export async function prerenderPages({
           hasCustom404 ? {} : { [VINEXT_PRERENDER_NOT_FOUND_HEADER]: "1" },
         );
         // As in the page loop, a marked render (a custom `/404` or `_error`
-        // whose data methods `next build` rejects) fails the build.
+        // that threw, or whose data methods `next build` rejects) is an
+        // error: fatal to a default build, and failing a static export.
+        const notFoundRenderError = notFoundRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER);
         if (
-          notFoundRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) ===
-            VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR &&
-          notFoundRes.headers.get(VINEXT_PRERENDER_REWRITTEN_HEADER) === "0"
+          (notFoundRenderError === VINEXT_PRERENDER_PAGE_RENDER_ERROR ||
+            notFoundRenderError === VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR) &&
+          countsPagesRenderError(notFoundRes)
         ) {
           void notFoundRes.body?.cancel().catch(() => {});
           results.push({
             route: "/404",
             status: "error",
             error: `renderPage returned ${notFoundRes.status} for ${localizePagesPath("/404", locale, config.i18n)}`,
-            fatal: true,
+            ...(notFoundRenderError === VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR ||
+            mode === "default"
+              ? { fatal: true as const }
+              : {}),
           });
           continue;
         }
@@ -2303,6 +2326,43 @@ export async function prerenderApp({
     // ── Render each URL via direct RSC handler invocation ─────────────────────
 
     /**
+     * Whether a page response's render error fails the build. A page's own
+     * render error fails a default build, as in `next build`; a static export
+     * fails for every error anyway.
+     */
+    function isFatalAppRenderError(response: Response): boolean {
+      const renderError = response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER);
+      return (
+        renderError === "1" ||
+        (mode === "default" && renderError === VINEXT_PRERENDER_PAGE_RENDER_ERROR)
+      );
+    }
+
+    /** Whether the response answers the page's own render error. */
+    function isAppPageRenderError(response: Response): boolean {
+      const renderError = response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER);
+      return (
+        renderError === VINEXT_PRERENDER_PAGE_RENDER_ERROR ||
+        renderError === VINEXT_PRERENDER_PAGE_RENDER_ERROR_AFTER_DYNAMIC_USE
+      );
+    }
+
+    /**
+     * Whether a default build leaves a page whose render failed to runtime: a
+     * render that used a dynamic API before it threw. In Next.js that read
+     * interrupts the prerender and leaves the route dynamic, whether or not
+     * generateStaticParams listed the path. `force-static` and
+     * `dynamic = "error"` never record the read, so their errors stay fatal.
+     */
+    function isDynamicAppRenderError(response: Response): boolean {
+      return (
+        mode === "default" &&
+        response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) ===
+          VINEXT_PRERENDER_PAGE_RENDER_ERROR_AFTER_DYNAMIC_USE
+      );
+    }
+
+    /**
      * Render a single URL and return its result.
      * `onProgress` is intentionally not called here; the outer loop calls it
      * exactly once per URL after this function returns, keeping the callback
@@ -2489,7 +2549,9 @@ export async function prerenderApp({
             const linkHeader = response.headers.get("link");
             const responseCacheLife = readPrerenderCacheLifeHeader(response.headers);
             const cacheTags = readPrerenderCacheTagsHeader(response.headers);
-            const fatal = response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1";
+            const fatal = isFatalAppRenderError(response);
+            const dynamicRenderError = isDynamicAppRenderError(response);
+            const pageRenderError = isAppPageRenderError(response);
             // As in Next.js's build, the page's own special error that
             // escaped the shell is written with its status and location. A
             // static export writes an access fallback's document, as Next.js's
@@ -2515,9 +2577,14 @@ export async function prerenderApp({
               (response.headers.get(VINEXT_PRERENDER_REWRITTEN_HEADER) === "1" ||
                 (resumedRoute !== null && (resumedRoute !== routePattern || isFallback)));
             if (!ok || leftToRuntime || cacheControl.includes("no-store")) {
-              // A render error's body is the error, which the build prints.
-              const errorText = fatal && !ok ? await response.text() : null;
-              if (errorText === null) await response.body?.cancel();
+              // A render error's body is the error, which the build prints. A
+              // page's own render error is answered by its error document,
+              // whose error the server has logged already.
+              const errorText =
+                fatal && !ok && response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1"
+                  ? await response.text()
+                  : null;
+              if (errorText === null) void response.body?.cancel().catch(() => {});
               return {
                 cacheControl,
                 leftToRuntime,
@@ -2529,6 +2596,8 @@ export async function prerenderApp({
                 tags: [],
                 status: response.status,
                 fatal,
+                dynamicRenderError,
+                pageRenderError,
                 errorText,
                 specialErrorLocation: null,
                 isSpecialError,
@@ -2551,6 +2620,8 @@ export async function prerenderApp({
               status: response.status,
               tags: cacheTags,
               fatal: false,
+              dynamicRenderError: false,
+              pageRenderError: false,
               errorText: null,
               specialErrorLocation: specialError?.location ?? null,
               isSpecialError,
@@ -2562,10 +2633,27 @@ export async function prerenderApp({
           return { route: routePattern, status: "skipped", reason: "dynamic" };
         }
         if (!htmlRender.ok) {
-          if (isSpeculative && !htmlRender.fatal) {
+          // A speculative render's unmarked failure leaves the page to
+          // runtime, but its own render error doesn't: a static export fails
+          // for it too.
+          if (
+            (isSpeculative && !htmlRender.fatal && !htmlRender.pageRenderError) ||
+            htmlRender.dynamicRenderError
+          ) {
             return { route: routePattern, status: "skipped", reason: "dynamic" };
           }
           if (htmlRender.fatal) {
+            // A page's own render error was logged by the server, with the
+            // prerender-error line, as next build's export worker prints it
+            // once. A render error whose body is the error is printed here.
+            if (htmlRender.errorText === null) {
+              return {
+                route: routePattern,
+                status: "error",
+                error: `RSC handler returned ${htmlRender.status}`,
+                fatal: true,
+              };
+            }
             const error = formatPrerenderRenderError(
               urlPath,
               htmlRender.errorText || `RSC handler returned ${htmlRender.status}`,
@@ -2631,11 +2719,24 @@ export async function prerenderApp({
           const rscRes = await runWithHeadersContext(headersContextFromRequest(rscRequest), () =>
             rscHandler(rscRequest),
           );
+          // As for the HTML render, a response another route answered (an
+          // RSC-only rewrite, or a route resumed past a dynamicParams = false
+          // one) leaves the path to runtime, whatever its render-error mark.
+          const rscResumedRoute =
+            mode === "default" ? rscRes.headers.get(VINEXT_PRERENDER_RESUMED_ROUTE_HEADER) : null;
+          if (
+            mode === "default" &&
+            (rscRes.headers.get(VINEXT_PRERENDER_REWRITTEN_HEADER) === "1" ||
+              (rscResumedRoute !== null && (rscResumedRoute !== routePattern || isFallback)))
+          ) {
+            void rscRes.body?.cancel().catch(() => {});
+            return { route: routePattern, status: "skipped", reason: "dynamic" };
+          }
           if (rscRes.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1") {
             // Same rule as the HTML render: a render error the page can't hide
             // (a timed-out "use cache" fill) fails the build, even for a
             // speculative render.
-            await rscRes.body?.cancel();
+            void rscRes.body?.cancel().catch(() => {});
             return {
               route: routePattern,
               status: "error",
@@ -2644,10 +2745,22 @@ export async function prerenderApp({
             };
           }
           if (!rscRes.ok) {
-            await rscRes.body?.cancel();
-            throw new Error(
-              `[vinext] prerenderApp: RSC fallback returned ${rscRes.status} for ${urlPath}`,
-            );
+            void rscRes.body?.cancel().catch(() => {});
+            const error = `[vinext] prerenderApp: RSC fallback returned ${rscRes.status} for ${urlPath}`;
+            // The page's own render error fails the build here too, unless
+            // it followed a dynamic API read, as in the HTML render.
+            if (isFatalAppRenderError(rscRes)) {
+              return { route: routePattern, status: "error", error, fatal: true };
+            }
+            if (isDynamicAppRenderError(rscRes)) {
+              return { route: routePattern, status: "skipped", reason: "dynamic" };
+            }
+            // A static export fails for it, even for a speculative render,
+            // which a thrown error would leave out as dynamic.
+            if (isAppPageRenderError(rscRes)) {
+              return { route: routePattern, status: "error", error };
+            }
+            throw new Error(error);
           }
           rscData = new Uint8Array(await rscRes.arrayBuffer());
         }

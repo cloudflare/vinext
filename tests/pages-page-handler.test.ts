@@ -1037,14 +1037,214 @@ describe("createPagesPageHandler — prerender render errors", () => {
     vi.unstubAllEnvs();
   });
 
-  it("marks the plain 500 for a page without a default export", async () => {
+  it.each(["/500", "/missing-default"])(
+    "marks the plain 500 for %s without a default export as a page render error",
+    async (pattern) => {
+      // Next.js throws for it (render.tsx), so `next build` fails.
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      const routes = [makeRoute(pattern, {})]; // no `default`
+      const handler = createPagesPageHandler(makeOpts({ pageRoutes: routes }));
+      const res = await handler(makeRequest(pattern), pattern, null, null, null);
+      expect(res.status).toBe(500);
+      expect(res.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("page-render");
+    },
+  );
+
+  it("marks a missing default export even where next build doesn't prerender the page", async () => {
+    // `next build` checks every page's default export before it decides
+    // whether to prerender it (build/utils.ts `isPageStatic`), so a page a
+    // custom `_app.getInitialProps` opts out of static generation fails it too.
     vi.stubEnv("VINEXT_PRERENDER", "1");
-    const routes = [makeRoute("/500", {})]; // no `default`
-    const handler = createPagesPageHandler(makeOpts({ pageRoutes: routes }));
-    const res = await handler(makeRequest("/500"), "/500", null, null, null);
+    const routes = [makeRoute("/missing-default", {})]; // no `default`
+    const handler = createPagesPageHandler(
+      makeOpts({
+        pageRoutes: routes,
+        AppComponent: Object.assign(() => null, { getInitialProps: async () => ({}) }),
+      }),
+    );
+    const res = await handler(
+      makeRequest("/missing-default"),
+      "/missing-default",
+      null,
+      null,
+      null,
+    );
     expect(res.status).toBe(500);
-    expect(res.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("1");
+    expect(res.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("page-render");
   });
+
+  // `next build` doesn't prerender a page with its own getInitialProps, but a
+  // static export renders every page, and its export worker fails the path
+  // for any error the render throws (export/worker.ts).
+  it.each([
+    // The plain 500's generic mark, which the build's page loop ignores.
+    [false, "1"],
+    [true, "page-render"],
+  ])(
+    "marks a getInitialProps page's render error only in a static export (export: %s)",
+    async (isStaticExport, expected) => {
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const page = Object.assign(() => null, {
+          getInitialProps: async () => {
+            throw new Error("getInitialProps failed");
+          },
+        });
+        const opts = makeOpts({ pageRoutes: [makeRoute("/gip", { default: page })] });
+        const handler = createPagesPageHandler({
+          ...opts,
+          vinextConfig: { ...opts.vinextConfig, isStaticExport },
+        });
+        const res = await handler(makeRequest("/gip"), "/gip", null, null, null);
+        expect(res.status).toBe(500);
+        expect(res.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(expected);
+      } finally {
+        consoleError.mockRestore();
+      }
+    },
+  );
+
+  // Next.js clears `hasStaticProps` for a Pages edge route before it fills
+  // `ssgPages` (build/index.ts, the `isEdgeRuntime(pageRuntime)` branch), so
+  // `next build` never prerenders an edge getStaticProps page, and its render
+  // error doesn't fail the build. It then rejects an edge `/404` or `/500`,
+  // with or without getStaticProps (STATIC_STATUS_PAGE_GET_INITIAL_PROPS_ERROR),
+  // so their render errors still fail it. A static export still fails the path.
+  // The status pages have no getStaticProps, which keeps them out of the ISR
+  // cache other tests fill.
+  it.each([
+    ["an edge getStaticProps", "/gsp-throws", false, "1", { runtime: "experimental-edge" }],
+    [
+      "an edge getStaticProps",
+      "/gsp-throws",
+      true,
+      "page-render",
+      { runtime: "experimental-edge" },
+    ],
+    ["a Node.js getStaticProps", "/gsp-throws", false, "page-render", {}],
+    ["an edge", "/404", false, "page-render", { runtime: "experimental-edge" }],
+    ["an edge", "/500", false, "page-render", { runtime: "experimental-edge" }],
+  ])(
+    "marks %s page %s's render error as the build would (export: %s)",
+    async (_kind, pattern, isStaticExport, expected, config) => {
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const opts = makeOpts({
+          pageRoutes: [
+            makeRoute(
+              pattern,
+              makePageModule({
+                config,
+                ...(pattern === "/gsp-throws"
+                  ? { getStaticProps: async () => ({ props: {} }) }
+                  : {}),
+              }),
+            ),
+          ],
+          renderToReadableStream: async () => {
+            throw new Error("render failure");
+          },
+        });
+        const handler = createPagesPageHandler({
+          ...opts,
+          vinextConfig: { ...opts.vinextConfig, isStaticExport },
+        });
+        const res = await handler(makeRequest(pattern), pattern, null, null, null);
+        await res.body?.cancel();
+        expect(res.status).toBe(500);
+        expect(res.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(expected);
+      } finally {
+        consoleError.mockRestore();
+      }
+    },
+  );
+
+  // `next build` rejects a `/404` or `/500` that is neither static nor has
+  // getStaticProps (build/index.ts, STATIC_STATUS_PAGE_GET_INITIAL_PROPS_ERROR;
+  // build/utils.ts `isPageStatic`), on Node too, so their render errors fail
+  // it. A static one that a custom `_app`'s getInitialProps keeps out of
+  // `staticPages` is neither rejected nor prerendered.
+  const appWithInitialProps = Object.assign(() => null, { getInitialProps: async () => ({}) });
+  it.each([
+    [
+      "/404 with getInitialProps",
+      "/404",
+      { default: Object.assign(() => null, { getInitialProps: async () => ({}) }) },
+      null,
+      "page-render",
+    ],
+    [
+      "/500 with getServerSideProps",
+      "/500",
+      { getServerSideProps: async () => ({ props: {} }) },
+      null,
+      "page-render",
+    ],
+    ["a static /404 under a custom _app's getInitialProps", "/404", {}, appWithInitialProps, "1"],
+  ])(
+    "marks a Node.js %s's render error as the build would",
+    async (_kind, pattern, module, AppComponent, expected) => {
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const handler = createPagesPageHandler(
+          makeOpts({
+            AppComponent: AppComponent as CreatePagesPageHandlerOptions["AppComponent"],
+            pageRoutes: [makeRoute(pattern, makePageModule(module))],
+            renderToReadableStream: async () => {
+              throw new Error("render failure");
+            },
+          }),
+        );
+        const res = await handler(makeRequest(pattern), pattern, null, null, null);
+        await res.body?.cancel();
+        expect(res.status).toBe(500);
+        expect(res.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(expected);
+      } finally {
+        consoleError.mockRestore();
+      }
+    },
+  );
+
+  // The `/500` render that answers a thrown page goes by that page: when its
+  // render throws too, the build fails only for a page `next build` would
+  // prerender, not for an edge page.
+  it.each([
+    ["an edge", false, false, { runtime: "experimental-edge" }],
+    ["an edge", true, true, { runtime: "experimental-edge" }],
+    ["a Node.js", false, true, {}],
+  ])(
+    "marks %s page whose /500 page also throws as the build would (export: %s)",
+    async (_kind, isStaticExport, marked, config) => {
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      let renders = 0;
+      try {
+        const opts = makeOpts({
+          pageRoutes: [makeRoute("/throws", makePageModule({ config })), makeRoute("/500")],
+          renderToReadableStream: async () => {
+            renders++;
+            throw new Error("render failure");
+          },
+        });
+        const handler = createPagesPageHandler({
+          ...opts,
+          vinextConfig: { ...opts.vinextConfig, isStaticExport },
+        });
+        const res = await handler(makeRequest("/throws"), "/throws", null, null, null);
+        await res.body?.cancel();
+        expect(renders).toBe(2);
+        expect(res.status).toBe(500);
+        expect(res.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "page-render").toBe(
+          marked,
+        );
+      } finally {
+        consoleError.mockRestore();
+      }
+    },
+  );
 
   it("marks the plain 500 for a rejected getStaticProps redirect", async () => {
     vi.stubEnv("VINEXT_PRERENDER", "1");
@@ -1061,6 +1261,67 @@ describe("createPagesPageHandler — prerender render errors", () => {
     expect(res.status).toBe(500);
     expect(await res.text()).toBe("Invalid redirect destination");
     expect(res.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("1");
+  });
+
+  // The Node prod server buffers a body it isn't told is streamed before it
+  // sends the headers, so the mark has to come with the streamed flag.
+  const notFoundSourceModule = () =>
+    makePageModule({ getStaticProps: async () => ({ notFound: true, revalidate: 60 }) });
+  // An `_app` that frames the custom /500's response, which the 404 path strips.
+  const framingApp = Object.assign(() => null, {
+    getInitialProps: async ({
+      ctx,
+    }: {
+      ctx: { pathname: string; res: { setHeader(name: string, value: string): void } };
+    }) => {
+      if (ctx.pathname === "/500") ctx.res.setHeader("Transfer-Encoding", "chunked");
+      return { pageProps: {} };
+    },
+  });
+  it.each([
+    ["the custom /500 page", "/throws", makePageModule(), null],
+    [
+      "the custom /500 page, for a getStaticProps notFound's custom /404,",
+      "/not-found",
+      notFoundSourceModule(),
+      null,
+    ],
+    [
+      "a framed custom /500 page, for a getStaticProps notFound's custom /404,",
+      "/not-found",
+      notFoundSourceModule(),
+      framingApp,
+    ],
+  ])("keeps %s streamed when it answers a thrown render", async (_kind, pattern, module, app) => {
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const defaults = makeOpts();
+    let renders = 0;
+    try {
+      const handler = createPagesPageHandler(
+        makeOpts({
+          AppComponent: app,
+          pageRoutes: [makeRoute(pattern, module), makeRoute("/404"), makeRoute("/500")],
+          // The page (or its custom 404) throws; the custom /500 renders.
+          renderToReadableStream: async (element) => {
+            renders++;
+            if (renders === 1) throw new Error("render failure");
+            return defaults.renderToReadableStream(element);
+          },
+        }),
+      );
+      const res = await handler(makeRequest(pattern), pattern, null, null, null);
+      await res.body?.cancel();
+      expect(renders).toBe(2);
+      expect(res.status).toBe(500);
+      expect(res.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("page-render");
+      expect(res.headers.has("Transfer-Encoding")).toBe(false);
+      expect(
+        (res as Response & { __vinextStreamedHtmlResponse?: boolean }).__vinextStreamedHtmlResponse,
+      ).toBe(true);
+    } finally {
+      consoleError.mockRestore();
+    }
   });
 });
 
@@ -2397,6 +2658,7 @@ describe("createPagesPageHandler — getStaticProps page whose response was sent
   }
 
   type SendingContext = {
+    pathname: string;
     res: { writeHead: (status: number, headers: Record<string, string>) => void; end: () => void };
   };
   function sendLoginRedirect(res: SendingContext["res"]) {
@@ -2408,6 +2670,8 @@ describe("createPagesPageHandler — getStaticProps page whose response was sent
     sender: "_app" | "_document",
     overrides: Partial<Pick<CreatePagesPageHandlerOptions, "renderToReadableStream">> & {
       getStaticProps?: () => Promise<Record<string, unknown>>;
+      extraRoutes?: PageRoute[];
+      sendsOn?: string;
     } = {},
   ) {
     const page = (props: Record<string, unknown>) =>
@@ -2423,6 +2687,7 @@ describe("createPagesPageHandler — getStaticProps page whose response was sent
                 (async () => ({ props: { value: "fresh" }, revalidate: 1 })),
             }),
           ),
+          ...(overrides.extraRoutes ?? []),
         ],
         renderToReadableStream: overrides.renderToReadableStream ?? renderToReadableStream,
         createPageElement: (_Page, _App, props) => page(props),
@@ -2430,7 +2695,12 @@ describe("createPagesPageHandler — getStaticProps page whose response was sent
       }),
       AppComponent: Object.assign(() => null, {
         async getInitialProps({ ctx }: { ctx: SendingContext }) {
-          if (sender === "_app") sendLoginRedirect(ctx.res);
+          if (
+            sender === "_app" &&
+            (overrides.sendsOn === undefined || ctx.pathname === overrides.sendsOn)
+          ) {
+            sendLoginRedirect(ctx.res);
+          }
           return { pageProps: {} };
         },
       }) as unknown as CreatePagesPageHandlerOptions["AppComponent"],
@@ -2610,6 +2880,86 @@ describe("createPagesPageHandler — getStaticProps page whose response was sent
       );
     } finally {
       consoleError.mockRestore();
+    }
+  });
+
+  it("returns the sent response early under the prerender process flag alone", async () => {
+    // next.config `env` or Worker vars can set the flag in a deployment; only
+    // the pipeline's authenticated build prerender waits for the render.
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    try {
+      const pageWrites = serveEntry("miss");
+      let releaseProps: (() => void) | undefined;
+      const handler = makeHandler("_app", {
+        async getStaticProps() {
+          await new Promise<void>((resolve) => {
+            releaseProps = resolve;
+          });
+          return { props: { value: "fresh" }, revalidate: 1 };
+        },
+      });
+
+      const response = await handler(makeRequest(), "/", null, null, null);
+      expect(response.status).toBe(302);
+      expect(response.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+
+      releaseProps?.();
+      await vi.waitFor(() => expect(pageWrites()).toHaveLength(1));
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("marks the sent response when a build prerender's page fails afterwards", async () => {
+    // Next.js's export worker records the error, so the build fails for it.
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    serveEntry("miss");
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const response = await makeHandler("_app", {
+        async getStaticProps() {
+          throw new Error("getStaticProps failed");
+        },
+      })(makeRequest(), "/", null, null, { isBuildPrerender: true });
+      expect(response.status).toBe(302);
+      expect(response.headers.get("location")).toBe("/login");
+      expect(response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("page-render");
+    } finally {
+      consoleError.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("marks the sent response when a build prerender's custom 404 fails afterwards", async () => {
+    // The source page's notFound renders the custom 404 with the same
+    // authenticated build prerender, so it waits for that render too. Only
+    // the 404 render's `_app` sends: a response sent during the source render
+    // answers its notFound itself.
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    serveEntry("miss");
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const response = await makeHandler("_app", {
+        sendsOn: "/404",
+        async getStaticProps() {
+          return { notFound: true };
+        },
+        extraRoutes: [
+          makeRoute(
+            "/404",
+            makePageModule({
+              async getStaticProps() {
+                throw new Error("404 getStaticProps failed");
+              },
+            }),
+          ),
+        ],
+      })(makeRequest(), "/", null, null, { isBuildPrerender: true });
+      await response.body?.cancel();
+      expect(response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("page-render");
+    } finally {
+      consoleError.mockRestore();
+      vi.unstubAllEnvs();
     }
   });
 

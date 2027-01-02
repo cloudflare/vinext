@@ -99,6 +99,41 @@ export function pagesStaticPathsUsageFailsBuild(
   return !app || app.getInitialProps === app.origGetInitialProps;
 }
 
+/**
+ * Whether any other error a page's render throws fails `next build`: the build
+ * prerenders the page, or rejects it anyway.
+ *
+ * Next.js never prerenders an edge runtime page, even with `getStaticProps`:
+ * it clears `isStatic` and `hasStaticProps` for a Pages edge route before it
+ * fills `ssgPages` (build/index.ts, the `isEdgeRuntime(pageRuntime)` branch).
+ * Right after, it throws for a `/404` or static status page (`/500`) with both
+ * cleared, so one fails the build whatever its render does: an edge one, or
+ * one with `getInitialProps` or `getServerSideProps` of its own and no
+ * `getStaticProps` (build/utils.ts `isPageStatic`: `isStatic` only without all
+ * three). A static status page that a custom `_app`'s `getInitialProps` keeps
+ * out of `staticPages` is neither rejected nor prerendered.
+ * This only judges a render that throws: the build doesn't render a
+ * `getServerSideProps` page, and doesn't yet reject a status page that renders
+ * without an error, as `next build` does.
+ * A usage error `next build` rejects goes by `pagesStaticPathsUsageFailsBuild`.
+ */
+export function pagesRenderErrorFailsBuild(
+  pageModule: PagesStaticPathsUsageModule,
+  appComponent: unknown,
+  isEdgeRuntime: boolean,
+  routePattern: string,
+): boolean {
+  if (routePattern === "/404" || routePattern === "/500") {
+    if (isEdgeRuntime) return true;
+    const page = pageModule.default as { getInitialProps?: unknown } | null | undefined;
+    if (!pageModule.getStaticProps && (pageModule.getServerSideProps || page?.getInitialProps)) {
+      return true;
+    }
+  }
+  if (isEdgeRuntime) return false;
+  return pagesStaticPathsUsageFailsBuild(pageModule, appComponent, false);
+}
+
 // The page's `runtime` (or `config.runtime`) export. Read here rather than
 // through `pages-styled-jsx.ts`, which imports React: the prod server imports
 // this module before it sets NODE_ENV, and React must not load before that.

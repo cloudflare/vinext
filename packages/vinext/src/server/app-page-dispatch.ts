@@ -20,6 +20,7 @@ import {
   getDraftModeCookieHeader,
   getHeadersContext,
   isDraftModeRequest,
+  isRenderDynamicLatched,
   peekDynamicUsage,
   peekRenderRequestApiUsage,
   runWithConnectionProbe,
@@ -120,6 +121,9 @@ import {
   VINEXT_INTERCEPTION_ID_HEADER,
   VINEXT_MOUNTED_LAYOUTS_HEADER,
   VINEXT_PARAMS_HEADER,
+  VINEXT_PRERENDER_PAGE_RENDER_ERROR,
+  VINEXT_PRERENDER_PAGE_RENDER_ERROR_AFTER_DYNAMIC_USE,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
 } from "./headers.js";
 import { parseMountedLayoutsHeader } from "./app-mounted-layouts.js";
@@ -806,8 +810,109 @@ export async function dispatchAppPage<TRoute extends AppPageDispatchRoute>(
   } else {
     response = await options.pprRuntime.run(options.pprFallbackShell, dispatch);
   }
+  // Next.js leaves an edge runtime page to runtime, and bails out of a
+  // prerender at a segment its config makes dynamic, so their render errors
+  // fail no build.
+  if (
+    response.status >= 500 &&
+    process.env.VINEXT_PRERENDER === "1" &&
+    options.isStaticGenerationEdgeRuntime !== true &&
+    !bailsOutOfAppPagePrerender(options.route)
+  ) {
+    response = markAppPagePrerenderRenderError(response);
+  }
 
   return options.isRscRequest ? response : traceResponseStart(response);
+}
+
+/**
+ * Whether Next.js bails out of the route's prerender at one of the segments it
+ * renders: one with `dynamic = "force-dynamic"`, or `revalidate = 0` without
+ * force-static in effect from a segment above it or the segment itself
+ * (createComponentTreeInternal, as assertAppPageSegmentDefaultExports reads it).
+ * Next.js builds every parallel route's tree too, so a slot's layouts and its
+ * page (or default) count, below the layouts down to the slot's owner.
+ */
+function bailsOutOfAppPagePrerender(route: AppPageDispatchRoute): boolean {
+  if (bailsOutOfAppPageSegmentChain([...route.layouts, route.page])) return true;
+  for (const slot of Object.values(route.slots ?? {})) {
+    const ownerLayouts = appPageSlotOwnerLayouts(route, slot);
+    // An unmatched slot is Next.js's lone `__DEFAULT__` node, holding only its
+    // default (next-app-loader's setSyntheticDefault), so the slot's layouts
+    // take no part there.
+    const slotSegments = slot.page
+      ? [slot.layout, ...(slot.configLayouts ?? []), slot.page]
+      : [slot.default];
+    if (bailsOutOfAppPageSegmentChain([...ownerLayouts, ...slotSegments])) return true;
+  }
+  return false;
+}
+
+function bailsOutOfAppPageSegmentChain(
+  modules: readonly (AppPageModule | null | undefined)[],
+): boolean {
+  let forceStatic = false;
+  for (const module of modules) {
+    if (!module) continue;
+    if (module.dynamic === "force-dynamic") return true;
+    // `dynamic = "error"` keeps the force-static it inherits.
+    if (typeof module.dynamic === "string" && module.dynamic !== "error") {
+      forceStatic = module.dynamic === "force-static";
+    }
+    if (module.revalidate === 0 && !forceStatic) return true;
+  }
+  return false;
+}
+
+/** The route's layouts from the root down to the one that owns the slot. */
+function appPageSlotOwnerLayouts(
+  route: AppPageDispatchRoute,
+  slot: AppPageDispatchSlot,
+): readonly AppPageModule[] {
+  const positions = route.layoutTreePositions;
+  if (typeof slot.ownerTreePosition === "number" && positions) {
+    const ownerPosition = slot.ownerTreePosition;
+    return route.layouts.filter((_, index) => (positions[index] ?? Infinity) <= ownerPosition);
+  }
+  if (typeof slot.layoutIndex === "number" && slot.layoutIndex >= 0) {
+    return route.layouts.slice(0, slot.layoutIndex + 1);
+  }
+  return route.layouts;
+}
+
+/**
+ * Marks the 5xx a page answers when its own render failed during a build
+ * prerender, so the build fails for it. Next.js throws any render error while
+ * it prerenders at build time (app-render.tsx: `if (renderError !== undefined
+ * && renderOpts.isBuildTimePrerendering) throw renderError.thrownValue`).
+ * In Next.js a dynamic API read interrupts the prerender of a page without
+ * segment config, which leaves the page dynamic, but vinext's dynamic APIs
+ * return values, so a page can go on to throw. An error in a render that used
+ * a dynamic API, as its dynamic latch records, gets its own mark, and the
+ * prerender step skips a speculative page that answers with it. Every other
+ * mark fails a default build. The speculative request header doesn't reach
+ * every server entry (a Cloudflare Workers bundle filters it out), so the
+ * prerender step makes that call, not this one.
+ */
+function markAppPagePrerenderRenderError(response: Response): Response {
+  if (
+    process.env.VINEXT_PRERENDER !== "1" ||
+    response.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)
+  ) {
+    return response;
+  }
+  const headers = new Headers(response.headers);
+  headers.set(
+    VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+    isRenderDynamicLatched()
+      ? VINEXT_PRERENDER_PAGE_RENDER_ERROR_AFTER_DYNAMIC_USE
+      : VINEXT_PRERENDER_PAGE_RENDER_ERROR,
+  );
+  return new Response(response.body, {
+    headers,
+    status: response.status,
+    statusText: response.statusText,
+  });
 }
 
 type AppPageInterceptStaticParams = {

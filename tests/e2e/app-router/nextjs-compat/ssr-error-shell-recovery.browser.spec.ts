@@ -108,12 +108,16 @@ export default function Client() {
   );
 
   // Genuine RSC/server error: the same error document, from whose payload the
-  // browser renders the built-in global-error.
+  // browser renders the built-in global-error. It reads cookies(), so it is
+  // dynamic and never prerendered: like `next build`, the build fails for a
+  // static page that throws.
   const serverErrorDir = path.join(appDir, "server-error");
   await fs.mkdir(serverErrorDir, { recursive: true });
   await fs.writeFile(
     path.join(serverErrorDir, "page.tsx"),
-    `export default function ServerErrorPage(): never {
+    `import { cookies } from "next/headers";
+export default async function ServerErrorPage(): Promise<never> {
+  await cookies();
   throw new Error("genuine server digest error");
 }
 `,

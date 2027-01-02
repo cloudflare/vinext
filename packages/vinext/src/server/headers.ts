@@ -203,6 +203,22 @@ export const VINEXT_PRERENDER_NOT_FOUND_FORCE_DYNAMIC = "not-found-force-dynamic
 export const VINEXT_PRERENDER_PAGES_DATA_METHODS_ERROR = "pages-data-methods";
 
 /**
+ * `VINEXT_PRERENDER_RENDER_ERROR_HEADER` value for the 5xx a prerendered page
+ * answers when its own render failed. Like `next build`, a default build fails
+ * for it. A static export already fails for every route that errors.
+ */
+export const VINEXT_PRERENDER_PAGE_RENDER_ERROR = "page-render";
+
+/**
+ * `VINEXT_PRERENDER_RENDER_ERROR_HEADER` value for an App page's render error
+ * in a render that used a dynamic API. In Next.js the dynamic API would have
+ * interrupted the prerender and left the page dynamic, so the
+ * build skips a speculative page (one without segment config) that answers
+ * with it. A page with segment config still fails a default build for it.
+ */
+export const VINEXT_PRERENDER_PAGE_RENDER_ERROR_AFTER_DYNAMIC_USE = "page-render-dynamic";
+
+/**
  * Set by the prerender step on its request for the 404 page, which is a route
  * miss even where a top-level dynamic route would match its path. Honored only
  * while prerendering.
