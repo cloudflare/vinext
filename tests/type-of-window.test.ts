@@ -7,11 +7,12 @@ import os from "node:os";
 import path from "node:path";
 import vm from "node:vm";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
-import { createBuilder, parseAst, type ESTree, type Plugin } from "vite";
+import { createBuilder, parseAst, parseSync, type ESTree, type Plugin } from "vite";
 import vinext from "../packages/vinext/src/index.js";
 import { forEachAstChild } from "../packages/vinext/src/plugins/ast-utils.js";
 import {
   consumerEnvironmentConditionFilter,
+  getImportMetaEnvReplacement,
   getTypeofWindowReplacement,
   mayFoldChangeScannedImports,
   replaceConsumerEnvironmentConditions,
@@ -636,6 +637,365 @@ if (process.env.NEXT_RUNTIME === "edge") require("global-edge")`,
     expect(run("server")?.code).not.toContain("edge-only");
     expect(run("client")?.code).toContain("edge-only");
     expect(run("client")?.code).not.toContain("server()");
+  });
+
+  // Ported from Next.js: test/e2e/import-meta-env/app/page.tsx
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/import-meta-env/app/page.tsx
+  // Turbopack folds these keys in turbopack-ecmascript analyzer/well_known/mod.rs.
+  const productionServerEnv = {
+    DEV: false,
+    PROD: true,
+    MODE: "production",
+    BASE_URL: "/",
+    SSR: true,
+  };
+  const developmentClientEnv = {
+    DEV: true,
+    PROD: false,
+    MODE: "development",
+    BASE_URL: "/docs/",
+    SSR: false,
+  };
+
+  it("folds import.meta.env conditions before require() hoisting", () => {
+    const source = `if (!import.meta.env.SSR) {
+  require('this-server-only-package-does-not-exist')
+}
+if (import.meta.env.DEV && import.meta.env.PROD) {
+  require('this-impossible-package-does-not-exist')
+}
+const page = import.meta.env['MODE'] === 'production' ? 'prod' : require('dev-only-dep')
+if (import.meta.env?.BASE_URL !== '/docs/') base(); else require('docs-only-dep')`;
+
+    const server = replaceConsumerEnvironmentConditions(source, {
+      importMetaEnv: productionServerEnv,
+    });
+    expect(server?.code).not.toContain("this-server-only-package-does-not-exist");
+    expect(server?.code).not.toContain("this-impossible-package-does-not-exist");
+    expect(server?.code).not.toContain("dev-only-dep");
+    expect(server?.code).not.toContain("docs-only-dep");
+    expect(server?.code).toContain("'prod'");
+    expect(server?.code).toContain("base()");
+
+    const client = replaceConsumerEnvironmentConditions(source, {
+      importMetaEnv: developmentClientEnv,
+    });
+    expect(client?.code).toContain("this-server-only-package-does-not-exist");
+    expect(client?.code).not.toContain("this-impossible-package-does-not-exist");
+    expect(client?.code).toContain("dev-only-dep");
+    expect(client?.code).not.toContain("'prod'");
+    expect(client?.code).toContain("docs-only-dep");
+    expect(client?.code).not.toContain("base()");
+  });
+
+  it("folds boolean import.meta.env reads in value positions and keeps string reads", () => {
+    const source = `const devTools = import.meta.env.DEV && require("dev-tools")
+const mode = import.meta.env.MODE || "fallback"
+const base = import.meta.env.BASE_URL && "set"
+const custom = import.meta.env.VITE_FLAG ? require("flagged") : null
+const loose = import.meta.env.DEV == "false" ? require("coerced") : null`;
+
+    const result = replaceConsumerEnvironmentConditions(source, {
+      importMetaEnv: productionServerEnv,
+    });
+    expect(result?.code).toContain("const devTools = false");
+    expect(result?.code).not.toContain("dev-tools");
+    expect(result?.code).toContain('const mode = import.meta.env.MODE || "fallback"');
+    expect(result?.code).toContain('const base = import.meta.env.BASE_URL && "set"');
+    // Keys Turbopack doesn't fold, and comparisons that would coerce, stay.
+    expect(result?.code).toContain('require("flagged")');
+    expect(result?.code).toContain('require("coerced")');
+  });
+
+  // Turbopack's `is_truthy` (analyzer/jsvalue/predicates.rs) makes an `&&`
+  // falsy when any operand is, and an `||` truthy when any operand is.
+  it("folds import.meta.env on either side of && and || in tests", () => {
+    const source = `if (enabled && import.meta.env.DEV) require("reversed-and")
+if (track() && !import.meta.env.SSR) { require("effectful-and") }
+const tools = enabled && import.meta.env.DEV ? require("reversed-ternary") : null
+if (enabled || import.meta.env.PROD) server(); else require("reversed-or")
+if (track() || import.meta.env.SSR) server(); else require("effectful-or")`;
+    const result = replaceConsumerEnvironmentConditions(source, {
+      importMetaEnv: productionServerEnv,
+      pruneUnreachableTests: true,
+    });
+    for (const dep of [
+      "reversed-and",
+      "effectful-and",
+      "reversed-ternary",
+      "reversed-or",
+      "effectful-or",
+    ]) {
+      expect(result?.code).not.toContain(dep);
+    }
+    // The unknown left operands still run.
+    expect(result?.code).toContain("{ (enabled); }");
+    expect(result?.code).toContain("{ (track()); }");
+    expect(result?.code).toContain("const tools = ((enabled), (null))");
+    expect(result?.code).toContain("{ (enabled); server(); }");
+    expect(result?.code).toContain("{ (track()); server(); }");
+
+    // Without the option, only a known left operand decides.
+    const unpruned = replaceConsumerEnvironmentConditions(source, {
+      importMetaEnv: productionServerEnv,
+    });
+    expect(unpruned?.code ?? source).toContain('require("reversed-and")');
+  });
+
+  it("keeps the value of && and || outside tests, and ?? with a kept operand", () => {
+    const source = `const value = enabled && import.meta.env.DEV
+const other = enabled || import.meta.env.PROD
+if ((enabled && import.meta.env.DEV) ?? fallback) require("nullish-dep")`;
+    const result = replaceConsumerEnvironmentConditions(source, {
+      importMetaEnv: productionServerEnv,
+      pruneUnreachableTests: true,
+    });
+    // `enabled && false` is `enabled` when it is falsy, so the value stays, and
+    // `(enabled && false) ?? fallback` is `fallback` when `enabled` is nullish.
+    expect(result?.code ?? source).toBe(source);
+  });
+
+  // A conditional applies GetValue to its arm, so a folded arm must not become
+  // a reference that `delete` or a call can see.
+  it("keeps a folded conditional arm a value, not a reference", () => {
+    const source = `delete (import.meta.env.PROD ? obj.x : 0)
+const value = (import.meta.env.PROD ? obj.method : fallback)()
+const name = import.meta.env.PROD ? local : other`;
+    const result = replaceConsumerEnvironmentConditions(source, {
+      importMetaEnv: productionServerEnv,
+    });
+    expect(result?.code).toContain("delete ((0, obj.x))");
+    expect(result?.code).toContain("const value = ((0, obj.method))()");
+    expect(result?.code).toContain("const name = (0, local)");
+
+    // Type erasure removes `as` and `!`, so a wrapped member is a reference too.
+    const typed = replaceConsumerEnvironmentConditions(
+      `const a = (import.meta.env.PROD ? (obj.method as () => unknown) : fallback)()
+const b = (import.meta.env.PROD ? obj.method! : fallback)()`,
+      { importMetaEnv: productionServerEnv },
+      "/app/page.ts",
+    );
+    expect(typed?.code).toContain("const a = ((0, obj.method as () => unknown))()");
+    expect(typed?.code).toContain("const b = ((0, obj.method!))()");
+  });
+
+  it("keeps both closing parentheses of folded nested ternaries", () => {
+    const source = `const a = import.meta.env.DEV ? z : import.meta.env.PROD ? obj.y : x
+const b = import.meta.env.PROD ? (import.meta.env.DEV ? z : y) : x
+const c = typeof window !== "undefined" ? z : typeof window === "undefined" ? y : x`;
+    const result = replaceConsumerEnvironmentConditions(source, {
+      importMetaEnv: productionServerEnv,
+      typeofWindow: "undefined",
+    });
+    expect(result?.code).toContain("const a = ((0, obj.y))");
+    expect(result?.code).toContain("const b = ((0, y))");
+    expect(result?.code).toContain("const c = ((0, y))");
+    expect(parseSync("x.js", result!.code).errors).toEqual([]);
+  });
+
+  it("keeps the opening parentheses of a selected nested ternary that keeps an operand", () => {
+    const source = `const out = import.meta.env.PROD ? (track() && import.meta.env.DEV ? yes() : no()) : fallback()
+const out2 = import.meta.env.DEV ? fallback() : track() && import.meta.env.DEV ? yes() : no()`;
+    const result = replaceConsumerEnvironmentConditions(source, {
+      importMetaEnv: productionServerEnv,
+      pruneUnreachableTests: true,
+    });
+    expect(parseSync("x.js", result!.code).errors).toEqual([]);
+    expect(result?.code).toContain("const out = (((track()), (no())))");
+    expect(result?.code).toContain("const out2 = (((track()), (no())))");
+    expect(result?.code).not.toContain("yes()");
+    expect(result?.code).not.toContain("fallback()");
+  });
+
+  // `const f = c ? function () {} : 0` leaves `f.name` empty: a conditional is
+  // not an anonymous function definition, so it gets no inferred name.
+  it("keeps a folded anonymous function or class arm unnamed", () => {
+    const source = `const fn = import.meta.env.PROD ? function () {} : null
+const arrow = import.meta.env.PROD ? () => {} : null
+const Klass = import.meta.env.PROD ? class {} : null
+const named = import.meta.env.PROD ? function named() {} : null`;
+    const result = replaceConsumerEnvironmentConditions(source, {
+      importMetaEnv: productionServerEnv,
+    });
+    expect(result?.code).toContain("const fn = (0, function () {})");
+    expect(result?.code).toContain("const arrow = (0, () => {})");
+    expect(result?.code).toContain("const Klass = (0, class {})");
+    expect(result?.code).toContain("const named = (function named() {})");
+    const names = vm.runInNewContext(`${result!.code};
+[fn.name, arrow.name, Klass.name, named.name].join(",")`);
+    expect(names).toBe(",,,named");
+
+    // Type erasure removes `as`, so a wrapped anonymous arm would be named too.
+    const typed = replaceConsumerEnvironmentConditions(
+      `const fn = import.meta.env.PROD ? (function () {} as () => void) : null`,
+      { importMetaEnv: productionServerEnv },
+      "/app/page.ts",
+    );
+    expect(typed?.code).toContain("const fn = (0, function () {} as () => void)");
+  });
+
+  it("folds nothing when the user defines import.meta itself", () => {
+    const env = { BASE_URL: "/", MODE: "development", DEV: true, PROD: false };
+    const define = { "import.meta": "({ env: { DEV: false } })" };
+    expect(getImportMetaEnvReplacement({ config: { consumer: "server", env, define } })).toEqual(
+      {},
+    );
+    expect(
+      getImportMetaEnvReplacement({ config: { consumer: "server", env, define, isBundled: true } }),
+    ).toEqual({});
+  });
+
+  it("leaves import.meta.env keys out of the replacement unfolded", () => {
+    const source = `if (!import.meta.env.SSR) require("client-only-dep")`;
+    const result = replaceConsumerEnvironmentConditions(source, {
+      importMetaEnv: { DEV: false },
+    });
+    expect(result?.code ?? source).toBe(source);
+  });
+
+  it("reads import.meta.env values from the environment as Vite's define does", () => {
+    const env = { BASE_URL: "/docs/", MODE: "production", DEV: false, PROD: true, VITE_X: "x" };
+    expect(getImportMetaEnvReplacement({ config: { consumer: "server", env } })).toEqual({
+      importMetaEnv: { DEV: false, PROD: true, MODE: "production", BASE_URL: "/docs/", SSR: true },
+    });
+    // A user define of the key wins in Vite, so it is not folded.
+    expect(
+      getImportMetaEnvReplacement({
+        config: { consumer: "client", env, define: { "import.meta.env.MODE": '"staging"' } },
+      }),
+    ).toEqual({ importMetaEnv: { DEV: false, PROD: true, BASE_URL: "/docs/", SSR: false } });
+  });
+
+  // Vite's define plugin sets `import.meta.env.SSR` to the consumer after the
+  // user's defines, but `import.meta.env["SSR"]` reads the env object, where
+  // the user's value wins.
+  it("folds a user-defined import.meta.env.SSR from the consumer in its property forms", () => {
+    const env = { BASE_URL: "/", MODE: "production", DEV: false, PROD: true };
+    const replacement = getImportMetaEnvReplacement({
+      config: { consumer: "server", env, define: { "import.meta.env.SSR": "false" } },
+    });
+    expect(replacement.importMetaEnv?.SSR).toBe(true);
+
+    const source = `if (!import.meta.env.SSR) require("client-only-dep")
+if (!import.meta.env?.SSR) require("optional-client-dep")
+if (!import.meta.env["SSR"]) require("computed-client-dep")`;
+    const result = replaceConsumerEnvironmentConditions(source, replacement);
+    expect(result?.code).not.toContain("client-only-dep");
+    expect(result?.code).not.toContain("optional-client-dep");
+    expect(result?.code).toContain('require("computed-client-dep")');
+
+    // Vite only replaces the spellings its textual prefilter matches. Others
+    // read the env object, where the user's value wins.
+    const indirect = `if (!(import.meta.env).SSR) require("parenthesized-dep")
+if (!import.meta.env /* note */ .SSR) require("commented-dep")
+if (!import.meta.env.S\\u0053R) require("escaped-dep")`;
+    expect(replaceConsumerEnvironmentConditions(indirect, replacement)?.code ?? indirect).toBe(
+      indirect,
+    );
+
+    // An unbundled client skips the define plugin, so the injected env object,
+    // where the user's value wins, answers every form.
+    expect(
+      getImportMetaEnvReplacement({
+        config: { consumer: "client", env, define: { "import.meta.env.SSR": "true" } },
+      }),
+    ).toEqual({ importMetaEnv: { DEV: false, PROD: true, MODE: "production", BASE_URL: "/" } });
+    // A bundled client gets the consumer's value from the define plugin.
+    expect(
+      getImportMetaEnvReplacement({
+        config: {
+          consumer: "client",
+          env,
+          define: { "import.meta.env.SSR": "true" },
+          isBundled: true,
+        },
+      }),
+    ).toMatchObject({ importMetaEnv: { SSR: false }, importMetaEnvPropertyOnly: new Set(["SSR"]) });
+  });
+
+  // Vite's define plugin applies a whole-object `import.meta.env` define in
+  // unbundled environments, and overwrites it with its own in bundled ones.
+  it("folds nothing when an unbundled environment defines the whole import.meta.env", () => {
+    const env = { BASE_URL: "/", MODE: "development", DEV: true, PROD: false };
+    const define = { "import.meta.env": "({ DEV: false })" };
+    expect(getImportMetaEnvReplacement({ config: { consumer: "server", env, define } })).toEqual(
+      {},
+    );
+    const source = `if (!import.meta.env.DEV) sideEffect(); else require("missing")`;
+    const unbundled = replaceConsumerEnvironmentConditions(
+      source,
+      getImportMetaEnvReplacement({ config: { consumer: "server", env, define } }),
+    );
+    expect(unbundled?.code ?? source).toBe(source);
+
+    const bundled = getImportMetaEnvReplacement({
+      config: { consumer: "server", env, define, isBundled: true },
+    });
+    expect(bundled.importMetaEnv).toMatchObject({ DEV: true, SSR: true });
+  });
+
+  it("folds import.meta.env in vinext:next-runtime-fold per environment", () => {
+    const plugins = (vinext() as Plugin[]).flat(Infinity) as Plugin[];
+    const fold = plugins.find((plugin) => plugin?.name === "vinext:next-runtime-fold")!;
+    const transform = fold.transform as {
+      filter: { code: RegExp };
+      handler: (this: unknown, code: string, id: string) => { code: string } | null;
+    };
+    const source = `if (!import.meta.env.SSR) require("client-only-dep")
+if (enabled && import.meta.env.DEV) require("dev-only-dep")`;
+    expect(transform.filter.code.test(source)).toBe(true);
+    // `import.meta?.env` is the same read, and Vite's define rewrites it too.
+    expect(transform.filter.code.test(`if (!import.meta?.env.SSR) require("x")`)).toBe(true);
+    const env = { BASE_URL: "/", MODE: "production", DEV: false, PROD: true };
+    const run = (consumer: "client" | "server") =>
+      transform.handler.call(
+        {
+          environment: {
+            name: consumer === "client" ? "client" : "rsc",
+            config: { consumer, env, define: {} },
+          },
+        },
+        source,
+        "/app/page.tsx",
+      );
+
+    expect(run("server")?.code).not.toContain("client-only-dep");
+    expect(run("client")?.code).toContain("client-only-dep");
+    // Production: DEV is false on both sides, whichever operand it is.
+    expect(run("server")?.code).not.toContain("dev-only-dep");
+    expect(run("client")?.code).not.toContain("dev-only-dep");
+
+    // `.js` files may contain JSX, and this fold runs before `vinext:jsx-in-js`.
+    const jsxInJs = transform.handler.call(
+      { environment: { name: "rsc", config: { consumer: "server", env, define: {} } } },
+      `if (!import.meta.env.SSR) require("jsx-client-dep")
+export default function Page() { return <main>page</main> }`,
+      "/app/page.js",
+    );
+    expect(jsxInJs?.code).not.toContain("jsx-client-dep");
+    expect(jsxInJs?.code).toContain("<main>page</main>");
+
+    const optionalMeta = transform.handler.call(
+      { environment: { name: "rsc", config: { consumer: "server", env, define: {} } } },
+      `if (!import.meta?.env.SSR) require("optional-meta-dep")
+if (import.meta?.env?.DEV) require("optional-dev-dep")`,
+      "/app/page.tsx",
+    );
+    expect(optionalMeta?.code).not.toContain("optional-meta-dep");
+    expect(optionalMeta?.code).not.toContain("optional-dev-dep");
+
+    // A user define can't change `import.meta.env.SSR`: Vite overrides it.
+    const overridden = transform.handler.call(
+      {
+        environment: {
+          name: "rsc",
+          config: { consumer: "server", env, define: { "import.meta.env.SSR": "false" } },
+        },
+      },
+      source,
+      "/app/page.tsx",
+    );
+    expect(overridden?.code).not.toContain("client-only-dep");
   });
 
   it("removes nested dead branches in the selected branch", () => {
