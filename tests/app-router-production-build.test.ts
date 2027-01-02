@@ -901,8 +901,20 @@ export default function Page() {
         ...new Set(readAllJs(clientDir).match(/\$\$vinext_cache_[0-9a-f]{64}/g) ?? []),
       ].sort();
       expect(cacheReferenceNames.length).toBeGreaterThan(0);
+      // Server Action ids the browser sends in Next-Action.
+      const serverActionIds = [
+        ...new Set(
+          [
+            ...readAllJs(clientDir).matchAll(
+              /["'`]([0-9a-f]{12}#(?!\$\$vinext_cache_)[\w$]+)["'`]/g,
+            ),
+          ].map((match) => match[1]),
+        ),
+      ].sort();
+      expect(serverActionIds.length).toBeGreaterThan(0);
       return {
         cacheReferenceNames,
+        serverActionIds,
         // Compare contents too: some client files (build manifests,
         // .vite/manifest.json) carry no content hash in their name.
         files: listFiles(clientDir).map(
@@ -993,22 +1005,29 @@ export default function Page() {
       expect((await buildClient()).cacheReferenceNames).toEqual(cacheReferenceNames);
     }, 60000);
 
-    it("renames cache references once the generated key cache is removed", async () => {
+    // Like Next.js, a clean build without a cached key gives every Server
+    // Action a new id, so a tab from the previous deploy gets
+    // action-not-found instead of running the action.
+    it("renames cache references and Server Actions once the generated key cache is removed", async () => {
       const first = await buildClient();
       fs.rmSync(keyCacheDir(), { recursive: true, force: true });
       const second = await buildClient();
       expect(second.cacheReferenceNames).not.toEqual(first.cacheReferenceNames);
+      expect(second.serverActionIds).toHaveLength(first.serverActionIds.length);
+      for (const id of second.serverActionIds) expect(first.serverActionIds).not.toContain(id);
     }, 60000);
 
     // Ported from Next.js:
     // test/production/app-dir/server-action-period-hash/server-action-period-hash-custom-key.test.ts
     // https://github.com/vercel/next.js/blob/canary/test/production/app-dir/server-action-period-hash/server-action-period-hash-custom-key.test.ts
-    it("renames cache references when NEXT_SERVER_ACTIONS_ENCRYPTION_KEY changes", async () => {
+    it("renames cache references and Server Actions when NEXT_SERVER_ACTIONS_ENCRYPTION_KEY changes", async () => {
       vi.stubEnv("NEXT_SERVER_ACTIONS_ENCRYPTION_KEY", "my-secret-key1");
       const first = await buildClient();
       vi.stubEnv("NEXT_SERVER_ACTIONS_ENCRYPTION_KEY", "my-secret-key2");
       const second = await buildClient();
       expect(second.cacheReferenceNames).not.toEqual(first.cacheReferenceNames);
+      expect(second.serverActionIds).toHaveLength(first.serverActionIds.length);
+      for (const id of second.serverActionIds) expect(first.serverActionIds).not.toContain(id);
     }, 60000);
 
     it("keeps cache references for the same NEXT_SERVER_ACTIONS_ENCRYPTION_KEY without a key cache", async () => {

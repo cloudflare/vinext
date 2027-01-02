@@ -300,21 +300,34 @@ describe("plugin-rsc inline use-cache references", () => {
     expect(manager.serverReferences.metaMap.get(externalId)!.referenceKey).toBe(expectedKey);
   });
 
-  it("wraps and registers inline cache functions with plugin-rsc's build reference key", async () => {
-    const plugins = await getPlugins();
-    const manager = await configurePluginRsc(plugins);
-    const plugin = plugins.find(
-      (candidate) => candidate.name === "vinext:server-function-directives",
-    )!;
-    const transform = unwrapHook(plugin.transform)!;
-    const result = await transform.call(
-      { environment: { name: "rsc", mode: "build" } },
-      inlineCacheCode,
-      moduleId,
-    );
+  it("wraps and registers inline cache functions with the salted build reference key", async () => {
+    const key = Buffer.alloc(32, 9).toString("base64");
+    vi.stubEnv("NEXT_SERVER_ACTIONS_ENCRYPTION_KEY", key);
+    let manager;
+    let result;
+    try {
+      const plugins = await getPlugins();
+      manager = await configurePluginRsc(plugins, createKeyCacheRoot());
+      const plugin = plugins.find(
+        (candidate) => candidate.name === "vinext:server-function-directives",
+      )!;
+      const transform = unwrapHook(plugin.transform)!;
+      result = await transform.call(
+        { environment: { name: "rsc", mode: "build" } },
+        inlineCacheCode,
+        moduleId,
+      );
+    } finally {
+      vi.unstubAllEnvs();
+    }
     expect(result).not.toBeNull();
 
+    // Like Next.js, build reference keys are salted with the Server Actions
+    // encryption key (hash_salt in
+    // crates/next-custom-transforms/src/transforms/server_actions.rs).
     const expectedKey = createHash("sha256")
+      .update(key)
+      .update("\0")
       .update(manager.toRelativeId(moduleId))
       .digest("hex")
       .slice(0, 12);

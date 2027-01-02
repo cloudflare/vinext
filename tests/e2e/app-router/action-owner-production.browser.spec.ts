@@ -96,6 +96,11 @@ function findCacheActionId(source: string, cacheFunction: string): string {
   return match[1]!;
 }
 
+// Production action ids are salted with the Server Actions encryption key, as
+// in Next.js. Pinning it lets the test compute an id offline, as anyone who
+// knows a deployment's key could.
+const SERVER_ACTIONS_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString("base64");
+
 async function buildAndServeFixture(): Promise<ProductionApp> {
   // macOS tmpdir is behind the /var -> /private/var symlink; the build hashes
   // action ids relative to the resolved root, so the offline id must too.
@@ -111,16 +116,23 @@ async function buildAndServeFixture(): Promise<ProductionApp> {
   );
 
   const vinext = (await import("../../../packages/vinext/src/index.js")).default;
-  const builder = await createBuilder({
-    root: fixtureRoot,
-    configFile: false,
-    plugins: [vinext({ appDir: fixtureRoot })],
-    // Every action runs against a build with browser sourcemaps, like the
-    // Next.js actions fixture (`productionBrowserSourceMaps: true`).
-    environments: { client: { build: { sourcemap: true } } },
-    logLevel: "silent",
-  });
-  await builder.buildApp();
+  const previousEncryptionKey = process.env.NEXT_SERVER_ACTIONS_ENCRYPTION_KEY;
+  process.env.NEXT_SERVER_ACTIONS_ENCRYPTION_KEY = SERVER_ACTIONS_ENCRYPTION_KEY;
+  try {
+    const builder = await createBuilder({
+      root: fixtureRoot,
+      configFile: false,
+      plugins: [vinext({ appDir: fixtureRoot })],
+      // Every action runs against a build with browser sourcemaps, like the
+      // Next.js actions fixture (`productionBrowserSourceMaps: true`).
+      environments: { client: { build: { sourcemap: true } } },
+      logLevel: "silent",
+    });
+    await builder.buildApp();
+  } finally {
+    if (previousEncryptionKey === undefined) delete process.env.NEXT_SERVER_ACTIONS_ENCRYPTION_KEY;
+    else process.env.NEXT_SERVER_ACTIONS_ENCRYPTION_KEY = previousEncryptionKey;
+  }
 
   const builtSource = await readBuiltJavaScript(path.join(fixtureRoot, "dist", "server"));
   const protectedActionPath = await fs.realpath(
@@ -156,6 +168,8 @@ async function buildAndServeFixture(): Promise<ProductionApp> {
     deleteAccountIds: findActionIds(builtSource, "$$hoist_0_deleteAccount"),
     fixtureRoot,
     offlineProtectedActionId: `${createHash("sha256")
+      .update(SERVER_ACTIONS_ENCRYPTION_KEY)
+      .update("\0")
       .update(toSlash(path.relative(fixtureRoot, protectedActionPath)))
       .digest("hex")
       .slice(0, 12)}#protectedAction`,
