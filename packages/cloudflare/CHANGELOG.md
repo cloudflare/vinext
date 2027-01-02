@@ -1,5 +1,27 @@
 # @vinext/cloudflare
 
+## 1.6.0
+
+### Features
+
+- **Cloudflare:** explain a missing Worker Vite manifest before warm-cache deploys upload (#5171)
+- **Cloudflare:** label static assets cache reads as static-cache.vinext.invalid (#5170)
+
+### Bug Fixes
+
+#### Cloudflare
+
+- treat malformed Response Store FETCH entries as cache misses (#5391)
+- treat a KV FETCH entry without data.headers as a cache miss (#5385)
+- read a custom Worker build.manifest path in warm-cache deploys and prerender (#5273)
+
+#### Misc
+
+- **App Router:** don't store an ISR render whose Server Component failed after the shell (#5349)
+- **App Router:** route a dynamicParams = false miss on to the next matching route (#5470)
+- **Cache:** plain "use cache" now stays in isolate memory, not the data cache adapter (#5165)
+- **Pages:** serve prerendered Pages routes from build output on the Node server (#4713)
+
 ## 1.5.1
 
 ### Bug Fixes
