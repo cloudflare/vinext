@@ -36,6 +36,7 @@ import {
 import {
   isNonHtmlSubresourceRequest,
   notFoundStaticAssetResponse,
+  pagesDevGlobalCssImportErrorResponse,
 } from "./http-error-responses.js";
 import { readTrustedPrerenderRouteParamsFromHeaders } from "./prerender-route-params.js";
 import { withRequestStageBypassCacheState } from "./cache-headers.js";
@@ -195,6 +196,8 @@ export type PagesLocalResponseStage = (
 
 const {
   authorizeOnDemandRevalidate,
+  getDevNotFoundPageGlobalCssImportError,
+  getDevPageGlobalCssImportError,
   hasMiddleware,
   hasRequestAwareDocument,
   matchApiRoute,
@@ -558,6 +561,21 @@ async function handleRequestImpl(
     // `req.url`, matching prod-server's `originalRenderUrl` and Next.js.
     const originalRenderUrl = pathname + new URL(request.url).search;
     const dataNorm = normalizeDataRequest(request);
+    // Dev: without middleware, Next.js answers a `_next/data` request no page
+    // can answer by rendering /404 (base-server.ts `handleNextDataRequest()`,
+    // router-server.ts `invokeRender`), which `next dev` compiles first, so the
+    // 404 page's css-global error answers it, except for a subresource, which
+    // gets the plain-text 404 before /404 renders. With middleware, Next.js
+    // answers `{}` first.
+    const devNotFoundPageGlobalCssImportError =
+      typeof getDevNotFoundPageGlobalCssImportError === "function" &&
+      !hasMiddleware &&
+      !isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))
+        ? async (): Promise<Response | undefined> => {
+            const message = await getDevNotFoundPageGlobalCssImportError();
+            return message === null ? undefined : pagesDevGlobalCssImportErrorResponse(message);
+          }
+        : null;
     if (dataNorm.notFoundResponse && pagesEntry.isDev === true) {
       // Next.js's router-server.ts renders /404 for a stale build ID's data
       // URL, which the development server sends as a page response. A
@@ -577,7 +595,7 @@ async function handleRequestImpl(
         applyCdnResponseHeaders(dataNorm.notFoundResponse.headers, { cacheControl });
     }
     if (dataNorm.notFoundResponse && !vinextConfig?.skipProxyUrlNormalize) {
-      return dataNorm.notFoundResponse;
+      return (await devNotFoundPageGlobalCssImportError?.()) ?? dataNorm.notFoundResponse;
     }
     const isDataReq = dataNorm.isDataReq;
     if (isDataReq && dataNorm.normalizedPathname) {
@@ -631,6 +649,22 @@ async function handleRequestImpl(
       middlewareRequest:
         isDataReq && vinextConfig?.skipProxyUrlNormalize ? middlewareRequest : undefined,
       dataNotFoundResponse: vinextConfig?.skipProxyUrlNormalize ? dataNorm.notFoundResponse : null,
+      beforeDataNotFoundResponse:
+        vinextConfig?.skipProxyUrlNormalize && dataNorm.notFoundResponse
+          ? devNotFoundPageGlobalCssImportError
+          : null,
+      // Dev: `next dev` loads (and so compiles) the page before a middleware
+      // prefetch's skip response (base-server.ts), so a page that fails its
+      // css-global check renders instead, and its render answers with the
+      // error. With middleware, `next dev` answers a `_next/data` request for
+      // /404 before it loads the page (router-server.ts `invokeRender`).
+      middlewarePrefetchSkipNeedsRender:
+        typeof getDevPageGlobalCssImportError === "function"
+          ? async (routePattern) =>
+              routePattern !== undefined &&
+              routePattern !== "/404" &&
+              (await getDevPageGlobalCssImportError(routePattern)) !== null
+          : null,
       authorizeOnDemandRevalidate:
         typeof authorizeOnDemandRevalidate === "function" ? authorizeOnDemandRevalidate : undefined,
       matchApiRoute: typeof matchApiRoute === "function" ? matchApiRoute : null,

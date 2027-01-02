@@ -1,0 +1,5 @@
+// A JavaScript module despite its extension: Vite, like Next.js, only treats
+// lowercase stylesheet extensions as stylesheets.
+import "../styles/global.css";
+
+export const theme = "red-text";

@@ -1855,6 +1855,12 @@ importers:
 
   tests/fixtures/cf-pages-image-route-source: {}
 
+  tests/fixtures/cf-pages-invalid-global-css: {}
+
+  tests/fixtures/cf-pages-invalid-global-css-error-static-props: {}
+
+  tests/fixtures/cf-pages-invalid-global-css-middleware: {}
+
   tests/fixtures/cf-sentry-app:
     dependencies:
       '@cloudflare/vite-plugin':
@@ -2459,19 +2465,29 @@ importers:
 
   tests/fixtures/pages-global-css-instrumentation-client: {}
 
+  tests/fixtures/pages-global-css-instrumentation-inject: {}
+
   tests/fixtures/pages-global-css-new-url: {}
 
   tests/fixtures/pages-global-css-outside-root: {}
 
   tests/fixtures/pages-invalid-global-css: {}
 
+  tests/fixtures/pages-invalid-global-css-404: {}
+
+  tests/fixtures/pages-invalid-global-css-404-catch-all: {}
+
   tests/fixtures/pages-invalid-global-css-direct: {}
 
   tests/fixtures/pages-invalid-global-css-md-page: {}
 
+  tests/fixtures/pages-invalid-global-css-middleware: {}
+
   tests/fixtures/pages-invalid-global-css-nested: {}
 
   tests/fixtures/pages-invalid-global-css-query: {}
+
+  tests/fixtures/pages-invalid-global-css-reexport: {}
 
   tests/fixtures/pages-invalid-global-css-subpath-import: {}
 

@@ -21,6 +21,7 @@ import {
   DEV_PAGES_FONT_OWNERS_ID,
   PAGES_FONT_OWNER_MANIFEST_ID,
 } from "../plugins/font-owner-manifest.js";
+import { DEV_PAGES_GLOBAL_CSS_ERROR_ID } from "../plugins/pages-dev-global-css-error-module.js";
 
 const _requestContextShimPath = resolveEntryPath("../shims/request-context.js", import.meta.url);
 const _middlewareRuntimePath = resolveEntryPath("../server/middleware-runtime.js", import.meta.url);
@@ -92,9 +93,26 @@ type GeneratePagesServerEntryOptions = {
    * build's Pages font manifest.
    */
   devFontOwners?: boolean;
+  /**
+   * Check each rendered page's client graph for the css-global error through
+   * the dev server (plugins/pages-dev-global-css-error-module.ts).
+   */
+  devGlobalCssErrors?: boolean;
   includeMiddlewareRuntime?: boolean;
   nodeOpenTelemetryLoader?: boolean;
 };
+
+/**
+ * Dev: the generated function that resolves to the css-global error of the
+ * client graph of `_app` and the page at `filePath` (null: the built-in error
+ * page), or null. The dev server computes it
+ * (plugins/pages-dev-global-css-error-module.ts).
+ */
+function devGlobalCssImportErrorLookupCode(): string {
+  return `function _getDevGlobalCssImportError(filePath) {
+  return import(/* @vite-ignore */ ${JSON.stringify(`/@id/__x00__${DEV_PAGES_GLOBAL_CSS_ERROR_ID}?file=`)} + encodeURIComponent(filePath ?? "")).then((m) => m.default);
+}`;
+}
 
 /**
  * Generate the request-only Pages Worker entry used by a multi-stage output.
@@ -107,9 +125,30 @@ export async function generatePagesRequestEntry(
   middlewarePath: string | null,
   instrumentationPath: string | null,
   publicFiles: string[] = [],
+  options: Pick<GeneratePagesServerEntryOptions, "devGlobalCssErrors"> = {},
 ): Promise<string> {
   const pageRoutes = await pagesRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher);
   const apiRoutes = await apiRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher);
+  // Dev: the css-global checks of the responses this stage sends without
+  // rendering, which the response stage's render would otherwise make.
+  const devGlobalCssErrorsCode = options.devGlobalCssErrors
+    ? `${devGlobalCssImportErrorLookupCode()}
+const _devPageFiles = new Map(${JSON.stringify(pageRoutes.map((route: Route) => [route.pattern, route.filePath]))});
+// The page that answers a 404: 404, else _error (null: the built-in one).
+const _devNotFoundPageFile = ${JSON.stringify(
+        pageRoutes.find((route: Route) => route.pattern === "/404")?.filePath ??
+          findRouteFileWithExts(pagesDir, "_error", fileMatcher),
+      )};
+export function getDevPageGlobalCssImportError(routePattern) {
+  return _devPageFiles.has(routePattern)
+    ? _getDevGlobalCssImportError(_devPageFiles.get(routePattern))
+    : Promise.resolve(null);
+}
+export function getDevNotFoundPageGlobalCssImportError() {
+  return _getDevGlobalCssImportError(_devNotFoundPageFile);
+}`
+    : `export const getDevPageGlobalCssImportError = null;
+export const getDevNotFoundPageGlobalCssImportError = null;`;
   const documentPath = findRouteFileWithExts(pagesDir, "_document", fileMatcher);
   // A custom Document can attach getInitialProps dynamically or through an
   // imported base class. Keep the request-independent stage conservative
@@ -241,6 +280,7 @@ export const hasRequestAwareDocument = ${JSON.stringify(hasRequestAwareDocument)
 export const vinextConfig = ${vinextConfigJson};
 export const publicFiles = new Set(${JSON.stringify(publicFiles)});
 export const clientBuildFiles = new Set(__pagesClientAssets.clientBuildFiles ?? []);
+${devGlobalCssErrorsCode}
 
 // The Worker request stage strips basePath before calling this, so the data
 // path must not lose it again: with basePath "/docs", "/docs/docs/_next/data/..."
@@ -313,7 +353,7 @@ export function generatePagesResponseEntry(
   fileMatcher: ReturnType<typeof createValidFileMatcher>,
   middlewarePath: string | null,
   instrumentationPath: string | null,
-  devFontOwners = false,
+  dev = false,
 ): Promise<string> {
   return generateServerEntry(
     pagesDir,
@@ -323,7 +363,8 @@ export function generatePagesResponseEntry(
     instrumentationPath,
     [],
     {
-      devFontOwners,
+      devFontOwners: dev,
+      devGlobalCssErrors: dev,
       includeMiddlewareRuntime: false,
     },
   );
@@ -340,6 +381,7 @@ export async function generateServerEntry(
 ): Promise<string> {
   const includeMiddlewareRuntime = options.includeMiddlewareRuntime !== false;
   const devFontOwners = options.devFontOwners === true;
+  const devGlobalCssErrors = options.devGlobalCssErrors === true;
   const pageRoutes = await pagesRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher);
   const apiRoutes = await apiRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher);
 
@@ -603,6 +645,7 @@ function _getFontOwners(routePattern) {
   return __vinextPagesFontOwners ? (__vinextPagesFontOwners.routes[routePattern] ?? []) : null;
 }`
 }
+${devGlobalCssErrors ? devGlobalCssImportErrorLookupCode() : ""}
 import { sanitizeDestination as sanitizeDestinationLocal } from ${JSON.stringify(resolveEntryPath("../config/config-matchers.js", import.meta.url))};
 import { runWithExecutionContext as _runWithExecutionContext } from ${JSON.stringify(_requestContextShimPath)};
 ${middlewareRuntimeImportCode}
@@ -803,6 +846,7 @@ function __createRenderPage() {
   setDocumentInitialHead: typeof setDocumentInitialHead === "function" ? setDocumentInitialHead : undefined,
   flushPreloads: typeof flushPreloads === "function" ? flushPreloads : undefined,
   getFontOwners: _getFontOwners,
+  getDevGlobalCssImportError: ${devGlobalCssErrors ? "_getDevGlobalCssImportError" : "null"},
   getFontLinks(owners) {
     try { return typeof _getSSRFontLinks === "function" ? _getSSRFontLinks(owners) : []; } catch { return []; }
   },

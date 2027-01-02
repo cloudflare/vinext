@@ -1209,10 +1209,15 @@ export async function resolvePagesPageData(
   const userFacingParams: Record<string, unknown> | null = options.route.isDynamic
     ? options.params
     : null;
-  // Next.js answers a `/500` data request with the page's HTML document:
-  // "if we are rendering the error page it's not a data request anymore".
-  // Its notFound and redirect results still use the data protocol.
-  const sendsPagePropsJson = options.isDataReq === true && options.routePattern !== "/500";
+  // Next.js answers a `/500` or `/_error` data request with the page's HTML
+  // document, cached or not (pages-handler.ts: `isNextDataRequest &&
+  // !isErrorPage && !is500Page`): "if we are rendering the error page it's
+  // not a data request anymore". Their notFound and redirect results still
+  // use the data protocol.
+  const sendsPagePropsJson =
+    options.isDataReq === true &&
+    options.routePattern !== "/500" &&
+    options.routePattern !== "/_error";
 
   // Set when `getStaticPaths: { fallback: true }` is configured and the
   // requested path is NOT in the pre-rendered list. When true, we render the

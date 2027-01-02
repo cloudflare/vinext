@@ -13,7 +13,7 @@
  * crates/next-api/src/module_graph.rs; webpack: getGlobalImportError() in
  * build/webpack/config/blocks/css). The deploy suite runs these with
  * IS_TURBOPACK_TEST=1, so the webpack-only "Failed to compile" check is skipped.
- * vinext only checks builds: the upstream dev variants are not ported.
+ * The upstream dev variants are in pages-invalid-global-css-dev.test.ts.
  */
 import fs from "node:fs/promises";
 import os from "node:os";

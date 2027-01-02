@@ -138,7 +138,13 @@ export type PagesNextDataExtras = Pick<
   | "gssp"
   | "isExperimentalCompile"
   | "nextExport"
->;
+> & {
+  /**
+   * Dev: the render error the page shows, in Next.js's development shape
+   * (render.tsx `errorToJSON`).
+   */
+  err?: Record<string, unknown>;
+};
 
 export type PagesI18nRenderContext = {
   locale?: string;
