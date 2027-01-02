@@ -1,7 +1,13 @@
 import MagicString from "magic-string";
 import { readFile } from "node:fs/promises";
 import path from "pathslash";
-import { createIdResolver, type Environment, type ESTree, type Plugin } from "vite";
+import {
+  createIdResolver,
+  type DevEnvironment,
+  type Environment,
+  type ESTree,
+  type Plugin,
+} from "vite";
 import {
   collectBindingNames,
   forEachAstChild,
@@ -22,15 +28,25 @@ import {
   isFunctionNode,
   type AstScope,
 } from "./ast-scope.js";
+import { isRuntimeModuleStatement } from "./commonjs-syntax.js";
 import { magicStringTransformResult } from "./transform-result.js";
-import { stripViteModuleQuery } from "../utils/path.js";
+import { NODE_MODULES_PATH_RE, stripViteModuleQuery } from "../utils/path.js";
 
 // A call of `require`, plain, parenthesized (`(require)(x)`) or optional
 // (`require?.(x)`): the forms vinext:commonjs-module-runner converts.
 const LITERAL_REQUIRE_RE = /\brequire\b[\s)]*(?:\?\.\s*)?\(/;
 const CONDITIONAL_REQUIRE_SCRIPT_ID_RE = /\.vinext-require\.(?:js|jsx|ts|tsx)$/i;
+// The `require` targets a module that `rewritesToRealTarget` names loads by
+// their real path: the files Vite loads in the format Node gives them from
+// their extension and package scope, as for any other dependency file. A
+// target without an extension (`"require": "./main"`), or one Vite would
+// compile (`.jsx`, `.ts`), keeps the import resolution.
+// Lowercase only, as both converters match extensions.
+const REAL_REQUIRE_TARGET_RE = /\.(?:[cm]?js|json)$/;
 type LiteralRequire = {
   argument: ESTree.Node;
+  /** The whole call expression. */
+  call: ESTree.Node;
   specifier: string;
 };
 
@@ -78,12 +94,70 @@ const PACKAGE_PATH_NOT_EXPORTED_RE =
 // package whose exports map then fails names that package's own subpath
 // (`"."`, `"./x"`), an ERR_PACKAGE_PATH_NOT_EXPORTED.
 const PACKAGE_IMPORT_NOT_DEFINED_RE = /^(?:Missing|No known conditions for) "#/;
+// It reports an exports or imports target Node rejects (one that doesn't
+// start with "./", or leaves the package) with Node's own message, for which
+// Node throws ERR_INVALID_PACKAGE_TARGET.
+const INVALID_PACKAGE_TARGET_RE = /^Invalid "(?:exports|imports)" (?:main )?target /;
 
 /** The Node error code for a `require` resolution failure Vite reported. */
 function nodeResolutionErrorCode(message: string): string | undefined {
   if (PACKAGE_IMPORT_NOT_DEFINED_RE.test(message)) return "ERR_PACKAGE_IMPORT_NOT_DEFINED";
   if (PACKAGE_PATH_NOT_EXPORTED_RE.test(message)) return "ERR_PACKAGE_PATH_NOT_EXPORTED";
+  if (INVALID_PACKAGE_TARGET_RE.test(message)) return "ERR_INVALID_PACKAGE_TARGET";
   return undefined;
+}
+
+// The intrinsic error classes, reached through syntax rather than a name a
+// binding of the module, or a change to the global, could replace (`Error`,
+// `globalThis.Error`): reading a property of `null` throws a TypeError, and
+// Error is its constructor's prototype.
+const INTRINSIC_TYPE_ERROR =
+  "(() => { try { null.x; } catch (typeError) { return typeError.constructor; } })()";
+const INTRINSIC_ERROR = `({}).constructor.getPrototypeOf(${INTRINSIC_TYPE_ERROR})`;
+
+/**
+ * Statements that create the error Node's `require` throws for a resolution
+ * failure Vite reported, as `error`.
+ */
+function resolutionErrorStatements(
+  message: string,
+  code: string | undefined,
+  // Where the statements go into a dependency's own code, the intrinsic error
+  // class is used, whatever the module or the global scope binds.
+  intrinsic = false,
+): string {
+  // Node throws ERR_PACKAGE_IMPORT_NOT_DEFINED as a TypeError, and
+  // ERR_PACKAGE_PATH_NOT_EXPORTED as a plain Error.
+  const errorClassName = code === "ERR_PACKAGE_IMPORT_NOT_DEFINED" ? "TypeError" : "Error";
+  const errorClass = !intrinsic
+    ? errorClassName
+    : `(${errorClassName === "TypeError" ? INTRINSIC_TYPE_ERROR : INTRINSIC_ERROR})`;
+  const setCode = code ? ` error.code = ${JSON.stringify(code)};` : "";
+  return `const error = new ${errorClass}(${JSON.stringify(message)});${setCode}`;
+}
+
+// A path vite-plugin-commonjs can't carry: it decodes a `require()`
+// literal and writes the value back between double quotes unescaped, so a
+// quote, a backslash or a line break would make its output invalid.
+const UNQUOTABLE_PATH_RE = /["\\\n\r\u2028\u2029]/;
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+// Vite's resolver adds the environment's dependency optimizer hash to a
+// dependency's id in dev, as a `v` query; any other query, a `v` of another
+// value included, names another module.
+function withoutVersionQuery(id: string, browserHash: string | undefined): string {
+  const queryStart = id.indexOf("?");
+  if (queryStart === -1 || !browserHash) return id;
+  const params = new URLSearchParams(id.slice(queryStart + 1));
+  // Vite adds one `v`; another one besides it is a plugin's.
+  const versions = params.getAll("v");
+  if (versions.length !== 1 || versions[0] !== browserHash) return id;
+  params.delete("v");
+  const query = params.toString();
+  return query ? `${id.slice(0, queryStart)}?${query}` : id.slice(0, queryStart);
 }
 
 function syntheticModuleType(id: string): SyntheticModuleType {
@@ -115,6 +189,17 @@ function isPackageSpecifier(specifier: string): boolean {
  * `code`, skipping one a local binding shadows.
  */
 export function collectLiteralRequires(code: string, id: string): LiteralRequire[] {
+  return collectLiteralRequireSites(code, id).requires;
+}
+
+/**
+ * {@link collectLiteralRequires}, with whether `code` has module syntax: an
+ * import or export declaration, or `import.meta`.
+ */
+function collectLiteralRequireSites(
+  code: string,
+  id: string,
+): { requires: LiteralRequire[]; hasModuleSyntax: boolean } {
   const lang = scriptParserLanguage(id) ?? "jsx";
   let ast: ESTree.Program;
   try {
@@ -125,12 +210,30 @@ export function collectLiteralRequires(code: string, id: string): LiteralRequire
     try {
       ast = parseProgram(code, { lang, sourceType: "commonjs" });
     } catch {
-      return [];
+      return { requires: [], hasModuleSyntax: false };
     }
   }
 
   const root = ast;
   const requires: LiteralRequire[] = [];
+  // Import and export declarations are the module syntax by which Node's
+  // syntax detection, and plugin-rsc's CommonJS transform (through
+  // es-module-lexer), read a file without an explicit format as an ES module.
+  // A type-only one (`import type`, `export { type X }`, `export default
+  // interface`, ...) doesn't count: Vite's TypeScript transform erases it
+  // before any CommonJS converter sees the file, as the CommonJS client
+  // module classification also reads it. TypeScript's CommonJS forms
+  // (`export =`, `import x = require()`, and `export as namespace`, which
+  // is erased) don't count either: Vite lowers them to `module.exports` and
+  // `require()`, so the file stays CommonJS.
+  const typeScript = lang === "ts" || lang === "tsx";
+  let hasModuleSyntax = root.body.some(
+    (statement) =>
+      statement.type !== "TSExportAssignment" &&
+      statement.type !== "TSImportEqualsDeclaration" &&
+      statement.type !== "TSNamespaceExportDeclaration" &&
+      isRuntimeModuleStatement(statement, typeScript),
+  );
   const rootScope = createAstScope(null);
   collectDirectScopeBindings(root, rootScope);
   collectVarScopeBindings(root, rootScope);
@@ -192,6 +295,8 @@ export function collectLiteralRequires(code: string, id: string): LiteralRequire
       collectBindingNames(node.id, scope.bindings);
     }
 
+    if (node.type === "MetaProperty" && node.meta.name === "import") hasModuleSyntax = true;
+
     if (node.type === "CallExpression") {
       const callee = unwrapExpression(node.callee);
       const args = node.arguments;
@@ -205,7 +310,7 @@ export function collectLiteralRequires(code: string, id: string): LiteralRequire
         specifier !== null &&
         isPackageSpecifier(specifier)
       ) {
-        requires.push({ argument, specifier });
+        requires.push({ argument, call: node, specifier });
         return;
       }
     }
@@ -214,7 +319,7 @@ export function collectLiteralRequires(code: string, id: string): LiteralRequire
   }
 
   for (const statement of root.body) visit(statement, rootScope);
-  return requires;
+  return { requires, hasModuleSyntax };
 }
 
 /**
@@ -255,6 +360,16 @@ export function createRequireConditionResolutionPlugin(
   // fails the transform.
   defersResolutionErrors: (id: string, environment: Environment) => boolean = () => false,
   onRewrite?: RequireConditionRewriteListener,
+  // Modules whose `require()` calls a converter turns into imports of
+  // ordinary module ids, which then load the target the way they load any
+  // other dependency file: a `require` points at the real file of its
+  // `require` target (see `REAL_REQUIRE_TARGET_RE`), and one that doesn't
+  // resolve under the `require` conditions throws Node's error in its place.
+  // A target of another kind of file, or with a path vite-plugin-commonjs
+  // can't quote (`UNQUOTABLE_PATH_RE`), keeps its specifier in node_modules,
+  // and gets a synthetic target in a linked module outside it.
+  rewritesToRealTarget: (id: string, code: string, environment: Environment) => boolean = () =>
+    false,
 ): Plugin {
   // A `require()` that Node would reject (an exports map without a `require`
   // condition) points at a module that throws the resolution error when it is
@@ -281,13 +396,8 @@ export function createRequireConditionResolutionPlugin(
     async load(id) {
       const failure = failedRequires.get(id);
       if (failure) {
-        const code = failure.code ? `error.code = ${JSON.stringify(failure.code)};\n` : "";
-        // Node throws ERR_PACKAGE_IMPORT_NOT_DEFINED as a TypeError, and
-        // ERR_PACKAGE_PATH_NOT_EXPORTED as a plain Error.
-        const errorClass =
-          failure.code === "ERR_PACKAGE_IMPORT_NOT_DEFINED" ? "TypeError" : "Error";
         return {
-          code: `const error = new ${errorClass}(${JSON.stringify(failure.message)});\n${code}throw error;\n`,
+          code: `${resolutionErrorStatements(failure.message, failure.code)}\nthrow error;\n`,
           moduleType: "js",
         };
       }
@@ -328,31 +438,109 @@ export function createRequireConditionResolutionPlugin(
         ) {
           return null;
         }
-        const requires = collectLiteralRequires(code, id);
+        const { requires, hasModuleSyntax } = collectLiteralRequireSites(code, id);
         if (requires.length === 0 || !resolveImport || !resolveRequire) return null;
 
-        const defersErrors = defersResolutionErrors(cleanId, this.environment);
+        let toRealTarget = rewritesToRealTarget(cleanId, code, this.environment);
+        if (toRealTarget && hasModuleSyntax) {
+          // A node_modules file with module syntax is an ES module to Node and
+          // to plugin-rsc, which leaves its `require()` calls as they are.
+          if (NODE_MODULES_PATH_RE.test(cleanId)) return null;
+          // vite-plugin-commonjs converts a linked file's `require()` calls
+          // next to module syntax too, and its synthetic targets keep the
+          // `require` branch there, as before.
+          toRealTarget = false;
+        }
+        const defersErrors = !toRealTarget && defersResolutionErrors(cleanId, this.environment);
+        const toleratesErrors = toRealTarget || defersErrors;
         const output = new MagicString(code);
         let changed = false;
+        // The resolver above runs only Vite's aliases and its own resolver,
+        // while the converter's import of the specifier goes through every
+        // plugin of the environment. Where one of them (a `pre` resolveId
+        // ahead of Vite's resolver) resolves the specifier itself, its
+        // resolution stands and the specifier stays. Where it can't be told
+        // apart from Vite's own (a prebundled copy), the specifier stays too.
+        const environment = this.environment;
+        const depsOptimizer =
+          environment.mode === "dev" ? (environment as DevEnvironment).depsOptimizer : undefined;
+        const resolvedByPlugin = async (
+          specifier: string,
+          importResolution: string | undefined,
+          importError: string | undefined,
+        ) => {
+          let resolved: Awaited<ReturnType<typeof this.resolve>>;
+          try {
+            resolved = await this.resolve(specifier, id);
+          } catch (error) {
+            // Vite's resolver failing with exactly the error the import
+            // resolution above reported (an exports map with only a `require`
+            // condition; the plugin container passes it on unchanged) isn't a
+            // plugin's doing. Any other failure, a plugin's error that wraps
+            // that message included, fails the transform, as it would have
+            // failed the converter's import.
+            if (importError !== undefined && errorMessage(error) === importError) {
+              return false;
+            }
+            throw error;
+          }
+          if (!resolved) return false;
+          // An external import (`resolve.external`) stays the external import
+          // it was: Vite externalizes bare specifiers only.
+          if (resolved.external) return true;
+          // Only a plain resolution to the very file Vite resolved, give or
+          // take the version query Vite adds, is Vite's own. Anything else
+          // keeps the specifier, and the converter's import as before: a
+          // result carrying a plugin's `meta`, or a prebundled copy, whose
+          // source can't be told apart from a plugin's redirect.
+          if (resolved.meta && Object.keys(resolved.meta).length > 0) return true;
+          if (depsOptimizer?.isOptimizedDepFile(resolved.id)) return true;
+          const browserHash = depsOptimizer?.metadata.browserHash;
+          return !(
+            importResolution !== undefined &&
+            withoutVersionQuery(resolved.id, browserHash) ===
+              withoutVersionQuery(importResolution, browserHash)
+          );
+        };
         // Synthetic script modules intentionally pass through this transform
         // again so nested package require() calls retain their own conditions.
-        for (const { argument, specifier } of requires) {
+        for (const { argument, call, specifier } of requires) {
           // Where errors are deferred, an import branch that doesn't resolve
           // is absent: an exports map with only a `require` condition throws
           // on the import side. A require-side error stays an error where the
           // `require()` runs, as Node's `require` throws, rather than falling
           // back to the import branch.
+          let importError: string | undefined;
           const [requireResult, importResolution] = await Promise.all([
-            defersErrors
+            toleratesErrors
               ? resolveRequire(this.environment, specifier, id).then(
                   (resolved) => ({ resolved }),
                   (error: unknown) => ({ error }),
                 )
               : resolveRequire(this.environment, specifier, id).then((resolved) => ({ resolved })),
-            defersErrors
-              ? resolveImport(this.environment, specifier, id).catch(() => undefined)
+            toleratesErrors
+              ? resolveImport(this.environment, specifier, id).catch((error: unknown) => {
+                  importError = errorMessage(error);
+                  return undefined;
+                })
               : resolveImport(this.environment, specifier, id),
           ]);
+          // The converter may hoist an import out of a `try` or a function,
+          // where a module that throws would fail its importer as a whole, so
+          // the call itself throws Node's error where it runs, and imports
+          // nothing. Only a failure Node's error can be told for (its code);
+          // any other keeps its specifier, and the converter's import, as
+          // before.
+          if (toRealTarget && "error" in requireResult) {
+            const message = errorMessage(requireResult.error);
+            const code = nodeResolutionErrorCode(message);
+            if (code === undefined) continue;
+            if (await resolvedByPlugin(specifier, importResolution, importError)) continue;
+            const statements = resolutionErrorStatements(message, code, true);
+            output.overwrite(call.start, call.end, `(() => { ${statements} throw error; })()`);
+            changed = true;
+            continue;
+          }
           if ("error" in requireResult) {
             const { error } = requireResult;
             const failureKey = `${cleanId}\0${specifier}`;
@@ -380,6 +568,24 @@ export function createRequireConditionResolutionPlugin(
             ? stripViteModuleQuery(importResolution)
             : importResolution;
           if (requirePath === importPath) continue;
+          if (toRealTarget && (await resolvedByPlugin(specifier, importResolution, importError))) {
+            continue;
+          }
+          if (
+            toRealTarget &&
+            REAL_REQUIRE_TARGET_RE.test(requirePath) &&
+            !UNQUOTABLE_PATH_RE.test(requirePath)
+          ) {
+            output.overwrite(argument.start, argument.end, JSON.stringify(requirePath));
+            changed = true;
+            continue;
+          }
+          // plugin-rsc converts a node_modules module and leaves a synthetic
+          // id unconverted, so a target that can't be imported by its real
+          // path keeps its specifier there. A linked module outside
+          // node_modules is converted by vite-plugin-commonjs, which converts
+          // a synthetic target too: it keeps that, as before.
+          if (toRealTarget && NODE_MODULES_PATH_RE.test(cleanId)) continue;
 
           const moduleType = syntheticModuleType(requirePath);
           const virtualId = `${requirePath}.vinext-require.${moduleType}`;

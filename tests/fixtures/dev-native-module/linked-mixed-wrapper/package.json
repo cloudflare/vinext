@@ -1,0 +1,6 @@
+{
+  "name": "linked-mixed-wrapper",
+  "version": "1.0.0",
+  "description": "Linked package outside the app root whose file mixes an export with a require(), for tests",
+  "main": "index.js"
+}

@@ -723,6 +723,7 @@ const DEV_SERVER_ENVIRONMENT_REFERENCE = "process.env.__VINEXT_DEV_SERVER_ENVIRO
 
 const ANSI_ESCAPE_RE = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g");
 const RSC_ENVIRONMENTS = new Set(["rsc", "ssr", "client"]);
+const RSC_SERVER_ENVIRONMENTS = new Set(["rsc", "ssr"]);
 const VINEXT_GENERATED_DIR_RE = /(?:^|[/\\])\.vinext(?:[/\\]|$)/;
 
 const FORWARDED_MIDDLEWARE_CONTEXT_HEADERS: ReadonlySet<string> = new Set([VINEXT_MW_CTX_HEADER]);
@@ -3423,6 +3424,31 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       importMetaUrlCapability.isBundledCommonJsDependencyId(id)
     );
   };
+  // With an app/ directory, plugin-rsc's CommonJS transform converts the
+  // CommonJS files of node_modules dependencies in those dev server
+  // environments instead (vite-plugin-commonjs the ones that use `__filename`
+  // or `__dirname`, and the `.cjs` files of a linked package outside the root
+  // and node_modules), turning each `require()` into an import that Vite
+  // would resolve with the `import` condition. Their requires point at the
+  // real file of their `require` target, which is then converted, or not, as
+  // any other dependency file is. A CommonJS "use client" module keeps its
+  // synthetic targets (requireConditionCommonJsFilter).
+  const appRouterConvertsCommonJsDependency = (
+    environment: Environment,
+    id: string,
+    code: string,
+  ): boolean =>
+    hasAppDir &&
+    environment.mode === "dev" &&
+    // The environments the auto-injected plugin-rsc applies to
+    // (scopeRscPlugin); an auxiliary server environment keeps the handling
+    // it had before.
+    RSC_SERVER_ENVIRONMENTS.has(environment.name) &&
+    runsOnModuleRunner(environment) &&
+    !isPathInside(__dirname, toSlash(stripViteModuleQuery(id))) &&
+    conditionalRequireTargets.targetFile(id) === undefined &&
+    importMetaUrlCapability.isBundledCommonJsDependencyId(id) &&
+    clientReferenceCommonJsModule(environment, code, id) === null;
   if (typeof commonJsTransform === "function") {
     const environmentAwareCommonJsTransform: typeof commonJsTransform = function (
       code,
@@ -4043,10 +4069,12 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       createIdResolver,
       // A module vinext:commonjs-module-runner converts is pre-resolved even
       // where the filter's extension rule says no (a linked `.cjs` dependency
-      // outside the root).
+      // outside the root), and so is a node_modules CommonJS dependency in an
+      // App Router dev server environment.
       (id, code, environment) => {
         if (convertsCommonJsOnModuleRunner(environment, id)) return true;
         if (ownsRequireTarget(environment, id)) return false;
+        if (appRouterConvertsCommonJsDependency(environment, id, code)) return true;
         return requireConditionCommonJsFilter(id, code, environment);
       },
       conditionalRequireTargets,
@@ -4055,6 +4083,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       // does. Elsewhere it fails the transform, as before.
       (id, environment) => convertsCommonJsOnModuleRunner(environment, id),
       moveClientModuleClassification,
+      (id, code, environment) => appRouterConvertsCommonJsDependency(environment, id, code),
     ),
     // Runs after `vinext:jsx-in-js` so JSX in plain `.js` files has already
     // been compiled: `vite:react-compiler` infers the source language from the
