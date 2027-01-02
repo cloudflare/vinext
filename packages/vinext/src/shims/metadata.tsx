@@ -274,18 +274,14 @@ export type Metadata = {
     types?: AlternateUrls | null;
   } | null;
   verification?: {
-    google?: string;
-    yahoo?: string;
-    yandex?: string;
-    other?: Record<string, string | string[]>;
+    google?: VerificationValue;
+    yahoo?: VerificationValue;
+    yandex?: VerificationValue;
+    me?: VerificationValue;
+    other?: Record<string, VerificationValue>;
   };
   metadataBase?: URL | null;
-  appleWebApp?: {
-    capable?: boolean;
-    title?: string;
-    statusBarStyle?: string;
-    startupImage?: string | Array<{ url: string; media?: string }>;
-  };
+  appleWebApp?: boolean | AppleWebApp | null;
   formatDetection?: {
     email?: boolean;
     address?: boolean;
@@ -332,6 +328,17 @@ export type Metadata = {
 // `{ url }` and every other entry as a descriptor list.
 type AlternateLinkDescriptor = { url: string | URL; title?: string };
 type AlternateUrls = Record<string, string | URL | AlternateLinkDescriptor[] | null>;
+
+type VerificationValue = string | number | Array<string | number> | null;
+
+type AppleImageDescriptor = { url: string | URL; media?: string };
+
+type AppleWebApp = {
+  capable?: boolean;
+  title?: string;
+  statusBarStyle?: string;
+  startupImage?: string | AppleImageDescriptor | Array<string | AppleImageDescriptor>;
+};
 
 type AppLinksApple = {
   url: string | URL;
@@ -1698,26 +1705,36 @@ export function MetadataHead({ metadata, streamedIconKey }: MetadataHeadProps) {
     }
   }
 
-  // Verification
+  // Verification. Like Next.js, each field takes one value or a list, and an
+  // empty value renders no tag.
   if (metadata.verification) {
-    const v = metadata.verification;
-    if (v.google)
-      elements.push(<meta key={key++} name="google-site-verification" content={v.google} />);
-    if (v.yahoo) elements.push(<meta key={key++} name="y_key" content={v.yahoo} />);
-    if (v.yandex) elements.push(<meta key={key++} name="yandex-verification" content={v.yandex} />);
-    if (v.other) {
-      for (const [name, content] of Object.entries(v.other)) {
-        const values = Array.isArray(content) ? content : [content];
-        for (const val of values) {
-          elements.push(<meta key={key++} name={name} content={val} />);
-        }
+    const { google, yahoo, yandex, me, other } = metadata.verification;
+    const verificationTags: Array<[string, VerificationValue | undefined]> = [
+      ["google-site-verification", google],
+      ["y_key", yahoo],
+      ["yandex-verification", yandex],
+      ["me", me],
+      ...Object.entries(other ?? {}),
+    ];
+    for (const [name, value] of verificationTags) {
+      for (const content of resolveAsArrayOrUndefined(value) ?? []) {
+        if (content == null || content === "") continue;
+        elements.push(<meta key={key++} name={name} content={String(content)} />);
       }
     }
   }
 
   // Apple Web App
   if (metadata.appleWebApp) {
-    const awa = metadata.appleWebApp;
+    // Next.js's resolveAppleWebApp: `true` only makes the app capable, and an
+    // object without a statusBarStyle gets "default".
+    const awa: AppleWebApp =
+      metadata.appleWebApp === true
+        ? {}
+        : {
+            ...metadata.appleWebApp,
+            statusBarStyle: metadata.appleWebApp.statusBarStyle || "default",
+          };
     if (awa.capable !== false) {
       elements.push(<meta key={key++} name="mobile-web-app-capable" content="yes" />);
     }
@@ -1733,16 +1750,20 @@ export function MetadataHead({ metadata, streamedIconKey }: MetadataHeadProps) {
         />,
       );
     }
+    // Next.js renders each startup image's URL as written, without resolving it
+    // against metadataBase.
     if (awa.startupImage) {
-      const imgs =
-        typeof awa.startupImage === "string" ? [{ url: awa.startupImage }] : awa.startupImage;
-      for (const img of imgs) {
+      const images = normalizeUrlDescriptorEntries(
+        awa.startupImage,
+        (url): AppleImageDescriptor => ({ url }),
+      );
+      for (const image of images) {
         elements.push(
           <link
             key={key++}
             rel="apple-touch-startup-image"
-            href={resolveUrl(img.url)}
-            {...(img.media ? { media: img.media } : {})}
+            href={stringifyUrl(image.url)}
+            {...(image.media ? { media: image.media } : {})}
           />,
         );
       }
