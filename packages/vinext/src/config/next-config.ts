@@ -379,6 +379,14 @@ export type NextConfig = {
      * without a query string is allowed (matches Next.js).
      */
     localPatterns?: Array<{ pathname?: string; search?: string }>;
+    /**
+     * URL path prefix advertised by `next/image` (and `next/legacy/image`) for
+     * optimized image requests. Defaults to `"/_next/image"` (prefixed with
+     * `basePath` when unset or equal to `"/_next/image"`). Custom values are not
+     * prefixed with `basePath`; the server still serves the image optimization
+     * endpoint only at `/_next/image` (or `<basePath>/_next/image`).
+     */
+    path?: string;
     unoptimized?: boolean;
     /** Allowed device widths for image optimization. Defaults to Next.js defaults: [640, 750, 828, 1080, 1200, 1920, 2048, 3840] */
     deviceSizes?: number[];
@@ -1650,6 +1658,39 @@ async function resolveBuildId(
   return trimmed;
 }
 
+const DEFAULT_IMAGE_PATH = "/_next/image";
+
+function imagePathHasPrefix(imagePath: string, prefix: string): boolean {
+  const pathname = imagePath.split(/[?#]/, 1)[0];
+  return pathname === prefix || pathname.startsWith(`${prefix}/`);
+}
+
+function resolveImagePath(
+  imagePath: unknown,
+  basePath: string,
+  trailingSlash: boolean,
+): string | undefined {
+  if (imagePath === undefined) return undefined;
+  // Next.js's config schema (`z.string().optional()`), fatal for `images`.
+  if (typeof imagePath !== "string") {
+    throw new Error(
+      `Specified images.path should be a string, received ${imagePath === null ? "null" : typeof imagePath}.\n` +
+        "See more info here: https://nextjs.org/docs/messages/invalid-images-config",
+    );
+  }
+  // Mirror Next.js packages/next/src/server/config.ts: only the default
+  // `/_next/image` path is prefixed with `basePath`; custom `images.path`
+  // values are left unprefixed. Append `/` when `trailingSlash` is enabled.
+  let resolved = imagePath;
+  if (resolved === DEFAULT_IMAGE_PATH && basePath && !imagePathHasPrefix(resolved, basePath)) {
+    resolved = `${basePath}${resolved}`;
+  }
+  if (resolved && !resolved.endsWith("/") && trailingSlash) {
+    resolved += "/";
+  }
+  return resolved;
+}
+
 /**
  * Mirror Next.js's config resolution of `images.localPatterns`: statically
  * imported images (`/_next/static/media/**`) stay allowed whatever the app
@@ -2792,6 +2833,11 @@ export async function resolveNextConfig(
                 search: pattern.search,
               }
             : { ...pattern },
+        ),
+        path: resolveImagePath(
+          config.images.path,
+          config.basePath ?? "",
+          config.trailingSlash ?? false,
         ),
         localPatterns: resolveImageLocalPatterns(config.images.localPatterns),
         maximumRedirects: resolveImageMaximumRedirects(config.images.maximumRedirects),

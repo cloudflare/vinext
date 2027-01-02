@@ -101,6 +101,19 @@ describe("image optimization define", () => {
     try {
       const define = await runConfig(tmpDir);
       expect(define["process.env.__VINEXT_IMAGE_UNOPTIMIZED"]).toBe('"true"');
+      expect(define["process.env.__VINEXT_IMAGE_PATH"]).toBe("undefined");
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }, 15000);
+
+  it("inlines custom images.path without auto-prefixing basePath", async () => {
+    const tmpDir = await setupTmpProject(
+      `export default { basePath: "/docs", images: { path: "/media/image" } };`,
+    );
+    try {
+      const define = await runConfig(tmpDir);
+      expect(define["process.env.__VINEXT_IMAGE_PATH"]).toBe('"/media/image"');
     } finally {
       await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }

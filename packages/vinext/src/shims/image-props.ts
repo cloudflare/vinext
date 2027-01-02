@@ -285,11 +285,28 @@ export function withDeploymentId(src: string): string {
   return `${src.slice(0, queryIndex)}?${params.toString()}`;
 }
 
-// Next.js defaults `images.path` to `${basePath}/_next/image` and appends a
-// slash when trailingSlash is enabled. The `url` source is never prefixed.
-const __imageEndpoint = `${process.env.__NEXT_ROUTER_BASEPATH ?? ""}/_next/image${
-  process.env.__VINEXT_TRAILING_SLASH === "true" ? "/" : ""
-}`;
+// Next.js defaults `images.path` to `${basePath}/_next/image` (prefixing only
+// the default path with `basePath`, never a custom `images.path`) and appends
+// a trailing slash when `trailingSlash` is enabled. The `url` source is never
+// prefixed.
+const DEFAULT_IMAGE_PATH = "/_next/image";
+const __imageBasePath = process.env.__NEXT_ROUTER_BASEPATH ?? "";
+let __imageEndpoint = process.env.__VINEXT_IMAGE_PATH ?? DEFAULT_IMAGE_PATH;
+if (
+  __imageEndpoint === DEFAULT_IMAGE_PATH &&
+  __imageBasePath &&
+  __imageEndpoint !== __imageBasePath &&
+  !__imageEndpoint.startsWith(`${__imageBasePath}/`)
+) {
+  __imageEndpoint = `${__imageBasePath}${__imageEndpoint}`;
+}
+if (
+  __imageEndpoint &&
+  !__imageEndpoint.endsWith("/") &&
+  process.env.__VINEXT_TRAILING_SLASH === "true"
+) {
+  __imageEndpoint += "/";
+}
 
 /**
  * Parse a `quality` prop like Next.js's `getInt` (shared/lib/get-img-props.ts):
