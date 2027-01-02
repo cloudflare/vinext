@@ -1,0 +1,5 @@
+// JSON5 strings have no `\u{...}` escape.
+{
+  plugins: {},
+  value: "\u{1F600}",
+}

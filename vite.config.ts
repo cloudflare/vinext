@@ -42,6 +42,9 @@ export default defineConfig({
       "tests/e2e/cloudflare-next-intl-example/**",
       "examples/**",
       "packages/types/next/upstream/**",
+      // JSON5 spellings under test; formatting would rewrite them as JSON.
+      "tests/fixtures/postcss-config-json-precedence/invalid-json5/**",
+      "tests/fixtures/postcss-config-json-precedence/valid-json5-escapes/**",
       // Keep escaped identifiers that formatting would rewrite.
       "tests/fixtures/app-cache-components-segment-config/app/escaped-identifier/**",
       "tests/fixtures/app-prefetch-segment-config-invalid/app/escaped-identifier/**",

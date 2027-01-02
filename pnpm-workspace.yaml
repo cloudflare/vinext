@@ -72,6 +72,7 @@ catalog:
   ignore: 5.3.2
   image-size: 2.0.4
   ipaddr.js: ^2.1.0
+  json5: ^2.2.3
   lucide-react: ^0.577.0
   magic-string: ^0.30.21
   "@mswjs/interceptors": ^0.41.3

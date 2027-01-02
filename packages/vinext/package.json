@@ -245,6 +245,7 @@
     "@vercel/og": "catalog:",
     "@vinext/types": "workspace:^",
     "ipaddr.js": "catalog:",
+    "json5": "catalog:",
     "magic-string": "catalog:",
     "vite-plugin-commonjs": "catalog:",
     "web-vitals": "catalog:"

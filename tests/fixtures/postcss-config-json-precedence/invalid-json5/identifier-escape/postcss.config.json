@@ -1,0 +1,5 @@
+// JSON5 identifiers only have the `\uHHHH` escape, not `\u{...}`.
+{
+  plugins: {},
+  \u{61}: 1,
+}

@@ -1,0 +1,5 @@
+{
+  "plugins": {
+    "./missing-plugin.cjs": { "binary": -0b10 }
+  }
+}

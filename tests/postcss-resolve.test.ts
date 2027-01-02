@@ -1,7 +1,14 @@
 import { describe, it, expect, beforeAll, afterAll, vi } from "vite-plus/test";
+import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { createIsolatedFixture, removeIsolatedFixture, testCacheDir } from "./helpers.js";
+import type { ViteDevServer } from "vite-plus";
+import {
+  createIsolatedFixture,
+  removeIsolatedFixture,
+  startFixtureServer,
+  testCacheDir,
+} from "./helpers.js";
 
 describe("resolvePostcssStringPlugins", () => {
   let resolvePostcssStringPlugins: (typeof import("../packages/vinext/src/plugins/postcss.js"))["resolvePostcssStringPlugins"];
@@ -467,6 +474,238 @@ console.log(styles.main, other.other);`,
       await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
     }
   }, 30000);
+});
+
+// Next.js reads `postcss.config.json` with both bundlers: webpack's findConfig()
+// (packages/next/src/lib/find-config.ts) and Turbopack's PostCSS config search
+// (turbopack/crates/turbopack-node/src/transforms/postcss.rs). Vite's
+// postcss-load-config never looks for that file name.
+describe("postcss.config.json in an App Router dev server", () => {
+  let server: ViteDevServer | undefined;
+  let fixtureDir = "";
+  let html = "";
+  let css = "";
+
+  beforeAll(async () => {
+    fixtureDir = await createIsolatedFixture(
+      path.resolve(import.meta.dirname, "fixtures/app-postcss-config-json"),
+      "vinext-postcss-config-json-",
+      undefined,
+      path.resolve(import.meta.dirname, "fixtures/app-basic/node_modules"),
+    );
+    let baseUrl: string;
+    ({ server, baseUrl } = await startFixtureServer(fixtureDir));
+    html = await (await fetch(`${baseUrl}/`)).text();
+    const hrefs = [
+      ...new Set(
+        Array.from(html.matchAll(/<link\b[^>]*\brel="stylesheet"[^>]*\bhref="([^"]+)"/g), (match) =>
+          match[1]!.replace(/&amp;/g, "&"),
+        ),
+      ),
+    ];
+    const bodies = await Promise.all(
+      hrefs.map(async (href) => (await fetch(new URL(href, baseUrl))).text()),
+    );
+    css = bodies.join("\n");
+  }, 120_000);
+
+  afterAll(async () => {
+    await server?.close();
+    if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
+  });
+
+  it("links the global CSS imported from the root layout", () => {
+    expect(html).toContain("Hello");
+    expect(css).toContain(".layout-global-marker");
+  });
+
+  it("runs the object-form plugins from postcss.config.json with their options", () => {
+    expect(css).toContain(".postcss-json-marker");
+    expect(css).toContain("rgb(1, 2, 3)");
+  });
+
+  it("parses postcss.config.json as JSON5, as Next.js does", () => {
+    // Comments, +1, Infinity, NaN and hex numbers are JSON5, not JSON.
+    expect(css).toMatch(/--json5-values:\s*parsed/);
+  });
+
+  it("passes `true` options to the plugin factory, as Turbopack does", () => {
+    expect(css).toMatch(/--options:\s*true/);
+  });
+
+  it("unwraps the default export of a transpiled CommonJS plugin", () => {
+    expect(css).toContain(".postcss-json-esmodule-marker");
+  });
+});
+
+describe("postcss.config.json precedence", () => {
+  const fixture = path.resolve(import.meta.dirname, "fixtures/postcss-config-json-precedence");
+
+  it("defers to a package.json postcss field, which wins over config files", async () => {
+    // The package-field directory's postcss.config.json lists a plugin that
+    // doesn't exist, so loading it would throw.
+    const { resolvePostcssStringPlugins } =
+      await import("../packages/vinext/src/plugins/postcss.js");
+    await expect(
+      resolvePostcssStringPlugins(path.join(fixture, "package-field")),
+    ).resolves.toBeUndefined();
+  });
+
+  it("skips a null package.json postcss key and loads postcss.config.json, as webpack does", async () => {
+    // webpack's findConfig() only uses a non-null object key
+    // (packages/next/src/lib/find-config.ts), then finds postcss.config.json.
+    const { resolvePostcssStringPlugins } =
+      await import("../packages/vinext/src/plugins/postcss.js");
+    const resolved = await resolvePostcssStringPlugins(path.join(fixture, "package-field-null"));
+    expect(resolved?.plugins).toEqual([expect.objectContaining({ postcssPlugin: "root-marker" })]);
+  });
+
+  it("ignores a package.json postcss field above the project, as Turbopack does", async () => {
+    // Turbopack reads the package.json field only in the project directory, so
+    // package-field/nested uses its own postcss.config.json.
+    const { resolvePostcssStringPlugins } =
+      await import("../packages/vinext/src/plugins/postcss.js");
+    const resolved = await resolvePostcssStringPlugins(
+      path.join(fixture, "package-field", "nested"),
+    );
+    expect(resolved?.plugins).toEqual([expect.objectContaining({ postcssPlugin: "root-marker" })]);
+  });
+
+  it("leaves a nearer .config/postcssrc to Vite over an ancestor's postcss.config.json", async () => {
+    const { resolvePostcssStringPlugins } =
+      await import("../packages/vinext/src/plugins/postcss.js");
+    await expect(
+      resolvePostcssStringPlugins(path.join(fixture, "dot-config", "app")),
+    ).resolves.toBeUndefined();
+  });
+
+  it("calls a bare plugin name's factory with {}, as Turbopack does", async () => {
+    const { resolvePostcssStringPlugins } =
+      await import("../packages/vinext/src/plugins/postcss.js");
+    const resolved = await resolvePostcssStringPlugins(path.join(fixture, "array-strings"));
+    expect(resolved?.plugins).toEqual([
+      expect.objectContaining({ postcssPlugin: "options-plugin:[{}]" }),
+    ]);
+  });
+
+  it("uses an ancestor's postcss.config.json, resolving its plugins from the project root", async () => {
+    // inherits/ has no config; the fixture root's lists ./root-plugin.cjs. Next.js
+    // resolves it from the project: webpack's `require.resolve(name, { paths: [dir] })`
+    // (build/webpack/config/blocks/css/plugins.ts), and Turbopack's transform
+    // with the project path as its cwd. inherits/ has its own root-plugin.cjs.
+    const { resolvePostcssStringPlugins } =
+      await import("../packages/vinext/src/plugins/postcss.js");
+    const resolved = await resolvePostcssStringPlugins(path.join(fixture, "inherits"));
+    expect(resolved?.plugins).toEqual([
+      expect.objectContaining({ postcssPlugin: "inherits-marker" }),
+    ]);
+  });
+
+  it("rejects `plugins: null`, as Next.js does", async () => {
+    const { resolvePostcssStringPlugins } =
+      await import("../packages/vinext/src/plugins/postcss.js");
+    await expect(resolvePostcssStringPlugins(path.join(fixture, "plugins-null"))).rejects.toThrow(
+      /`plugins` must be an object or an array/,
+    );
+  });
+
+  it("rejects a false array entry, as both Next.js bundlers do", async () => {
+    const { resolvePostcssStringPlugins } =
+      await import("../packages/vinext/src/plugins/postcss.js");
+    await expect(
+      resolvePostcssStringPlugins(path.join(fixture, "plugins-falsy-entry")),
+    ).rejects.toThrow(/false is not a PostCSS plugin/);
+  });
+
+  it("skips a null array entry, as webpack does", async () => {
+    const { resolvePostcssStringPlugins } =
+      await import("../packages/vinext/src/plugins/postcss.js");
+    const resolved = await resolvePostcssStringPlugins(path.join(fixture, "plugins-null-entry"));
+    expect(resolved?.plugins).toEqual([]);
+  });
+
+  it("accepts the escapes and identifiers JSON5 allows", async () => {
+    const { resolvePostcssStringPlugins } =
+      await import("../packages/vinext/src/plugins/postcss.js");
+    const resolved = await resolvePostcssStringPlugins(path.join(fixture, "valid-json5-escapes"));
+    const options = {
+      hex: "A",
+      unicode: "B",
+      quote: "'",
+      nul: "\0",
+      other: "q",
+      continued: "ab",
+      $_ida: -16,
+    };
+    expect(resolved?.plugins).toEqual([
+      expect.objectContaining({ postcssPlugin: `options-plugin:${JSON.stringify([options])}` }),
+    ]);
+  });
+
+  it.each([
+    ["a sign apart from its number", "sign-space"],
+    ["a \\u{...} escape", "code-point-escape"],
+    ["a \\8 escape", "digit-escape"],
+    ["a legacy octal escape", "octal-escape"],
+    ["a parenthesized value", "parenthesized"],
+    ["a \\u{...} escape in an identifier", "identifier-escape"],
+  ])("rejects %s, which JSON5 doesn't allow", async (_name, dir) => {
+    const { resolvePostcssStringPlugins } =
+      await import("../packages/vinext/src/plugins/postcss.js");
+    await expect(
+      resolvePostcssStringPlugins(path.join(fixture, "invalid-json5", dir)),
+    ).rejects.toThrow(/Failed to parse/);
+  });
+
+  it.each([
+    ["0b10", "invalid-number"],
+    ["-0b10", "invalid-signed-number"],
+  ])("rejects %s, a number JSON5 doesn't allow", async (_number, dir) => {
+    const { resolvePostcssStringPlugins } =
+      await import("../packages/vinext/src/plugins/postcss.js");
+    await expect(resolvePostcssStringPlugins(path.join(fixture, dir))).rejects.toThrow(
+      /Failed to parse/,
+    );
+  });
+
+  it.each([
+    ["a relative search path", "."],
+    ["an empty search path", ""],
+  ])(
+    "resolves %s in css.postcss from the working directory",
+    async (_name, searchPath) => {
+      const { createServer } = await import("vite");
+      const vinext = (await import("../packages/vinext/src/index.js")).default;
+      const root = await createIsolatedFixture(fixture, "vinext-postcss-search-dir-");
+      const previousCwd = process.cwd();
+      try {
+        // postcss-load-config resolves the search path against the working
+        // directory (`path ? resolve(path) : process.cwd()`), not the Vite root.
+        process.chdir(path.join(root, "search-dir"));
+        const server = await createServer({
+          root,
+          cacheDir: testCacheDir(root),
+          configFile: false,
+          plugins: [vinext()],
+          css: { postcss: searchPath },
+          server: { port: 0 },
+          logLevel: "silent",
+        });
+        try {
+          const postcssConfig = server.config.css?.postcss as { plugins: unknown[] };
+          expect(postcssConfig.plugins).toEqual([
+            expect.objectContaining({ postcssPlugin: "search-dir-marker" }),
+          ]);
+        } finally {
+          await server.close();
+        }
+      } finally {
+        process.chdir(previousCwd);
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    },
+    30000,
+  );
 });
 
 // ---------------------------------------------------------------------------
