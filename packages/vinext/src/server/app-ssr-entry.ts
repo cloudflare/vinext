@@ -31,6 +31,11 @@ import {
 } from "vinext/shims/navigation-server";
 import { runWithNavigationContext } from "vinext/shims/navigation-state";
 import { startCandidateSearchParamsGate } from "./app-ssr-search-params-gate.js";
+import {
+  runWithAppSsrWorkUnit,
+  type AppSsrPrerenderClient,
+  type AppSsrWorkUnit,
+} from "./app-ssr-work-unit.js";
 import { onRenderDynamicLatched } from "vinext/shims/internal/headers-state";
 import { createClientPageSsrSearchParamsSource } from "./app-page-search-params-observation.js";
 import { runWithRootParamsScope, type RootParams } from "vinext/shims/root-params";
@@ -105,7 +110,11 @@ import { appendAssetDeploymentIdQuery } from "../utils/deployment-id.js";
 import { ssrAppRouterInstance } from "./app-ssr-router-instance.js";
 import { createRenderStreamCancellation, isAppRenderAbortError } from "./app-render-abort-error.js";
 import { getNextErrorDigest, parseNextHttpErrorDigest } from "./next-error-digest.js";
-import { isBailoutToCSRError, isDynamicServerError } from "vinext/shims/navigation-errors";
+import {
+  BAILOUT_TO_CSR_DIGEST,
+  isBailoutToCSRError,
+  isDynamicServerError,
+} from "vinext/shims/navigation-errors";
 import { isNavigationSignalError } from "../utils/navigation-signal.js";
 // @ts-expect-error — resolved by the vinext Vite plugin in SSR environments.
 import pagesClientAssets from "virtual:vinext-pages-client-assets";
@@ -473,6 +482,11 @@ export async function handleSsr(
     /** Aborts a streaming render whose document is given up. */
     signal?: AbortSignal;
     /**
+     * The work unit the render runs under, matching the server render's
+     * (`resolveAppSsrWorkUnit`). Omitted, it runs under none.
+     */
+    workUnit?: AppSsrWorkUnit;
+    /**
      * Pattern of the route this render shows, whose client references load
      * before it starts, or null for a render without a route (a route-miss
      * 404). Omitted, every client reference loads first.
@@ -557,6 +571,18 @@ export async function handleSsr(
     getInitialNavigationCacheMetadata?: () => InitialNavigationCacheMetadata;
   },
 ): Promise<AppSsrRenderResult> {
+  return runWithAppSsrWorkUnit(options?.workUnit, (prerenderClient) =>
+    renderSsr(rscStream, navContext, fontData, options, prerenderClient),
+  );
+}
+
+function renderSsr(
+  rscStream: ReadableStream<Uint8Array>,
+  navContext: NavigationContext | null,
+  fontData: FontData | undefined,
+  options: Parameters<typeof handleSsr>[3],
+  prerenderClient: AppSsrPrerenderClient | null,
+): Promise<AppSsrRenderResult> {
   return runWithNavigationContext(async () => {
     const assetCrossOrigin = pagesClientAssets.crossOrigin ?? "";
     // Static generation already bails out at once, and force-static reads an
@@ -612,6 +638,9 @@ export async function handleSsr(
       routeReferences?.references,
       streamedReferences?.streamed,
     );
+    // The render streams the modules that evaluate asynchronously, and a
+    // client prerender ends only once they are loaded too.
+    prerenderClient?.holdAbortUntil(clientReferencePreloader.preload(routeReferences?.references));
 
     setNavigationContext(ssrNavigationContext);
 
@@ -654,6 +683,9 @@ export async function handleSsr(
 
         if (searchParamsGate) {
           ssrStream = searchParamsGate.settleWhenConsumed(ssrStream);
+        }
+        if (prerenderClient) {
+          ssrStream = prerenderClient.watchServerStream(ssrStream);
         }
 
         let flightRoot: PromiseLike<AppWireElements> | null = null;
@@ -878,8 +910,18 @@ export async function handleSsr(
               }
             : undefined,
           maxHeadersLength: captureHeaders ? maxHeadersLength : undefined,
-          signal: options?.signal,
+          signal:
+            prerenderClient && options?.signal
+              ? AbortSignal.any([options.signal, prerenderClient.signal])
+              : (prerenderClient?.signal ?? options?.signal),
           onError(error: unknown) {
+            // Like Next.js, what the end of a client prerender interrupts
+            // isn't an error: its boundaries keep their fallbacks. vinext has
+            // no resume, so the browser renders them, with the bail-out digest
+            // its recoverable-error handler leaves unreported.
+            if (prerenderClient?.signal.aborted) {
+              return BAILOUT_TO_CSR_DIGEST;
+            }
             if (pprFallbackShellSignal && isPprFallbackShellAbortError(error)) {
               return undefined;
             }

@@ -17,6 +17,8 @@ import { isAppRenderAbortError } from "./app-render-abort-error.js";
 import { getDigestForWellKnownError } from "./app-rsc-errors.js";
 import { isInsideUnifiedScope } from "vinext/shims/unified-request-context";
 import { isStaticGenerationAccessError } from "vinext/shims/internal/headers-state";
+import { resolveAppSsrWorkUnit } from "./prerender-work-unit-setup.js";
+import type { AppSsrWorkUnit } from "./app-ssr-work-unit.js";
 import { isBailoutToCSRError } from "vinext/shims/navigation-errors";
 
 export { deferUntilStreamConsumed } from "./defer-until-stream-consumed.js";
@@ -158,6 +160,8 @@ export type AppPageSsrHandler = {
       pprFallbackShellSignal?: AbortSignal;
       /** Aborts a streaming render whose document is given up. */
       signal?: AbortSignal;
+      /** The work unit the render runs under, matching the server render's. */
+      workUnit?: AppSsrWorkUnit;
       /** Route whose client references load before the render; null for none. */
       preloadRoutePattern?: string | null;
       /**
@@ -425,6 +429,7 @@ export async function renderAppPageHtmlStream(
     resolveCaughtNotFoundBoundaries: options.resolveCaughtNotFoundBoundaries,
     dynamicStaleTimeSeconds: options.dynamicStaleTimeSeconds,
     getInitialNavigationCacheMetadata: options.getInitialNavigationCacheMetadata,
+    workUnit: resolveAppSsrWorkUnit(),
   };
 
   const rawResult = await options.ssrHandler.handleSsr(
