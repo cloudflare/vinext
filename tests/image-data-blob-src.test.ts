@@ -14,8 +14,11 @@ const DATA_SRC =
   "data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='64' height='64'%3E%3C/svg%3E";
 const BLOB_SRC = "blob:http://localhost:3000/0b6a1f4e-1c2d-4e5f-8a9b-0c1d2e3f4a5b";
 
+// The src of the main image: the <img> with data-nimg. next/legacy/image's
+// intrinsic layout also renders an SVG sizer <img> before it, without data-nimg.
 function renderedSrc(html: string): string | undefined {
-  const raw = /\ssrc="([^"]*)"/.exec(html)?.[1];
+  const img = /<img\b[^>]*\sdata-nimg="[^"]*"[^>]*>/.exec(html)?.[0];
+  const raw = img && /\ssrc="([^"]*)"/.exec(img)?.[1];
   return raw?.replace(/&#x27;/g, "'").replace(/&amp;/g, "&");
 }
 

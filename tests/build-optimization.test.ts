@@ -1245,6 +1245,7 @@ describe("optimizeDeps.exclude for vinext", () => {
         "use-sync-external-store/with-selector.js",
         "vinext > @unpic/react",
         "vinext > ipaddr.js",
+        "vinext > unpic",
         "vinext > web-vitals",
       ]);
       expect(ssr.optimizeDeps.include).toEqual(["some-lib"]);
@@ -1268,6 +1269,7 @@ describe("optimizeDeps.exclude for vinext", () => {
       expect(noDiscoveryClient.optimizeDeps.include).toEqual([
         "vinext > @unpic/react",
         "vinext > ipaddr.js",
+        "vinext > unpic",
         "vinext > web-vitals",
       ]);
       expect(disabledClient.optimizeDeps).toEqual({ noDiscovery: true });
