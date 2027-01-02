@@ -16,7 +16,7 @@
  *   honours `config.api?.bodyParser !== false` and
  *   `config.api?.bodyParser?.sizeLimit`.
  */
-import { PassThrough, Transform } from "node:stream";
+import { PassThrough, Readable, Transform } from "node:stream";
 import { Buffer } from "node:buffer";
 import http from "node:http";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
@@ -33,7 +33,10 @@ import type {
   PagesReqResRequest,
   PagesReqResResponse,
 } from "../packages/vinext/src/server/pages-node-compat.js";
-import type { ModuleImporter } from "../packages/vinext/src/server/instrumentation.js";
+import {
+  reportRequestError,
+  type ModuleImporter,
+} from "../packages/vinext/src/server/instrumentation.js";
 import type { Route } from "../packages/vinext/src/routing/pages-router.js";
 
 vi.mock("../packages/vinext/src/server/instrumentation.js", () => ({
@@ -284,6 +287,42 @@ function mockServer(moduleExport: Record<string, unknown>): ModuleImporter {
 // ── Node/dev path: api-handler.ts ────────────────────────────────────────
 
 describe("handleApiRoute body parser config (Node/dev path)", () => {
+  // Next.js maps raw-body read failures to 400, separately from size-limit errors.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/api-utils/node/parse-body.ts
+  it.each(["before parsing", "during parsing"])(
+    "returns 400 without reporting a server error when the upload fails %s",
+    async (timing) => {
+      const handler = vi.fn();
+      const req = Object.assign(
+        new Readable({
+          read() {
+            this.push(Buffer.from("partial upload"));
+            this.destroy(new Error("connection reset"));
+          },
+        }),
+        {
+          method: "POST",
+          url: "/api/upload",
+          headers: { "content-type": "text/plain" },
+        },
+      ) as http.IncomingMessage;
+      if (timing === "before parsing") {
+        req.on("error", () => {});
+        req.destroy(new Error("connection reset"));
+      }
+      const res = mockRes();
+
+      await handleApiRoute(mockServer({ default: handler }), req, res, "/api/upload", [
+        route("/api/upload"),
+      ]);
+
+      expect(res._statusCode).toBe(400);
+      expect(res._body).toBe("Invalid body");
+      expect(handler).not.toHaveBeenCalled();
+      expect(reportRequestError).not.toHaveBeenCalled();
+    },
+  );
+
   it("bodyParser: false leaves req intact so handler can read the raw stream", async () => {
     let receivedBodyField: unknown = "sentinel";
     let receivedRaw = "";
@@ -438,6 +477,44 @@ function createMatch(
 }
 
 describe("handlePagesApiRoute body parser config (Workers/prod path)", () => {
+  it.each([false, true])(
+    "returns 400 for a failed upload (partial body: %s)",
+    async (partialBody) => {
+      const handler = vi.fn();
+      const reportError = vi.fn();
+      let sentChunk = false;
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (partialBody && !sentChunk) {
+            sentChunk = true;
+            controller.enqueue(new TextEncoder().encode("partial upload"));
+          } else {
+            controller.error(new Error("connection reset"));
+          }
+        },
+      });
+      const request = new Request("https://example.com/api/upload", {
+        method: "POST",
+        headers: { "content-type": "text/plain" },
+        body,
+        duplex: "half",
+      } as RequestInit);
+
+      const response = await handlePagesApiRoute({
+        match: createMatch(handler),
+        request,
+        url: "/api/upload",
+        reportRequestError: reportError,
+      });
+
+      expect(response.status).toBe(400);
+      expect(await response.text()).toBe("Invalid body");
+      expect(handler).not.toHaveBeenCalled();
+      expect(reportError).not.toHaveBeenCalled();
+      expect(body.locked).toBe(false);
+    },
+  );
+
   // Next.js delegates Pages API cookies to its compiled `cookie` parser.
   // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/api-utils/get-cookie-parser.ts
   it("preserves duplicate ordering and the public object API", async () => {

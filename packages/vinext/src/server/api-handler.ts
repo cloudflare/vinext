@@ -113,7 +113,7 @@ async function parseBody(
   const { mediaType, decoder } = await createPagesBodyDecoder(req.headers["content-type"]);
   // A client that disconnected while the decoder loaded has already emitted
   // its error/close events, which the listeners below would never see.
-  if (req.destroyed) throw req.errored ?? new Error("Request aborted");
+  if (req.destroyed) throw new PagesBodyParseError("Invalid body", 400);
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let totalSize = 0;
@@ -128,10 +128,10 @@ async function parseBody(
       }
       chunks.push(chunk);
     });
-    req.on("error", (err) => {
+    req.on("error", () => {
       if (!settled) {
         settled = true;
-        reject(err);
+        reject(new PagesBodyParseError("Invalid body", 400));
       }
     });
     req.on("end", () => {
