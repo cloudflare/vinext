@@ -261,12 +261,15 @@ async function hydrate() {
   _initializePagesRouterReadyFromNextData(nextData);
 
   let hydrateRootOptions;
+  let readyPagesDevHmr;
   if (import.meta.env.DEV) {
     const overlay = await import("vinext/dev-error-overlay");
+    const pagesDevHmr = await import("vinext/pages-dev-hmr");
     overlay.interceptPagesDevConsoleErrors();
     overlay.installDevErrorOverlay();
     overlay.installViteHmrErrorHandler(import.meta.hot);
     overlay.reportInitialDevServerErrors();
+    readyPagesDevHmr = pagesDevHmr.installPagesDevHmr(import.meta.hot);
     hydrateRootOptions = {
       onCaughtError: overlay.devOnCaughtError,
       onUncaughtError: overlay.devOnUncaughtError,
@@ -336,6 +339,7 @@ async function hydrate() {
   window.__NEXT_HYDRATED = true;
   window.__NEXT_HYDRATED_AT = hydratedAt;
   window.__NEXT_HYDRATED_CB?.();
+  if (import.meta.env.DEV) readyPagesDevHmr?.();
 
   const initialMatchesMiddleware =
     nextData.__vinext?.hasMiddleware === true || nextData.__vinext?.hasRewrites === true;

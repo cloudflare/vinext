@@ -2557,6 +2557,16 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // and waits for an in-flight write. A restart creates the new server before
   // closing the old one, so a single plugin-level slot would mix them up.
   const stopDevRouteTypeGeneration = new WeakMap<object, () => Promise<void>>();
+  const devPagesServerHmrHooks = new WeakMap<
+    object,
+    {
+      clearPagesRunnerCache: () => void;
+      classifyDevPageFile: (
+        filePath: string,
+        forceRefresh?: boolean,
+      ) => "static" | "server" | "none";
+    }
+  >();
   // Workers must keep this module inside their deployable output directory.
   // An App Router ssr output nested inside the rsc output (the default
   // dist/server/ssr, and Cloudflare's child ssr environment) ships with it,
@@ -4868,6 +4878,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
               "instrumentation-client",
             ),
             "vinext/dev-error-overlay": path.resolve(__dirname, "client", "dev-error-overlay"),
+            "vinext/pages-dev-hmr": path.resolve(__dirname, "client", "pages-dev-hmr"),
             "vinext/route-announcer": path.resolve(__dirname, "client", "route-announcer"),
             "vinext/html": path.resolve(__dirname, "server", "html"),
             "vinext/pages-dev-react": path.resolve(__dirname, "server", "pages-dev-react"),
@@ -7862,7 +7873,7 @@ export const loadServerActionClient = ${
       // browser state for Pages Router Fast Refresh, including edits to _app.
       hotUpdate: {
         order: "post",
-        handler(options: HotUpdateOptions) {
+        async handler(options: HotUpdateOptions) {
           if (!hasPagesDir) return;
           const isPagesAppFile = (filePath: string): boolean => {
             const relativePath = path.relative(pagesDir, filePath);
@@ -7901,13 +7912,73 @@ export const loadServerActionClient = ${
             }
           }
           if (this.environment?.name === "ssr" && pagesAssetGraphScriptChanged) {
-            for (const mod of options.modules) {
+            const hmrHooks = devPagesServerHmrHooks.get(this.environment);
+            const canonicalChangedFile = canonicalizePageTransformPath(
+              toSlash(stripViteModuleQuery(options.file)),
+            );
+            const seedModules =
+              options.modules.length > 0
+                ? options.modules
+                : [
+                    ...(this.environment.moduleGraph.getModulesByFile(options.file) ?? []),
+                    ...(this.environment.moduleGraph.getModulesByFile(canonicalChangedFile) ?? []),
+                  ];
+            const visited = new Set<(typeof seedModules)[number]>();
+            const queue = [...seedModules];
+            while (queue.length > 0) {
+              const mod = queue.pop()!;
+              if (visited.has(mod)) continue;
+              visited.add(mod);
+              if (mod.importers) {
+                for (const importer of mod.importers) {
+                  if (!visited.has(importer)) queue.push(importer);
+                }
+              }
+            }
+            const changedDataPages = new Set<string>();
+            if (visited.size > 0) {
+              const pageRoutes = await pagesRouter(
+                pagesDir,
+                nextConfig?.pageExtensions,
+                fileMatcher,
+              );
+              const routeByCanonicalFile = new Map(
+                pageRoutes.map((route) => [canonicalizePageTransformPath(route.filePath), route]),
+              );
+              for (const mod of visited) {
+                const modFile = mod.file ?? (mod.id ? stripViteModuleQuery(mod.id) : null);
+                if (!modFile) continue;
+                const canonicalModFile = canonicalizePageTransformPath(toSlash(modFile));
+                const route = routeByCanonicalFile.get(canonicalModFile);
+                if (!route) continue;
+                const dataKind = hmrHooks
+                  ? hmrHooks.classifyDevPageFile(
+                      route.filePath,
+                      canonicalModFile === canonicalChangedFile,
+                    )
+                  : "none";
+                if (dataKind !== "none") {
+                  changedDataPages.add(patternToNextFormat(route.pattern));
+                }
+              }
+            }
+            for (const mod of seedModules) {
               this.environment.moduleGraph.invalidateModule(
                 mod,
                 new Set(),
                 options.timestamp,
                 true,
               );
+            }
+            if (changedDataPages.size > 0) {
+              // Clear the SSR module runner cache before notifying browsers so
+              // an immediate `/_next/data` refresh reads the updated modules.
+              hmrHooks?.clearPagesRunnerCache();
+              options.server.ws.send({
+                type: "custom",
+                event: "vinext:pages-server-only-changes",
+                data: { pages: [...changedDataPages] },
+              });
             }
             return [];
           }
@@ -7979,7 +8050,11 @@ export const loadServerActionClient = ${
           handler: ReturnType<typeof createSSRHandler>;
         } | null = null;
         const devPageRouteDataKinds = new Map<string, "static" | "server" | "none">();
-        function classifyDevPageFile(filePath: string): "static" | "server" | "none" {
+        function classifyDevPageFile(
+          filePath: string,
+          forceRefresh = false,
+        ): "static" | "server" | "none" {
+          if (forceRefresh) devPageRouteDataKinds.delete(filePath);
           const cached = devPageRouteDataKinds.get(filePath);
           if (cached) return cached;
 
@@ -7996,6 +8071,13 @@ export const loadServerActionClient = ${
           }
           devPageRouteDataKinds.set(filePath, dataKind);
           return dataKind;
+        }
+        const pagesServerHmrHook = {
+          clearPagesRunnerCache: () => pagesRunner?.clearCache(),
+          classifyDevPageFile,
+        };
+        for (const environment of Object.values(server.environments)) {
+          devPagesServerHmrHooks.set(environment, pagesServerHmrHook);
         }
         function getPagesRunner() {
           if (!pagesRunner) {

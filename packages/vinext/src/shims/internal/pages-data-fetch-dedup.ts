@@ -89,7 +89,7 @@ export function fetchCachedPagesData(dataHref: string, init?: RequestInit): Prom
   let cached = staticDataSources.get(key);
   if (cached === undefined) {
     const { signal: _signal, ...sharedInit } = init ?? {};
-    cached = dedupedPagesDataFetch(dataHref, sharedInit)
+    const pendingCached = dedupedPagesDataFetch(dataHref, sharedInit)
       .then((response) => {
         const expectedDeploymentId = getDeploymentId() ?? null;
         const responseDeploymentId = response.headers.get("x-nextjs-deployment-id");
@@ -99,16 +99,21 @@ export function fetchCachedPagesData(dataHref: string, init?: RequestInit): Prom
           response.headers.get(MIDDLEWARE_SKIP_HEADER) !== null ||
           (responseDeploymentId !== null && responseDeploymentId !== expectedDeploymentId)
         ) {
-          delete staticDataCache[key];
-          staticDataSources.delete(key);
+          if (staticDataSources.get(key) === pendingCached) {
+            delete staticDataCache[key];
+            staticDataSources.delete(key);
+          }
         }
         return response;
       })
       .catch((error: unknown) => {
-        delete staticDataCache[key];
-        staticDataSources.delete(key);
+        if (staticDataSources.get(key) === pendingCached) {
+          delete staticDataCache[key];
+          staticDataSources.delete(key);
+        }
         throw error;
       });
+    cached = pendingCached;
     staticDataSources.set(key, cached);
     const publicCached = cached.then((response) => response.clone());
     publicCached.catch(() => {});
@@ -228,12 +233,22 @@ export function dedupedPagesDataFetch(dataHref: string, init?: RequestInit): Pro
 }
 
 /**
+ * Drop cached and in-flight entries without aborting active requests.
+ * Used by dev HMR so navigations starting after a server-side change fetch
+ * fresh data instead of reusing a pre-change promise, while already-running
+ * navigations still settle cleanly.
+ */
+export function invalidatePagesDataCache(): void {
+  inflight.clear();
+  staticDataSources.clear();
+  for (const key of Object.keys(staticDataCache)) delete staticDataCache[key];
+}
+
+/**
  * Drop every cached in-flight entry. Intended for tests; production code
  * does not need to call this because entries self-evict on settle.
  */
 export function clearPagesDataInflight(): void {
   for (const entry of inflight.values()) entry.controller.abort();
-  inflight.clear();
-  staticDataSources.clear();
-  for (const key of Object.keys(staticDataCache)) delete staticDataCache[key];
+  invalidatePagesDataCache();
 }
