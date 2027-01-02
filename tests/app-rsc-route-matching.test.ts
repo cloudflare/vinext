@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vite-plus/test";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   createAppRscRouteMatcher,
   SIBLING_PAGE_INTERCEPT_SLOT_KEY,
@@ -11,6 +11,7 @@ import {
 describe("App RSC route matching", () => {
   afterEach(() => {
     clearPregeneratedConcretePaths();
+    vi.unstubAllEnvs();
   });
 
   it("matches app routes through the shared route trie", () => {
@@ -149,6 +150,23 @@ describe("App RSC route matching", () => {
     expect(matcher.matchRequestRoute("/api/a%2Fb")).toMatchObject({
       params: { name: "a/b" },
     });
+  });
+
+  it("matches a static page without a dynamic sibling only for its canonical prerender URL", () => {
+    const matcher = createAppRscRouteMatcher(
+      [route("/日本語", ["日本語"]), route("/café", ["café"]), route("/a", ["a"])],
+      ["/日本語", "/café", "/a"],
+    );
+    const encoded = encodeURI("/日本語");
+    expect(matcher.matchRequestRoute(encoded)).toBeNull();
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    expect(matcher.matchRequestRoute(encoded)?.route.pattern).toBe("/日本語");
+    expect(matcher.matchRequestRoute("/caf%C3%A9")?.route.pattern).toBe("/café");
+    expect(matcher.matchRequestRoute(encoded, new Set(["/日本語"]))).toBeNull();
+    expect(matcher.matchRawRequestRoute(encoded)).toBeNull();
+    addPregeneratedConcretePath("/a", "/a");
+    expect(matcher.matchRequestRoute("/%61")).toBeNull();
+    expect(matcher.matchRequestRoute(encoded.toLowerCase())).toBeNull();
   });
 
   it("answers an encoded static page pathname beside a dynamic sibling with the static page", () => {

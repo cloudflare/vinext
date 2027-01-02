@@ -295,6 +295,17 @@ describe("Static export — App Router (served via HTTP)", () => {
     expect((await res.arrayBuffer()).byteLength).toBeGreaterThan(0);
   });
 
+  it("exports non-Latin static segments and serves pages under non-Latin route groups", async () => {
+    // Ported from Next.js: test/e2e/app-dir/app-non-latin-static-segment/app-non-latin-static-segment.test.ts
+    // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/app-non-latin-static-segment/app-non-latin-static-segment.test.ts
+    const grouped = await fetch(`${baseUrl}/grouped`);
+    expect(grouped.status).toBe(200);
+    expect(await grouped.text()).toContain("グループ");
+
+    const html = fs.readFileSync(path.join(exportDir, "日本語.html"), "utf-8");
+    expect(html).toContain("こんにちは");
+  });
+
   it("serves pre-rendered encoded dynamic route params from generateStaticParams", async () => {
     // Ported from Next.js: test/e2e/app-dir/prerender-encoding/prerender-encoding.test.ts
     // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/prerender-encoding/prerender-encoding.test.ts
