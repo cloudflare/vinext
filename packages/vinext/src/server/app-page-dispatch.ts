@@ -51,6 +51,8 @@ import {
 import type { AppOutgoingElements } from "./app-elements.js";
 import type { AppPagePprFallbackCacheShell } from "./app-ppr-fallback-shell.js";
 import type { WarmPprFallbackShellCachesOptions } from "./app-ppr-fallback-shell-render.js";
+import { isAppPageAllowedToBlock } from "./app-page-instant-config.js";
+import { beginPrerenderStaticShellRender } from "vinext/shims/prerender-static-shell";
 import {
   resolveAppPageLayoutHttpAccessBoundary,
   resolveAppPageRootHttpAccessBoundaryTreePosition,
@@ -248,6 +250,7 @@ type AppPageDispatchInterceptOptions<TPage = unknown> = {
 type AppPageModule = {
   default?: unknown;
   dynamic?: unknown;
+  instant?: unknown;
   revalidate?: unknown;
 };
 
@@ -798,7 +801,7 @@ export async function dispatchAppPage<TRoute extends AppPageDispatchRoute>(
           ? null
           : appPageInterceptRouteName(resolved.interceptState?.intercept.sourcePageSegments)) ??
         patternToNextRoute(resolved.route.pattern);
-      return runInPageRenderScope(route, () => dispatchAppPageInner(resolved));
+      return runInPageRenderScope(route, () => dispatchAppPageInner(resolved, route));
     });
   let response: Response;
   if (!options.pprFallbackShell || !options.pprRuntime) {
@@ -908,6 +911,8 @@ async function withResolvedIntercept<TRoute extends AppPageDispatchRoute>(
 
 async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   options: DispatchAppPageOptions<TRoute>,
+  /** The page's route, as Next.js names it in errors (`/blog/[slug]`). */
+  routeName: string,
 ): Promise<Response> {
   const route = options.route;
   beginRouteCacheability("app-page", route.pattern);
@@ -1999,6 +2004,17 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   const activeFallbackShellState = options.pprRuntime?.getState() ?? null;
   const pprFallbackShellSignal = activeFallbackShellState?.abortController.signal;
   const pprFallbackShellReactSignal = activeFallbackShellState?.reactAbortController.signal;
+  // A Cache Components build prerender of a route that must have a static
+  // shell validates it, as Next.js's build does. A fallback shell's render
+  // suspends on its own, and an RSC request has no HTML shell to check.
+  const prerenderStaticShell =
+    isPrerender &&
+    options.pprRuntime !== undefined &&
+    activeFallbackShellState === null &&
+    !options.isRscRequest &&
+    !isAppPageAllowedToBlock(route)
+      ? beginPrerenderStaticShellRender(routeName)
+      : null;
   const isSpeculativePrerender =
     isPrerender && options.request.headers.get(VINEXT_PRERENDER_SPECULATIVE_HEADER) === "1";
   const requestCacheLife = _captureRequestScopedCacheLifeAccessors();
@@ -2098,6 +2114,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     params: options.params,
     pprFallbackShellSignal,
     pprFallbackShellReactSignal,
+    prerenderStaticShell,
     renderedPathAndSearch: options.renderedPathAndSearch,
     abortPprFallbackShell: activeFallbackShellState
       ? () => {

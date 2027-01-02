@@ -17,6 +17,11 @@ import {
   isRouteCacheabilityProbe,
   PROBE_BODY_DEADLINE_FAILURE,
 } from "vinext/shims/cacheability-classification";
+import {
+  disposePrerenderStaticShellOwner,
+  runWithPrerenderStaticShellOwner,
+  type PrerenderStaticShellOwner,
+} from "vinext/shims/prerender-static-shell";
 import { copyLinkHeaderProvenance } from "./app-response-header-provenance.js";
 import { NO_STORE_CACHE_CONTROL } from "./cache-control.js";
 import { applyPrerenderCacheLifeHeader } from "./prerender-cache-life-header.js";
@@ -290,6 +295,18 @@ async function runWithPrerenderWorkUnitOwner(
       inputReadyListeners.push(resolve);
       if (pendingLookups === 0) checkInputReady();
     });
+  // The build's own page renders validate their static shell. A cacheability
+  // probe only classifies the route.
+  let failStaticShell: (error: Error) => void = () => {};
+  const staticShellFailure = new Promise<{ kind: "static-shell-error"; error: Error }>(
+    (resolve) => {
+      failStaticShell = (error) => resolve({ kind: "static-shell-error", error });
+    },
+  );
+  const staticShellOwner: PrerenderStaticShellOwner | null =
+    process.env.VINEXT_PRERENDER === "1" && !isRouteCacheabilityProbe()
+      ? { render: null, fail: (error) => failStaticShell(error) }
+      : null;
   const store = {
     type: "prerender" as const,
     renderSignal: controller.signal,
@@ -304,7 +321,10 @@ async function runWithPrerenderWorkUnitOwner(
     trackPrerenderCacheLookup,
     prerenderCacheInputReady,
   };
-  const render = workUnitAsyncStorage.run(store, fn);
+  const runRender = () => workUnitAsyncStorage.run(store, fn);
+  const render = staticShellOwner
+    ? runWithPrerenderStaticShellOwner(staticShellOwner, runRender)
+    : runRender();
   // A probe waits for the whole render (see app-page-render.ts), so it stops
   // at its capture deadline: a Suspense child that never settles must not
   // hold it open.
@@ -336,6 +356,7 @@ async function runWithPrerenderWorkUnitOwner(
       bailout,
       unfinishedBody,
       failure,
+      staticShellFailure,
       ...(deadline ? [deadline] : []),
     ]);
     if (result.kind === "deadline" && !failedWith && bailoutSignaled) {
@@ -440,6 +461,19 @@ async function runWithPrerenderWorkUnitOwner(
       return new Response("Internal Server Error", { status: 500, headers });
     }
 
+    if (result.kind === "static-shell-error") {
+      // Like Next.js's build, the route's error is logged and fails the build.
+      void render.then((response) => response.body?.cancel()).catch(() => {});
+      console.error(result.error.message);
+      return new Response(null, {
+        status: 500,
+        headers: {
+          "Cache-Control": NO_STORE_CACHE_CONTROL,
+          [VINEXT_PRERENDER_RENDER_ERROR_HEADER]: "1",
+        },
+      });
+    }
+
     onBailoutWon?.(true);
     // The suspended render is deliberately abandoned. It must remain pending
     // so user try/catch blocks cannot execute a probe-only fallback. If another
@@ -454,6 +488,10 @@ async function runWithPrerenderWorkUnitOwner(
     }
     return new Response(null, { headers });
   } finally {
+    if (staticShellOwner) disposePrerenderStaticShellOwner(staticShellOwner);
+    // Settle the race's losing branch so it doesn't keep this request's async
+    // context reachable (see runWithConnectionProbe in shims/headers.ts).
+    failStaticShell(new Error("The prerender already answered."));
     if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
     controller.abort();
   }

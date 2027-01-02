@@ -1,3 +1,7 @@
+// A blocking route: with cacheComponents, the build requires a static shell
+// unless the route opts out.
+export const instant = false;
+
 let sequence = 0;
 
 export default async function DirectNoStorePage() {

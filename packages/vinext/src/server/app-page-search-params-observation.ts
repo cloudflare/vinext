@@ -9,6 +9,10 @@ import {
   type ThenableParams,
   type ThenableParamsObserver,
 } from "vinext/shims/thenable-params";
+import {
+  isInPrerenderStaticShellRender,
+  suspendForPrerenderStaticShell,
+} from "vinext/shims/prerender-static-shell";
 import type { AppPageSearchParams } from "./app-page-head.js";
 import { searchParamsToRecord } from "../utils/query.js";
 
@@ -48,7 +52,38 @@ export function createAppPageMetadataSearchParamsObserver(
 export function makeObservedAppPageSearchParamsThenable(
   pageSearchParams: AppPageSearchParams,
 ): ThenableParams<AppPageSearchParams> {
-  return makeThenableParams(pageSearchParams, createAppPageSearchParamsObserver());
+  const observed = makeThenableParams(pageSearchParams, createAppPageSearchParamsObserver());
+  return isInPrerenderStaticShellRender() ? makeStaticShellSearchParams(observed) : observed;
+}
+
+/**
+ * A page's `searchParams` in a build prerender that validates its static
+ * shell. Like Next.js's `makeHangingSearchParams` for a server page and
+ * `createPrerenderSearchParamsForClientPage` for a client page
+ * (server/request/search-params.ts), awaiting it (`then`, `catch` or
+ * `finally`, which `await` and `use()` reach) suspends the page at a hole, so
+ * reading the query outside `<Suspense>` leaves the route without a static
+ * shell. A page that never awaits it keeps its shell. Once the render stops
+ * validating, the query reads as before.
+ */
+function makeStaticShellSearchParams(
+  observed: ThenableParams<AppPageSearchParams>,
+): ThenableParams<AppPageSearchParams> {
+  return new Proxy(observed, {
+    get(target, prop, receiver) {
+      if (prop !== "then" && prop !== "catch" && prop !== "finally") {
+        return Reflect.get(target, prop, receiver);
+      }
+      return (...args: unknown[]) => {
+        markAppPageSearchParamsAccess();
+        const hole = suspendForPrerenderStaticShell<AppPageSearchParams>("`searchParams`");
+        const source: Promise<AppPageSearchParams> = hole ?? target;
+        const method: unknown = Reflect.get(source, prop, source);
+        if (typeof method !== "function") return method;
+        return Reflect.apply(method, source, args);
+      };
+    },
+  });
 }
 
 /**
@@ -98,7 +133,10 @@ function makeClientPageSsrSearchParamsThenableFromRecord(
   pageSearchParams: AppPageSearchParams,
   options: ClientPageSsrSearchParamsOptions,
 ): ThenableParams<AppPageSearchParams> {
-  return options.isForceStatic !== true && options.isPprFallbackShell !== true
-    ? makeObservedAppPageSearchParamsThenable(pageSearchParams)
-    : makeThenableParams(pageSearchParams);
+  if (options.isForceStatic === true || options.isPprFallbackShell === true) {
+    return makeThenableParams(pageSearchParams);
+  }
+  // A client page reads its query in the SSR render, which validates its
+  // static shell as the Flight render does (`beginPrerenderStaticShellHtml`).
+  return makeObservedAppPageSearchParamsThenable(pageSearchParams);
 }

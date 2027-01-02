@@ -12,6 +12,7 @@ import type {
 } from "@vinext/types/next/upstream/dist/lib/metadata/types/metadata-interface";
 import { renderMetadataElementsToHtml } from "./metadata-html.js";
 import { makeThenableParams, type ThenableParamsObserver } from "./thenable-params.js";
+import { runOutsidePrerenderStaticShellRender } from "./prerender-static-shell.js";
 import {
   withUseCachePageMarker,
   withUseCacheLayoutMarker,
@@ -50,10 +51,8 @@ export async function resolveModuleViewport(
             params: asyncParams,
             searchParams: makeThenableParams(searchParams, searchParamsObserver),
           });
-    return (await callSegmentResolver(
-      mod.generateViewport as SegmentResolver<ResolvedViewport>,
-      props,
-      parent,
+    return (await runOutsidePrerenderStaticShellRender(async () =>
+      callSegmentResolver(mod.generateViewport as SegmentResolver<ResolvedViewport>, props, parent),
     )) as Viewport | null;
   }
   if (mod.viewport && typeof mod.viewport === "object") {
@@ -858,10 +857,8 @@ export async function resolveModuleMetadata(
             params: asyncParams,
             searchParams: makeThenableParams(searchParams, searchParamsObserver),
           });
-    return (await callSegmentResolver(
-      generateMetadata as SegmentResolver<Metadata>,
-      props,
-      parent,
+    return (await runOutsidePrerenderStaticShellRender(async () =>
+      callSegmentResolver(generateMetadata as SegmentResolver<Metadata>, props, parent),
     )) as Metadata | null;
   }
   if (mod.metadata && typeof mod.metadata === "object") {

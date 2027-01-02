@@ -39,6 +39,7 @@ import { isInsideUnifiedScope, getRequestContext } from "./unified-request-conte
 import { cacheForRequest } from "./cache-for-request.js";
 import { workUnitAsyncStorage, type WorkUnitStore } from "./internal/work-unit-async-storage.js";
 import { makeHangingPromise } from "./internal/make-hanging-promise.js";
+import { trackPrerenderStaticShellTask } from "./prerender-static-shell.js";
 import { isInsideWorkStoreScope } from "./internal/work-store-scope.js";
 import { encodeCacheTag, encodeCacheTags } from "../utils/encode-cache-tag.js";
 import {
@@ -998,7 +999,13 @@ export function unstable_cache<T extends (...args: any[]) => Promise<any>>(
   const tags = encodeCacheTags(options?.tags ?? []);
   const revalidateSeconds = options?.revalidate;
 
-  const cachedFn = async (...args: Parameters<T>) => {
+  // Like Next.js, which holds its prerender's cache signal open for the whole
+  // call (`cacheSignal.beginRead()` / `endRead()`), the build's static shell
+  // validation waits for the call, read or fill, as for a "use cache" fill.
+  const cachedFn = (...args: Parameters<T>) =>
+    trackPrerenderStaticShellTask(() => readOrFillUnstableCache(...args));
+
+  const readOrFillUnstableCache = async (...args: Parameters<T>) => {
     const keyedArgs = JSON.stringify(args);
     const invocationKey = `${fixedKey}${keyedArgs}`;
     addCollectedRequestTags(tags);

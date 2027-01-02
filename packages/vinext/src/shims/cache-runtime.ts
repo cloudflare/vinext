@@ -51,6 +51,10 @@ import {
   runWithDetachedFetchObservations,
 } from "./fetch-cache.js";
 import { getOrCreateAls } from "./internal/als-registry.js";
+import {
+  getStaticPageGenerationTimeoutSeconds,
+  readSecondsDefine,
+} from "./internal/static-page-generation-timeout.js";
 import { isWellKnownProperty } from "./internal/thenable-well-known-properties.js";
 import {
   getCacheScopeRoute,
@@ -92,6 +96,10 @@ import {
 } from "./cacheability-classification.js";
 import { workUnitAsyncStorage } from "./internal/work-unit-async-storage.js";
 import { suppressHangingPromiseAbortRejections } from "./internal/make-hanging-promise.js";
+import {
+  isInPrerenderStaticShellRender,
+  trackPrerenderStaticShellTask,
+} from "./prerender-static-shell.js";
 import type { VinextCacheFunctionInvocation } from "../server/multi-stage.js";
 import { shareIsolatePromise } from "../server/isolate-shared-promise.js";
 import { isInsideWorkStoreScope } from "./internal/work-store-scope.js";
@@ -241,26 +249,6 @@ export class UseCacheTimeoutError extends Error {
   }
 }
 
-// The define holds the resolved config value as a string, which may be
-// `"Infinity"`: like Next.js, any configured number is used as is.
-function readSecondsDefine(value: string | undefined): number | undefined {
-  if (value === undefined || value === "") return undefined;
-  // The plugin writes the resolved config value, which may be NaN, as
-  // Next.js keeps a configured NaN.
-  return Number(value);
-}
-
-function getStaticPageGenerationTimeoutSeconds(): number {
-  try {
-    // Keep this direct reference so Vite's define transform can inline it for
-    // Worker bundles where the process global might not exist at runtime.
-    return readSecondsDefine(process.env.__VINEXT_STATIC_PAGE_GENERATION_TIMEOUT) ?? 60;
-  } catch (error) {
-    if (error instanceof ReferenceError) return 60;
-    throw error;
-  }
-}
-
 function getUseCacheTimeoutSeconds(): number {
   try {
     // Keep this direct reference so Vite's define transform can inline it for
@@ -351,8 +339,11 @@ function prepareUseCacheFillTimeout(
       // Next.js leaves a prerender's code after a dynamic API suspended, so it
       // never runs a fill there. vinext's prerender carries on, and skips the
       // page as dynamic: a fill started once the render turned dynamic is
-      // one Next.js doesn't run, and gets no timeout.
-      if (isRenderDynamicLatched()) return undefined;
+      // one Next.js doesn't run, and gets no timeout. A render that validates
+      // its static shell suspends at each dynamic API as Next.js's does, so a
+      // fill it still runs (after an unawaited `headers()`, say) is one
+      // Next.js runs too, and keeps its timeout: the validation waits for it.
+      if (isRenderDynamicLatched() && !isInPrerenderStaticShellRender()) return undefined;
       route = workUnit.route;
       record = (error) => workUnit.signalPrerenderError?.(error);
       track = workUnit.trackPrerenderCacheRead;
@@ -1427,6 +1418,9 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
     // before the fill settles must still settle it, or later requests for the
     // key would wait on it forever.
     let registeredFillLeader: CacheFillLeader | undefined;
+    // The build's static shell validation waits for the call once its
+    // arguments are encoded.
+    let staticShellInputReady = () => {};
     const lookupAndFill = async (
       inputTimeout: UseCacheInputTimeout | undefined,
     ): Promise<TResult> => {
@@ -1527,6 +1521,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           ),
           isPageInvocation ? pagePropsArgIndex : undefined,
         ));
+      staticShellInputReady();
       // The key is built: from here the fill's own timer bounds the call.
       inputTimeout?.clear();
       if (!replay && layoutPropsArgIndex !== -1) {
@@ -2198,21 +2193,29 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       }
       return generation;
     };
-    return runWithUseCacheFillTimeout(fillTimeout, () =>
-      trackPprFallbackShellCacheTask(() => {
-        const inputTimeout = replay ? undefined : startUseCacheInputTimeout(fillTimeout);
-        const lookup = lookupAndFill(inputTimeout);
-        if (inputTimeout) lookup.then(inputTimeout.clear, inputTimeout.clear);
-        // A failed function has already failed the fill (only the first
-        // settlement counts); any other failure lets joiners run their own lookup.
-        lookup.catch(() => registeredFillLeader?.settle(null));
-        // The call's read of the owning prerender ends when it settles.
-        if (fillTimeout?.track) {
-          const endRead = () => fillTimeout.endRead?.();
-          lookup.then(endRead, endRead);
-        }
-        return lookup;
-      }, cacheVariant),
+    // The build's static shell validation waits for the fill too, from when
+    // its arguments are encoded: an argument that waits on a hole never is.
+    return trackPrerenderStaticShellTask(
+      (inputReady) => {
+        staticShellInputReady = inputReady;
+        return runWithUseCacheFillTimeout(fillTimeout, () =>
+          trackPprFallbackShellCacheTask(() => {
+            const inputTimeout = replay ? undefined : startUseCacheInputTimeout(fillTimeout);
+            const lookup = lookupAndFill(inputTimeout);
+            if (inputTimeout) lookup.then(inputTimeout.clear, inputTimeout.clear);
+            // A failed function has already failed the fill (only the first
+            // settlement counts); any other failure lets joiners run their own lookup.
+            lookup.catch(() => registeredFillLeader?.settle(null));
+            // The call's read of the owning prerender ends when it settles.
+            if (fillTimeout?.track) {
+              const endRead = () => fillTimeout.endRead?.();
+              lookup.then(endRead, endRead);
+            }
+            return lookup;
+          }, cacheVariant),
+        );
+      },
+      { waitsForInput: true },
     );
   };
 
