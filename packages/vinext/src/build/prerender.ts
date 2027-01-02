@@ -2846,11 +2846,20 @@ export async function prerenderApp({
         }
       } else if (notFoundRes.status === 404) {
         const html404 = await notFoundRes.text();
+        const notFoundCacheLife = readPrerenderCacheLifeHeader(notFoundRes.headers);
+        const notFoundRevalidate = notFoundCacheLife?.revalidate ?? false;
+        const notFoundExpire =
+          typeof notFoundRevalidate === "number"
+            ? (notFoundCacheLife?.expire ?? config.expireTime)
+            : undefined;
+        const notFoundStale = resolveClientStaleTimeSeconds(notFoundCacheLife);
         results.push({
           route: "/404",
           status: "rendered",
           outputFiles: emitStatic404Files(outDir, html404, config.trailingSlash),
-          revalidate: false,
+          revalidate: notFoundRevalidate,
+          ...(notFoundExpire !== undefined ? { expire: notFoundExpire } : {}),
+          ...(notFoundStale !== undefined ? { stale: notFoundStale } : {}),
           router: "app",
         });
       }

@@ -1450,6 +1450,7 @@ const __trailingSlash = ${JSON.stringify(ts)};
 // fallback renderer can decide streaming-vs-blocking metadata redirects per
 // request user-agent. The later per-request references still read this const.
 const __htmlLimitedBots = ${JSON.stringify(htmlLimitedBots)};
+const __expireTime = ${JSON.stringify(expireTime)};
 
 ${
   instrumentationPath
@@ -1521,6 +1522,18 @@ function __createFallbackRenderer() {
     fontCrossOrigin: __fontCrossOrigin.crossOrigin,
   },
   makeThenableParams,
+  isrCache: {
+    draftModeSecret: __draftModeSecret,
+    expireSeconds: __expireTime,
+    isrGet: __isrGet,
+    isrHtmlKey() {
+      return __isrHtmlKey("/404");
+    },
+    isrSet: __isrSet,
+    scheduleBackgroundRegeneration(key, renderFn, errorContext) {
+      __triggerBackgroundRegeneration(key, renderFn, errorContext);
+    },
+  },
   sanitizer: __sanitizeErrorForClient,
   rscRenderer: renderToReadableStream,
   getAndClearPendingCookies,
@@ -1605,7 +1618,6 @@ const __configHeaders = ${JSON.stringify(headers)};
 const __runtimeImageConfig = ${JSON.stringify(config?.imageConfig)};
 const __publicFiles = new Set(${JSON.stringify(publicFiles)});
 const __allowedOrigins = ${JSON.stringify(allowedOrigins)};
-const __expireTime = ${JSON.stringify(expireTime)};
 const __clientTraceMetadata = ${JSON.stringify(clientTraceMetadata)};
 const __reactMaxHeadersLength = ${JSON.stringify(reactMaxHeadersLength)};
 // Re-exported for the App Router prod-server to consume at startup —

@@ -56,6 +56,7 @@ function createRenderer(overrides?: {
   appRootSegmentLoaders?: Parameters<typeof createAppFallbackRenderer>[0]["appRootSegmentLoaders"];
   authInterrupts?: boolean;
   hasAppRootLayout?: boolean;
+  isrCache?: Parameters<typeof createAppFallbackRenderer>[0]["isrCache"];
   rscRenderer?: (
     element: React.ReactNode | AppElements,
     options: { onError: (error: unknown, requestInfo: unknown, errorContext: unknown) => unknown },
@@ -101,6 +102,7 @@ function createRenderer(overrides?: {
       appRootSegmentLoaders: overrides?.appRootSegmentLoaders,
       authInterrupts: overrides?.authInterrupts,
       hasAppRootLayout: overrides?.hasAppRootLayout,
+      isrCache: overrides?.isrCache,
       globalNotFoundEnabled:
         overrides?.globalNotFoundEnabled ?? overrides?.globalNotFoundModule != null,
       loadGlobalNotFoundModule:
@@ -1393,6 +1395,166 @@ describe("app fallback renderer route miss with a dynamic segment config", () =>
           globalNotFoundModule: { ...globalNotFound, revalidate: 0 } as TestModule,
         }),
       ).toEqual(leftToRuntime);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  // Ported from Next.js: test/production/segment-config-precedence/segment-config-precedence-global-not-found.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/production/segment-config-precedence/segment-config-precedence-global-not-found.test.ts
+  it("ignores deployment-only exports on global-not-found while preserving revalidate during prerender", async () => {
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    try {
+      const globalNotFound = {
+        default: () => React.createElement("html", null, "global-404"),
+        runtime: "edge",
+        preferredRegion: "sfo1",
+        maxDuration: 67,
+        revalidate: 37,
+      } as TestModule;
+      const { renderer } = createRenderer({
+        rootLayoutModules: [forceDynamicLayout],
+        globalNotFoundModule: globalNotFound,
+      });
+      const response = await renderer.renderNotFound(
+        null,
+        false,
+        new Request("https://example.com/missing"),
+        undefined,
+        undefined,
+        { headers: null, status: null },
+        { isEdgeRuntime: true },
+      );
+
+      expect(response?.status).toBe(404);
+      expect(response?.headers.get("x-edge-runtime")).toBeNull();
+      expect(response?.headers.get(VINEXT_PRERENDER_CACHE_LIFE_HEADER)).toBe(
+        JSON.stringify({ revalidate: 37 }),
+      );
+      expect(await response?.text()).toContain("global-404");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("caches and revalidates global-not-found in production without marking it edge", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    try {
+      let renders = 0;
+      const globalNotFound = {
+        default: () => {
+          renders += 1;
+          return React.createElement("html", null, `render-${renders}`);
+        },
+        runtime: "edge",
+        preferredRegion: "sfo1",
+        maxDuration: 67,
+        revalidate: 37,
+      } as TestModule;
+
+      const store = new Map<
+        string,
+        {
+          value: any;
+          cacheControl: any;
+          tags?: string[];
+          isStale?: boolean;
+        }
+      >();
+      const scheduledRegenerations: Promise<void>[] = [];
+
+      const { renderer } = createRenderer({
+        globalNotFoundModule: globalNotFound,
+        isrCache: {
+          draftModeSecret: "",
+          expireSeconds: 31536000,
+          async isrGet(key) {
+            const entry = store.get(key);
+            if (!entry) return null;
+            return {
+              value: {
+                value: entry.value,
+                cacheControl: entry.cacheControl,
+                lastModified: Date.now(),
+              },
+              isStale: entry.isStale === true,
+            };
+          },
+          isrHtmlKey: () => "app:/404:html",
+          async isrSet(key, data, policy) {
+            store.set(key, {
+              value: data,
+              cacheControl: policy.cacheControl,
+              tags: policy.tags,
+              isStale: false,
+            });
+          },
+          scheduleBackgroundRegeneration(_key, renderFn) {
+            scheduledRegenerations.push(renderFn());
+          },
+        },
+      });
+
+      const first = await renderer.renderNotFound(
+        null,
+        false,
+        new Request("https://example.com/missing-1"),
+        undefined,
+        undefined,
+        { headers: null, status: null },
+        { isEdgeRuntime: true },
+      );
+      expect(first?.status).toBe(404);
+      expect(first?.headers.get("x-edge-runtime")).toBeNull();
+      expect(first?.headers.get("x-nextjs-cache")).toBe("MISS");
+      expect(await first?.text()).toContain("render-1");
+      expect(store.get("app:/404:html")?.cacheControl).toEqual({
+        revalidate: 37,
+        expire: 31536000,
+      });
+
+      const second = await renderer.renderNotFound(
+        null,
+        false,
+        new Request("https://example.com/missing-2"),
+        undefined,
+        undefined,
+        { headers: null, status: null },
+      );
+      expect(second?.status).toBe(404);
+      expect(second?.headers.get("x-edge-runtime")).toBeNull();
+      expect(second?.headers.get("x-nextjs-cache")).toBe("HIT");
+      expect(await second?.text()).toContain("render-1");
+      expect(renders).toBe(1);
+
+      store.get("app:/404:html")!.isStale = true;
+      const stale = await renderer.renderNotFound(
+        null,
+        false,
+        new Request("https://example.com/missing-3"),
+        undefined,
+        undefined,
+        { headers: null, status: null },
+      );
+      expect(stale?.status).toBe(404);
+      expect(stale?.headers.get("x-edge-runtime")).toBeNull();
+      expect(stale?.headers.get("x-nextjs-cache")).toBe("STALE");
+      expect(await stale?.text()).toContain("render-1");
+      expect(scheduledRegenerations).toHaveLength(1);
+      await Promise.all(scheduledRegenerations);
+
+      const revalidated = await renderer.renderNotFound(
+        null,
+        false,
+        new Request("https://example.com/missing-4"),
+        undefined,
+        undefined,
+        { headers: null, status: null },
+      );
+      expect(revalidated?.status).toBe(404);
+      expect(revalidated?.headers.get("x-edge-runtime")).toBeNull();
+      expect(revalidated?.headers.get("x-nextjs-cache")).toBe("HIT");
+      expect(await revalidated?.text()).toContain("render-2");
     } finally {
       vi.unstubAllEnvs();
     }
