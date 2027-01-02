@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { createElement, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 
 // Ported from Next.js's App Router announcer
 // (packages/next/src/client/components/app-router-announcer.tsx).
@@ -32,12 +33,13 @@ function getAnnouncerNode(): HTMLElement {
  * like Next.js keys it on the committed FlightRouterState.
  */
 export function AppRouterAnnouncer({ tree }: { tree: unknown }) {
-  const announcerNode = useRef<HTMLElement | null>(null);
+  const [portalNode, setPortalNode] = useState<HTMLElement | null>(null);
 
   useEffect(() => {
-    announcerNode.current = getAnnouncerNode();
+    const announcer = getAnnouncerNode();
+    // oxlint-disable-next-line react/set-state-in-effect -- the portal host lives outside React's tree and only exists after mount
+    setPortalNode(announcer);
     return () => {
-      announcerNode.current = null;
       const container = document.getElementsByTagName(ANNOUNCER_TYPE)[0];
       if (container?.isConnected) {
         document.body.removeChild(container);
@@ -67,15 +69,9 @@ export function AppRouterAnnouncer({ tree }: { tree: unknown }) {
     previousTitle.current = currentTitle;
   }, [tree]);
 
-  // Next.js portals the announcement into the region as a bare text node.
-  // vinext writes the same text with textContent, so React owns no node there:
-  // browser translation replaces that text node (vercel/next.js#99353), and
-  // React would then update or remove a detached node, leaving the region
-  // stale or throwing on removeChild. textContent replaces whatever the
-  // translation left, and the region's markup stays the same as Next.js's.
-  useEffect(() => {
-    if (announcerNode.current) announcerNode.current.textContent = routeAnnouncement;
-  }, [routeAnnouncement]);
-
-  return null;
+  // Browser translation can replace or reparent the text node. Key the span so
+  // React replaces the element instead of reconciling the translated children.
+  return portalNode && routeAnnouncement
+    ? createPortal(createElement("span", { key: routeAnnouncement }, routeAnnouncement), portalNode)
+    : null;
 }
