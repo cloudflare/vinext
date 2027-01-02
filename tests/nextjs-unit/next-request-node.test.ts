@@ -8,6 +8,10 @@
 import { expect, expectTypeOf, it } from "vite-plus/test";
 import { NextRequest } from "../../packages/vinext/src/shims/server.js";
 
+it("should have 1 required parameter for constructor", () => {
+  expect(NextRequest.length).toBe(1);
+});
+
 it("should allow the 2nd parameter to be undefined", () => {
   const request = new NextRequest("https://vercel.com");
   expectTypeOf(request).toMatchTypeOf<NextRequest>();

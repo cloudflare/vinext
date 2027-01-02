@@ -207,7 +207,7 @@ export class NextRequest extends Request {
   private _url: string;
   private _cookies: RequestCookies;
 
-  constructor(input: URL | RequestInfo, init?: RequestInit) {
+  constructor(input: URL | RequestInfo, init: RequestInit = {}) {
     // Match Next.js: reject relative URLs with the canonical error before any
     // fallback URL parsing kicks in. Next.js calls `validateURL(url)` at the
     // top of its NextRequest constructor; we mirror that here so middleware
@@ -218,7 +218,7 @@ export class NextRequest extends Request {
     validateURL(rawUrl);
     // Strip nextConfig and requestHost before passing to super() — they're
     // vinext-internal, not valid RequestInit properties.
-    const { nextConfig: _nextConfig, requestHost, ...plainInit } = init ?? {};
+    const { nextConfig: _nextConfig, requestHost, ...plainInit } = init;
     // Node's Request rejects a body without `duplex: 'half'`. Next.js sets it
     // outside the edge runtime, which is every vinext server; a Request passed
     // as input or init already carries its own.
