@@ -828,6 +828,44 @@ describe("pages api route", () => {
     });
   });
 
+  // NextURL reports a loopback host as `localhost`; the host the request was
+  // made to still picks the i18n domain, as its Host header does on Next.js:
+  // packages/next/src/server/web/spec-extension/request.ts
+  it("picks a loopback i18n domain for an edge API request", async () => {
+    const response = await handlePagesApiRoute({
+      match: createMatch(
+        (request: Request) => {
+          const { nextUrl } = request as Request & {
+            nextUrl: { hostname: string; locale: string; domainLocale?: { domain: string } };
+          };
+          return Response.json({
+            hostname: nextUrl.hostname,
+            locale: nextUrl.locale,
+            domain: nextUrl.domainLocale?.domain,
+          });
+        },
+        {},
+        { runtime: "edge" },
+      ),
+      nextConfig: {
+        basePath: "",
+        i18n: {
+          defaultLocale: "en",
+          locales: ["en", "fr"],
+          domains: [{ domain: "127.0.0.1", defaultLocale: "fr" }],
+        },
+      },
+      request: new Request("http://127.0.0.1:39063/api/hello"),
+      url: "/api/hello",
+    });
+
+    await expect(response.json()).resolves.toEqual({
+      hostname: "localhost",
+      locale: "fr",
+      domain: "127.0.0.1",
+    });
+  });
+
   it("preserves edge API request properties when applying the resolved URL", async () => {
     const request = new Request("https://example.com/api/edge-search-params?a=b", {
       body: "payload",

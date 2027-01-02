@@ -34,6 +34,7 @@ import { getAfterPhaseRequestApiError } from "./internal/headers-state.js";
 import { trackPromiseUse } from "./internal/track-promise-use.js";
 import { assertSafeNavigationUrl } from "./url-safety.js";
 import { hasBasePath, removeTrailingSlash, stripBasePath } from "../utils/base-path.js";
+import { parseLocalhostURL } from "../utils/localhost-url.js";
 import { trustProxy } from "../server/proxy-trust.js";
 
 /** @deprecated Import ImageResponse from `next/og` instead. */
@@ -266,10 +267,15 @@ export class NextRequest extends Request {
           })),
         }
       : undefined;
+    // Next.js hands NextURL the Host header the request was constructed with,
+    // which decides the i18n domain locale (`initializeNextUrl` in
+    // packages/next/src/server/web/spec-extension/request.ts). vinext's own
+    // callers pass the requested host instead.
+    const hostHeader = requestHost ?? this.headers.get("host") ?? undefined;
     const urlConfig: NextURLConfig | undefined = _nextConfig
       ? {
           basePath: _nextConfig.basePath,
-          headers: requestHost === undefined ? undefined : { host: requestHost },
+          headers: hostHeader === undefined ? undefined : { host: hostHeader },
           nextConfig: {
             i18n,
             trailingSlash: _nextConfig.trailingSlash,
@@ -537,7 +543,7 @@ export class NextURL {
   private _dataPathLocale: string | undefined;
 
   constructor(input: string | URL, base?: string | URL, config?: NextURLConfig) {
-    this._url = new URL(input.toString(), base);
+    this._url = parseLocalhostURL(input, base);
     this._headers = config?.headers;
     this._configBasePath = config?.basePath ?? "";
     this._basePath = this._configBasePath;
@@ -720,7 +726,7 @@ export class NextURL {
     return href.slice(0, baseEnd) + formatted + search + hash;
   }
   set href(value: string) {
-    this._url.href = value;
+    this._url = parseLocalhostURL(value);
     this._analyzeTrailingSlash();
     this._stripBasePath();
     this._parseBuildId();

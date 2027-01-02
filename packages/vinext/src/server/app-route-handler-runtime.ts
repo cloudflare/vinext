@@ -439,10 +439,12 @@ export function createTrackedAppRouteRequest(
         if (isHostDerivedNextUrlProperty(prop)) {
           // Next.js allows these reads and stores its localhost:3000 build
           // values, so answer from the same static URL instead of the
-          // visitor's host.
+          // visitor's host. It is built without the requested host, which
+          // would otherwise still pick the visitor's i18n domain.
           if (staticNextUrl === null) {
-            staticNextUrl = target.clone();
-            staticNextUrl.href = cleanStaticUrl(target.href);
+            staticNextUrl = new NextRequest(cleanStaticUrl(target.href), {
+              nextConfig: nextConfig ?? undefined,
+            }).nextUrl;
           }
           return Reflect.get(staticNextUrl, prop, staticNextUrl);
         }
@@ -494,6 +496,7 @@ export function createTrackedAppRouteRequest(
           ? requestWithOverrides
           : new NextRequest(requestWithOverrides, {
               nextConfig: nextConfig ?? undefined,
+              requestHost: new URL(requestWithOverrides.url).host,
               signal,
             });
     if (options.signal) retainWhileSignalLives(options.signal, nextRequest);

@@ -205,6 +205,7 @@ export function __ensureInstrumentation(ctx) {
     module: middlewareModule,
     request,
     restoreLocaleRootTrailingSlash: options?.restoreLocaleRootTrailingSlash === true,
+    skipProxyUrlNormalize: vinextConfig.skipProxyUrlNormalize,
     skipTrailingSlashRedirect: vinextConfig.skipTrailingSlashRedirect,
     trailingSlash: vinextConfig.trailingSlash,
   });
@@ -547,6 +548,7 @@ export async function runMiddleware(request, ctx, options) {
     module: middlewareModule,
     request,
     restoreLocaleRootTrailingSlash: options?.restoreLocaleRootTrailingSlash === true,
+    skipProxyUrlNormalize: vinextConfig.skipProxyUrlNormalize,
     skipTrailingSlashRedirect: vinextConfig.skipTrailingSlashRedirect,
     trailingSlash: vinextConfig.trailingSlash,
   });

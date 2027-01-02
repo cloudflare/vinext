@@ -288,6 +288,7 @@ function createHandler(overrides: Partial<TestHandlerOptions> = {}) {
               i18nConfig: overrides.i18nConfig ?? null,
               isProxy: overrides.isMiddlewareProxy ?? false,
               module: overrides.middlewareModule!,
+              skipProxyUrlNormalize: overrides.skipProxyUrlNormalize,
               skipTrailingSlashRedirect: overrides.skipTrailingSlashRedirect,
               trailingSlash: overrides.trailingSlash ?? false,
             })
@@ -1258,6 +1259,32 @@ describe("createAppRscHandler", () => {
     const local = await handler(new Request("https://example.test/docs/about"), null);
     expect(local.headers.get("X-Vinext-Cache")).toBeNull();
     if (externalRewrite) expect(local.headers.get("CF-Cache-Status")).toBe("HIT");
+  });
+
+  // With `skipProxyUrlNormalize`, Next.js's adapter leaves a middleware
+  // redirect's Location as set, and its router relativizes it against the raw
+  // request origin (`getRelativeURL(value, initUrl)` in
+  // packages/next/src/server/lib/router-utils/resolve-routes.ts).
+  it("relativizes a middleware redirect against the raw origin under skipProxyUrlNormalize", async () => {
+    const redirectTo = (target: string) =>
+      createHandler({
+        middlewareModule: {
+          default: (request: Request) =>
+            Response.redirect(new URL(target, request.url).toString(), 307),
+        },
+        skipProxyUrlNormalize: true,
+        trailingSlash: true,
+      })(new Request("http://127.0.0.1:39063/docs/about/"), null);
+
+    const sameOrigin = await redirectTo("/docs/elsewhere");
+    expect(sameOrigin.status).toBe(307);
+    expect(sameOrigin.headers.get("Location")).toBe("/docs/elsewhere");
+
+    const otherLoopback = await redirectTo("http://127.0.0.2:39063/docs/elsewhere");
+    expect(otherLoopback.headers.get("Location")).toBe("http://127.0.0.2:39063/docs/elsewhere");
+
+    const localhost = await redirectTo("http://localhost:39063/docs/elsewhere");
+    expect(localhost.headers.get("Location")).toBe("http://localhost:39063/docs/elsewhere");
   });
 
   // Issue #4705: a next.config redirect also answers in the request stage.

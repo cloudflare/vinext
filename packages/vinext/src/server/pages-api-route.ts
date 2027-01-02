@@ -201,10 +201,12 @@ async function _handlePagesApiRoute(options: HandlePagesApiRouteOptions): Promis
       // Next.js wraps the incoming Request in a NextRequest before invoking
       // edge API handlers, so handlers can use `req.nextUrl.searchParams`,
       // `req.cookies`, etc. (Cf. NextRequestHint in next/src/server/web/adapter.ts.)
+      const edgeRequest = createEdgeApiRequest(options.request, options.url, params);
       const nextRequest = new NextRequest(
-        createEdgeApiRequest(options.request, options.url, params),
+        edgeRequest,
         options.nextConfig
           ? {
+              requestHost: new URL(edgeRequest.url).host,
               nextConfig: {
                 basePath: options.nextConfig.basePath,
                 i18n: options.nextConfig.i18n ?? undefined,

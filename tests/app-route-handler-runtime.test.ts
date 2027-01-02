@@ -249,6 +249,23 @@ describe("app route handler runtime helpers", () => {
     expect(tracked.request.url).toBe("https://example.com/base/fr/demo?ping=from-url");
   });
 
+  // NextURL reports a loopback host as `localhost`; the host the request was
+  // made to still picks the i18n domain, as its Host header does on Next.js.
+  it("picks a loopback i18n domain for a route handler request", () => {
+    const tracked = createTrackedAppRouteRequest(new Request("http://127.0.0.1:39063/demo"), {
+      basePath: "",
+      i18n: {
+        locales: ["en", "fr"],
+        defaultLocale: "en",
+        domains: [{ domain: "127.0.0.1", defaultLocale: "fr" }],
+      },
+    });
+
+    expect(tracked.request.nextUrl.hostname).toBe("localhost");
+    expect(tracked.request.nextUrl.domainLocale?.domain).toBe("127.0.0.1");
+    expect(tracked.request.nextUrl.defaultLocale).toBe("fr");
+  });
+
   it("transfers the request body when re-adding basePath instead of teeing it", async () => {
     const request = new Request("https://example.com/demo", {
       body: JSON.stringify({ ok: true }),
