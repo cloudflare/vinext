@@ -2039,9 +2039,9 @@ describe("App Router integration", () => {
     }
   });
 
-  it("passes archives, assets, bookmarks and facebook admins to generateMetadata's parent as arrays", async () => {
+  it("passes assets, facebook admins and app links to generateMetadata's parent as arrays", async () => {
     // Next.js resolves them as it accumulates (resolveAsArrayOrUndefined,
-    // resolveFacebook in resolve-metadata.ts); the layout sets single strings.
+    // resolveFacebook, resolveAppLinks); the layout sets single values.
     const res = await fetch(`${baseUrl}/metadata-extra-fields/parent`);
     expect(res.status).toBe(200);
 
@@ -2053,6 +2053,8 @@ describe("App Router integration", () => {
       '<meta name="parent-assets" content="https://example.com/layout-assets"',
     );
     expect(html).toContain('<meta name="parent-facebook-admins" content="100"');
+    expect(html).toContain('<meta name="parent-ios-links" content="https://example.com/ios"');
+    expect(html).toContain('<meta property="al:ios:app_store_id" content="123"');
     expect(html).toContain('<link rel="assets" href="https://example.com/layout-assets"');
     expect(html).toContain('<meta property="fb:admins" content="100"');
   });
