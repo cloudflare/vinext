@@ -3,7 +3,16 @@
 /// <reference types="react/canary" />
 /// <reference types="react-dom/canary" />
 
-import * as React from "react";
+import {
+  createContext,
+  Fragment,
+  useContext,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type FragmentInstance,
+  type ReactNode,
+} from "react";
 import {
   consumeAppRouterScrollIntent,
   getPendingAppRouterScrollIntent,
@@ -13,7 +22,7 @@ import {
 import { disableSmoothScrollDuringRouteTransition } from "./disable-smooth-scroll.js";
 import { decodeHashFragment, getHashFragmentDomNode } from "./hash-scroll.js";
 
-const AppRouterScrollCommitContext = React.createContext<number | null>(null);
+const AppRouterScrollCommitContext = createContext<number | null>(null);
 
 // Ported from Next.js (InnerScrollHandler and its helpers):
 // packages/next/src/client/components/layout-router.tsx
@@ -60,7 +69,7 @@ function getScrollPaddingTopInPixels(htmlElement: HTMLElement, viewportHeight: n
  * content has client rects.
  */
 function getScrollTargetState(
-  instance: React.FragmentInstance,
+  instance: FragmentInstance,
   viewportHeight: number,
   getScrollPaddingTop: () => number,
 ): ScrollTargetState {
@@ -82,7 +91,7 @@ function getScrollTargetState(
 }
 
 function handlePotentialScroll(
-  instance: React.FragmentInstance | null,
+  instance: FragmentInstance | null,
   commitId: number | null,
   isLeaf: boolean,
 ): void {
@@ -177,22 +186,22 @@ type AppRouterScrollLeafRegistry = {
   schedulePotentialScroll: () => void;
 };
 
-const AppRouterScrollLeafContext = React.createContext<AppRouterScrollLeafRegistry | null>(null);
+const AppRouterScrollLeafContext = createContext<AppRouterScrollLeafRegistry | null>(null);
 
 function AppRouterScrollTargetInner({
   children,
   commitId,
   wrapsLeafLoadingBoundary,
 }: {
-  children: React.ReactNode;
+  children: ReactNode;
   commitId: number | null;
   wrapsLeafLoadingBoundary: boolean;
 }) {
-  const childrenRef = React.useRef<React.FragmentInstance>(null);
-  const scheduledRef = React.useRef<object | null>(null);
-  const propsRef = React.useRef({ commitId, wrapsLeafLoadingBoundary });
+  const childrenRef = useRef<FragmentInstance>(null);
+  const scheduledRef = useRef<object | null>(null);
+  const propsRef = useRef({ commitId, wrapsLeafLoadingBoundary });
 
-  const [leafRegistry] = React.useState<AppRouterScrollLeafRegistry>(() => {
+  const [leafRegistry] = useState<AppRouterScrollLeafRegistry>(() => {
     let mountedLeaves = 0;
     const registry: AppRouterScrollLeafRegistry = {
       mountLeaf: () => {
@@ -226,12 +235,12 @@ function AppRouterScrollTargetInner({
   });
 
   // Runs on every commit, like Next.js.
-  React.useLayoutEffect(() => {
+  useLayoutEffect(() => {
     propsRef.current = { commitId, wrapsLeafLoadingBoundary };
     leafRegistry.schedulePotentialScroll();
   });
 
-  React.useLayoutEffect(
+  useLayoutEffect(
     () => () => {
       scheduledRef.current = null;
     },
@@ -240,7 +249,7 @@ function AppRouterScrollTargetInner({
 
   return (
     <AppRouterScrollLeafContext.Provider value={leafRegistry}>
-      <React.Fragment ref={childrenRef}>{children}</React.Fragment>
+      <Fragment ref={childrenRef}>{children}</Fragment>
     </AppRouterScrollLeafContext.Provider>
   );
 }
@@ -250,10 +259,10 @@ function AppRouterScrollTargetInner({
  * mounts, it runs the scroll target's handler again, as Next.js' leaf scroll
  * handler does when it mounts, so a pending hash target can be scrolled to.
  */
-export function AppRouterScrollLeaf({ children }: { children?: React.ReactNode }) {
-  const leafRegistry = React.useContext(AppRouterScrollLeafContext);
+export function AppRouterScrollLeaf({ children }: { children?: ReactNode }) {
+  const leafRegistry = useContext(AppRouterScrollLeafContext);
 
-  React.useLayoutEffect(() => leafRegistry?.mountLeaf(), [leafRegistry]);
+  useLayoutEffect(() => leafRegistry?.mountLeaf(), [leafRegistry]);
 
   return <>{children}</>;
 }
@@ -262,7 +271,7 @@ export function AppRouterScrollCommitProvider({
   children,
   commitId,
 }: {
-  children?: React.ReactNode;
+  children?: ReactNode;
   commitId: number | null;
 }) {
   return (
@@ -277,17 +286,17 @@ export function AppRouterScrollCommitProvider({
  * changes each time a navigation commits. Null outside the App Router's tree.
  */
 export function useAppRouterCommitId(): number | null {
-  return React.useContext(AppRouterScrollCommitContext);
+  return useContext(AppRouterScrollCommitContext);
 }
 
 export function AppRouterScrollTarget({
   children,
   wrapsLeafLoadingBoundary = false,
 }: {
-  children: React.ReactNode;
+  children: ReactNode;
   wrapsLeafLoadingBoundary?: boolean;
 }) {
-  const commitId = React.useContext(AppRouterScrollCommitContext);
+  const commitId = useContext(AppRouterScrollCommitContext);
   return (
     <AppRouterScrollTargetInner
       commitId={commitId}

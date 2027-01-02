@@ -5,11 +5,11 @@
  * Rendered when `unauthorized()` is called and no `app/unauthorized.tsx`
  * boundary catches it.
  */
-import React from "react";
+import { createElement, type ReactElement } from "react";
 import { HTTPAccessErrorFallback } from "./http-access-error-fallback.js";
 
-export default function DefaultUnauthorized(): React.ReactElement {
-  return React.createElement(HTTPAccessErrorFallback, {
+export default function DefaultUnauthorized(): ReactElement {
+  return createElement(HTTPAccessErrorFallback, {
     status: 401,
     message: "You're not authorized to access this page.",
   });

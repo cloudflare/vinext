@@ -8,7 +8,7 @@
  * query. Kept in sync with the upstream component's structure so HTML
  * snapshot diffs between Next.js and vinext stay minimal.
  */
-import React from "react";
+import { createElement, Fragment, type CSSProperties, type ReactElement } from "react";
 
 const styles = {
   error: {
@@ -39,7 +39,7 @@ const styles = {
     lineHeight: "49px",
     margin: 0,
   },
-} satisfies Record<string, React.CSSProperties>;
+} satisfies Record<string, CSSProperties>;
 
 export function HTTPAccessErrorFallback({
   status,
@@ -47,24 +47,24 @@ export function HTTPAccessErrorFallback({
 }: {
   status: number;
   message: string;
-}): React.ReactElement {
-  return React.createElement(
-    React.Fragment,
+}): ReactElement {
+  return createElement(
+    Fragment,
     null,
-    React.createElement("title", null, `${status}: ${message}`),
-    React.createElement(
+    createElement("title", null, `${status}: ${message}`),
+    createElement(
       "div",
       { style: styles.error },
-      React.createElement(
+      createElement(
         "div",
         null,
-        React.createElement("style", {
+        createElement("style", {
           dangerouslySetInnerHTML: {
             __html:
               "body{color:#000;background:#fff;margin:0}.next-error-h1{border-right:1px solid rgba(0,0,0,.3)}@media (prefers-color-scheme:dark){body{color:#fff;background:#000}.next-error-h1{border-right:1px solid rgba(255,255,255,.3)}}",
           },
         }),
-        React.createElement(
+        createElement(
           "h1",
           {
             className: "next-error-h1",
@@ -72,10 +72,10 @@ export function HTTPAccessErrorFallback({
           },
           status,
         ),
-        React.createElement(
+        createElement(
           "div",
           { style: styles.desc },
-          React.createElement("h2", { style: styles.h2 }, message),
+          createElement("h2", { style: styles.h2 }, message),
         ),
       ),
     ),

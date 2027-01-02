@@ -1,4 +1,4 @@
-import React from "react";
+import { createContext, useContext } from "react";
 
 /**
  * A `<Script strategy="beforeInteractive">` captured during SSR.
@@ -39,9 +39,10 @@ export type BeforeInteractiveInlineScript = {
 
 export type RegisterBeforeInteractiveInlineScript = (script: BeforeInteractiveInlineScript) => void;
 
-export const BeforeInteractiveContext =
-  React.createContext<RegisterBeforeInteractiveInlineScript | null>(null);
+export const BeforeInteractiveContext = createContext<RegisterBeforeInteractiveInlineScript | null>(
+  null,
+);
 
 export function useBeforeInteractiveRegister(): RegisterBeforeInteractiveInlineScript | null {
-  return React.useContext(BeforeInteractiveContext);
+  return useContext(BeforeInteractiveContext);
 }

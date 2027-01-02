@@ -13,7 +13,7 @@
  * App Router navigations.
  */
 
-import * as React from "react";
+import { startTransition } from "react";
 import { addNavigationTransitionTypes } from "./internal/navigation-transition-types.js";
 import {
   __basePath,
@@ -2507,7 +2507,7 @@ const _appRouter: AppRouterInstance = {
     notifyAppNavigationStart(href);
     const releaseNavigation = trackScheduledAppRouterNavigation();
     try {
-      React.startTransition(() => {
+      startTransition(() => {
         // Next.js adds the types inside the navigation's transition.
         addNavigationTransitionTypes(options?.transitionTypes);
         void navigateClientSide(
@@ -2531,7 +2531,7 @@ const _appRouter: AppRouterInstance = {
     notifyAppNavigationStart(href);
     const releaseNavigation = trackScheduledAppRouterNavigation();
     try {
-      React.startTransition(() => {
+      startTransition(() => {
         addNavigationTransitionTypes(options?.transitionTypes);
         void navigateClientSide(
           href,
@@ -2581,7 +2581,7 @@ const _appRouter: AppRouterInstance = {
         pingVisibleLinksOnceNavigationsSettle,
       );
     };
-    React.startTransition(navigate);
+    startTransition(navigate);
   },
   prefetch(href: string, options?: PrefetchOptions): void {
     assertSafeNavigationUrl(href);
@@ -2897,7 +2897,7 @@ if (process.env.__NEXT_GESTURE_TRANSITION) {
     // Track the scheduled navigation like push/replace so a `refresh()` issued
     // in the same task skips its redundant re-fetch (see
     // hasScheduledAppRouterNavigation() in refresh()). Unlike push/replace
-    // there is no synchronous React.startTransition dispatch here that could
+    // there is no synchronous startTransition dispatch here that could
     // throw, so no try/catch unwind is needed. The un-awaited
     // `void navigateClientSide(...)` deliberately matches push/replace's
     // fire-and-forget shape (their try/catch only covers the synchronous

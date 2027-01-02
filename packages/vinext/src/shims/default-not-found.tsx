@@ -10,11 +10,11 @@
  * (`test/e2e/app-dir/prefetching-not-found/prefetching-not-found.test.ts`,
  * `test/e2e/basepath/error-pages.test.ts`).
  */
-import React from "react";
+import { createElement, type ReactElement } from "react";
 import { HTTPAccessErrorFallback } from "./http-access-error-fallback.js";
 
-export default function DefaultNotFound(): React.ReactElement {
-  return React.createElement(HTTPAccessErrorFallback, {
+export default function DefaultNotFound(): ReactElement {
+  return createElement(HTTPAccessErrorFallback, {
     status: 404,
     message: "This page could not be found.",
   });
