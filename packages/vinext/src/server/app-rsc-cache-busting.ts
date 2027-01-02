@@ -548,10 +548,15 @@ export async function resolveInvalidRscCacheBustingRequest(
   }
 
   setRscCacheBustingSearchParam(url, expectedHash);
+  // Next.js sends this redirect with only a Location header. Without a cache
+  // policy, Chromium keeps it and can replay it for a later document load of
+  // the same URL (Back after a plain link), leaving `?_rsc=` in the address
+  // bar. `no-store` keeps browsers and shared caches from storing it.
   return new Response(null, {
     status: 307,
     headers: {
       Location: formatRscRequestPath(url),
+      "Cache-Control": "no-store",
     },
   });
 }
