@@ -476,6 +476,11 @@ describe("apiRouter - route discovery", () => {
 
 const APP_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-basic/app");
 
+// Some apps below have a slot with no page for a route and no default.tsx.
+// Next.js strict route matching (the default) omits such a route, so the tests
+// that check slot discovery on it build the graph with loose matching.
+const LOOSE_ROUTE_MATCHING = { strictRouteMatching: false };
+
 describe("appRouter - route discovery", () => {
   it("discovers page routes from the app directory", async () => {
     const routes = await appRouter(APP_FIXTURE_DIR);
@@ -887,7 +892,7 @@ describe("appRouter - route discovery", () => {
       await writeFile(path.join(appDir, "inbox", "@modal", "profile", "page.tsx"), EMPTY_PAGE);
 
       invalidateAppRouteCache();
-      const routes = await appRouter(appDir);
+      const routes = await appRouter(appDir, undefined, undefined, LOOSE_ROUTE_MATCHING);
       const patterns = routes.map((route) => route.pattern);
 
       expect(patterns).toContain("/inbox");
@@ -944,7 +949,7 @@ describe("appRouter - route discovery", () => {
       );
 
       invalidateAppRouteCache();
-      const routes = await appRouter(appDir);
+      const routes = await appRouter(appDir, undefined, undefined, LOOSE_ROUTE_MATCHING);
       const feedRoute = routes.find((route) => route.pattern === "/feed");
 
       expect(feedRoute).toBeDefined();
@@ -968,7 +973,7 @@ describe("appRouter - route discovery", () => {
       );
 
       invalidateAppRouteCache();
-      const routes = await appRouter(appDir);
+      const routes = await appRouter(appDir, undefined, undefined, LOOSE_ROUTE_MATCHING);
       const feedRoute = routes.find((route) => route.pattern === "/feed");
 
       expect(feedRoute).toBeDefined();
@@ -992,7 +997,7 @@ describe("appRouter - route discovery", () => {
       );
 
       invalidateAppRouteCache();
-      const routes = await appRouter(appDir);
+      const routes = await appRouter(appDir, undefined, undefined, LOOSE_ROUTE_MATCHING);
       const feedRoute = routes.find((route) => route.pattern === "/feed");
 
       expect(feedRoute).toBeDefined();
@@ -1083,7 +1088,7 @@ describe("appRouter - route discovery", () => {
       );
 
       invalidateAppRouteCache();
-      const routes = await appRouter(appDir);
+      const routes = await appRouter(appDir, undefined, undefined, LOOSE_ROUTE_MATCHING);
       const shopRoute = routes.find((route) => route.pattern === "/shop");
       expect(shopRoute).toBeDefined();
 
@@ -1115,7 +1120,7 @@ describe("appRouter - route discovery", () => {
       await writeFile(path.join(appDir, "target", "page.tsx"), EMPTY_PAGE);
 
       invalidateAppRouteCache();
-      const routes = await appRouter(appDir);
+      const routes = await appRouter(appDir, undefined, undefined, LOOSE_ROUTE_MATCHING);
       const bRoute = routes.find((r) => r.pattern === "/a/b");
       expect(bRoute).toBeDefined();
 
@@ -1145,7 +1150,7 @@ describe("appRouter - route discovery", () => {
       await writeFile(path.join(appDir, "shop", "cart", "page.tsx"), EMPTY_PAGE);
 
       invalidateAppRouteCache();
-      const routes = await appRouter(appDir);
+      const routes = await appRouter(appDir, undefined, undefined, LOOSE_ROUTE_MATCHING);
       const productsRoute = routes.find((r) => r.pattern === "/shop/products");
       expect(productsRoute).toBeDefined();
 
@@ -1173,7 +1178,7 @@ describe("appRouter - route discovery", () => {
       await writeFile(path.join(appDir, "target", "page.tsx"), EMPTY_PAGE);
 
       invalidateAppRouteCache();
-      const routes = await appRouter(appDir);
+      const routes = await appRouter(appDir, undefined, undefined, LOOSE_ROUTE_MATCHING);
       const bRoute = routes.find((r) => r.pattern === "/a/b");
       expect(bRoute).toBeDefined();
 

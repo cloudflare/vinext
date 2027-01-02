@@ -1007,13 +1007,76 @@ function createRouteManifestGraphVersion(segmentGraph: StaticSegmentGraph): Grap
   return `graph:${createHash("sha256").update(JSON.stringify(stableShape)).digest("hex")}`;
 }
 
+export type AppRouteGraphOptions = {
+  /**
+   * Next.js strict route matching: omit route matchers that can't construct a
+   * complete parallel route tree. On by default, as in Next.js; off with
+   * `deprecated.looseRouteMatching` (see `ResolvedNextConfig`).
+   */
+  strictRouteMatching?: boolean;
+};
+
+/**
+ * Page files strict route matching leaves outside every complete matcher, and
+ * the matchers whose slots can't render the same URLs. Next.js reports these
+ * as `UnmatchedAppPagesError` and `IncompatibleParallelRouteSlotsError`
+ * (routing/route-matching-errors.ts). Empty with loose route matching.
+ */
+export type AppRouteMatchingIssues = {
+  /** Absolute page file paths, sorted by app path. */
+  unmatchedAppPages: string[];
+  incompatibleParallelRouteSlots: Array<{
+    /** Absolute path of the layout that owns the slots. */
+    layoutFile: string;
+    /** The matcher, as Next.js names it (`/literal-dynamic/[id]`). */
+    route: string;
+    /** Slots with neither a page nor a default for it, sorted. */
+    missingSlots: string[];
+  }>;
+};
+
+export type BuiltAppRouteGraph = {
+  routes: AppRouteGraphRoute[];
+  routeManifest: RouteManifest;
+  routeMatchingIssues: AppRouteMatchingIssues;
+};
+
+/**
+ * The filesystem scan behind a route graph, before strict route matching.
+ * One scan serves both matching modes (`finishAppRouteGraph`), so typegen's
+ * loose graph and the plugin's strict one don't scan app/ twice.
+ */
+export type AppRouteScan = {
+  readonly appDir: string;
+  /** The per-scan matcher clone that keys this scan's probe memo. */
+  readonly matcher: ValidFileMatcher;
+  /** Routes in discovery order. Never mutated after the scan. */
+  readonly routes: readonly AppRouteGraphRoute[];
+  readonly ghostParentRoutes: readonly AppRouteGraphRoute[];
+  /** Page app paths outside @slot folders (`blog/page`). */
+  readonly allAppPaths: ReadonlySet<string>;
+  /** Absolute page and default files by app path. */
+  readonly appPathFiles: ReadonlyMap<string, string>;
+};
+
 /**
  * Build the App Router route graph by scanning `appDir`.
  */
 export async function buildAppRouteGraph(
   appDir: string,
   matcher: ValidFileMatcher,
-): Promise<{ routes: AppRouteGraphRoute[]; routeManifest: RouteManifest }> {
+  options: AppRouteGraphOptions = {},
+): Promise<BuiltAppRouteGraph> {
+  return finishAppRouteGraph(await scanAppRouteGraph(appDir, matcher), options);
+}
+
+/**
+ * Scan `appDir` for the routes of the App Router route graph.
+ */
+export async function scanAppRouteGraph(
+  appDir: string,
+  matcher: ValidFileMatcher,
+): Promise<AppRouteScan> {
   // Find all page.tsx and route.ts files, excluding @slot directories
   // (slot pages are not standalone routes — they're rendered as props of their parent layout)
   // and _private folders (Next.js convention for colocated non-route files).
@@ -1054,6 +1117,12 @@ export async function buildAppRouteGraph(
     name.startsWith("_") ||
     isInterceptionMarkerDir(name);
 
+  // Page and default files as app paths (`blog/@slot/default`) for strict
+  // route matching below: the pages outside @slot folders from this scan, then
+  // the pages and defaults inside them.
+  const allAppPaths = new Set<string>();
+  const appPathFiles = new Map<string, string>();
+
   // Process page files in a single pass
   // Use function form of exclude for Node < 22.14 compatibility (string arrays require >= 22.14)
   for await (const file of scanWithExtensions(
@@ -1062,6 +1131,10 @@ export async function buildAppRouteGraph(
     scanMatcher.extensions,
     excludeDir,
   )) {
+    const dir = path.dirname(file);
+    const appPath = dir === "." ? "page" : `${dir}/page`;
+    allAppPaths.add(appPath);
+    appPathFiles.set(appPath, path.join(appDir, file));
     const route = fileToAppRoute(file, appDir, "page", scanMatcher);
     if (route) routes.push(route);
   }
@@ -1146,10 +1219,30 @@ export async function buildAppRouteGraph(
   ];
   validateRoutePatterns(interceptTargetPatterns);
 
+  return { appDir, matcher: scanMatcher, routes, ghostParentRoutes, allAppPaths, appPathFiles };
+}
+
+/**
+ * Build a route graph from a scan, with strict or loose route matching. The
+ * scan is left as it was, so it can serve the other mode too.
+ */
+export async function finishAppRouteGraph(
+  scan: AppRouteScan,
+  options: AppRouteGraphOptions = {},
+): Promise<BuiltAppRouteGraph> {
+  const { routes, routeMatchingIssues } =
+    (options.strictRouteMatching ?? true)
+      ? await applyStrictRouteMatching(scan)
+      : { routes: [...scan.routes], routeMatchingIssues: emptyRouteMatchingIssues() };
+
   // Sort: static routes first, then dynamic, then catch-all
   sortRoutes(routes);
 
-  return { routes, routeManifest: createRouteManifest(routes) };
+  return { routes, routeManifest: createRouteManifest(routes), routeMatchingIssues };
+}
+
+function emptyRouteMatchingIssues(): AppRouteMatchingIssues {
+  return { unmatchedAppPages: [], incompatibleParallelRouteSlots: [] };
 }
 
 function hasParallelSlotDirectory(dir: string): boolean {
@@ -1199,6 +1292,524 @@ function validatePageRouteConflicts(routes: readonly AppRoute[], appDir: string)
       )} and page at ${formatAppFilePath(entry.pagePath, appDir)}`,
     );
   }
+}
+
+/**
+ * A layout level with parallel slots, keyed by its folders from app/. As in
+ * Next.js, it has a `children` slot only when an ordinary branch below it
+ * reaches a page or default, so layouts alone never make one.
+ */
+type ParallelRouteLevel = {
+  parentSegments: string[];
+  namedSlots: Set<string>;
+  hasChildrenSlot: boolean;
+};
+
+type ParallelRouteTopology = {
+  /** Every page and default file as its app path, e.g. `blog/@slot/default`. */
+  allAppPaths: Set<string>;
+  /**
+   * Page app paths by the URL pattern they render at, outside interception
+   * routes, as Next.js groups them into one matcher (including pages that
+   * fill a slot's own nested slot, which the route graph doesn't model).
+   */
+  pagesByPattern: Map<string, string[]>;
+  /**
+   * Required catch-all pages, outside interception routes, deepest app path
+   * first, with the URL base Next.js's `normalizeCatchAllRoutes` matches
+   * against (`/blog/` for `blog/@slot/[...slug]/page`, `/` at the root).
+   */
+  catchAllPages: Array<{ appPath: string; basePath: string }>;
+  /** Levels by their folders from app/ joined with `/`. */
+  levelsByParent: Map<string, ParallelRouteLevel>;
+};
+
+/**
+ * Calls `visit` with each folder prefix of an app path's segments, joined
+ * with `/` (`""` for app/ itself), and the segment right below it.
+ */
+function forEachAppPathPrefix(
+  segments: readonly string[],
+  visit: (parentKey: string, segmentBelow: string, depth: number) => void,
+): void {
+  let parentKey = "";
+  for (let i = 0; i < segments.length; i++) {
+    visit(parentKey, segments[i], i);
+    parentKey = i === 0 ? segments[0] : `${parentKey}/${segments[i]}`;
+  }
+}
+
+/**
+ * Adds the page and default files under the routes' slot folders (nested
+ * slots included) to `allAppPaths`. Only slot folders are walked: the page
+ * scan has the pages outside them, and a level's children default is probed
+ * in `collectParallelRouteTopology`. Apps without parallel slots walk nothing.
+ */
+async function addSlotAppPaths(
+  allAppPaths: Set<string>,
+  appPathFiles: Map<string, string>,
+  routes: readonly AppRouteGraphRoute[],
+  appDir: string,
+  matcher: ValidFileMatcher,
+): Promise<void> {
+  const slotDirs = new Set<string>();
+  for (const route of routes) {
+    for (const slot of route.parallelSlots) slotDirs.add(slot.ownerDir);
+  }
+  for (const slotDir of slotDirs) {
+    // A slot folder inside another one is walked with it.
+    let ancestor = path.dirname(slotDir);
+    let nested = false;
+    while (ancestor.length > appDir.length && !nested) {
+      nested = slotDirs.has(ancestor);
+      ancestor = path.dirname(ancestor);
+    }
+    if (nested) continue;
+
+    const slotAppDir = path.relative(appDir, slotDir);
+    for await (const file of scanWithExtensions(
+      "**/{page,default}",
+      slotDir,
+      matcher.extensions,
+      (name) => name.startsWith("_"),
+    )) {
+      const dir = path.dirname(file);
+      const stem = path.basename(file).startsWith("page.") ? "page" : "default";
+      const appPath = dir === "." ? `${slotAppDir}/${stem}` : `${slotAppDir}/${dir}/${stem}`;
+      allAppPaths.add(appPath);
+      appPathFiles.set(appPath, path.join(slotDir, file));
+    }
+  }
+}
+
+/**
+ * Ported from Next.js `createParallelRouteTopology` and
+ * `collectParallelRouteLevels`
+ * (packages/next/src/server/lib/router-utils/normalize-catchall-routes.ts),
+ * with levels indexed by their folders instead of scanned for each path.
+ */
+function collectParallelRouteTopology(
+  allAppPaths: Set<string>,
+  appDir: string,
+  matcher: ValidFileMatcher,
+): ParallelRouteTopology {
+  const levelsByParent = new Map<string, ParallelRouteLevel>();
+  const pagesByPattern = new Map<string, string[]>();
+  const catchAllPages: Array<{ appPath: string; basePath: string; depth: number }> = [];
+  const splitAppPaths = [...allAppPaths].map((appPath) => appPath.split("/"));
+  for (const segments of splitAppPaths) {
+    forEachAppPathPrefix(segments, (parentKey, segment) => {
+      if (!isMatchableSlot(segment)) return;
+      let level = levelsByParent.get(parentKey);
+      if (!level) {
+        level = {
+          parentSegments: parentKey ? parentKey.split("/") : [],
+          namedSlots: new Set(),
+          hasChildrenSlot: false,
+        };
+        levelsByParent.set(parentKey, level);
+      }
+      level.namedSlots.add(segment);
+    });
+
+    const dirSegments = segments.slice(0, -1);
+    if (segments.at(-1) !== "page" || dirSegments.some(isInterceptionMarkerDir)) continue;
+    const url = convertSegmentsToRouteParts(dirSegments);
+    if (!url) continue;
+    const pattern = `/${url.urlSegments.join("/")}`;
+    const appPath = segments.join("/");
+    const pages = pagesByPattern.get(pattern);
+    if (pages) pages.push(appPath);
+    else pagesByPattern.set(pattern, [appPath]);
+    const last = url.urlSegments.at(-1);
+    if (last?.startsWith(":") && last.endsWith("+")) {
+      const base = url.urlSegments.slice(0, -1);
+      catchAllPages.push({
+        appPath,
+        basePath: base.length > 0 ? `/${base.join("/")}/` : "/",
+        depth: segments.length,
+      });
+    }
+  }
+  // Next.js sorts the app paths it scans (recursiveReadDir's
+  // `pathnames.sort()`), then by `split("/").length` with a stable sort, so
+  // equally deep catch-alls go in app path order.
+  catchAllPages.sort(
+    (left, right) => right.depth - left.depth || compareStrings(left.appPath, right.appPath),
+  );
+  if (levelsByParent.size > 0) {
+    // A level's own default.tsx is its children default. The page scan
+    // doesn't list defaults outside slot folders, so probe for it.
+    for (const level of levelsByParent.values()) {
+      if (findFile(path.join(appDir, ...level.parentSegments), "default", matcher)) {
+        const defaultAppPath = getDefaultAppPath(level.parentSegments, "children");
+        allAppPaths.add(defaultAppPath);
+        splitAppPaths.push(defaultAppPath.split("/"));
+      }
+      // The slot scan only walks slot folders a route has; the slots below an
+      // interception marker outside them are probed here.
+      for (const slot of level.namedSlots) {
+        const defaultAppPath = getDefaultAppPath(level.parentSegments, slot);
+        if (
+          !allAppPaths.has(defaultAppPath) &&
+          findFile(path.join(appDir, ...level.parentSegments, slot), "default", matcher)
+        ) {
+          allAppPaths.add(defaultAppPath);
+        }
+      }
+    }
+    for (const segments of splitAppPaths) {
+      forEachAppPathPrefix(segments, (parentKey, segment) => {
+        const level = levelsByParent.get(parentKey);
+        if (level && !isMatchableSlot(segment)) level.hasChildrenSlot = true;
+      });
+    }
+    // Next.js counts every page and default file outside the level's named
+    // slots, including a deeper default and pages in interception folders,
+    // which the scans above don't list. Walk only the levels still without a
+    // children slot, and stop at the first such file.
+    for (const level of levelsByParent.values()) {
+      if (
+        !level.hasChildrenSlot &&
+        hasChildrenBranchPageOrDefault(path.join(appDir, ...level.parentSegments), matcher, true)
+      ) {
+        level.hasChildrenSlot = true;
+      }
+    }
+  }
+
+  return { allAppPaths, pagesByPattern, catchAllPages, levelsByParent };
+}
+
+/**
+ * Next.js strict route matching. A matcher that can't construct every slot at
+ * a layout level it passes through (a slot with neither a page for its URL
+ * nor a default, which Next.js fills with a built-in default that always
+ * calls notFound()) is omitted, so the URL falls through to another route or
+ * the root not-found. Page files no complete matcher keeps, and complete-less
+ * matchers without a catch-all, are reported as Next.js reports them.
+ *
+ * Ported from Next.js `normalizeCatchAllRoutes` with `strictRouteMatching`
+ * (packages/next/src/server/lib/router-utils/normalize-catchall-routes.ts):
+ * `pruneUnrenderableCatchAllRoutes`, then
+ * `findIncompatibleParallelRouteSlotsWithTopology` on what is left, then
+ * `pruneUnrenderableRoutes`, and the page files left in no matcher.
+ *
+ * Matchers are grouped as Next.js groups them. An ordinary matcher has the
+ * pages at its URL pattern plus the required catch-alls
+ * `normalizeCatchAllRoutes` adds to it, never other pages the route graph
+ * lets fill a slot (such as `@slot/[id]` at `/specific`). Interception pages
+ * are grouped by app path with route groups and slots left out and the marker
+ * kept, with no catch-alls added.
+ */
+async function applyStrictRouteMatching(
+  scan: AppRouteScan,
+): Promise<{ routes: AppRouteGraphRoute[]; routeMatchingIssues: AppRouteMatchingIssues }> {
+  const { appDir, matcher } = scan;
+  const allAppPaths = new Set(scan.allAppPaths);
+  const appPathFiles = new Map(scan.appPathFiles);
+  await addSlotAppPaths(
+    allAppPaths,
+    appPathFiles,
+    [...scan.routes, ...scan.ghostParentRoutes],
+    appDir,
+    matcher,
+  );
+  const intercepts = scan.routes.flatMap((route) => [
+    ...route.parallelSlots.flatMap((slot) => slot.interceptingRoutes),
+    ...route.siblingIntercepts,
+  ]);
+  for (const intercept of intercepts) {
+    const appPath = toPageAppPath(intercept.pagePath, appDir);
+    allAppPaths.add(appPath);
+    appPathFiles.set(appPath, intercept.pagePath);
+  }
+  const topology = collectParallelRouteTopology(allAppPaths, appDir, matcher);
+  if (topology.levelsByParent.size === 0) {
+    return { routes: [...scan.routes], routeMatchingIssues: emptyRouteMatchingIssues() };
+  }
+
+  // Ordinary matchers by URL pattern, including any page route pattern with
+  // no page file of its own, so every page route is checked.
+  const ordinaryMatchers = new Map<string, string[]>();
+  for (const pattern of new Set([
+    ...topology.pagesByPattern.keys(),
+    ...scan.routes.filter((route) => !route.routePath).map((route) => route.pattern),
+  ])) {
+    ordinaryMatchers.set(pattern, matchOrdinaryAppPaths(pattern, topology));
+  }
+  // Interception matchers, each page with its file.
+  const interceptMatchers = new Map<string, Map<string, string>>();
+  for (const { pagePath } of intercepts) {
+    const appPath = toPageAppPath(pagePath, appDir);
+    const key = appPath
+      .split("/")
+      .slice(0, -1)
+      .filter((segment) => !isInvisibleSegment(segment))
+      .join("/");
+    const pages = interceptMatchers.get(key) ?? new Map<string, string>();
+    pages.set(appPath, pagePath);
+    interceptMatchers.set(key, pages);
+  }
+  const matchers = [
+    ...[...ordinaryMatchers].map(([pattern, appPaths]) => ({
+      pattern,
+      interception: false,
+      appPaths,
+    })),
+    ...[...interceptMatchers.values()].map((pages) => ({
+      pattern: null,
+      interception: true,
+      appPaths: [...pages.keys()],
+    })),
+  ];
+
+  // A catch-all's matcher is pruned when a slot beside it, at a level the
+  // catch-all passes through, has neither a page nor a default.
+  const pruned = new Set<(typeof matchers)[number]>();
+  for (const candidate of matchers) {
+    if (
+      candidate.appPaths.some(
+        (appPath) =>
+          isCatchAllAppPath(appPath) &&
+          findMissingSlots(candidate.appPaths, topology, { levelPaths: [appPath] }).length > 0,
+      )
+    ) {
+      pruned.add(candidate);
+    }
+  }
+  // The ordinary matchers left that still miss a slot can't render the same
+  // URLs in every slot. Interception levels aren't retained here.
+  const incompatibleParallelRouteSlots: AppRouteMatchingIssues["incompatibleParallelRouteSlots"] =
+    [];
+  for (const candidate of matchers) {
+    if (candidate.interception || pruned.has(candidate) || candidate.appPaths.length === 0) {
+      continue;
+    }
+    for (const { parentSegments, missingSlots } of findMissingSlots(candidate.appPaths, topology, {
+      retainInterceptionSiblings: false,
+    })) {
+      const layoutDir = path.join(appDir, ...parentSegments);
+      incompatibleParallelRouteSlots.push({
+        layoutFile: findFile(layoutDir, "layout", matcher) ?? path.join(layoutDir, "layout"),
+        route: toNextRouteName(candidate.appPaths[0]),
+        missingSlots,
+      });
+    }
+  }
+  for (const candidate of matchers) {
+    if (!pruned.has(candidate) && findMissingSlots(candidate.appPaths, topology).length > 0) {
+      pruned.add(candidate);
+    }
+  }
+
+  const keptAppPaths = new Set<string>();
+  const prunedPatterns = new Set<string>();
+  const prunedInterceptPagePaths = new Set<string>();
+  for (const candidate of matchers) {
+    if (!pruned.has(candidate)) {
+      for (const appPath of candidate.appPaths) keptAppPaths.add(appPath);
+    } else if (candidate.pattern !== null) {
+      prunedPatterns.add(candidate.pattern);
+    } else {
+      for (const appPath of candidate.appPaths) {
+        prunedInterceptPagePaths.add(appPathFiles.get(appPath)!);
+      }
+    }
+  }
+  // Only pages the route graph groups into a matcher are reported: a page it
+  // can't place keeps vinext's previous behaviour.
+  const matchedPageAppPaths = new Set(
+    matchers
+      .flatMap((candidate) => candidate.appPaths)
+      .filter((appPath) => appPathFiles.has(appPath)),
+  );
+  const unmatchedAppPages = [...matchedPageAppPaths]
+    .filter((appPath) => !keptAppPaths.has(appPath))
+    .sort()
+    .map((appPath) => appPathFiles.get(appPath)!);
+
+  const isKept = (intercept: InterceptingRoute) =>
+    !prunedInterceptPagePaths.has(intercept.pagePath);
+  const routes: AppRouteGraphRoute[] = [];
+  for (const route of scan.routes) {
+    if (!route.routePath && prunedPatterns.has(route.pattern)) continue;
+    // A pruned interception matcher's pages don't intercept a client
+    // navigation. Copy the route so the scan keeps them for loose matching.
+    if (
+      prunedInterceptPagePaths.size > 0 &&
+      (route.siblingIntercepts.some((intercept) => !isKept(intercept)) ||
+        route.parallelSlots.some((slot) =>
+          slot.interceptingRoutes.some((intercept) => !isKept(intercept)),
+        ))
+    ) {
+      routes.push({
+        ...route,
+        parallelSlots: route.parallelSlots.map((slot) => ({
+          ...slot,
+          interceptingRoutes: slot.interceptingRoutes.filter(isKept),
+        })),
+        siblingIntercepts: route.siblingIntercepts.filter(isKept),
+      });
+      continue;
+    }
+    routes.push(route);
+  }
+
+  return { routes, routeMatchingIssues: { unmatchedAppPages, incompatibleParallelRouteSlots } };
+}
+
+/**
+ * The page app paths Next.js puts in the ordinary matcher at `pattern`: the
+ * pages at that URL pattern, then, as `normalizeCatchAllRoutes` does, the
+ * first catch-all whose base the pattern starts with for each slot that has
+ * no page yet.
+ */
+function matchOrdinaryAppPaths(
+  pattern: string,
+  { pagesByPattern, catchAllPages }: ParallelRouteTopology,
+): string[] {
+  const matchedAppPaths = [...(pagesByPattern.get(pattern) ?? [])];
+  for (const { appPath, basePath } of catchAllPages) {
+    if (
+      basePath !== pattern &&
+      pattern.startsWith(basePath) &&
+      !matchedAppPaths.some((matched) => hasMatchedSlots(matched, appPath))
+    ) {
+      matchedAppPaths.push(appPath);
+    }
+  }
+  return matchedAppPaths;
+}
+
+/**
+ * The slots a matcher's pages leave with neither a page nor a default, at
+ * each layout level that a page in `levelPaths` (all the matcher's pages by
+ * default) passes through. Unless `retainInterceptionSiblings` is false, as
+ * in Next.js, a level at or above such a page's interception marker is
+ * skipped: the client keeps the slots there, and only the slots below the
+ * marker are rendered.
+ *
+ * Ported from Next.js `hasIncompleteParallelRoute`,
+ * `pruneUnrenderableCatchAllRoutes` and
+ * `findIncompatibleParallelRouteSlotsWithTopology`
+ * (packages/next/src/server/lib/router-utils/normalize-catchall-routes.ts).
+ */
+function findMissingSlots(
+  matchedAppPaths: readonly string[],
+  { allAppPaths, levelsByParent }: Pick<ParallelRouteTopology, "allAppPaths" | "levelsByParent">,
+  {
+    levelPaths = matchedAppPaths,
+    retainInterceptionSiblings = true,
+  }: { levelPaths?: readonly string[]; retainInterceptionSiblings?: boolean } = {},
+): Array<{ parentSegments: string[]; missingSlots: string[] }> {
+  // The slots each level the pages pass through has a page in.
+  const matchedSlotsByLevel = new Map<string, Set<string>>();
+  for (const appPath of matchedAppPaths) {
+    forEachAppPathPrefix(appPath.split("/"), (parentKey, segment) => {
+      if (!levelsByParent.has(parentKey)) return;
+      const slot = isMatchableSlot(segment) ? segment : "children";
+      const matchedSlots = matchedSlotsByLevel.get(parentKey);
+      if (matchedSlots) matchedSlots.add(slot);
+      else matchedSlotsByLevel.set(parentKey, new Set([slot]));
+    });
+  }
+  const checkedLevels = new Set<string>();
+  const retainedLevels = new Set<string>();
+  for (const appPath of levelPaths) {
+    const segments = appPath.split("/");
+    const markerIndex = retainInterceptionSiblings
+      ? segments.slice(0, -1).findIndex(isInterceptionMarkerDir)
+      : -1;
+    forEachAppPathPrefix(segments, (parentKey, _segment, depth) => {
+      if (!levelsByParent.has(parentKey)) return;
+      checkedLevels.add(parentKey);
+      if (markerIndex !== -1 && depth <= markerIndex) retainedLevels.add(parentKey);
+    });
+  }
+
+  const missing: Array<{ parentSegments: string[]; missingSlots: string[] }> = [];
+  for (const parentKey of checkedLevels) {
+    const level = levelsByParent.get(parentKey)!;
+    if (retainedLevels.has(parentKey)) continue;
+    const matchedSlots = matchedSlotsByLevel.get(parentKey);
+    const slots = level.hasChildrenSlot ? ["children", ...level.namedSlots] : [...level.namedSlots];
+    const missingSlots = slots.filter(
+      (slot) =>
+        !matchedSlots?.has(slot) && !allAppPaths.has(getDefaultAppPath(level.parentSegments, slot)),
+    );
+    if (missingSlots.length > 0) {
+      missing.push({ parentSegments: level.parentSegments, missingSlots: missingSlots.sort() });
+    }
+  }
+  return missing;
+}
+
+/** Next.js's `isCatchAll`: required and optional catch-alls. */
+function isCatchAllAppPath(appPath: string): boolean {
+  return appPath.includes("[...");
+}
+
+/**
+ * A matcher's name as Next.js gives it (`normalizeAppPath`): the page's app
+ * path without route groups, slots or the `page` file, e.g.
+ * `/literal-dynamic/[id]`.
+ */
+function toNextRouteName(appPath: string): string {
+  const segments = appPath
+    .split("/")
+    .slice(0, -1)
+    .filter((segment) => !isInvisibleSegment(segment));
+  return `/${segments.join("/")}`;
+}
+
+/** A page file as its app path from app/, e.g. `blog/@modal/(.)photo/page`. */
+function toPageAppPath(pagePath: string, appDir: string): string {
+  return [...path.relative(appDir, path.dirname(pagePath)).split(path.sep), "page"]
+    .filter(Boolean)
+    .join("/");
+}
+
+/**
+ * Whether a page or default file sits below `dir` outside its named slots
+ * (`@children` and deeper slots count), skipping private `_` folders as
+ * Next.js's `collectAppFiles` does.
+ */
+function hasChildrenBranchPageOrDefault(
+  dir: string,
+  matcher: ValidFileMatcher,
+  isLevel: boolean,
+): boolean {
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return false;
+  }
+  for (const entry of entries) {
+    if (
+      entry.isFile() &&
+      (matcher.isAppDefaultFile(entry.name) ||
+        (matcher.isAppRouterPage(entry.name) && !matcher.isAppRouterRoute(entry.name)))
+    ) {
+      return true;
+    }
+  }
+  for (const entry of entries) {
+    if (
+      entry.isDirectory() &&
+      !entry.name.startsWith("_") &&
+      !(isLevel && isMatchableSlot(entry.name)) &&
+      hasChildrenBranchPageOrDefault(path.join(dir, entry.name), matcher, false)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function getDefaultAppPath(parent: readonly string[], slot: string): string {
+  return (slot === "children" ? [...parent, "default"] : [...parent, slot, "default"]).join("/");
 }
 
 function formatAppFilePath(filePath: string, appDir: string): string {
