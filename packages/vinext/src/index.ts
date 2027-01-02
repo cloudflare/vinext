@@ -339,7 +339,10 @@ import {
   validateCacheComponentsCompiledEntry,
   validateCacheComponentsSourceEntry,
 } from "./plugins/cache-components-segment-config.js";
-import { validateMiddlewareModuleExports } from "./plugins/middleware-export-validation.js";
+import {
+  validateMiddlewareModuleExports,
+  validateMiddlewareStarExports,
+} from "./plugins/middleware-export-validation.js";
 import { patternToNextFormat } from "./routing/route-validation.js";
 import {
   APP_SEGMENT_CONFIG_CANDIDATE_RE,
@@ -9707,6 +9710,18 @@ export const loadServerActionClient = ${
     {
       name: "vinext:validate-middleware-exports",
       enforce: "pre",
+      buildEnd(error) {
+        if (
+          error ||
+          !middlewarePath ||
+          !canonicalMiddlewarePath ||
+          this.environment.config.command !== "build"
+        ) {
+          return;
+        }
+        const id = this.getModuleInfo(middlewarePath) ? middlewarePath : canonicalMiddlewarePath;
+        return validateMiddlewareStarExports(this, id, middlewarePath, isProxyFile(middlewarePath));
+      },
       transform: {
         filter: { id: { exclude: VIRTUAL_MODULE_ID_RE } },
         handler(code, id) {

@@ -23,6 +23,9 @@ describe("middleware/proxy static export validation", () => {
   it.each([
     ["wrong named function", "export function middleware() {}"],
     ["wrong alias", "const proxy = () => {}; export { proxy as handler }"],
+    ["unrelated re-export", 'export { other } from "./handler"'],
+    ["namespace re-export", 'export * as handlers from "./handler"'],
+    ["type-only star", 'export type * from "./handler"'],
     ["no exports", "const proxy = () => {}"],
   ])("rejects proxy %s", (_name, source) => {
     expect(hasValidMiddlewareModuleExport(source, "/app/proxy.ts", true)).toBe(false);

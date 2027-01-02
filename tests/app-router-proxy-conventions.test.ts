@@ -1,8 +1,16 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vite-plus/test";
-import type { ViteDevServer } from "vite";
-import { createIsolatedFixture, startFixtureServer, removeIsolatedFixture } from "./helpers.js";
+import { createBuilder, type ViteDevServer } from "vite";
+import type { MiddlewareResult } from "../packages/vinext/src/server/middleware-runtime.js";
+import vinext from "../packages/vinext/src/index.js";
+import {
+  buildPagesFixture,
+  createIsolatedFixture,
+  startFixtureServer,
+  removeIsolatedFixture,
+} from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/proxy-conventions");
 const APP_FIXTURE_NODE_MODULES = path.resolve(
@@ -122,6 +130,83 @@ export async function proxy() {
     expect(await response.json()).toEqual({
       cookie: { name: "test-cookie", value: "test-cookie-response" },
     });
+  });
+
+  // Ported from Next.js: test/e2e/app-dir/proxy-missing-export/proxy-reexports.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/proxy-missing-export/proxy-reexports.test.ts
+  it.each([
+    ["proxy", 'export { default } from "./handler"'],
+    ["middleware", 'export { handler as default } from "./handler"'],
+    ["proxy", 'export * from "./handler"'],
+    ["middleware", 'export * from "./handler"'],
+    ["proxy", 'import { handler } from "./handler"; export const helper = 1, proxy = handler'],
+  ])("executes %s with %s in dev and production", async (name, source) => {
+    const root = await createFixture();
+    await fs.writeFile(path.join(root, name + ".ts"), source);
+    await fs.writeFile(
+      path.join(root, "handler.ts"),
+      `import { NextResponse } from "next/server";
+export function handler() {
+  const response = NextResponse.next();
+  response.headers.set("x-proxy-handler", "forwarded");
+  return response;
+}
+export { handler as default, handler as ${name} };`,
+    );
+
+    const baseUrl = await startFixture(root);
+    const response = await fetch(`${baseUrl}/`);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("x-proxy-handler")).toBe("forwarded");
+    expect(await response.text()).toContain("hello world");
+    await server?.close();
+    server = undefined;
+
+    // Exercise the Pages production entry too, which loads middleware separately.
+    await fs.mkdir(path.join(root, "pages"));
+    await fs.writeFile(
+      path.join(root, "pages/other.tsx"),
+      "export default function Other() { return null; }",
+    );
+    const entry = await buildPagesFixture(root);
+    try {
+      const { runMiddleware }: { runMiddleware: (request: Request) => Promise<MiddlewareResult> } =
+        await import(pathToFileURL(entry).href);
+      const result = await runMiddleware(new Request("http://localhost/other"));
+      expect(result.continue).toBe(true);
+      expect(result.responseHeaders?.get("x-proxy-handler")).toBe("forwarded");
+    } finally {
+      await fs.rm(path.dirname(path.dirname(entry)), { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a star re-export that only forwards unrelated names", async () => {
+    const root = await createFixture();
+    await fs.writeFile(path.join(root, "unrelated.ts"), "export function proxy() {}");
+    await fs.writeFile(
+      path.join(root, "proxy.ts"),
+      'import "./unrelated"; export * from "./handler"',
+    );
+    await fs.writeFile(
+      path.join(root, "handler.ts"),
+      "export default function proxy() {}\nexport const other = 1;",
+    );
+    const baseUrl = await startFixture(root);
+    const response = await fetch(`${baseUrl}/`);
+    expect(response.status).toBe(500);
+    expect(await response.text()).toContain("must export a function");
+    await server?.close();
+    server = undefined;
+
+    const builder = await createBuilder({
+      root,
+      configFile: false,
+      plugins: [vinext({ appDir: root })],
+      logLevel: "silent",
+    });
+    await expect(builder.buildApp()).rejects.toThrow(
+      "Proxy is missing expected function export name",
+    );
   });
 
   // Ported from Next.js: test/e2e/app-dir/proxy-missing-export/
