@@ -196,9 +196,11 @@ describe("App Router ISR: Server Component error after the shell flushed", () =>
     });
 
     // An RSC request with a CSP nonce stores its payload but no document beside
-    // it. A render whose Suspense boundary caught notFound() still renders the
-    // document from the payload for its status, and that document's SSR error
-    // fails the render too.
+    // it. It still renders the document from the payload for its status, as
+    // Next.js renders HTML beside RSC in one static generation, where a
+    // userland SSR error fails every output (app-render.tsx,
+    // `response.ssrErrors` + `isUserLandError`). So the document's SSR error
+    // fails the render, whether or not a Suspense boundary caught notFound().
     describe("an RSC render whose document renders only for its status", () => {
       const nonceRscRequest = async (pathname: string) => {
         const headers = new Headers(RSC_REQUEST.headers);
@@ -218,6 +220,17 @@ describe("App Router ISR: Server Component error after the shell flushed", () =>
       it("does not store the payload when its client component failed during SSR", async () => {
         await nonceRscRequest("/client-caught/broken");
         expect(storedKeys("/client-caught/broken")).toEqual([]);
+      });
+
+      // No special error: nothing else needs the document's shell.
+      it("stores the payload of a render without a special error that renders whole", async () => {
+        await nonceRscRequest("/client-broken/nonce-ok");
+        expect(storedKeys("/client-broken/nonce-ok").length).toBeGreaterThan(0);
+      });
+
+      it("does not store the payload of a render without a special error whose client component failed during SSR", async () => {
+        await nonceRscRequest("/client-broken/broken-nonce");
+        expect(storedKeys("/client-broken/broken-nonce")).toEqual([]);
       });
     });
 

@@ -967,15 +967,16 @@ async function renderAppPageLifecycleImpl(
       ? createAppPageRscRenderStatusResolver({
           basePath: options.basePath,
           capturedRscData,
+          // Admission waits for the document, so it gives it up at its own
+          // deadline, whether the document is stored or rendered for its
+          // status only.
+          ...(captureAdmittedDocument || !rendersDocument
+            ? { deadlineAt: getRouteCacheabilityCaptureOptions()?.captureDeadlineAt }
+            : {}),
           ...(rendersDocument
             ? {
                 document: {
                   clientTraceMetadata: options.clientTraceMetadata,
-                  // Admission waits for the document, so it gives it up at its
-                  // own deadline.
-                  ...(captureAdmittedDocument
-                    ? { deadlineAt: getRouteCacheabilityCaptureOptions()?.captureDeadlineAt }
-                    : {}),
                   getFontData: () =>
                     createAppPageFontData({
                       getLinks: options.getFontLinks,
@@ -988,23 +989,25 @@ async function renderAppPageLifecycleImpl(
                       options.peekRequestCacheLife?.(),
                     ),
                   mirrorNextFlight: () => rscErrorTracker.getCapturedSpecialError() !== null,
-                  onSsrError: createAppPageSsrErrorHandler(
-                    options.createRscOnErrorHandler(options.cleanPathname, options.routePattern, {
-                      ...errorContextOverrides,
-                      renderSource: "server-rendering",
-                    }),
-                    rscErrorTracker,
-                  ),
                   reactMaxHeadersLength: options.reactMaxHeadersLength,
                 },
               }
             : {}),
           getCapturedSpecialError: rscErrorTracker.getCapturedSpecialError,
           getCapturedSpecialErrors: rscErrorTracker.getCapturedSpecialErrors,
+          isCacheCandidate: options.isCacheCandidate === true,
           isForceStatic: options.isForceStatic,
           loadSsrHandler: options.loadSsrHandler,
           navigationContext: options.getNavigationContext(),
-          onSsrRenderError: rscErrorTracker.onSsrRenderError,
+          // The document's SSR errors are reported as an HTML request's are,
+          // whether it's stored or rendered for its status only.
+          onSsrError: createAppPageSsrErrorHandler(
+            options.createRscOnErrorHandler(options.cleanPathname, options.routePattern, {
+              ...errorContextOverrides,
+              renderSource: "server-rendering",
+            }),
+            rscErrorTracker,
+          ),
           rootParams: options.rootParams,
           routePattern: options.routePattern,
         })

@@ -16,6 +16,7 @@ import {
   RSC_PAYLOAD_SCHEMA_VERSION,
 } from "../packages/vinext/src/server/artifact-compatibility.js";
 import { renderAppPageLifecycle } from "../packages/vinext/src/server/app-page-render.js";
+import type { AppPageSsrHandler } from "../packages/vinext/src/server/app-page-stream.js";
 import {
   createAppPageLayoutGate,
   registerAppPageLayoutGate,
@@ -764,7 +765,8 @@ describe("app page render lifecycle", () => {
       await Promise.all(common.waitUntilPromises);
 
       expect(common.isrSet.mock.calls.map(([key]) => key)).toEqual(keys);
-      expect(common.loadSsrHandler).toHaveBeenCalledTimes(keys.length - 1);
+      // An edge adapter still renders the document, for its SSR errors only.
+      expect(common.loadSsrHandler).toHaveBeenCalledTimes(1);
     } finally {
       setCdnCacheAdapter(new DefaultCdnCacheAdapter());
     }
@@ -975,6 +977,99 @@ describe("app page render lifecycle", () => {
     expect(common.createRscOnErrorHandler).toHaveBeenCalledWith("/posts/post", "/posts/[slug]", {
       renderSource: "server-rendering",
     });
+  });
+
+  // An RSC miss with a nonce stores no document, but renders it for its
+  // status. Its client component's SSR error is reported as an HTML request's
+  // is, and fails the render.
+  it("reports the SSR error of an RSC miss's document rendered only for its status", async () => {
+    const common = createCommonOptions();
+    const ssrError = new Error("client component failed during SSR");
+    const reportSsrError = vi.fn(() => "ssr-digest");
+    common.createRscOnErrorHandler.mockImplementation((_pathname, _routePath, overrides) =>
+      overrides?.renderSource === "server-rendering" ? reportSsrError : () => null,
+    );
+    const handleSsr = vi.fn<AppPageSsrHandler["handleSsr"]>(
+      async (_rscStream, _navigationContext, _fontData, options) => {
+        options?.onSsrError?.(ssrError);
+        return createStream(["<html>page</html>"]);
+      },
+    );
+
+    const response = await renderAppPageLifecycle({
+      ...common.options,
+      isCacheCandidate: true,
+      isProduction: true,
+      isRscRequest: true,
+      loadSsrHandler: async () => ({ handleSsr }),
+      revalidateSeconds: 60,
+      scriptNonce: "abc",
+    });
+
+    await expect(response.text()).resolves.toBe("flight-data");
+    await Promise.all(common.waitUntilPromises);
+    expect(handleSsr).toHaveBeenCalledOnce();
+    expect(handleSsr.mock.calls[0]?.[3]).toMatchObject({ isStaticGeneration: true });
+    expect(reportSsrError).toHaveBeenCalledOnce();
+    expect(reportSsrError).toHaveBeenCalledWith(ssrError, undefined, undefined);
+    expect(common.isrSet).not.toHaveBeenCalled();
+  });
+
+  // Admission waits for the status, so a document rendered for its status only
+  // is given up at admission's deadline, and the render isn't admitted.
+  it("gives up an RSC miss's document rendered only for its status at admission's deadline", async () => {
+    // Fake timers, so the deadline expires only after the SSR render has
+    // started, however slow the runner is.
+    vi.useFakeTimers();
+    try {
+      const common = createCommonOptions();
+      let signal: AbortSignal | undefined;
+      let entered = false;
+      const handleSsr = vi.fn<AppPageSsrHandler["handleSsr"]>(
+        (_rscStream, _navigationContext, _fontData, options) => {
+          entered = true;
+          signal = options?.signal;
+          return new Promise(() => {});
+        },
+      );
+      const state: RouteCacheabilityState = {
+        captureDeadlineAt: Date.now() + 20,
+        mode: "probe",
+        route: { kind: "app-page", pattern: "/posts/[slug]" },
+      };
+      const executionContext: ExecutionContextLike = { waitUntil() {} };
+      Reflect.set(executionContext, CACHEABILITY_REQUEST_STATE, state);
+
+      const responsePromise = runWithRequestContext(
+        createRequestContext({ executionContext }),
+        () =>
+          renderAppPageLifecycle({
+            ...common.options,
+            isCacheCandidate: true,
+            isProduction: true,
+            isRscRequest: true,
+            loadSsrHandler: async () => ({ handleSsr }),
+            revalidateSeconds: 60,
+            scriptNonce: "abc",
+          }),
+      );
+
+      const textPromise = responsePromise.then((response) => response.text());
+
+      // Run only what is due now until the SSR render starts, then pass the
+      // deadline.
+      for (let i = 0; !entered && i < 100; i++) await vi.advanceTimersByTimeAsync(0);
+      expect(handleSsr).toHaveBeenCalledOnce();
+      expect(signal?.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(20);
+
+      await expect(textPromise).resolves.toBe("flight-data");
+      await expect(state.completion).resolves.toMatchObject({ cacheable: false });
+      expect(handleSsr).toHaveBeenCalledOnce();
+      expect(signal?.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("prefers the captured RSC error over an SSR decoder error when rendering the error boundary", async () => {

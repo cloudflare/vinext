@@ -16,16 +16,17 @@ function resolveWithDocument(
 ) {
   return createAppPageRscRenderStatusResolver({
     capturedRscData: Promise.resolve(new ArrayBuffer(0)),
+    deadlineAt,
     document: {
-      deadlineAt,
       getFontData: () => ({ links: [], preloads: [], styles: [] }),
       getInitialNavigationCacheMetadata: () => ({}) as never,
       mirrorNextFlight: () => false,
-      onSsrError: () => undefined,
     },
     getCapturedSpecialError: () => specialError,
     getCapturedSpecialErrors: () => [],
+    isCacheCandidate: true,
     isForceStatic: false,
+    onSsrError: () => undefined,
     loadSsrHandler,
     navigationContext: null,
     routePattern: "/page",
@@ -113,6 +114,52 @@ describe("createAppPageRscRenderStatusResolver document deadline", () => {
     );
     expect(status).toEqual({ kind: "unstorable" });
   });
+
+  // A cache candidate that stores no document renders it for its status only,
+  // to see that no client component threw during SSR.
+  function resolveStatusOnly(handleSsr: AppPageSsrHandler["handleSsr"], deadlineAt: number) {
+    return createAppPageRscRenderStatusResolver({
+      capturedRscData: Promise.resolve(new ArrayBuffer(0)),
+      deadlineAt,
+      getCapturedSpecialError: () => null,
+      getCapturedSpecialErrors: () => [],
+      isCacheCandidate: true,
+      isForceStatic: false,
+      onSsrError: () => undefined,
+      loadSsrHandler: async () => ({ handleSsr }),
+      navigationContext: null,
+      routePattern: "/page",
+    })();
+  }
+
+  it("resolves a render whose document renders for its status only before its deadline", async () => {
+    const status = await resolveStatusOnly(
+      async () => new Response("<html>page</html>").body!,
+      Date.now() + 60_000,
+    );
+    expect(status).toEqual({ kind: "page" });
+  });
+
+  it("stores no render whose document rendered for its status only missed its deadline", async () => {
+    let signal: AbortSignal | undefined;
+    const status = await resolveStatusOnly((_rscStream, _navigationContext, _fontData, options) => {
+      signal = options?.signal;
+      return new Promise(() => {});
+    }, Date.now() + 20);
+    expect(status).toEqual({ kind: "unstorable" });
+    // The deadline aborts the render itself.
+    expect(signal?.aborted).toBe(true);
+  });
+
+  it("stores no render whose document rendered for its status only is still streaming at its deadline", async () => {
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("<html>"));
+      },
+    });
+    const status = await resolveStatusOnly(async () => stream, Date.now() + 20);
+    expect(status).toEqual({ kind: "unstorable" });
+  });
 });
 
 // A special error that a Suspense boundary caught sets a static render's
@@ -150,7 +197,9 @@ describe("createAppPageRscRenderStatusResolver special error a Suspense boundary
       capturedRscData: Promise.resolve(new ArrayBuffer(0)),
       getCapturedSpecialError: () => redirectError,
       getCapturedSpecialErrors: () => [],
+      isCacheCandidate: true,
       isForceStatic: false,
+      onSsrError: () => undefined,
       loadSsrHandler: async () => ({ handleSsr: documentReportingAfterShell(redirectError) }),
       navigationContext: null,
       routePattern: "/page",
@@ -199,7 +248,9 @@ describe("createAppPageRscRenderStatusResolver special error that rejects the sh
         capturedRscData: Promise.resolve(new ArrayBuffer(0)),
         getCapturedSpecialError: () => caught,
         getCapturedSpecialErrors: () => [],
+        isCacheCandidate: true,
         isForceStatic: false,
+        onSsrError: () => undefined,
         loadSsrHandler: async () => ({ handleSsr: shellRejectingAfter(caught, shellError) }),
         navigationContext: null,
         routePattern: "/page",
@@ -215,7 +266,9 @@ describe("createAppPageRscRenderStatusResolver special error that rejects the sh
         capturedRscData: Promise.resolve(new ArrayBuffer(0)),
         getCapturedSpecialError: () => redirectError,
         getCapturedSpecialErrors: () => [],
+        isCacheCandidate: true,
         isForceStatic: false,
+        onSsrError: () => undefined,
         loadSsrHandler: async () => ({
           handleSsr: (...args) =>
             runWithNavigationContext(() => {

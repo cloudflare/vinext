@@ -38,15 +38,9 @@ export type AppPageRscRenderStatus =
 /** What the page's document renders with, as an HTML request renders it. */
 type AppPageRscRenderDocumentOptions = {
   clientTraceMetadata?: readonly string[];
-  /**
-   * When the document's render is given up, as completed-response admission
-   * gives up a body it hasn't captured by its deadline.
-   */
-  deadlineAt?: number;
   getFontData: () => AppPageFontData;
   getInitialNavigationCacheMetadata: () => InitialNavigationCacheMetadata;
   mirrorNextFlight: () => boolean;
-  onSsrError: (error: unknown) => unknown;
   reactMaxHeadersLength?: number;
 };
 
@@ -54,21 +48,33 @@ type CreateAppPageRscRenderStatusResolverOptions = {
   basePath?: string;
   capturedRscData: Promise<ArrayBuffer>;
   /**
+   * When the document's render is given up, as completed-response admission
+   * gives up a body it hasn't captured by its deadline. A document rendered
+   * for its status only proves nothing once given up, so it isn't stored.
+   */
+  deadlineAt?: number;
+  /**
    * Render the page's document from the payload, to be stored beside it.
-   * Without it, only a render that threw a special error renders its shell.
+   * Without it, the document still renders for its status only, and is
+   * discarded.
    */
   document?: AppPageRscRenderDocumentOptions;
   getCapturedSpecialError: () => unknown;
   getCapturedSpecialErrors: (error: unknown) => readonly unknown[];
+  /**
+   * Whether the render may be stored. Only then does a render without a
+   * special error render its document, for its SSR errors.
+   */
+  isCacheCandidate: boolean;
   isForceStatic: boolean;
   loadSsrHandler: () => Promise<AppPageSsrHandler>;
   navigationContext: NavigationContext | null;
   /**
-   * Record an SSR error of a document rendered only for its status, which
-   * fails the render as the stored document's does (a client component that
-   * threw beside the special error). `document.onSsrError` records its own.
+   * Report and record the document's SSR error, as an HTML request's render
+   * does, whether the document is stored or rendered for its status only. A
+   * userland one (a client component that threw) fails the render.
    */
-  onSsrRenderError?: (error: unknown) => void;
+  onSsrError: (error: unknown) => unknown;
   rootParams?: RootParams;
   routePattern: string;
 };
@@ -77,12 +83,14 @@ const PAGE_STATUS: AppPageRscRenderStatus = { kind: "page" };
 
 /**
  * Resolve an RSC-only render's status once its Flight payload is complete.
- * Flight can't tell where a special error sits, so a render that threw one
- * renders the document from the same payload, as Next.js's static generation
- * renders HTML beside RSC. Its server components don't run again. A render
- * without a special error is a 200.
+ * A render that may be stored, or that threw a special error, renders the
+ * document from the same payload, as Next.js's static generation renders HTML
+ * beside RSC: Flight can't tell where a special error sits, and a client
+ * component's SSR error fails the render, as it fails every output of a
+ * Next.js static generation (app-render.tsx, `response.ssrErrors` +
+ * `isUserLandError`). Its server components don't run again.
  *
- * With `document`, every render renders its document from the payload, as
+ * With `document`, the document is kept to store beside the payload, as
  * Next.js keeps a page's document and RSC payload in one entry.
  */
 export function createAppPageRscRenderStatusResolver(
@@ -95,7 +103,7 @@ export function createAppPageRscRenderStatusResolver(
 async function resolveAppPageRscRenderStatus(
   options: CreateAppPageRscRenderStatusResolverOptions,
 ): Promise<AppPageRscRenderStatus> {
-  const deadlineAt = options.document?.deadlineAt;
+  const deadlineAt = options.deadlineAt;
   if (deadlineAt === undefined) return renderAppPageRscRenderStatus(options);
   const expired = new AbortController();
   const remaining = deadlineAt - Date.now();
@@ -168,12 +176,16 @@ async function readDocumentHtml(
 
 /**
  * A document given up at its deadline isn't stored. A render without a
- * special error is still a 200, but one with a special error needs its shell.
+ * special error is still a 200 beside a document it would have stored, but
+ * one with a special error needs its shell, and a document rendered for its
+ * status only hasn't shown that no client component threw during SSR.
  */
 function expiredDocumentStatus(
   options: CreateAppPageRscRenderStatusResolverOptions,
 ): AppPageRscRenderStatus {
-  return options.getCapturedSpecialError() === null ? PAGE_STATUS : { kind: "unstorable" };
+  return options.document && options.getCapturedSpecialError() === null
+    ? PAGE_STATUS
+    : { kind: "unstorable" };
 }
 
 async function renderAppPageRscRenderStatus(
@@ -182,7 +194,10 @@ async function renderAppPageRscRenderStatus(
 ): Promise<AppPageRscRenderStatus> {
   const rscData = await options.capturedRscData;
   const documentOptions = options.document;
-  if (!documentOptions && options.getCapturedSpecialError() === null) return PAGE_STATUS;
+  // A render that's never stored needs its shell only for a special error.
+  if (!documentOptions && !options.isCacheCandidate && options.getCapturedSpecialError() === null) {
+    return PAGE_STATUS;
+  }
 
   const ssrHandler = await options.loadSsrHandler();
   if (signal?.aborted) return expiredDocumentStatus(options);
@@ -210,20 +225,21 @@ async function renderAppPageRscRenderStatus(
               mirrorNextFlight: documentOptions.mirrorNextFlight,
               onSsrError(error) {
                 staticGenerationStatus.capture(error);
-                return documentOptions.onSsrError(error);
+                return options.onSsrError(error);
               },
               reactMaxHeadersLength: documentOptions.reactMaxHeadersLength,
               signal,
             }
           : {
               isStaticGeneration: true,
-              // The RSC render already reported its errors, and this document
-              // is discarded, but its own errors still fail the render.
+              // This document is discarded, but its own errors (a client
+              // component that threw during SSR) are reported, and fail the
+              // render. The RSC render's errors were reported already.
               onSsrError(error) {
                 staticGenerationStatus.capture(error);
-                options.onSsrRenderError?.(error);
-                return undefined;
+                return options.onSsrError(error);
               },
+              signal,
             }),
       }),
       signal,
@@ -261,8 +277,9 @@ async function renderAppPageRscRenderStatus(
   const htmlStream = isAppSsrRenderResult(rendered) ? rendered.htmlStream : rendered;
   let html: string | null;
   try {
-    // Without a document to store, the document still renders whole, as the
-    // render threw a special error a Suspense boundary may have caught.
+    // Without a document to store, the document still renders whole, as a
+    // Suspense boundary may have caught a special error, and a client
+    // component may throw after the shell.
     html = await readDocumentHtml(htmlStream, signal);
   } catch {
     // A document that fails after its shell isn't stored, as an HTML
