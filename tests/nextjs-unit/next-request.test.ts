@@ -1,6 +1,6 @@
 /**
  * Ported from Next.js: test/unit/web-runtime/next-request.test.ts
- * https://github.com/vercel/next.js/blob/canary/test/unit/web-runtime/next-request.test.ts
+ * https://github.com/vercel/next.js/blob/v16.6.0-canary.39/test/unit/web-runtime/next-request.test.ts
  *
  * Upstream runs this file in the edge-runtime Jest environment. Vitest runs it
  * on Node, like next-request-node.test.ts.
