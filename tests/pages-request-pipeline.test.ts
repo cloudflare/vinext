@@ -363,6 +363,26 @@ describe("config redirects", () => {
     expect(result.response.headers.get("Location")).toBe("/new");
   });
 
+  it("keeps the request query on a redirect to another origin", async () => {
+    const result = await runPagesRequest(
+      makeRequest("/old/a/b?utm=x%20y&from=req"),
+      baseDeps({
+        configRedirects: [
+          {
+            source: "/old/:path*",
+            destination: "https://docs.test/:path*?from=old",
+            permanent: false,
+          },
+        ],
+      }),
+    );
+    if (result.type !== "response") throw new Error("expected a response");
+    expect(result.response.status).toBe(307);
+    expect(result.response.headers.get("location")).toBe(
+      "https://docs.test/a/b?utm=x%20y&from=old",
+    );
+  });
+
   it("keeps the real redirect status for trusted data requests", async () => {
     // Ported from Next.js: test/e2e/middleware-general/test/index.test.ts
     // https://github.com/vercel/next.js/blob/v16.2.6/test/e2e/middleware-general/test/index.test.ts

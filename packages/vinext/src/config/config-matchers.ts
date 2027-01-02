@@ -31,7 +31,6 @@ import type { PathKey } from "../utils/path-to-regexp.js";
 import { isFetchForbiddenStandIn } from "../server/fetch-forbidden-method.js";
 import { compileConfigSource, execConfigSource, matchConfigPattern } from "./config-source.js";
 import { requestContextFromRequest, type RequestContext } from "./request-context.js";
-import { isExternalUrl } from "../utils/external-url.js";
 import { canonicalizeLocalDestination } from "../routing/utils.js";
 import { attachRequestCfMetadata } from "../server/request-pipeline.js";
 import {
@@ -1102,8 +1101,8 @@ export function sanitizeDestination(dest: string): string {
  * destination strings equal to a request key or value are re-encoded too.
  * Pass the match's
  * `destinationQuery` so substituted params keep their value boundaries;
- * without it the destination's own query is split. External destinations are returned untouched (a config redirect to another
- * origin should not leak the original request's query).
+ * without it the destination's own query is split. External destinations are
+ * merged the same way: Next.js doesn't tell them apart here.
  *
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/server-route-utils.ts
  */
@@ -1112,9 +1111,7 @@ export function preserveRedirectDestinationQuery(
   requestSearch: string,
   destinationQuery?: RedirectDestinationQueryPart[],
 ): string {
-  if (requestSearch === "" || requestSearch === "?" || isExternalUrl(destination)) {
-    return destination;
-  }
+  if (requestSearch === "" || requestSearch === "?") return destination;
 
   const requestParams = new URLSearchParams(requestSearch);
   if ([...requestParams.keys()].length === 0) return destination;

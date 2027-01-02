@@ -13586,12 +13586,6 @@ describe("middleware bypass prevention", () => {
     expect(preserveRedirectDestinationQuery("/dest?a=1", "")).toBe("/dest?a=1");
     expect(preserveRedirectDestinationQuery("/dest", "?")).toBe("/dest");
 
-    // External destinations are returned untouched (no query leak across origins).
-    expect(preserveRedirectDestinationQuery("https://example.com/x", "?_rsc=abc")).toBe(
-      "https://example.com/x",
-    );
-    expect(preserveRedirectDestinationQuery("//evil.com", "?_rsc=abc")).toBe("//evil.com");
-
     // Preserves a hash fragment on the destination.
     expect(preserveRedirectDestinationQuery("/dest#frag", "?_rsc=abc")).toBe("/dest?_rsc=abc#frag");
   });
@@ -13611,6 +13605,10 @@ describe("middleware bypass prevention", () => {
       { source: "/s/:id", destination: "/d?:id=v", permanent: false },
       { source: "/v/:id", destination: "/d?q=:id", permanent: false },
       { source: "/m", destination: "/d?%41%=dest", permanent: false },
+      { source: "/x", destination: "https://example.com", permanent: false },
+      { source: "/x/:path*", destination: "https://docs.example.com/:path*", permanent: false },
+      { source: "/xq/:id", destination: "https://example.com/a?b=1&id=:id#h", permanent: false },
+      { source: "/mail", destination: "mailto:a@example.com", permanent: false },
     ];
 
     for (const [pathname, requestSearch, location] of [
@@ -13647,6 +13645,12 @@ describe("middleware bypass prevention", () => {
       ["/v/a%20b", "?x=a%2520b", "/d?x=a%2520b&q=a%2520b"],
       ["/v/a%20b", "?a%2520b=1", "/d?a%2520b=1&q=a%2520b"],
       ["/v/foo", "?x=foo", "/d?x=foo&q=foo"],
+      // External destinations take the request query too (Next.js 16.6.0-canary.43).
+      ["/x", "", "https://example.com/"],
+      ["/x", "?utm=a%20b&t=x+y", "https://example.com/?utm=a%20b&t=x%20y"],
+      ["/x/a/b", "?z=1&z=2", "https://docs.example.com/a/b?z=1&z=2"],
+      ["/xq/7", "?b=9&z=1&id=3", "https://example.com/a?b=1&z=1&id=7#h"],
+      ["/mail", "?z=1", "mailto:a@example.com?z=1"],
     ]) {
       const redirect = matchRedirect(pathname, redirects, {
         headers: new Headers(),
