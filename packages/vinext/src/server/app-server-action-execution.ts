@@ -742,6 +742,27 @@ async function createActionRedirectTargetRequest(options: {
 
 const ACTION_REDIRECT_MAX_INTERNAL_REDIRECTS = 20;
 const FOLLOWABLE_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const ACTION_REDIRECT_SENTINEL_ORIGIN = "http://vinext.invalid";
+
+function isExternalActionRedirectPath(url: string): boolean {
+  try {
+    return new URL(url, ACTION_REDIRECT_SENTINEL_ORIGIN).origin !== ACTION_REDIRECT_SENTINEL_ORIGIN;
+  } catch {
+    return true;
+  }
+}
+
+function isSameOriginActionRedirectUrl(nextUrl: URL, currentUrl: URL, basePath: string): boolean {
+  if (
+    nextUrl.origin === "null" ||
+    nextUrl.origin !== currentUrl.origin ||
+    nextUrl.username !== "" ||
+    nextUrl.password !== ""
+  ) {
+    return false;
+  }
+  return basePath === "" || hasBasePath(nextUrl.pathname, basePath);
+}
 
 async function createActionRedirectFollowRequest(request: Request, url: URL): Promise<Request> {
   stripRscCacheBustingSearchParam(url);
@@ -783,10 +804,7 @@ async function dispatchActionRedirectTarget(options: {
 
     const nextUrl = new URL(location, request.url);
     const currentUrl = new URL(request.url);
-    if (
-      nextUrl.origin !== currentUrl.origin ||
-      (options.basePath !== "" && !hasBasePath(nextUrl.pathname, options.basePath))
-    ) {
+    if (!isSameOriginActionRedirectUrl(nextUrl, currentUrl, options.basePath)) {
       return null;
     }
     request = await createActionRedirectFollowRequest(request, nextUrl);
@@ -1091,6 +1109,10 @@ export function applyActionRedirectBasePath(url: string, basePath: string): stri
   // Relative or hash/query-only targets cannot be prefixed safely without an
   // origin; leave them to the caller's URL resolution.
   if (!url.startsWith("/")) return url;
+  // WHATWG URL treats backslash and control-char variants like `/\evil.example`
+  // or `/\t/evil.example` as scheme-relative external targets. Never prefix
+  // basePath onto them, or they would be rewritten into a same-origin path.
+  if (isExternalActionRedirectPath(url)) return url;
   // Split off optional query+hash so addBasePathToPathname only operates on
   // the path. We must accept hash too because Next.js redirect targets may
   // contain "#anchor".
@@ -1124,8 +1146,7 @@ function resolveInternalActionRedirectTarget(
     }
 
     const resolved = new URL(redirectUrl, resolvedBase);
-    if (resolved.origin !== parsedRequestUrl.origin) return null;
-    if (basePath && !hasBasePath(resolved.pathname, basePath)) return null;
+    if (!isSameOriginActionRedirectUrl(resolved, parsedRequestUrl, basePath)) return null;
     return resolved;
   } catch {
     return null;

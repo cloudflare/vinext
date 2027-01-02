@@ -4378,7 +4378,7 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
               (internalRequest) =>
                 appRscHandler(
                   internalRequest,
-                  ctx,
+                  isForwardedActionContext(ctx) ? { ...ctx, actionForwarded: undefined } : ctx,
                   true,
                   dispatchResponseStage,
                   responseStageProbeMode,
