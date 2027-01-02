@@ -15017,6 +15017,34 @@ describe("createAppRscHandler", () => {
     expect(response.headers.get("location")).toBe("/docs/about?foo=bar&from=old");
   });
 
+  it("preserves the original request query on config redirects to another origin", async () => {
+    // Next.js merges the query before it looks at where the destination points
+    // (resolve-routes.ts), so an external destination keeps it too. `_rsc` only
+    // belongs to vinext's own RSC requests and must not reach the other origin.
+    const handler = createHandler({
+      configHeaders: [],
+      configRedirects: [
+        {
+          source: "/old/:path*",
+          destination: "https://docs.test/:path*?from=old",
+          permanent: false,
+        },
+      ],
+    });
+    const headers = createRscRequestHeaders();
+    const rscUrl = await createRscRequestUrl("/docs/old/a/b?utm=x&from=req", headers);
+    expect(rscUrl).toContain("_rsc");
+
+    for (const request of [
+      new Request("https://example.test/docs/old/a/b?utm=x&from=req"),
+      new Request(`https://example.test${rscUrl}`, { headers }),
+    ]) {
+      const response = await handler(request, null);
+      expect(response.status).toBe(307);
+      expect(response.headers.get("location")).toBe("https://docs.test/a/b?utm=x&from=old");
+    }
+  });
+
   it("redirects invalid RSC cache-busting requests before middleware", async () => {
     const middleware = vi.fn(() => new Response("middleware"));
     const dispatchMatchedPage = vi.fn(async () => new Response("page", { status: 200 }));
