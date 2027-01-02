@@ -2855,6 +2855,18 @@ describe("resolveNextConfig strictRouteMatching", () => {
     const resolved = await resolveNextConfig({ deprecated: { looseRouteMatching: true } });
     expect(resolved.strictRouteMatching).toBe(false);
   });
+  it("turns it off with the legacy explicitParallelRouteChildren: false", async () => {
+    const resolved = await resolveNextConfig({
+      experimental: { explicitParallelRouteChildren: false },
+    });
+    expect(resolved.explicitParallelRouteChildren).toBe(false);
+    expect(resolved.strictRouteMatching).toBe(false);
+  });
+
+  it("enables explicit parallel-route children by default", async () => {
+    expect((await resolveNextConfig(null)).explicitParallelRouteChildren).toBe(true);
+    expect((await resolveNextConfig({})).explicitParallelRouteChildren).toBe(true);
+  });
 });
 
 // Next.js reads `adapterPath` (moved out of `experimental`) and defaults it to
@@ -3431,6 +3443,7 @@ describe("detectNextIntlConfig", () => {
       output: "",
       pageExtensions: ["tsx", "ts", "jsx", "js"],
       strictRouteMatching: true,
+      explicitParallelRouteChildren: true,
       resolveExtensions: null,
       serverResolveExtensions: null,
       cacheComponents: false,

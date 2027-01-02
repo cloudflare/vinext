@@ -2734,6 +2734,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   const getAppSegmentConfigFiles = async (): Promise<ReadonlyMap<string, AppSegmentConfigFile>> => {
     const routes = await appRouter(appDir, nextConfig?.pageExtensions, fileMatcher, {
       strictRouteMatching: nextConfig?.strictRouteMatching,
+      explicitParallelRouteChildren: nextConfig?.explicitParallelRouteChildren,
     });
     const metadataRoutes = scanMetadataFiles(appDir, fileMatcher.extensions);
     if (
@@ -2984,6 +2985,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     const appRoutes = hasAppDir
       ? await appRouter(appDir, nextConfig?.pageExtensions, fileMatcher, {
           strictRouteMatching: nextConfig?.strictRouteMatching,
+          explicitParallelRouteChildren: nextConfig?.explicitParallelRouteChildren,
         })
       : [];
     return _generateClientEntry(pagesDir, nextConfig, fileMatcher, {
@@ -6356,6 +6358,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           const [appRoutes, pageRoutes, apiRoutes] = await Promise.all([
             appRouter(appDir, nextConfig?.pageExtensions, fileMatcher, {
               strictRouteMatching: nextConfig?.strictRouteMatching,
+              explicitParallelRouteChildren: nextConfig?.explicitParallelRouteChildren,
             }),
             pagesRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher),
             apiRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher),
@@ -6904,6 +6907,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             recordServerEntryLoad(this.environment?.name, id);
             const appGraph = await appRouteGraph(appDir, nextConfig?.pageExtensions, fileMatcher, {
               strictRouteMatching: nextConfig?.strictRouteMatching,
+              explicitParallelRouteChildren: nextConfig?.explicitParallelRouteChildren,
             });
             // Like `next build`, fail for an app strict route matching can't
             // route completely (build/entries.ts). Dev logs these instead.
@@ -7072,6 +7076,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             const routes = hasAppDir
               ? await appRouter(appDir, nextConfig?.pageExtensions, fileMatcher, {
                   strictRouteMatching: nextConfig?.strictRouteMatching,
+                  explicitParallelRouteChildren: nextConfig?.explicitParallelRouteChildren,
                 })
               : [];
             return generateRootParamsModule(routes.flatMap((route) => route.rootParamNames ?? []));
@@ -7098,6 +7103,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           if (id === RESOLVED_APP_BROWSER_ENTRY && hasAppDir) {
             const graph = await appRouteGraph(appDir, nextConfig?.pageExtensions, fileMatcher, {
               strictRouteMatching: nextConfig?.strictRouteMatching,
+              explicitParallelRouteChildren: nextConfig?.explicitParallelRouteChildren,
             });
             // In a hybrid build, the App browser entry also exposes the Pages
             // route manifest so a user who lands on an App page can still
@@ -7142,6 +7148,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           if (id === RESOLVED_APP_ROUTE_MANIFEST && hasAppDir) {
             const graph = await appRouteGraph(appDir, nextConfig?.pageExtensions, fileMatcher, {
               strictRouteMatching: nextConfig?.strictRouteMatching,
+              explicitParallelRouteChildren: nextConfig?.explicitParallelRouteChildren,
             });
             return generateBrowserRouteManifestModule(graph.routeManifest);
           }
@@ -8171,6 +8178,7 @@ export const loadServerActionClient = ${
               const [appRoutes, pageRoutes, apiRoutes] = await Promise.all([
                 appRouter(appDir, nextConfig?.pageExtensions, fileMatcher, {
                   strictRouteMatching: nextConfig?.strictRouteMatching,
+                  explicitParallelRouteChildren: nextConfig?.explicitParallelRouteChildren,
                 }),
                 pagesRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher),
                 apiRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher),
@@ -8281,6 +8289,7 @@ export const loadServerActionClient = ${
             .then(async () => {
               const graph = await appRouteGraph(appDir, nextConfig.pageExtensions, fileMatcher, {
                 strictRouteMatching: true,
+                explicitParallelRouteChildren: nextConfig.explicitParallelRouteChildren,
               });
               const errors = createRouteMatchingErrors(graph.routeMatchingIssues, root);
               const key = errors.map((error) => error.message).join("\n\n") || null;
@@ -9221,6 +9230,7 @@ export const loadServerActionClient = ${
                   hasAppDir && appDir
                     ? appRouter(appDir, nextConfig?.pageExtensions, fileMatcher, {
                         strictRouteMatching: nextConfig?.strictRouteMatching,
+                        explicitParallelRouteChildren: nextConfig?.explicitParallelRouteChildren,
                       })
                     : Promise.resolve([]));
               const classifyDevPageRoute = (
@@ -9536,7 +9546,10 @@ export const loadServerActionClient = ${
                       appDir,
                       nextConfig?.pageExtensions,
                       fileMatcher,
-                      { strictRouteMatching: nextConfig?.strictRouteMatching },
+                      {
+                        strictRouteMatching: nextConfig?.strictRouteMatching,
+                        explicitParallelRouteChildren: nextConfig?.explicitParallelRouteChildren,
+                      },
                     );
                     const appMatch = matchAppRoute(resolvedPathname, appRoutes);
                     if (

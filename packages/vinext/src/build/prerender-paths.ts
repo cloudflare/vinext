@@ -499,10 +499,12 @@ async function shouldStartPathDiscoveryServer(options: {
   pagesDir: string | null;
   pageExtensions: readonly string[];
   strictRouteMatching: boolean;
+  explicitParallelRouteChildren: boolean;
 }): Promise<boolean> {
   if (options.appDir) {
     const routes = await appRouter(options.appDir, options.pageExtensions, undefined, {
       strictRouteMatching: options.strictRouteMatching,
+      explicitParallelRouteChildren: options.explicitParallelRouteChildren,
     });
     if (routes.some((route) => route.isDynamic)) return true;
     // Code-generated metadata routes are classified by their loaded modules.
@@ -869,6 +871,7 @@ async function collectAppPaths(options: {
   enumerateDynamicPaths: boolean;
   pageExtensions: readonly string[];
   strictRouteMatching: boolean;
+  explicitParallelRouteChildren: boolean;
   retryOptions?: PathDiscoveryRetryOptions;
   root: string;
   secretHeaders: Record<string, string>;
@@ -885,6 +888,7 @@ async function collectAppPaths(options: {
 }> {
   const routes = await appRouter(options.appDir, options.pageExtensions, undefined, {
     strictRouteMatching: options.strictRouteMatching,
+    explicitParallelRouteChildren: options.explicitParallelRouteChildren,
   });
   const paths: string[] = [];
   const seen = new Set<string>();
@@ -1243,6 +1247,7 @@ async function resolveAppWarmPaths(options: {
   keepsRejectedPath: (pathname: string) => boolean;
   pageExtensions: readonly string[];
   strictRouteMatching: boolean;
+  explicitParallelRouteChildren: boolean;
   paths: readonly string[];
 }): Promise<{
   appPaths: string[];
@@ -1256,6 +1261,7 @@ async function resolveAppWarmPaths(options: {
 }> {
   const appRoutes = await appRouter(options.appDir, options.pageExtensions, undefined, {
     strictRouteMatching: options.strictRouteMatching,
+    explicitParallelRouteChildren: options.explicitParallelRouteChildren,
   });
   // Read from the route graph for every App page route. A configured
   // candidate path can be recorded without a matched route, so per-path
@@ -1774,6 +1780,7 @@ export async function discoverPrerenderPathManifest(
       pagesDir,
       pageExtensions: config.pageExtensions,
       strictRouteMatching: config.strictRouteMatching,
+      explicitParallelRouteChildren: config.explicitParallelRouteChildren,
     });
     if (needsServer && !options.pathDiscoveryTarget) {
       try {
@@ -1832,6 +1839,7 @@ export async function discoverPrerenderPathManifest(
           enumerateDynamicPaths: options.candidatePathsOnly !== true,
           pageExtensions: config.pageExtensions,
           strictRouteMatching: config.strictRouteMatching,
+          explicitParallelRouteChildren: config.explicitParallelRouteChildren,
           retryOptions: pathDiscoveryRetryOptions,
           root,
           secretHeaders,
@@ -2027,6 +2035,7 @@ export async function discoverPrerenderPathManifest(
           )?.defaultLocale ?? config.i18n?.defaultLocale,
         pageExtensions: config.pageExtensions,
         strictRouteMatching: config.strictRouteMatching,
+        explicitParallelRouteChildren: config.explicitParallelRouteChildren,
         paths: [...configuredCandidatePaths, ...configuredRouteHandlerPaths],
       })
     : {
