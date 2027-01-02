@@ -21209,8 +21209,6 @@ describe("app router route-transition scroll honours data-scroll-behavior", () =
     });
 
     try {
-      clearAppRouterScrollIntent();
-      const intent = beginAppRouterScrollIntent("#target");
       withDocument(
         {
           documentElement,
@@ -21219,6 +21217,8 @@ describe("app router route-transition scroll honours data-scroll-behavior", () =
           head: { children: [] },
         },
         () => {
+          clearAppRouterScrollIntent();
+          const intent = beginAppRouterScrollIntent("#target");
           applyAppRouterScrollFallback(intent);
           expect(frame).not.toBeNull();
           frame!();

@@ -21,6 +21,7 @@ import * as React from "react";
 import type { Params } from "@vinext/types/next/upstream/dist/server/request/params";
 import { INITIAL_BFCACHE_ID, PUBLIC_INITIAL_BFCACHE_ID } from "../server/app-bfcache-id.js";
 import { stripBasePath } from "../utils/base-path.js";
+import { getDocumentGlobal } from "../utils/document-global.js";
 import { ReadonlyURLSearchParams } from "./readonly-url-search-params.js";
 import {
   getPprFallbackShellState,
@@ -239,7 +240,7 @@ type ClientNavigationGlobal = typeof globalThis & {
 export function getClientNavigationState(): ClientNavigationState | null {
   if (isServer) return null;
 
-  const globalState = window as ClientNavigationGlobal;
+  const globalState = getDocumentGlobal() as ClientNavigationGlobal;
   globalState[_CLIENT_NAV_STATE_KEY] ??= {
     listeners: new Set<NavigationListener>(),
     cachedSearch: window.location.search,
@@ -502,7 +503,7 @@ type _ClientNavRenderGlobal = typeof globalThis & {
 export function getClientNavigationRenderContext(): React.Context<ClientNavigationRenderSnapshot | null> | null {
   if (typeof React.createContext !== "function") return null;
 
-  const globalState = globalThis as _ClientNavRenderGlobal;
+  const globalState = getDocumentGlobal() as _ClientNavRenderGlobal;
   if (!globalState[_CLIENT_NAV_RENDER_CTX_KEY]) {
     globalState[_CLIENT_NAV_RENDER_CTX_KEY] =
       React.createContext<ClientNavigationRenderSnapshot | null>(null);

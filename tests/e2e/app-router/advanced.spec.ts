@@ -840,7 +840,10 @@ test.describe("Intercepting Routes", () => {
         currentState && typeof currentState === "object" ? Object.assign({}, currentState) : {};
       Reflect.set(nextState, "__vinext_previousNextUrl", "/feed");
 
-      const clientNavigationState = Reflect.get(window, Symbol.for("vinext.clientNavigationState"));
+      const clientNavigationState = Reflect.get(
+        document,
+        Symbol.for("vinext.clientNavigationState"),
+      );
       const originalReplaceState =
         clientNavigationState && typeof clientNavigationState === "object"
           ? Reflect.get(clientNavigationState, "originalReplaceState")

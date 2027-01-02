@@ -1,5 +1,6 @@
 import * as React from "react";
 import { stripBasePath } from "../utils/base-path.js";
+import { getDocumentGlobal } from "../utils/document-global.js";
 import { getNavigationContext } from "./navigation-server.js";
 import { AppRouterContext, type AppRouterInstance } from "./internal/app-router-context.js";
 import { markPprFallbackShellDynamicBoundary } from "./ppr-fallback-shell.js";
@@ -26,7 +27,7 @@ type ClientNavigationGlobal = typeof globalThis & {
 };
 
 function getClientNavigationState(): ClientNavigationState | undefined {
-  return (globalThis as ClientNavigationGlobal)[CLIENT_NAVIGATION_STATE_KEY];
+  return (getDocumentGlobal() as ClientNavigationGlobal)[CLIENT_NAVIGATION_STATE_KEY];
 }
 
 function getClientPathnameSnapshot(): string {
@@ -48,7 +49,7 @@ function subscribeToCommittedPathname(listener: () => void): () => void {
 }
 
 function getClientNavigationRenderContext(): React.Context<ClientNavigationRenderSnapshot | null> {
-  const globalState = globalThis as ClientNavigationGlobal;
+  const globalState = getDocumentGlobal() as ClientNavigationGlobal;
   return (globalState[CLIENT_NAVIGATION_RENDER_CONTEXT_KEY] ??=
     React.createContext<ClientNavigationRenderSnapshot | null>(null));
 }

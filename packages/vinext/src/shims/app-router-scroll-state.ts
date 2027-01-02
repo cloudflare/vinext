@@ -1,3 +1,5 @@
+import { getDocumentGlobal } from "../utils/document-global.js";
+
 export type AppRouterScrollIntent = Readonly<{
   commitId: number | null;
   hash: string | null;
@@ -33,7 +35,7 @@ type ScrollIntentGlobal = typeof globalThis & {
 };
 
 function getScrollIntentStore(): ScrollIntentStore {
-  const globalState = globalThis as ScrollIntentGlobal;
+  const globalState = getDocumentGlobal() as ScrollIntentGlobal;
   globalState[_SCROLL_INTENT_KEY] ??= { nextId: 0, pending: null };
   return globalState[_SCROLL_INTENT_KEY]!;
 }
