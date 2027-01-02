@@ -6,6 +6,7 @@ import {
   startTransition,
   use,
   useEffect,
+  useInsertionEffect,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -563,12 +564,14 @@ let latestRscHmrUpdateId = 0;
 // navigation. This is intentionally not a per-navigation set — a future
 // asynchronous scroll restore for an older navId is already stale.
 let synchronousPopstateScrollRestoreNavigationId: number | null = null;
-// A Back/Forward press before the popstate listener heard it is replayed once
-// the initial render commits, like Next.js's checkedMissedTraversalBeforeReplay.
-// A popstate the listener does hear brings the router to the current entry, so
-// it settles the check too.
+// The App Router's popstate listener is installed from BrowserRoot's passive
+// effect, like Next.js's Router effect, so listeners the app adds in effects
+// during hydration run before it. A Back/Forward press before then is
+// replayed from that effect, like Next.js's checkedMissedTraversalBeforeReplay.
 let checkedMissedTraversalBeforeReplay = false;
-let replayMissedTraversal: (() => void) | null = null;
+let handleAppRouterPopstate:
+  | ((historyState: unknown, canRestoreSnapshot?: boolean) => void)
+  | null = null;
 // Publishes a restored history entry's URL state and releases its render
 // snapshot, while that entry's synchronous commit hasn't done so yet.
 let pendingHistoryRestoreCommit: (() => void) | null = null;
@@ -1655,6 +1658,26 @@ function BrowserRoot({
     committedStateRef.current = treeState;
   }, [treeState]);
 
+  // Bootstrap checked for a missed traversal before hydration started, but the
+  // popstate listener only exists once the replay effect below runs, so a
+  // Back/Forward press in between goes unheard too. Like Next.js's
+  // checkedMissedTraversalBeforeHistoryWrite in HistoryUpdater's insertion
+  // effect, check again at commit, before any layout effect, so the initial
+  // render's history writes skip the traversed-to entry as they do after a
+  // traversal before bootstrap. The router's traversal index is still the
+  // activation entry's, which bootstrap wrote, so the initial tree is
+  // remembered for that entry.
+  const skipInitialHistoryWriteRef = useRef(skipInitialHistoryWrite);
+  useInsertionEffect(() => {
+    if (
+      !checkedMissedTraversalBeforeReplay &&
+      !skipInitialHistoryWriteRef.current &&
+      hasMissedTraversal()
+    ) {
+      skipInitialHistoryWriteRef.current = true;
+    }
+  }, []);
+
   // Publish the stable ref object and dispatch during layout commit. This keeps
   // the module-level escape hatches aligned with React's committed tree without
   // performing module writes during render. The navigation runtime is registered
@@ -1716,24 +1739,39 @@ function BrowserRoot({
   // Next.js replays a missed traversal synchronously from the Router's effect,
   // after its popstate listener exists and after descendant effects ran. A
   // history write those effects make lands first and turns the replay off; a
-  // navigation or history write they queue in a microtask lands after it. The
-  // listener here is installed before hydration starts; this effect is the
-  // matching point.
+  // navigation or history write they queue in a microtask lands after it.
+  //
+  // The popstate listener is added here too, as Next.js adds it in the same
+  // effect: listeners that layouts and pages add in their own effects during
+  // hydration run first, while the page being left is still mounted.
   useEffect(() => {
+    const onPopState = (event: PopStateEvent) => handleAppRouterPopstate?.(event.state);
+    window.addEventListener("popstate", onPopState);
+
     if (!checkedMissedTraversalBeforeReplay) {
       checkedMissedTraversalBeforeReplay = true;
       if (hasMissedTraversal()) {
-        replayMissedTraversal?.();
-      } else if (skipInitialHistoryWrite) {
+        // React rejects the snapshot restore's flushSync inside a passive
+        // effect. A missed traversal lands on an entry this document never
+        // rendered, and tree snapshots are kept per document, so there is no
+        // snapshot to restore: the replay goes straight to the RSC traversal,
+        // synchronously, like Next.js's.
+        handleAppRouterPopstate?.(window.history.state, false);
+      } else if (skipInitialHistoryWriteRef.current) {
         // A history write during hydration turned the replay off, so the
         // router stays on the entry the browser is on: adopt its traversal
-        // index, which bootstrap left unset, so later router writes keep it.
+        // index, which the initial render didn't, so later router writes keep
+        // it.
         historyController.commitTraversalIndexFromHistoryState(window.history.state);
       }
     }
     // The last missed-traversal check has run.
     stopTrackingRawHistoryEntries();
-  }, [skipInitialHistoryWrite]);
+
+    return () => {
+      window.removeEventListener("popstate", onPopState);
+    };
+  }, []);
 
   // Next.js publishes its deploy-test hydration marker from a passive effect in
   // app-index's Root wrapper. Keep the same timing: route client effects have
@@ -1749,9 +1787,10 @@ function BrowserRoot({
   }, [hydrationCachePublication]);
 
   // This effect snapshots treeState against the controller's current traversal
-  // index but only depends on treeState (skipInitialHistoryWrite is fixed for
-  // the document). The ordering works because the traversal-index commit runs
-  // inside the navigation commit effect (before setTreeStateValue fires), so
+  // index but only depends on treeState (skipInitialHistoryWriteRef is settled
+  // before the first layout effect and only read for the initial render). The
+  // ordering works because the traversal-index commit runs inside the
+  // navigation commit effect (before setTreeStateValue fires), so
   // the index is already current when this layout effect runs for the new
   // treeState. If the commit ordering ever changes, the snapshot index may not
   // match the traversed history entry, causing resolveRestore to read the wrong
@@ -1762,9 +1801,9 @@ function BrowserRoot({
   // writes (see writeHydratedHistoryMetadata below).
   useLayoutEffect(() => {
     historyController.rememberHistoryStateSnapshot(treeState, {
-      writeHistoryState: treeState.renderId !== 0 || !skipInitialHistoryWrite,
+      writeHistoryState: treeState.renderId !== 0 || !skipInitialHistoryWriteRef.current,
     });
-  }, [skipInitialHistoryWrite, treeState]);
+  }, [treeState]);
 
   useEffect(() => {
     setWindowNextInternalSourcePage(AppElementsWire.readMetadata(treeState.elements).sourcePage);
@@ -1787,7 +1826,7 @@ function BrowserRoot({
   }, [treeState.elements]);
 
   useLayoutEffect(() => {
-    if (treeState.renderId !== 0 || skipInitialHistoryWrite) {
+    if (treeState.renderId !== 0 || skipInitialHistoryWriteRef.current) {
       return;
     }
 
@@ -1796,13 +1835,7 @@ function BrowserRoot({
       bfcacheIds: treeState.bfcacheIds,
       previousNextUrl: treeState.previousNextUrl,
     });
-  }, [
-    skipInitialHistoryWrite,
-    treeState.bfcacheIds,
-    treeState.previousNextUrl,
-    treeState.renderId,
-    treeState.slotBindings,
-  ]);
+  }, [treeState.bfcacheIds, treeState.previousNextUrl, treeState.renderId, treeState.slotBindings]);
 
   const routeTree = createElement(
     RedirectBoundary,
@@ -3839,8 +3872,9 @@ function bootstrapHydration(
   });
 
   // Handles a popstate event, or a traversal the listener missed before it was
-  // installed, like Next.js's handlePopState(state).
-  const handleAppRouterPopstate = (historyState: unknown, canRestoreSnapshot = true): void => {
+  // installed, like Next.js's handlePopState(state). BrowserRoot's effect
+  // installs the listener that calls it.
+  handleAppRouterPopstate = (historyState: unknown, canRestoreSnapshot = true): void => {
     // The browser has already applied the history entry by the time popstate
     // fires. App Router state does not include hashes, so matching the
     // committed pathname/search proves this traversal does not need a new RSC
@@ -3911,19 +3945,6 @@ function bootstrapHydration(
       return;
     }
     handlePopstate(historyState);
-  };
-
-  window.addEventListener("popstate", (event) => {
-    checkedMissedTraversalBeforeReplay = true;
-    handleAppRouterPopstate(event.state);
-  });
-  // Runs inside BrowserRoot's passive effect, where React rejects the
-  // snapshot restore's flushSync. A missed traversal lands on an entry this
-  // document never rendered, and tree snapshots are kept per document, so
-  // there is no snapshot to restore: the replay goes straight to the RSC
-  // traversal, synchronously, like Next.js's.
-  replayMissedTraversal = () => {
-    handleAppRouterPopstate(window.history.state, false);
   };
 
   if (import.meta.env.DEV && import.meta.hot) {
