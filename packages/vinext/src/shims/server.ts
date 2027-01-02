@@ -668,14 +668,19 @@ export class NextURL {
     const inner = this._formatDataPathLocale(this._url.pathname);
     const innerLower = inner.toLowerCase();
     const isApiPath = innerLower === "/api" || innerLower.startsWith("/api/");
+    const localePrefix = "/" + this._locale;
+    // Like Next.js's addLocale(), leave a pathname alone that was set with the
+    // locale already in it.
+    const hasLocalePrefix = (innerLower + "/").startsWith(localePrefix.toLowerCase() + "/");
     // A raw data pathname already contains its locale.
     if (
       !isApiPath &&
+      !hasLocalePrefix &&
       !isRawDataPathname(inner) &&
       this._locale &&
       this._locale !== this._defaultLocale
     ) {
-      prefix += "/" + this._locale;
+      prefix += localePrefix;
     }
     const composed = !prefix ? inner : inner === "/" ? prefix : prefix + inner;
     return this._applyTrailingSlash(composed);
