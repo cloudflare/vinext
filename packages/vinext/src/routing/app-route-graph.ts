@@ -1126,7 +1126,7 @@ export async function buildAppRouteGraph(
   // In Next.js, pages nested inside @slot directories create additional URL routes.
   // For example, @audience/demographics/page.tsx at app/parallel-routes/ creates
   // a route at /parallel-routes/demographics.
-  const slotSubRoutes = discoverSlotSubRoutes(routes, scanMatcher, ghostParentRoutes);
+  const slotSubRoutes = discoverSlotSubRoutes(routes, appDir, scanMatcher, ghostParentRoutes);
   routes.push(...slotSubRoutes);
 
   // Discover sibling-style interception markers (markers not inside an @slot directory).
@@ -1221,6 +1221,7 @@ function formatAppFilePath(filePath: string, appDir: string): string {
  */
 function discoverSlotSubRoutes(
   routes: AppRouteGraphRoute[],
+  appDir: string,
   matcher: ValidFileMatcher,
   ghostParents: readonly AppRouteGraphRoute[] = [],
 ): AppRouteGraphRoute[] {
@@ -1402,6 +1403,23 @@ function discoverSlotSubRoutes(
     const childrenCatchAll = childrenDefault ? null : findCatchAllPage(parentPageDir, matcher);
     const childrenFallback = childrenDefault ?? childrenCatchAll;
 
+    // A slot with only nested pages, the parent's own or an ancestor's, is left
+    // out of the parent route when none covers the parent's URL, but its
+    // catch-all can still cover a sub-route below it, as Next.js normalizes
+    // catch-alls against every matcher: @sidebar/content/[...slug] fills
+    // /content/foo, made by a sibling @left/content/foo or a child layout's
+    // content/@left/foo, though it doesn't cover the parent's URL.
+    const parentSlotKeys = new Set(parentRoute.parallelSlots.map((slot) => slot.key));
+    const unmatchedNestedOnlySlots = discoverInheritedParallelSlots(
+      parentRoute.routeSegments,
+      appDir,
+      parentPageDir,
+      matcher,
+      true,
+      true,
+    ).filter((slot) => !parentSlotKeys.has(slot.key));
+    const candidateSlots = [...parentRoute.parallelSlots, ...unmatchedNestedOnlySlots];
+
     for (const { rawSegments, converted: convertedSubRoute, slotPages } of subPathMap.values()) {
       const {
         urlSegments: urlParts,
@@ -1450,28 +1468,93 @@ function discoverSlotSubRoutes(
         ...rawSegments.filter((segment) => segment !== "@children"),
       ];
 
-      // Build parallel slots for this sub-route: matching slots get the sub-page,
-      // non-matching slots get null pagePath (rendering falls back to defaultPath)
-      const subSlots: AppRouteGraphParallelSlot[] = parentRoute.parallelSlots.map((slot) => {
-        const slotPage = slotPages.get(slot.key);
-        const subPage = slotPage?.pagePath;
-        const configLayoutPaths = findSlotConfigLayoutPaths(
-          slot.ownerDir,
-          subPage ?? null,
-          matcher,
+      // A slot with no page at exactly this sub-path still matches it through
+      // a page at the same URL elsewhere in the slot, or a catch-all whose
+      // base path the URL is below. Next.js adds only those catch-alls to
+      // other matchers (normalize-catchall-routes.ts), never a dynamic or
+      // optional catch-all page, whether the slot is an ancestor's
+      // (@sidebar/[...slug] for content/@left/[...slug], from
+      // test/e2e/app-dir/explicit-parallel-route-children-detection) or a
+      // sibling of the slot that made this route (@catchall/[...slug] for
+      // @specific/foo, from test/e2e/app-dir/parallel-routes-pruned-matchers).
+      // It tries catch-alls deepest app path first, and skips one whose named
+      // slots match a page already in the matcher (`hasMatchedSlots`): an
+      // outer @team/[...slug] stays out when an inner settings/@team/member
+      // page made this route.
+      const matchedAppPaths = [...slotPages.values()].map(({ pagePath }) =>
+        toSlash(path.relative(appDir, pagePath)),
+      );
+      const mirrors = new Map<string, { ownerSegments: string[]; mirror: MirroredSlotPage }>();
+      const catchAllMirrors: Array<{ key: string; appPath: string }> = [];
+      for (const slot of candidateSlots) {
+        if (slotPages.has(slot.key)) continue;
+        const ownerToParent = path
+          .relative(path.dirname(slot.ownerDir), parentPageDir)
+          .split(path.sep)
+          .filter(Boolean);
+        const ownerSegments = parentRoute.routeSegments.slice(
+          0,
+          parentRoute.routeSegments.length - ownerToParent.length,
         );
+        const segmentsBelow = [...ownerToParent, ...rawSegments];
+        const mirror = findMirroredSlotPage(slot.ownerDir, segmentsBelow, matcher, "catch-all");
+        if (!mirror) continue;
+        const appPath = toSlash(path.relative(appDir, mirror.pagePath));
+        const routeParts = convertSegmentsToRouteParts(segmentsBelow)?.urlSegments ?? [];
+        const isExact =
+          mirror.slotUrlSegments.length === routeParts.length &&
+          mirror.slotUrlSegments.every((part, index) => part === routeParts[index]);
+        if (isExact) matchedAppPaths.push(appPath);
+        else catchAllMirrors.push({ key: slot.key, appPath });
+        mirrors.set(slot.key, { ownerSegments, mirror });
+      }
+      // Next.js sorts the app paths it scans (recursiveReadDir's
+      // `pathnames.sort()`) before its stable depth sort, so equally deep
+      // catch-alls go in app path order.
+      catchAllMirrors.sort(
+        (left, right) =>
+          right.appPath.split("/").length - left.appPath.split("/").length ||
+          compareStrings(left.appPath, right.appPath),
+      );
+      for (const { key, appPath } of catchAllMirrors) {
+        if (matchedAppPaths.some((matched) => hasMatchedSlots(matched, appPath))) {
+          mirrors.delete(key);
+        } else {
+          matchedAppPaths.push(appPath);
+        }
+      }
+
+      // Build parallel slots for this sub-route: matching slots get the sub-page,
+      // the others the page chosen above or null pagePath (rendering falls back
+      // to defaultPath)
+      const subSlots: AppRouteGraphParallelSlot[] = [
+        ...parentRoute.parallelSlots,
+        ...unmatchedNestedOnlySlots.filter((slot) => mirrors.has(slot.key)),
+      ].map((slot) => {
+        const slotPage = slotPages.get(slot.key);
+        if (!slotPage) {
+          const inherited = mirrors.get(slot.key);
+          return slotWithMirror(
+            slot,
+            inherited?.ownerSegments ?? [],
+            inherited?.mirror ?? null,
+            matcher,
+          );
+        }
+        const subPage = slotPage.pagePath;
+        const configLayoutPaths = findSlotConfigLayoutPaths(slot.ownerDir, subPage, matcher);
         return withSlotLoadingEntries(
           {
             ...slot,
-            pagePath: subPage || null,
+            pagePath: subPage,
             configLayoutPaths,
             configLayoutTreePositions: findSlotConfigLayoutTreePositions(
               slot.ownerDir,
               configLayoutPaths,
             ),
-            routeSegments: slotPage ? toSlotRouteSegments(slotPage.rawSegments) : null,
+            routeSegments: toSlotRouteSegments(slotPage.rawSegments),
           },
-          subPage ?? null,
+          subPage,
           matcher,
         );
       });
@@ -2339,6 +2422,10 @@ function discoverBoundaryFilePerLayout(
  * Walk from appDir through each segment to the route's directory. At each level
  * that has @slot dirs, collect them. Slots at the route's own directory level
  * use page.tsx; slots at ancestor levels use default.tsx only.
+ *
+ * An ancestor slot with only nested pages is left out when none of them
+ * mirrors the route, unless `keepUnmatchedNestedOnlySlots` is set, which keeps
+ * it without a page for a slot sub-route below the route to fill.
  */
 function discoverInheritedParallelSlots(
   segments: string[],
@@ -2346,6 +2433,7 @@ function discoverInheritedParallelSlots(
   routeDir: string,
   matcher: ValidFileMatcher,
   includeNestedOnlySlots = false,
+  keepUnmatchedNestedOnlySlots = false,
 ): AppRouteGraphParallelSlot[] {
   const slotMap = new Map<string, AppRouteGraphParallelSlot>();
 
@@ -2403,47 +2491,84 @@ function discoverInheritedParallelSlots(
         // default.tsx when no mirror exists. The mirror search also accepts
         // pattern-compatible matches (e.g. slot's [name] for route's [id]) so
         // the runtime can extract slot-specific params via slotPatternParts.
-        const mirror = findMirroredSlotPage(slot.ownerDir, segmentsBelow, matcher);
+        const inheritedSlot = inheritSlotFromMirror(
+          { ...slot, layoutIndex: slotLayoutIdx },
+          segments.slice(0, segmentIndex),
+          segmentsBelow,
+          matcher,
+        );
         const isNestedOnlySlot =
           !slot.hasPage && !slot.defaultPath && slot.interceptingRoutes.length === 0;
-        if (isNestedOnlySlot && !mirror) continue;
-        let slotPatternParts: string[] | undefined;
-        let slotParamNames: string[] | undefined;
-        if (mirror) {
-          const ownerSegments = segments.slice(0, segmentIndex);
-          const ownerUrl = convertSegmentsToRouteParts([...ownerSegments]);
-          slotPatternParts = [...(ownerUrl?.urlSegments ?? []), ...mirror.slotUrlSegments];
-          slotParamNames = [...(ownerUrl?.params ?? []), ...mirror.slotParamNames];
-        }
-        const configLayoutPaths = findSlotConfigLayoutPaths(
-          slot.ownerDir,
-          mirror?.pagePath ?? null,
-          matcher,
-        );
-        const inheritedSlot = withSlotLoadingEntries(
-          {
-            ...slot,
-            pagePath: mirror?.pagePath ?? null,
-            configLayoutPaths,
-            configLayoutTreePositions: findSlotConfigLayoutTreePositions(
-              slot.ownerDir,
-              configLayoutPaths,
-            ),
-            layoutIndex: slotLayoutIdx,
-            routeSegments: mirror ? toSlotRouteSegments(mirror.segments) : null,
-            slotPatternParts,
-            slotParamNames,
-            // defaultPath, loadingPath, errorPath, interceptingRoutes remain
-          },
-          mirror?.pagePath ?? null,
-          matcher,
-        );
+        if (isNestedOnlySlot && !inheritedSlot.pagePath && !keepUnmatchedNestedOnlySlots) continue;
         slotMap.set(slot.key, inheritedSlot);
       }
     }
   }
 
   return Array.from(slotMap.values());
+}
+
+/**
+ * An ancestor's slot as a descendant route inherits it: the slot's page is the
+ * sub-page that mirrors the route's segments below the slot's owner
+ * (`findMirroredSlotPage`), or none, so it renders its default. The slot's own
+ * root page belongs to the owner's route, never the descendant's.
+ *
+ * `ownerSegments` are the route's raw segments down to the directory that
+ * owns the slot, and `segmentsBelow` the rest of them. `mode` is the
+ * `findMirroredSlotPage` mode.
+ */
+function inheritSlotFromMirror(
+  slot: AppRouteGraphParallelSlot,
+  ownerSegments: readonly string[],
+  segmentsBelow: readonly string[],
+  matcher: ValidFileMatcher,
+  mode: SlotMirrorMode = "compatible",
+): AppRouteGraphParallelSlot {
+  return slotWithMirror(
+    slot,
+    ownerSegments,
+    findMirroredSlotPage(slot.ownerDir, segmentsBelow, matcher, mode),
+    matcher,
+  );
+}
+
+/** A slot filled with a mirrored page, or unmatched (falling back to its default) without one. */
+function slotWithMirror(
+  slot: AppRouteGraphParallelSlot,
+  ownerSegments: readonly string[],
+  mirror: MirroredSlotPage | null,
+  matcher: ValidFileMatcher,
+): AppRouteGraphParallelSlot {
+  let slotPatternParts: string[] | undefined;
+  let slotParamNames: string[] | undefined;
+  if (mirror) {
+    const ownerUrl = convertSegmentsToRouteParts(ownerSegments);
+    slotPatternParts = [...(ownerUrl?.urlSegments ?? []), ...mirror.slotUrlSegments];
+    slotParamNames = [...(ownerUrl?.params ?? []), ...mirror.slotParamNames];
+  }
+  const configLayoutPaths = findSlotConfigLayoutPaths(
+    slot.ownerDir,
+    mirror?.pagePath ?? null,
+    matcher,
+  );
+  return withSlotLoadingEntries(
+    {
+      ...slot,
+      pagePath: mirror?.pagePath ?? null,
+      configLayoutPaths,
+      configLayoutTreePositions: findSlotConfigLayoutTreePositions(
+        slot.ownerDir,
+        configLayoutPaths,
+      ),
+      routeSegments: mirror ? toSlotRouteSegments(mirror.segments) : null,
+      slotPatternParts,
+      slotParamNames,
+      // defaultPath, loadingPath, errorPath, interceptingRoutes remain
+    },
+    mirror?.pagePath ?? null,
+    matcher,
+  );
 }
 
 /**
@@ -2463,16 +2588,30 @@ function discoverInheritedParallelSlots(
  * (for `routeSegments`), and its URL parts / param names (for
  * `slotPatternParts` / `slotParamNames`). Returns null when no mirror matches.
  */
-function findMirroredSlotPage(
-  slotDir: string,
-  segmentsBelow: readonly string[],
-  matcher: ValidFileMatcher,
-): {
+/**
+ * How `findMirroredSlotPage` matches a slot page to a route's URL:
+ * - `compatible`: any pattern-compatible page (slot `[name]` for route `[id]`,
+ *   or a catch-all that covers the route), as real routes inherit slots.
+ * - `catch-all`: only a page at the same URL pattern, or a required catch-all
+ *   whose base path is a proper prefix of it, as Next.js's
+ *   `normalizeCatchAllRoutes` adds pages to the matchers made from other
+ *   slots' pages. Dynamic and optional catch-all pages stay out.
+ */
+type SlotMirrorMode = "compatible" | "catch-all";
+
+type MirroredSlotPage = {
   pagePath: string;
   segments: string[];
   slotUrlSegments: string[];
   slotParamNames: string[];
-} | null {
+};
+
+function findMirroredSlotPage(
+  slotDir: string,
+  segmentsBelow: readonly string[],
+  matcher: ValidFileMatcher,
+  mode: SlotMirrorMode = "compatible",
+): MirroredSlotPage | null {
   if (segmentsBelow.length === 0) return null;
 
   // Convert once: both tiers need the URL form of the route's segments below
@@ -2511,9 +2650,27 @@ function findMirroredSlotPage(
     const slotSegments = relativePath.split(path.sep);
     const slotUrl = convertSegmentsToRouteParts(slotSegments);
     if (!slotUrl) continue;
-    if (!patternsCompatible(slotUrl.urlSegments, routeUrl.urlSegments)) continue;
-    const score = scoreSlotPattern(slotUrl.urlSegments);
-    if (!best || score > best.score) {
+    const score =
+      mode === "compatible"
+        ? patternsCompatible(slotUrl.urlSegments, routeUrl.urlSegments)
+          ? scoreSlotPattern(slotUrl.urlSegments)
+          : null
+        : scoreCatchAllPropagation(slotUrl.urlSegments, routeUrl.urlSegments, slotSegments.length);
+    if (score === null) continue;
+    // Next.js tries equally deep catch-alls in its sorted scan's order
+    // (recursiveReadDir's `pathnames.sort()`), not this scan's folder order,
+    // which puts @children first: @right/(g)/[...b] before
+    // @right/@children/[...a].
+    const winsTie =
+      mode === "catch-all" &&
+      best !== null &&
+      score === best.score &&
+      score !== Number.MAX_SAFE_INTEGER &&
+      compareStrings(
+        toSlash(path.relative(slotDir, pagePath)),
+        toSlash(path.relative(slotDir, best.pagePath)),
+      ) < 0;
+    if (!best || score > best.score || winsTie) {
       best = {
         pagePath,
         segments: slotSegments,
@@ -2569,6 +2726,52 @@ function patternsCompatible(slotParts: readonly string[], routeParts: readonly s
     j++;
   }
   return j === routeParts.length;
+}
+
+/**
+ * Whether Next.js's `normalizeCatchAllRoutes` puts a slot page in the matcher
+ * for `routeParts`, and how it ranks when it does: a page at the same URL
+ * pattern always (one matcher), or a required catch-all whose base path (the
+ * parts before it, compared as they are, param names included) is a proper
+ * prefix of the route. Next.js tries catch-alls deepest file path first
+ * (`appPath.split("/").length`, route groups and `@children` included) and
+ * the first one that fits fills the slot, so `rawDepth` (the page's segments
+ * below the slot directory) ranks them, ties going in app path order
+ * (`findMirroredSlotPage`). Next.js
+ * leaves optional catch-alls and dynamic pages out
+ * (packages/next/src/server/lib/router-utils/normalize-catchall-routes.ts).
+ */
+function scoreCatchAllPropagation(
+  slotParts: readonly string[],
+  routeParts: readonly string[],
+  rawDepth: number,
+): number | null {
+  if (
+    slotParts.length === routeParts.length &&
+    slotParts.every((part, index) => part === routeParts[index])
+  ) {
+    return Number.MAX_SAFE_INTEGER;
+  }
+  const last = slotParts.at(-1);
+  if (last === undefined || !isCatchAllPart(last, "+")) return null;
+  const base = slotParts.slice(0, -1);
+  if (routeParts.length <= base.length) return null;
+  return base.every((part, index) => part === routeParts[index]) ? rawDepth : null;
+}
+
+/** Whether two app paths pass through the same named slots, in order (Next.js `hasMatchedSlots`). */
+function hasMatchedSlots(left: string, right: string): boolean {
+  const leftSlots = left.split("/").filter(isMatchableSlot);
+  const rightSlots = right.split("/").filter(isMatchableSlot);
+  return (
+    leftSlots.length === rightSlots.length &&
+    leftSlots.every((slot, index) => slot === rightSlots[index])
+  );
+}
+
+/** A named slot folder. `@children` is the children slot itself. */
+function isMatchableSlot(segment: string): boolean {
+  return segment.startsWith("@") && segment !== "@children";
 }
 
 /** Whether a pattern part is a catch-all (`+`) or optional catch-all (`*`) param, not a literal like `specific+`. */

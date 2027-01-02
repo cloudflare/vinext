@@ -1568,6 +1568,8 @@ importers:
 
   tests/fixtures/app-dynamic-root-404-path: {}
 
+  tests/fixtures/app-explicit-parallel-children: {}
+
   tests/fixtures/app-global-error-layout-error: {}
 
   tests/fixtures/app-global-error-with-style-import: {}
