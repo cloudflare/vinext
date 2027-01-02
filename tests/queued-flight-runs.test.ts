@@ -161,6 +161,28 @@ describe("trackQueuedFlightRuns", () => {
     expect(await cancelled).toBeInstanceOf(Error);
   });
 
+  it("ends when the Flight client stops on a later run, once something waits for the end", async () => {
+    const { createFromReadableStream } = loadCacheFlightCodec();
+    const encoder = new TextEncoder();
+    const { cancelled, controller, stream } = cancellableStream();
+    const flight = trackQueuedFlightRuns(stream);
+    const ended = flight.untilEnded();
+    const root = flight.afterCurrentRun(
+      createFromReadableStream(flight.stream) as Promise<{ late: Promise<unknown> }>,
+    );
+
+    // The root's run completes on its own.
+    controller.enqueue(encoder.encode('0:{"late":"$@1"}\n'));
+    await expect(root).resolves.toBeDefined();
+    await nextTask();
+    // A later run, a task after, holds an error row the client fails to
+    // parse, so it stops reading.
+    controller.enqueue(encoder.encode("1:E{not json\n"));
+    controller.enqueue(encoder.encode('2:"after"\n'));
+    await ended;
+    expect(await cancelled).toBeInstanceOf(Error);
+  });
+
   it("cancels the source when the Flight client fails to decode the root itself", async () => {
     const { createFromReadableStream } = loadCacheFlightCodec();
     const encoder = new TextEncoder();

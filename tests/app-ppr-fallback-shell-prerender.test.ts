@@ -3,7 +3,8 @@
  * of the page and leaves what waits on the missing param to its Suspense
  * fallback. Its HTML prerender aborts a task after it starts, so the SSR root
  * must render within that task. A fetch with no cache config in the branch the
- * shell leaves out (`/en/news/[slug]`) doesn't make the shell dynamic.
+ * shell leaves out (`/en/news/[slug]`) doesn't make the shell dynamic. A
+ * Client Component that reads the current time leaves its fallback in the shell.
  */
 import { execFile } from "node:child_process";
 import fs from "node:fs";
@@ -57,6 +58,10 @@ it.each([
       expect(html).toContain('<h1 id="shell">static shell</h1>');
       expect(html).toContain('<p id="slug-loading">loading</p>');
       expect(html).not.toContain('<p id="slug">');
+      // A Client Component that reads the time leaves its fallback in the
+      // shell, as Next.js's client prerender does.
+      expect(html).toContain('<p id="time-loading">loading time</p>');
+      expect(html).not.toContain('<p id="time"');
 
       // A fetch with no cache config in the branch the shell leaves out
       // doesn't make the shell dynamic.

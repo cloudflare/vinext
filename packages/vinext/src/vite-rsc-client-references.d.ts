@@ -6,3 +6,11 @@ declare module "virtual:vite-rsc/client-references" {
     | import("./server/app-client-reference-preloader.js").RouteClientReferences
     | null;
 }
+
+declare module "virtual:vite-rsc/assets-manifest" {
+  /** plugin-rsc's assets manifest; `clientReferenceDeps` is empty in development. */
+  const assetsManifest: {
+    clientReferenceDeps: Record<string, { js: string[]; css: string[] }>;
+  };
+  export default assetsManifest;
+}

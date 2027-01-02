@@ -24,12 +24,49 @@
  * merely await the returned promise need nothing.
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import {
   getRequestExecutionContext,
   type ExecutionContextLike,
 } from "vinext/shims/request-context";
 
+type WaitUntilContext = Partial<Pick<ExecutionContextLike, "waitUntil">>;
+
 function ignore(): void {}
+
+// The request a shared load runs on behalf of while it runs outside every
+// request scope (see `runForCreatingRequest`). It stays out of the ALS
+// registry, so `runOutsideRequestScopes` keeps it. Shared through a global
+// symbol, as `getOrCreateAls` shares the request stores: the RSC and SSR
+// environments each load this module, and the helper `trackDynamicImport`
+// calls is whichever instance published it first (see the end of this file),
+// while `runForCreatingRequest` may run in the other one.
+type CreatingRequest = { ctx: WaitUntilContext | null };
+const CREATING_REQUEST_ALS_KEY = Symbol.for("vinext.isolateSharedPromise.creatingRequest.als");
+const creatingRequestStorage = ((
+  globalThis as { [CREATING_REQUEST_ALS_KEY]?: AsyncLocalStorage<CreatingRequest> }
+)[CREATING_REQUEST_ALS_KEY] ??= new AsyncLocalStorage<CreatingRequest>());
+
+/**
+ * Run `run`, a shared load started outside every request scope, on behalf of
+ * the request that starts it: a shared promise created while it runs (an
+ * `import()` its module starts as it evaluates, say) is registered with that
+ * request's `waitUntil()` too. Once the load settles, the request may have
+ * ended, so promises created later are no longer registered with it.
+ */
+export function runForCreatingRequest<T>(
+  ctx: WaitUntilContext | null | undefined,
+  run: () => Promise<T>,
+): Promise<T> {
+  if (typeof ctx?.waitUntil !== "function") return run();
+  const creating: CreatingRequest = { ctx };
+  const loading = creatingRequestStorage.run(creating, run);
+  const release = (): void => {
+    creating.ctx = null;
+  };
+  loading.then(release, release);
+  return loading;
+}
 
 // The ES2022 lib vinext compiles against has no types for Promise.withResolvers
 // (ES2024). Node 20, still the default runtime of some deploy targets such as
@@ -60,13 +97,17 @@ export function tagPromiseWithRequest<T>(promise: Promise<T>): Promise<T> {
  * `tagPromiseWithRequest`). Memoize the returned promise, not `promise`.
  *
  * @param ctx - The creating request's execution context. Defaults to the one
- *   in scope, for callers inside `runWithExecutionContext()`.
+ *   in scope, for callers inside `runWithExecutionContext()`, or else to the
+ *   request a load in `runForCreatingRequest()` runs on behalf of.
  */
 export function shareIsolatePromise<T>(
   promise: Promise<T>,
-  ctx?: Partial<Pick<ExecutionContextLike, "waitUntil">> | null,
+  ctx?: WaitUntilContext | null,
 ): Promise<T> {
-  const context = typeof ctx?.waitUntil === "function" ? ctx : getRequestExecutionContext();
+  const context =
+    typeof ctx?.waitUntil === "function"
+      ? ctx
+      : (getRequestExecutionContext() ?? creatingRequestStorage.getStore()?.ctx);
   context?.waitUntil?.(promise.then(ignore, ignore));
   return tagPromiseWithRequest(promise);
 }

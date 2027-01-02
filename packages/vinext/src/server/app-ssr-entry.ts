@@ -20,6 +20,7 @@ import {
   type RenderToReadableStreamOptions,
 } from "react-dom/server";
 import clientReferences, { routeClientReferences } from "virtual:vite-rsc/client-references";
+import assetsManifest from "virtual:vite-rsc/assets-manifest";
 import type { NavigationContext } from "vinext/shims/navigation-server";
 import {
   ServerInsertedHTMLContext,
@@ -31,7 +32,10 @@ import {
 } from "vinext/shims/navigation-server";
 import { runWithNavigationContext } from "vinext/shims/navigation-state";
 import { startCandidateSearchParamsGate } from "./app-ssr-search-params-gate.js";
-import { onRenderDynamicLatched } from "vinext/shims/internal/headers-state";
+import {
+  isRenderDynamicLatched,
+  onRenderDynamicLatched,
+} from "vinext/shims/internal/headers-state";
 import { createClientPageSsrSearchParamsSource } from "./app-page-search-params-observation.js";
 import { runWithRootParamsScope, type RootParams } from "vinext/shims/root-params";
 import { isOpenRedirectShaped, repeatedSlashRedirectResponse } from "./open-redirect.js";
@@ -107,6 +111,7 @@ import { createRenderStreamCancellation, isAppRenderAbortError } from "./app-ren
 import { getNextErrorDigest, parseNextHttpErrorDigest } from "./next-error-digest.js";
 import { isBailoutToCSRError, isDynamicServerError } from "vinext/shims/navigation-errors";
 import { isNavigationSignalError } from "../utils/navigation-signal.js";
+import { installSyncPlatformIOTracking, isPrerenderInterruptedError } from "./sync-platform-io.js";
 // @ts-expect-error — resolved by the vinext Vite plugin in SSR environments.
 import pagesClientAssets from "virtual:vinext-pages-client-assets";
 import {
@@ -116,6 +121,13 @@ import {
 } from "./pages-client-assets.js";
 
 setPagesClientAssets(pagesClientAssets as PagesClientAssets);
+
+// Before any Client Component module evaluates, as Next.js installs its
+// platform extensions before the app loads, so a module that captures
+// `Date.now` or `Math.random` captures the tracked one.
+if (String(process.env.__NEXT_CACHE_COMPONENTS) === "true") {
+  installSyncPlatformIOTracking();
+}
 
 /**
  * The `integrity` of a framework script this render names, from the build's
@@ -186,6 +198,14 @@ async function loadStaticPrerender(): Promise<StaticPrerender> {
     return staticRenderer.prerender;
   }
   throw new Error("[vinext] react-dom/static did not expose prerender().");
+}
+
+type ClientPrerenderModule = typeof import("./app-ssr-client-prerender.js");
+let clientPrerenderModule: Promise<ClientPrerenderModule> | undefined;
+
+/** Only Cache Components prerenders load the client prerender. */
+function loadClientPrerender(): Promise<ClientPrerenderModule> {
+  return (clientPrerenderModule ??= import("./app-ssr-client-prerender.js"));
 }
 
 function createUtf8Stream(html: string): ReadableStream<Uint8Array> {
@@ -290,6 +310,10 @@ if (process.env.NODE_ENV === "production") {
       Array.isArray(async) ? async.map((index) => routeClientReferences!.references[index]!) : [],
     ),
     (id) => (clientReferences as Record<string, (() => Promise<unknown>) | undefined>)[id],
+    // A client prerender links the assets of the references it hasn't loaded.
+    String(process.env.__NEXT_CACHE_COMPONENTS) === "true"
+      ? assetsManifest.clientReferenceDeps
+      : undefined,
   );
 }
 
@@ -592,6 +616,20 @@ export async function handleSsr(
       ),
     };
 
+    const pprFallbackShellSignal = options?.pprFallbackShellSignal;
+    // A Cache Components render that produces a static document no client
+    // waits on (its build prerender, a regeneration, a deployment warm-up or a
+    // PPR fallback shell) is a client prerender, which a Client Component's
+    // synchronous platform I/O read aborts, as in Next.js (see
+    // `app-ssr-client-prerender.ts`).
+    const clientPrerender =
+      String(process.env.__NEXT_CACHE_COMPONENTS) === "true" &&
+      (options?.isStaticGeneration === true ||
+        pprFallbackShellSignal !== undefined ||
+        (options?.isCacheCandidate === true && options.waitForAllReady === true))
+        ? await loadClientPrerender()
+        : null;
+
     // A render waits for its route's client references, so a cold render
     // shows the same document as a warm one, except for those whose modules
     // evaluate asynchronously, which it streams like Next.js. A PPR fallback
@@ -608,10 +646,21 @@ export async function handleSsr(
       options?.scriptNonce,
       assetCrossOrigin,
     );
-    await clientReferencePreloader.preload(
-      routeReferences?.references,
-      streamedReferences?.streamed,
-    );
+    // A client prerender preloads none of them: as in Next.js, which never
+    // evaluates a client module the render doesn't use, a reference loads
+    // once the Flight client asks for it, and the prerender waits for the
+    // loads its payload starts before it aborts (see
+    // `wrapClientReferenceRequire`). So a module the render never names
+    // doesn't run, nor start imports the prerender would wait for (see
+    // `shims/internal/track-dynamic-import.ts`). That holds without a route
+    // plan too (`rsc: false`). Only a PPR fallback shell, which aborts on the
+    // next tick, still loads every reference first.
+    if (!clientPrerender || pprFallbackShellSignal !== undefined) {
+      await clientReferencePreloader.preload(
+        routeReferences?.references,
+        streamedReferences?.streamed,
+      );
+    }
 
     setNavigationContext(ssrNavigationContext);
 
@@ -713,6 +762,8 @@ export async function handleSsr(
             // queued with the one that completed it, so the tree it renders
             // doesn't stop at a chunk of the same flush (#4770).
             const flight = trackQueuedFlightRuns(ssrStream);
+            // Settles the completion of the render attempt this decode is for.
+            if (flightComplete) void flight.untilEnded().then(settleFlightComplete);
             flightRoot = flight.afterCurrentRun(
               createFromReadableStream<AppWireElements>(flight.stream, SSR_FLIGHT_OPTIONS),
             );
@@ -829,7 +880,33 @@ export async function handleSsr(
           basePath: options?.basePath,
         });
 
-        const pprFallbackShellSignal = options?.pprFallbackShellSignal;
+        const clientPrerenderRoute =
+          options?.preloadRoutePattern ?? requiredNavigationContext.pathname;
+        // When the Flight client has the whole payload, for a client
+        // prerender's abort. The root renders after this, so it is set first.
+        let settleFlightComplete = (): void => {};
+        // One per render attempt: a caught shell error replays the payload
+        // into a new decode, whose end the replacement prerender waits for,
+        // not the discarded one's.
+        const createFlightComplete = (): Promise<void> | null =>
+          clientPrerender
+            ? new Promise<void>((resolve) => {
+                settleFlightComplete = resolve;
+              })
+            : null;
+        let flightComplete = createFlightComplete();
+        // Calls `listener` once the render uses a dynamic API, at once if it
+        // already has. Such a render is never stored, and its Flight payload
+        // may never end (a "use cache" fill after cookies() is a hole the
+        // prerender never fills), so the client prerender ends then instead
+        // of waiting for it, as `renderToReadableStream` returned at the shell.
+        const watchRenderDynamic = (listener: () => void): (() => void) => {
+          if (isRenderDynamicLatched()) {
+            listener();
+            return () => {};
+          }
+          return onRenderDynamicLatched(listener);
+        };
         const htmlCancellation = createRenderStreamCancellation();
         // React emits a preload `Link` header (capped to `maxHeadersLength`)
         // via `onHeaders`. It fires before the shell resolves, so `linkHeader`
@@ -881,6 +958,11 @@ export async function handleSsr(
           signal: options?.signal,
           onError(error: unknown) {
             if (pprFallbackShellSignal && isPprFallbackShellAbortError(error)) {
+              return undefined;
+            }
+            // A Cache Components prerender a synchronous platform I/O read
+            // aborted leaves what it stopped on its fallback.
+            if (clientPrerender && isPrerenderInterruptedError(error)) {
               return undefined;
             }
             if (isAppRenderAbortError(error) || htmlCancellation.isReason(error)) {
@@ -969,6 +1051,7 @@ export async function handleSsr(
           if (!replayedRscStream) return null;
           ssrStream = replayedRscStream;
           flightRoot = null;
+          flightComplete = createFlightComplete();
           beforeInteractiveInlineScripts.length = 0;
           clearServerInsertedHTML();
           // The document's head carries the shell signal's tags, and none for
@@ -1049,11 +1132,20 @@ export async function handleSsr(
             root: ReactElement,
           ): Promise<ReadableStream<Uint8Array>> => {
             const htmlAbortController = new AbortController();
-            const pendingHtml = runWithStreamedClientReferences(streamedReferences, () =>
+            const renderFallbackShell = () =>
               prerender(root, {
                 ...renderOptions,
                 signal: htmlAbortController.signal,
-              }),
+              });
+            const pendingHtml = runWithStreamedClientReferences(streamedReferences, () =>
+              clientPrerender
+                ? clientPrerender.runInClientPrerender(
+                    htmlAbortController,
+                    htmlAbortController.signal,
+                    clientPrerenderRoute,
+                    renderFallbackShell,
+                  )
+                : renderFallbackShell(),
             );
             // Known limitation: unlike Next.js, nothing waits for modules that
             // are still loading. A next/dynamic() without `loading` whose import
@@ -1084,12 +1176,24 @@ export async function handleSsr(
             }
           }
         } else {
-          let streamingHtmlStream: Awaited<ReturnType<typeof renderToReadableStream>> | undefined;
+          type HtmlRenderStream = Awaited<ReturnType<typeof renderToReadableStream>>;
+          // A client prerender finishes the whole document before it returns.
+          const renderHtmlStream = async (root: ReactElement): Promise<HtmlRenderStream> => {
+            if (!clientPrerender) return renderToReadableStream(root, renderOptions);
+            const document = await clientPrerender.prerenderClientDocument(
+              await loadStaticPrerender(),
+              root,
+              renderOptions,
+              clientPrerenderRoute,
+              flightComplete ?? Promise.resolve(),
+              watchRenderDynamic,
+            );
+            return Object.assign(document, { allReady: Promise.resolve() });
+          };
+          let streamingHtmlStream: HtmlRenderStream | undefined;
           try {
             streamingHtmlStream = await runWithStreamedClientReferences(streamedReferences, () =>
-              renderToReadableStream(ssrRoot, {
-                ...renderOptions,
-              }),
+              renderHtmlStream(ssrRoot),
             );
             renderComplete = streamingHtmlStream.allReady;
 
@@ -1105,13 +1209,11 @@ export async function handleSsr(
             let caughtRoot = prepareCaughtNotFoundRoot(error);
             if (caughtRoot) {
               for (;;) {
-                let caughtHtmlStream:
-                  | Awaited<ReturnType<typeof renderToReadableStream>>
-                  | undefined;
+                let caughtHtmlStream: HtmlRenderStream | undefined;
                 try {
                   const root = caughtRoot;
                   caughtHtmlStream = await runWithStreamedClientReferences(streamedReferences, () =>
-                    renderToReadableStream(root, renderOptions),
+                    renderHtmlStream(root),
                   );
                   if (options?.waitForAllReady === true) await caughtHtmlStream.allReady;
                   renderComplete = caughtHtmlStream.allReady;

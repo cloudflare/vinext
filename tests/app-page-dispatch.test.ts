@@ -118,6 +118,7 @@ import { CloudflareCdnCacheAdapter } from "../packages/cloudflare/src/cache/cdn-
 // stream's first chunk, and keeps draining the rest.
 const ssrFlight = vi.hoisted(() => ({ payload: undefined as unknown }));
 vi.mock("virtual:vite-rsc/client-references", () => ({ default: {}, routeClientReferences: null }));
+vi.mock("virtual:vite-rsc/assets-manifest", () => ({ default: { clientReferenceDeps: {} } }));
 // Spies on the fetch defaults a render activates, which have no reader.
 vi.mock("vinext/shims/fetch-cache", async (importOriginal) => {
   const actual =
