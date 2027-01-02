@@ -2472,8 +2472,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     // auxiliary Workers are also server environments but must keep their own entries.
     if (hasAppDir) return environment.name === "rsc";
     // The Pages Router's auxiliary Cloudflare Workers keep their own entries too,
-    // where the Cloudflare plugin marks its entry Worker. Otherwise every server
-    // environment keeps the stages.
+    // where the Cloudflare plugin marks its entry Worker. A prerender Worker is
+    // marked like the entry Worker and keeps the stages, which it needs when its
+    // entry delegates to vinext's fetch handler. Otherwise every server
+    // environment keeps them.
     if (!hasCloudflarePlugin) return true;
     const { environments } = environment.getTopLevelConfig();
     let auxiliaryWorkers = cloudflareAuxiliaryWorkerNames.get(environments);
