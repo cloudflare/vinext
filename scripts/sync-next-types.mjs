@@ -260,6 +260,21 @@ function backportImageComponent(source) {
   return source.replace(legacyImport, fixedImport).replace(legacyImage, fixedImage);
 }
 
+function backportDynamicPreload(source) {
+  const component = "export type LoadableComponent<P = {}> = React.ComponentType<P>;";
+  const declaration =
+    "export default function dynamic<P = {}>(dynamicOptions: DynamicOptions<P> | Loader<P>, options?: DynamicOptions<P>): React.ComponentType<P>;";
+  if (!source.includes(component) || !source.includes(declaration)) {
+    throw new Error("Unrecognized dynamic declaration in dynamic.d.ts");
+  }
+  return source
+    .replace(
+      component,
+      "export type LoadableComponent<P = {}> = React.ComponentType<P> & { preload(): Promise<void> };",
+    )
+    .replace(declaration, declaration.replace("React.ComponentType<P>", "LoadableComponent<P>"));
+}
+
 function renderVendoredFiles() {
   const files = new Map();
   for (const absolutePath of collectDeclarationClosure()) {
@@ -285,6 +300,9 @@ function renderVendoredFiles() {
     }
     if (relativePath === "dist/client/image-component.d.ts") {
       rewritten = backportImageComponent(rewritten);
+    }
+    if (relativePath === "dist/shared/lib/dynamic.d.ts") {
+      rewritten = backportDynamicPreload(rewritten);
     }
     if (
       relativePath === "dist/styled-jsx/types/css.d.ts" ||

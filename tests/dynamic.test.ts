@@ -6,7 +6,7 @@
  * SSR rendering, ssr:false behavior, loading components, error
  * boundaries, displayName assignment, and flushPreloads().
  */
-import { describe, it, expect } from "vite-plus/test";
+import { describe, it, expect, afterEach, vi } from "vite-plus/test";
 import React from "react";
 import ReactDOMServer from "react-dom/server";
 import { renderToReadableStream } from "react-dom/server.edge";
@@ -210,6 +210,69 @@ describe("flushPreloads", () => {
     await flushPreloads();
     const result = await flushPreloads();
     expect(result).toEqual([]);
+  });
+});
+
+// Ported from Next.js: test/e2e/app-dir/next-dynamic-preload-method/next-dynamic-preload-method.test.ts
+// https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/next-dynamic-preload-method/next-dynamic-preload-method.test.ts
+describe("next/dynamic preload", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it.each(["app", "pages"])("shares one load with the %s router render", async (router) => {
+    let calls = 0;
+    const DynamicHello = dynamic(() => {
+      calls++;
+      return Promise.resolve({ default: Hello });
+    });
+
+    await expect(DynamicHello.preload()).resolves.toBeUndefined();
+    await expect(DynamicHello.preload()).resolves.toBeUndefined();
+    const tree = React.createElement(DynamicHello);
+    const html = await renderDynamicToHtml(() =>
+      router === "app" ? withAppRouterTree(tree) : tree,
+    );
+    expect(html).toContain("Hello from dynamic");
+    expect(calls).toBe(1);
+  });
+
+  it("shares asynchronous failures", async () => {
+    const error = new Error("load failed");
+    const loader = vi.fn(() => Promise.reject(error));
+    const DynamicHello = dynamic(loader);
+
+    await expect(DynamicHello.preload()).rejects.toBe(error);
+    await expect(DynamicHello.preload()).rejects.toBe(error);
+    expect(loader).toHaveBeenCalledTimes(1);
+  });
+
+  it("turns a synchronous loader throw into a rejection", async () => {
+    const error = new Error("sync failure");
+    const DynamicHello = dynamic(() => {
+      throw error;
+    });
+
+    await expect(DynamicHello.preload()).rejects.toBe(error);
+  });
+
+  it("does not load ssr:false modules during server preloading", async () => {
+    const loader = vi.fn(() => Promise.resolve({ default: Hello }));
+    const DynamicHello = dynamic(loader, { ssr: false });
+
+    await expect(DynamicHello.preload()).resolves.toBeUndefined();
+    expect(loader).not.toHaveBeenCalled();
+  });
+
+  it("preloads and renders on the client", async () => {
+    vi.stubGlobal("window", {});
+    vi.resetModules();
+    const { default: clientDynamic } = await import("../packages/vinext/src/shims/dynamic.js");
+    const loader = vi.fn(() => Promise.resolve({ default: Hello }));
+    const DynamicHello = clientDynamic(loader);
+
+    await DynamicHello.preload();
+    expect(DynamicHello.displayName).toBe("DynamicClient");
+    await expect(renderDynamicToHtml(DynamicHello)).resolves.toContain("Hello from dynamic");
+    expect(loader).toHaveBeenCalledTimes(1);
   });
 });
 
