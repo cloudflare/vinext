@@ -6038,3 +6038,139 @@ describe("buildPageElements", () => {
     });
   });
 });
+
+// With experimental.parallelRouteMetadata, Next.js's metadata-parallel.tsx
+// recovers the selected branch's notFound() along its key path only
+// (resolveMetadataForBranch): a sibling intercept's is the route's layers down
+// to its fork, then its own.
+describe("buildPageElements with experimental.parallelRouteMetadata", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("recovers a sibling intercept's notFound() along its branch, down from its fork", async () => {
+    vi.stubEnv("__NEXT_PARALLEL_ROUTE_METADATA", "true");
+    const base = createBaseOptions({
+      route: createSyntheticRoute({
+        layouts: [
+          { default: () => null } as AppPageModule,
+          { default: () => null } as AppPageModule,
+          // Below the intercept's fork at `feed`, so off its branch.
+          {
+            default: () => null,
+            metadata: { description: "list layout description" },
+          } as AppPageModule,
+        ],
+        layoutTreePositions: [0, 1, 2],
+        notFound: {
+          default: () => null,
+          metadata: { title: "list not found title" },
+        } as AppPageModule,
+        notFoundTreePosition: 2,
+        page: createSyntheticPageModule(() => null),
+        pattern: "/feed/list",
+        routeSegments: ["feed", "list"],
+      }),
+      routePath: "/feed/photo",
+      // app/feed/(.)photo/page.tsx, intercepting from /feed/list.
+      opts: {
+        interceptBranchSegments: ["(.)photo"],
+        interceptLayouts: [],
+        interceptLayoutSegments: [],
+        interceptPage: {
+          default: () => null,
+          generateMetadata: () => notFound(),
+        } as AppPageModule,
+        interceptParams: {},
+        interceptSlotKey: SIBLING_PAGE_INTERCEPT_SLOT_KEY,
+        interceptSourcePageSegments: ["feed", "(.)photo"],
+      },
+    });
+    const elements = await buildPageElements({
+      ...base,
+      rootNotFoundModule: {
+        default: () => null,
+        metadata: { title: "root not found title" },
+      } as AppPageModule,
+    } as Parameters<typeof buildPageElements>[0]);
+    const metadata = (await resolveEntryHead(elements, "__vinext_streaming_metadata_body:")
+      .metadata) as { description?: string; title?: string } | null;
+
+    expect(metadata?.title).toBe("root not found title");
+    expect(metadata?.description).toBeUndefined();
+  });
+
+  // A whole intercepting route renders every other slot's default.tsx as its
+  // `__DEFAULT__` segment (toWholeInterceptingRouteRender). Next.js's head
+  // walks that tree like any other: the default's metadata takes part in
+  // selection, and its MetadataOutlet renders in the slot.
+  it("heads a whole intercepting route with its other slots' default.tsx branches", async () => {
+    vi.stubEnv("__NEXT_PARALLEL_ROUTE_METADATA", "true");
+    const asideDefaultViewport = vi.fn(() => ({ themeColor: "#123456" }));
+    const route = createSyntheticRoute({
+      layouts: [{ default: ({ children }: { children?: React.ReactNode }) => children }],
+      layoutTreePositions: [0],
+      page: createSyntheticPageModule(() => null),
+      pattern: "/club/:slug",
+      params: ["slug"],
+      routeSegments: ["club", "[slug]"],
+      slots: {
+        aside: {
+          name: "aside",
+          page: createSyntheticPageModule(() => null),
+          default: {
+            default: () => React.createElement("div", null, "aside default"),
+            generateMetadata: () => ({ title: "aside default title" }),
+            generateViewport: asideDefaultViewport,
+          } as AppPageModule,
+          layoutIndex: 0,
+          ownerTreePosition: 0,
+          routeSegments: ["club", "[slug]"],
+        },
+        modal: {
+          name: "modal",
+          default: createSyntheticPageModule(() => null),
+          layoutIndex: 0,
+          ownerTreePosition: 0,
+          routeSegments: [],
+        },
+      },
+    });
+    const options = createBaseOptions({
+      route,
+      params: { slug: "static" },
+      routePath: "/club/static/pics/1",
+      opts: {
+        interceptionContext: "/club/static",
+        interceptOwnerDefault: null,
+        interceptPage: {
+          default: () => React.createElement("div", null, "pic modal"),
+        } as AppPageModule,
+        interceptParams: { id: "1", slug: "static" },
+        interceptSlotId: "slot:modal:/",
+        interceptSlotKey: "modal",
+        interceptSourceMatchedUrl: "/club/static",
+        interceptSourcePageSegments: ["@modal", "(.)club", "[slug]", "pics", "[id]"],
+        rendersInterceptionSource: true,
+        rendersWholeInterceptingRoute: true,
+      },
+    });
+    const elements = await buildPageElements({
+      ...options,
+      pageRequest: { ...options.pageRequest, isRscRequest: true },
+    });
+    const head = resolveEntryHead(elements, "__vinext_streaming_metadata_body:");
+
+    // `children` is the built-in default and the intercepting page defines
+    // nothing, so the aside default's branch heads the route.
+    await expect(head.metadata).resolves.toMatchObject({ title: "aside default title" });
+    await expect(head.viewport).resolves.toMatchObject({ themeColor: [{ color: "#123456" }] });
+    // The aside slot gets its own outlet's errors, beside the intercepted
+    // slot's, which its intercept's outlet throws.
+    const { slotOutlets } = head as AppPageRouteHead & {
+      slotOutlets?: Record<string, Promise<null>>;
+    };
+    expect(Object.keys(slotOutlets ?? {})).toContain("aside");
+    await expect(slotOutlets?.aside).resolves.toBeNull();
+  });
+});

@@ -14,5 +14,12 @@ declare module "./upstream/dist/server/config-shared" {
      * From Next.js canary: packages/next/src/server/config-shared.ts
      */
     useCacheTimeout?: number;
+    /**
+     * Resolves App Router metadata and viewport on their own for each
+     * parallel-route branch, and heads the document with one selected branch.
+     *
+     * From Next.js canary: packages/next/src/server/config-shared.ts
+     */
+    parallelRouteMetadata?: boolean;
   }
 }

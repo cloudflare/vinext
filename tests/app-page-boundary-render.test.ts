@@ -2688,3 +2688,168 @@ describe("app page boundary render helpers", () => {
     ).rejects.toMatchObject({ digest: "NEXT_NOT_FOUND" });
   });
 });
+
+// With experimental.parallelRouteMetadata, Next.js's metadata-parallel.tsx
+// recovers a selected branch's notFound() through resolveMetadataForBranch,
+// along that branch's key path only.
+describe("experimental.parallelRouteMetadata route head", () => {
+  it("recovers a selected slot's notFound() through that slot's branch", async () => {
+    vi.stubEnv("__NEXT_PARALLEL_ROUTE_METADATA", "true");
+    try {
+      const common = createCommonOptions();
+      const response = await renderAppPageHttpAccessFallback<TestModule>({
+        ...common,
+        matchedParams: {},
+        route: {
+          layoutTreePositions: [0, 1],
+          layouts: [rootLayoutModule, { default: RootLayout }],
+          notFound: { default: NotFoundBoundary, metadata: { title: "feed not found title" } },
+          notFoundTreePosition: 1,
+          // `children` defines no head data, so the slot heads the route.
+          page: { default: () => null },
+          pattern: "/feed",
+          routeSegments: ["feed"],
+          slots: {
+            side: {
+              layoutIndex: 1,
+              name: "side",
+              notFound: { default: NotFoundBoundary, metadata: { title: "side not found title" } },
+              notFoundTreePosition: 0,
+              page: {
+                default: () => null,
+                generateMetadata() {
+                  throw Object.assign(new Error("NEXT_NOT_FOUND"), {
+                    digest: "NEXT_HTTP_ERROR_FALLBACK;404",
+                  });
+                },
+              },
+              routeSegments: [],
+            },
+          },
+        },
+        routeHead: UNPREPARED_ROUTE_HEAD,
+        statusCode: 404,
+      });
+
+      expect(response?.status).toBe(404);
+      const html = await response?.text();
+      expect(html).toContain("<title>side not found title</title>");
+      expect(html).not.toContain("feed not found title");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
+
+// A whole intercepting route whose slot owner has no default.tsx renders
+// Next.js's built-in default in `children` (toWholeInterceptingRouteRender
+// leaves the route's page empty). Next.js's selectDefaultMetadataBranch picks
+// a real branch over it first, so the head of a page a component's notFound()
+// renders follows the intercepted slot's branch, not the owner's convention.
+describe("experimental.parallelRouteMetadata whole intercepting route head", () => {
+  it("selects the intercepted slot over the built-in `children` default", async () => {
+    vi.stubEnv("__NEXT_PARALLEL_ROUTE_METADATA", "true");
+    try {
+      const response = await renderAppPageHttpAccessFallback<TestModule>({
+        ...createCommonOptions(),
+        // app/club/@modal/(.)pics/page.tsx, rendered as the whole
+        // intercepting route (the route as dispatch hands it over).
+        intercept: {
+          interceptLayouts: [],
+          interceptNotFound: {
+            default: NotFoundBoundary,
+            metadata: { title: "modal not found title" },
+          },
+          interceptNotFoundTreePosition: 0,
+          interceptPage: { default: () => null },
+          interceptParams: {},
+          interceptSlotKey: "modal",
+          interceptSourcePageSegments: ["club", "@modal", "(.)pics"],
+          rendersInterceptionSource: true,
+          rendersWholeInterceptingRoute: true,
+        },
+        matchedParams: {},
+        route: {
+          layoutTreePositions: [0, 1],
+          layouts: [rootLayoutModule, { default: RootLayout }],
+          notFound: { default: NotFoundBoundary, metadata: { title: "club not found title" } },
+          notFoundTreePosition: 1,
+          page: null,
+          pattern: "/club",
+          routeSegments: ["club"],
+          slots: {
+            modal: {
+              default: { default: () => null },
+              layoutIndex: 1,
+              name: "modal",
+              routeSegments: [],
+            },
+          },
+        },
+        statusCode: 404,
+      });
+
+      expect(response?.status).toBe(404);
+      const html = await response?.text();
+      expect(html).toContain("<title>modal not found title</title>");
+      expect(html).not.toContain("club not found title");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
+
+describe("experimental.parallelRouteMetadata sibling intercept route head", () => {
+  it("recovers a sibling intercept's notFound() along its branch, down from its fork", async () => {
+    vi.stubEnv("__NEXT_PARALLEL_ROUTE_METADATA", "true");
+    try {
+      const response = await renderAppPageHttpAccessFallback<TestModule>({
+        ...createCommonOptions(),
+        // app/feed/(.)photo/page.tsx, intercepting from /feed/list.
+        intercept: {
+          interceptLayouts: [],
+          interceptPage: {
+            default: () => null,
+            generateMetadata() {
+              throw Object.assign(new Error("NEXT_NOT_FOUND"), {
+                digest: "NEXT_HTTP_ERROR_FALLBACK;404",
+              });
+            },
+          },
+          interceptParams: {},
+          interceptSlotKey: SIBLING_PAGE_INTERCEPT_SLOT_KEY,
+          interceptSourcePageSegments: ["feed", "(.)photo"],
+        },
+        matchedParams: {},
+        rootNotFoundModule: {
+          default: NotFoundBoundary,
+          metadata: { title: "root not found title" },
+        },
+        route: {
+          layoutTreePositions: [0, 1, 2],
+          layouts: [
+            rootLayoutModule,
+            { default: RootLayout },
+            // Below the intercept's fork, so off its branch.
+            { default: RootLayout, metadata: { description: "list layout description" } },
+          ],
+          notFound: { default: NotFoundBoundary, metadata: { title: "list not found title" } },
+          notFoundTreePosition: 2,
+          page: { default: () => null },
+          pattern: "/feed/list",
+          routeSegments: ["feed", "list"],
+        },
+        routeHead: UNPREPARED_ROUTE_HEAD,
+        statusCode: 404,
+      });
+
+      expect(response?.status).toBe(404);
+      const html = await response?.text();
+      expect(html).toContain("<title>root not found title</title>");
+      expect(html).not.toContain("list not found title");
+      expect(html).not.toContain("list layout description");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});

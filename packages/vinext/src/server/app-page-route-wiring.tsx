@@ -719,12 +719,24 @@ function getPrefetchLoadingEntry<TModule extends AppPageModule>(
 }
 
 function createAppPageSlotLoadingEntries<TModule extends AppPageModule>(
-  slot: Pick<AppPageRouteWiringSlot<TModule>, "loading" | "loadings" | "loadingTreePositions">,
-  override: Pick<AppPageSlotOverride<TModule>, "loadingModules" | "loadingTreePositions"> | null,
+  slot: Pick<
+    AppPageRouteWiringSlot<TModule>,
+    "loading" | "loadings" | "loadingTreePositions" | "page"
+  >,
+  override: Pick<
+    AppPageSlotOverride<TModule>,
+    "loadingModules" | "loadingTreePositions" | "pageModule"
+  > | null,
   // Which loading files count, as for getPrefetchLoadingEntry.
   isLoadingModule: (module: TModule | null | undefined) => boolean = (module) =>
     Boolean(getDefaultExport(module)),
 ): AppPageLoadingEntry<TModule>[] {
+  // A slot's default.tsx is Next.js's lone `__DEFAULT__` segment, which holds
+  // none of the slot's loading.tsx files: they neither wrap it nor give a
+  // loading shell, or a route's prefetch plan, a boundary for it.
+  if (getDefaultExport(override?.pageModule) === null && getDefaultExport(slot.page) === null) {
+    return [];
+  }
   const entries: AppPageLoadingEntry<TModule>[] = [];
   const slotLoadingModules =
     (slot.loadings?.length ?? 0) > 0 ? slot.loadings! : slot.loading ? [slot.loading] : [];
@@ -2157,6 +2169,15 @@ export function buildAppPageElements<
             {slotOverride?.metadataOutlet}
           </Fragment>
         );
+      } else if (process.env.__NEXT_PARALLEL_ROUTE_METADATA && slotOverride?.metadataOutlet) {
+        // With parallelRouteMetadata, a slot's default.tsx renders its
+        // MetadataOutlet beside it, as Next.js's `__DEFAULT__` segment does.
+        slotElement = (
+          <>
+            {slotElement}
+            {slotOverride.metadataOutlet}
+          </>
+        );
       }
       // Next.js gives each slot segment its own RedirectBoundary, so a slot
       // page's redirect() keeps the route's layouts mounted.
@@ -2231,7 +2252,10 @@ export function buildAppPageElements<
       branchLoadings.set(entry.treePosition, components);
     }
 
-    const slotErrorComponent = getErrorBoundaryExport(slot.error);
+    // A slot's default.tsx is Next.js's `__DEFAULT__` segment, which isn't
+    // below the slot's root segment, so the slot's error.tsx doesn't catch its
+    // errors, its MetadataOutlet's included: they reach the boundaries above.
+    const slotErrorComponent = overrideOrPageComponent ? getErrorBoundaryExport(slot.error) : null;
     const branchTreePositions = Array.from(
       new Set([
         ...branchLayouts.keys(),

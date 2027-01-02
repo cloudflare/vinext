@@ -40,7 +40,7 @@ import {
   resolveSiblingInterceptNotFoundSegments,
   resolveSiblingInterceptSlotSegments,
   slotInterceptKeepsSourceHead,
-  resolveAppPageHead,
+  resolvePreparedAppPageHead,
   type ActiveParallelRouteHeadInput,
   type AppPageFallbackRouteHead,
   type AppPagePreparedRouteHead,
@@ -367,6 +367,24 @@ function resolveHttpAccessBoundaryTreePosition<TModule extends AppPageModule>(
     return segmentTreePositions?.[segmentIndex] ?? null;
   }
   return null;
+}
+
+/**
+ * The head's resolvers. With `experimental.parallelRouteMetadata`, they come
+ * from app-page-parallel-head.ts, which only then loads, as Next.js's
+ * lib/metadata/index.ts picks its parallel-route resolver behind the define:
+ * the build of an app without the flag leaves that module out, and the build
+ * of one with it leaves out the merged head. Callers pick them by the define
+ * alone, so the build drops the other's code.
+ */
+type AppPageHeadResolvers = {
+  parallelHead: typeof import("./app-page-parallel-head.js") | null;
+  prepareAppPageHead: typeof prepareAppPageHead;
+};
+
+async function loadParallelAppPageHeadResolvers(): Promise<AppPageHeadResolvers> {
+  const parallelHead = await import("./app-page-parallel-head.js");
+  return { parallelHead, prepareAppPageHead: parallelHead.prepareParallelAppPageHead };
 }
 
 function wrapRenderedBoundaryElement<TModule extends AppPageModule>(
@@ -739,6 +757,9 @@ export async function renderAppPageHttpAccessFallback<TModule extends AppPageMod
   // resolve against the normalized route pathname, never the pre-rewrite
   // request path.
   const metadataUrlOptions = { pathname: routePathname, trailingSlash: options.trailingSlash };
+  const headResolvers: AppPageHeadResolvers = process.env.__NEXT_PARALLEL_ROUTE_METADATA
+    ? await loadParallelAppPageHeadResolvers()
+    : { parallelHead: null, prepareAppPageHead };
   const headBoundaryModule = options.headBoundaryModule ?? boundaryModule;
   const headLayoutModules = options.headLayoutModules ?? layoutModules;
   const routeSegments = resolveHttpAccessFallbackHeadRouteSegments(
@@ -896,7 +917,19 @@ export async function renderAppPageHttpAccessFallback<TModule extends AppPageMod
             }
           : null;
       const primaryParallelBranch = resolvePrimaryParallelBranch(fallbackRouteSegments);
-      const fallbackHeadOptions = {
+      // experimental.parallelRouteMetadata, as the route's own render applies
+      // it (app-page-element-builder).
+      const { parallelHead } = headResolvers;
+      // A slot sub-route without a page or default.tsx of its own renders
+      // Next.js's built-in default in `children`, and so does a whole
+      // intercepting route whose owner has no default.tsx: its route's page is
+      // the owner's default (toWholeInterceptingRouteRender).
+      const childrenBuiltinFallback = () =>
+        rendersWholeInterceptingRoute
+          ? !options.route?.page
+          : options.route?.childrenSlot?.synthetic === true &&
+            options.route.childrenSlot.state === "unmatched";
+      const mergedFallbackHeadOptions = {
         boundaryModule: headBoundaryModule,
         boundaryParams,
         boundaryRouteSegments,
@@ -917,6 +950,26 @@ export async function renderAppPageHttpAccessFallback<TModule extends AppPageMod
         primaryParallelBranch,
         routeSegments,
       };
+      // With the flag, the convention's head is the branch Next.js selects
+      // for the errored render.
+      const fallbackHeadOptions =
+        process.env.__NEXT_PARALLEL_ROUTE_METADATA && parallelHead
+          ? parallelHead.selectHttpAccessFallbackHeadBranch(mergedFallbackHeadOptions, {
+              childrenBuiltinFallback: childrenBuiltinFallback(),
+              metadataRoutes: headFileMetadata.metadataRoutes,
+              resolveConventionAtOrAbove: (depth) =>
+                parallelHead.resolveHttpAccessConventionAtOrAbove(
+                  options.route,
+                  options.statusCode,
+                  depth,
+                  options.statusCode === 403
+                    ? options.rootForbiddenModule
+                    : options.statusCode === 401
+                      ? options.rootUnauthorizedModule
+                      : options.rootNotFoundModule,
+                ),
+            })
+          : mergedFallbackHeadOptions;
       // Next.js's document error shell renders the convention's head with no
       // outlet, so its metadata and viewport trees drop any error, a redirect()
       // included: Next.js 16.2.7 still answers 404 there. A `dynamic = "error"`
@@ -1018,7 +1071,13 @@ export async function renderAppPageHttpAccessFallback<TModule extends AppPageMod
                 })
               : null;
           const routeParallelBranches = (() => {
-            if (wholeRouteHead) return [wholeRouteHead.interceptInput];
+            // With parallelRouteMetadata, the whole intercepting route's other
+            // slots, which render their default.tsx, are branches too.
+            if (wholeRouteHead) {
+              return process.env.__NEXT_PARALLEL_ROUTE_METADATA
+                ? resolveInterceptParallelBranches(interceptSlotKey ?? "")
+                : [wholeRouteHead.interceptInput];
+            }
             const sourceParallelBranches = resolveActiveParallelRouteHeadInputs({
               layoutTreePositions: route.layoutTreePositions,
               params: options.matchedParams,
@@ -1043,6 +1102,13 @@ export async function renderAppPageHttpAccessFallback<TModule extends AppPageMod
               ? wholeRouteHead.layoutTreePositions
               : route.layoutTreePositions,
             ...headFileMetadata,
+            ...(process.env.__NEXT_PARALLEL_ROUTE_METADATA
+              ? {
+                  childrenBuiltinFallback: childrenBuiltinFallback(),
+                  // A sibling intercept's branch is `children` below its fork.
+                  childrenParallelRouteIndex: routePrimaryParallelBranch ? 0 : null,
+                }
+              : {}),
             pageModule: isSiblingIntercept ? null : (route.page ?? null),
             parallelRoutes: [
               ...(routePrimaryParallelBranch ? [routePrimaryParallelBranch.head] : []),
@@ -1062,18 +1128,35 @@ export async function renderAppPageHttpAccessFallback<TModule extends AppPageMod
               routeHead.observeSearchParams,
             ),
           };
-          const recoveredHead = recoverAppPageRouteHead(prepareAppPageHead(headOptions), {
+          const preparedRouteHead = headResolvers.prepareAppPageHead(headOptions);
+          const recoveredHead = recoverAppPageRouteHead(preparedRouteHead, {
             applyFileBasedMetadata: options.applyFileBasedMetadata,
             basePath: options.basePath ?? "",
             ...headFileMetadata,
-            resolvePlanOptions: () =>
-              createRouteNotFoundHeadPlanOptions({
+            resolvePlanOptions: () => {
+              const planOptions = {
                 parallelBranches: routeParallelBranches,
                 params: effectiveParams,
                 primaryParallelBranch: routePrimaryParallelBranch,
                 rootNotFoundModule: options.rootNotFoundModule,
                 route: wholeRouteHead?.notFoundRoute ?? { ...route, layouts: routeLayoutModules },
-              }),
+              };
+              // With the flag, it recovers from the branch heading the route,
+              // as the route's own render does.
+              return process.env.__NEXT_PARALLEL_ROUTE_METADATA && parallelHead
+                ? parallelHead.createSelectedBranchNotFoundHeadPlanOptions({
+                    ...planOptions,
+                    selectedParallelBranch: parallelHead.resolveSelectedParallelHeadBranch(
+                      preparedRouteHead.selectedParallelRouteIndex,
+                      [
+                        ...(routePrimaryParallelBranch ? [routePrimaryParallelBranch] : []),
+                        ...routeParallelBranches,
+                      ],
+                      headOptions.childrenParallelRouteIndex,
+                    ),
+                  })
+                : createRouteNotFoundHeadPlanOptions(planOptions);
+            },
             ...metadataUrlOptions,
             routePath: route.pattern ?? pathname,
           });
@@ -1162,21 +1245,23 @@ export async function renderAppPageHttpAccessFallback<TModule extends AppPageMod
         head = await resolveConventionHead();
       }
     } else {
-      head = await resolveAppPageHead({
-        applyFileBasedMetadata: options.applyFileBasedMetadata,
-        basePath: options.basePath ?? "",
-        layoutModules: headLayoutModules,
-        layoutTreePositions: resolveHttpAccessFallbackHeadLayoutTreePositions(
-          options.route,
-          headLayoutModules,
-        ),
-        metadataRoutes: options.metadataRoutes,
-        pageModule: headBoundaryModule,
-        params: options.matchedParams,
-        ...metadataUrlOptions,
-        routePath: options.route?.pattern ?? pathname,
-        routeSegments,
-      });
+      head = await resolvePreparedAppPageHead(
+        headResolvers.prepareAppPageHead({
+          applyFileBasedMetadata: options.applyFileBasedMetadata,
+          basePath: options.basePath ?? "",
+          layoutModules: headLayoutModules,
+          layoutTreePositions: resolveHttpAccessFallbackHeadLayoutTreePositions(
+            options.route,
+            headLayoutModules,
+          ),
+          metadataRoutes: options.metadataRoutes,
+          pageModule: headBoundaryModule,
+          params: options.matchedParams,
+          ...metadataUrlOptions,
+          routePath: options.route?.pattern ?? pathname,
+          routeSegments,
+        }),
+      );
     }
   } catch (error) {
     const specialError = resolveAppPageSpecialError(error);
@@ -1296,19 +1381,24 @@ export async function renderAppPageErrorBoundary<TModule extends AppPageModule>(
   const headElements: ReactNode[] = [createElement("meta", { charSet: "utf-8", key: "charset" })];
   if (!errorBoundary.isGlobalError) {
     try {
-      const { metadata, viewport } = await resolveAppPageHead({
-        applyFileBasedMetadata: options.applyFileBasedMetadata,
-        basePath: options.basePath ?? "",
-        fallbackOnFileMetadataError: true,
-        layoutModules,
-        layoutTreePositions: options.route?.layoutTreePositions,
-        metadataRoutes: options.metadataRoutes,
-        params: matchedParams,
-        pathname: routePathname,
-        routePath: options.route?.pattern ?? pathname,
-        routeSegments: options.route?.routeSegments,
-        trailingSlash: options.trailingSlash,
-      });
+      const headResolvers: AppPageHeadResolvers = process.env.__NEXT_PARALLEL_ROUTE_METADATA
+        ? await loadParallelAppPageHeadResolvers()
+        : { parallelHead: null, prepareAppPageHead };
+      const { metadata, viewport } = await resolvePreparedAppPageHead(
+        headResolvers.prepareAppPageHead({
+          applyFileBasedMetadata: options.applyFileBasedMetadata,
+          basePath: options.basePath ?? "",
+          fallbackOnFileMetadataError: true,
+          layoutModules,
+          layoutTreePositions: options.route?.layoutTreePositions,
+          metadataRoutes: options.metadataRoutes,
+          params: matchedParams,
+          pathname: routePathname,
+          routePath: options.route?.pattern ?? pathname,
+          routeSegments: options.route?.routeSegments,
+          trailingSlash: options.trailingSlash,
+        }),
+      );
       if (metadata) {
         headElements.push(createElement(MetadataHead, { key: "metadata", metadata }));
       }

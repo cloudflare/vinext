@@ -176,6 +176,13 @@ async function AppPageInterceptMetadataOutlet(props: {
 }
 AppPageInterceptMetadataOutlet.displayName = "Vinext.InterceptMetadataOutlet";
 
+/** A route head as the element builder resolves it, with its outlets. */
+type AppPageResolvedRouteHead = AppPageRouteHead & {
+  interceptOutlet: Promise<null>;
+  /** With parallelRouteMetadata, each slot's own errors, by slot key. Rejects unsanitized. */
+  slotOutlets?: Readonly<Record<string, Promise<null>>>;
+};
+
 function resolveInterceptLayoutParams(
   branchSegments: readonly string[],
   layoutSegments: readonly string[],
@@ -779,10 +786,37 @@ export async function buildPageElements<
     params,
     route,
   });
+  // experimental.parallelRouteMetadata resolves each branch of the tree the
+  // render shows on its own, an intercepted render's included, and gives each
+  // its own outlet. Only then does its module load (app-page-parallel-head),
+  // as Next.js's lib/metadata picks its resolver behind the same define.
+  // Picked by the define alone, so each build keeps one of the resolvers.
+  const {
+    parallelHead,
+    prepareHead,
+  }: {
+    parallelHead: typeof import("./app-page-parallel-head.js") | null;
+    prepareHead: typeof prepareAppPageHead;
+  } = process.env.__NEXT_PARALLEL_ROUTE_METADATA
+    ? await import("./app-page-parallel-head.js").then((parallelHead) => ({
+        parallelHead,
+        prepareHead: parallelHead.prepareParallelAppPageHead,
+      }))
+    : { parallelHead: null, prepareHead: prepareAppPageHead };
   const sourceHeadOptions = {
     applyFileBasedMetadata: options.applyFileBasedMetadata,
     basePath: options.basePath ?? "",
     ...headFileMetadata,
+    ...(process.env.__NEXT_PARALLEL_ROUTE_METADATA
+      ? {
+          // A slot sub-route without a page or default.tsx of its own renders
+          // Next.js's built-in default in `children`.
+          childrenBuiltinFallback:
+            route.childrenSlot?.synthetic === true && route.childrenSlot.state === "unmatched",
+          // A sibling intercept's branch is `children` below its fork.
+          childrenParallelRouteIndex: primaryParallelRouteHeadInput ? 0 : null,
+        }
+      : {}),
     hiddenParallelRoutes,
     layoutModules: route.layouts,
     layoutTreePositions: route.layoutTreePositions,
@@ -797,20 +831,50 @@ export async function buildPageElements<
     searchParamsObserver: metadataSearchParamsObserver,
     trailingSlash: options.trailingSlash,
   };
+  // With parallelRouteMetadata, a whole intercepting route's other slots,
+  // which render their default.tsx (toWholeInterceptingRouteRender), are
+  // branches of its head too. A partial render leaves them to the client.
+  const retainedBranchInputs = !retainedSourceHead
+    ? null
+    : process.env.__NEXT_PARALLEL_ROUTE_METADATA && rendersWholeInterceptingRoute
+      ? activeParallelRouteHeadInputs
+      : [retainedSourceHead.interceptInput];
   // The intercepting page's own errors still reach its outlet in the slot.
   const headOptions = retainedSourceHead
     ? {
         ...sourceHeadOptions,
+        ...(process.env.__NEXT_PARALLEL_ROUTE_METADATA
+          ? {
+              // The whole intercepting route's children are the owner's
+              // default, or Next.js's built-in one without it. Beneath its
+              // source, the intercepting tree's children never head it here.
+              childrenBuiltinFallback: rendersWholeInterceptingRoute && !effectivePageModule,
+              childrenParallelRouteIndex: null,
+            }
+          : {}),
         hiddenParallelRoutes: null,
         layoutModules: retainedSourceHead.layoutModules,
         layoutTreePositions: retainedSourceHead.layoutTreePositions,
-        outletParallelRouteIndex: 0,
+        outletParallelRouteIndex: Math.max(
+          retainedBranchInputs?.indexOf(retainedSourceHead.interceptInput) ?? 0,
+          0,
+        ),
         // The whole intercepting route's children are the owner's default,
         // whose metadata Next.js resolves as that tree's page.
         pageModule: rendersWholeInterceptingRoute ? (effectivePageModule ?? null) : null,
-        parallelRoutes: [retainedSourceHead.interceptInput.head],
+        parallelRoutes: (retainedBranchInputs ?? []).map((input) => input.head),
       }
     : sourceHeadOptions;
+  // With parallelRouteMetadata, the branch of each of the head's
+  // `parallelRoutes`, by index: a sibling intercept's first, then the slots'.
+  const headBranchInputs = !process.env.__NEXT_PARALLEL_ROUTE_METADATA
+    ? []
+    : retainedBranchInputs
+      ? retainedBranchInputs
+      : [
+          ...(primaryParallelRouteHeadInput ? [primaryParallelRouteHeadInput] : []),
+          ...headParallelRouteInputs,
+        ];
   const retainsInterceptionSource =
     headOptions !== sourceHeadOptions && !rendersWholeInterceptingRoute;
   const retainsSourceHead = retainsInterceptionSource && keepsSourceHead;
@@ -833,8 +897,8 @@ export async function buildPageElements<
   // tags and its error outlet share one resolution, and the cache() loaders it
   // calls share their values with the page. A separate render (a PPR warm-up,
   // a revalidation) gets its own.
-  const resolveHead = cache((): AppPageRouteHead & { interceptOutlet: Promise<null> } => {
-    const preparedHead = prepareAppPageHead(headOptions);
+  const resolveHead = cache((): AppPageResolvedRouteHead => {
+    const preparedHead = prepareHead(headOptions);
     // Errors from the not-found fallback are suppressed because the original
     // digest is still rethrown by the paired outlet.
     const recoveredHead = recoverAppPageRouteHead(preparedHead, {
@@ -843,24 +907,35 @@ export async function buildPageElements<
       ...headFileMetadata,
       // The not-found head recovers from the same branches as the visible
       // head: the source tree's, when a slot intercept keeps the source head.
-      resolvePlanOptions: () =>
-        createRouteNotFoundHeadPlanOptions(
-          retainedSourceHead
-            ? {
-                parallelBranches: [retainedSourceHead.interceptInput],
-                params: effectiveParams,
-                primaryParallelBranch: null,
-                rootNotFoundModule,
-                route: retainedSourceHead.notFoundRoute,
-              }
-            : {
-                parallelBranches: headParallelRouteInputs,
-                params: effectiveParams,
-                primaryParallelBranch: primaryParallelRouteHeadInput,
-                rootNotFoundModule,
-                route,
-              },
-        ),
+      resolvePlanOptions: () => {
+        const planOptions = retainedSourceHead
+          ? {
+              parallelBranches: [retainedSourceHead.interceptInput],
+              params: effectiveParams,
+              primaryParallelBranch: null,
+              rootNotFoundModule,
+              route: retainedSourceHead.notFoundRoute,
+            }
+          : {
+              parallelBranches: headParallelRouteInputs,
+              params: effectiveParams,
+              primaryParallelBranch: primaryParallelRouteHeadInput,
+              rootNotFoundModule,
+              route,
+            };
+        // With parallelRouteMetadata, it recovers from the branch heading the
+        // route, as Next.js resolves the convention along its key path.
+        return process.env.__NEXT_PARALLEL_ROUTE_METADATA && parallelHead
+          ? parallelHead.createSelectedBranchNotFoundHeadPlanOptions({
+              ...planOptions,
+              selectedParallelBranch: parallelHead.resolveSelectedParallelHeadBranch(
+                preparedHead.selectedParallelRouteIndex,
+                headBranchInputs,
+                headOptions.childrenParallelRouteIndex,
+              ),
+            })
+          : createRouteNotFoundHeadPlanOptions(planOptions);
+      },
       pathname: routePath,
       routePath: route.pattern,
       trailingSlash: options.trailingSlash,
@@ -877,7 +952,21 @@ export async function buildPageElements<
       throw toClientError(error);
     });
     void interceptOutlet.catch(() => null);
-    return { ...recoveredHead, interceptOutlet, outlet };
+    // With parallelRouteMetadata, each slot's own signals reach its outlet
+    // inside the slot, which reports them where it renders.
+    return {
+      ...recoveredHead,
+      interceptOutlet,
+      outlet,
+      ...(process.env.__NEXT_PARALLEL_ROUTE_METADATA && parallelHead
+        ? {
+            slotOutlets: parallelHead.resolveParallelSlotOutlets(
+              preparedHead.slotErrors,
+              headBranchInputs,
+            ),
+          }
+        : {}),
+    };
   });
 
   const pageProps: Record<string, unknown> = { params: makeThenableParams(effectiveParams) };
@@ -1040,7 +1129,25 @@ export async function buildPageElements<
           return streamGeneratedHead ? createElement(Suspense, { fallback: null }, outlet) : outlet;
         })()
       : null;
-  const slotOverrides = buildSlotOverrides(route, params, routePath, opts, interceptMetadataOutlet);
+  const routeSlotOverrides = buildSlotOverrides(
+    route,
+    params,
+    routePath,
+    opts,
+    interceptMetadataOutlet,
+  );
+  // With parallelRouteMetadata, Next.js renders a MetadataOutlet in every
+  // slot's page or default segment too, so a slot's own generateMetadata() or
+  // generateViewport() error reaches that slot's boundaries.
+  const slotOverrides =
+    process.env.__NEXT_PARALLEL_ROUTE_METADATA && parallelHead
+      ? parallelHead.withParallelSlotMetadataOutlets(routeSlotOverrides, {
+          branches: headBranchInputs,
+          head: createAppPageRouteHeadRef(resolveHead),
+          isProduction,
+          streamGeneratedHead,
+        })
+      : routeSlotOverrides;
   // For sibling intercepts, wrap the intercepting page in any layouts that
   // live under the interception marker directory (interceptLayouts). In Next.js
   // the intercepting route's segment layouts wrap the intercepting page; the

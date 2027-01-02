@@ -25,21 +25,24 @@ import { createAppMetadataModuleRoute } from "./app-metadata-tracing.js";
 import { resolveAppPageBranchParams, resolveAppPageSegmentParams } from "./app-page-params.js";
 import type { MetadataFileRoute } from "./metadata-routes.js";
 
-type HttpAccessFallbackMetadataPlanOptions<TModule extends AppPageHeadModule = AppPageHeadModule> =
-  {
-    boundaryModule?: TModule | null;
-    boundaryParams: AppPageParams;
-    boundaryRouteSegments?: readonly string[] | null;
-    /** Whether active branches may replace the fallback with their local not-found convention. */
-    branchNotFoundConventions?: boolean;
-    errorConvention: "forbidden" | "not-found" | "unauthorized";
-    layoutModules: readonly (TModule | null | undefined)[];
-    layoutTreePositions?: readonly number[] | null;
-    parallelBranches?: readonly ActiveParallelRouteHeadInput<TModule>[] | null;
-    params: AppPageParams;
-    primaryParallelBranch?: ActiveParallelRouteHeadInput<TModule> | null;
-    routeSegments?: readonly string[] | null;
-  };
+export type HttpAccessFallbackMetadataPlanOptions<
+  TModule extends AppPageHeadModule = AppPageHeadModule,
+> = {
+  boundaryModule?: TModule | null;
+  boundaryParams: AppPageParams;
+  boundaryRouteSegments?: readonly string[] | null;
+  /** Whether active branches may replace the fallback with their local not-found convention. */
+  branchNotFoundConventions?: boolean;
+  /** Whether the route's `children` closes a leaf; `false` for a slot's branch alone. */
+  childrenLeaf?: boolean;
+  errorConvention: "forbidden" | "not-found" | "unauthorized";
+  layoutModules: readonly (TModule | null | undefined)[];
+  layoutTreePositions?: readonly number[] | null;
+  parallelBranches?: readonly ActiveParallelRouteHeadInput<TModule>[] | null;
+  params: AppPageParams;
+  primaryParallelBranch?: ActiveParallelRouteHeadInput<TModule> | null;
+  routeSegments?: readonly string[] | null;
+};
 
 type ResolveHttpAccessFallbackMetadataOptions<
   TModule extends AppPageHeadModule = AppPageHeadModule,
@@ -172,7 +175,10 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
     });
   };
 
-  if (!options.primaryParallelBranch) {
+  if (
+    !options.primaryParallelBranch &&
+    (!process.env.__NEXT_PARALLEL_ROUTE_METADATA || options.childrenLeaf !== false)
+  ) {
     appendFallbackLeaf({ kind: "children", segments: routeSegments }, routeSegments);
   }
 
@@ -399,6 +405,7 @@ type RouteNotFoundHeadPlanRoute<TModule extends AppPageHeadModule> = {
   notFounds?: readonly (TModule | null | undefined)[] | null;
   notFoundTreePosition?: number | null;
   routeSegments?: readonly string[] | null;
+  segmentNotFounds?: readonly (TModule | null | undefined)[] | null;
   segmentNotFoundTreePositions?: readonly number[] | null;
 };
 

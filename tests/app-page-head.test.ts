@@ -9,6 +9,10 @@ import {
 } from "../packages/vinext/src/server/app-page-head.js";
 import type { AppPageParams } from "../packages/vinext/src/server/app-page-boundary.js";
 import { resolveHttpAccessFallbackMetadata } from "../packages/vinext/src/server/app-page-http-access-fallback-metadata.js";
+import {
+  prepareParallelAppPageHead,
+  selectHttpAccessFallbackHeadBranch,
+} from "../packages/vinext/src/server/app-page-parallel-head.js";
 import { applyFileBasedMetadata } from "../packages/vinext/src/server/file-based-metadata.js";
 
 describe("app page head resolution", () => {
@@ -3542,5 +3546,822 @@ describe("app page head resolution", () => {
       await expect(metadata).rejects.toThrow("slot file failed");
       expect(generateMetadata).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe("experimental.parallelRouteMetadata branch selection", () => {
+  // Ported from Next.js: lib/metadata/resolve-metadata-parallel.ts, whose
+  // walkMetadataTree passes `state.definitionDepth` to each child and returns
+  // the selected descendant's. vinext's app router produces no route with a
+  // built-in `children` default below another fork, so this drives the head
+  // directly.
+  it("carries a definition between two forks up with the branch selected below them", async () => {
+    const prepared = prepareParallelAppPageHead<Record<string, unknown>>({
+      // An inner fork at `outer/inner`, whose `children` is the built-in
+      // default and whose layout, between the two forks, sets the title.
+      childrenBuiltinFallback: true,
+      layoutModules: [{}, {}, { metadata: { title: "inner layout title" } }],
+      layoutTreePositions: [0, 1, 2],
+      metadataRoutes: [],
+      pageModule: null,
+      parallelRoutes: [
+        // The outer fork's slot, with metadata of its own.
+        {
+          pageModule: { metadata: { title: "outer slot title" } },
+          params: {},
+          routeSegments: ["inner"],
+          slotPageSegments: ["inner"],
+          slotSegments: ["outer", "@outer"],
+          slotTreePositions: [1],
+        },
+        // The inner fork's slot, without any: it wins its fork over the
+        // built-in default and inherits the inner layout's definition.
+        {
+          pageModule: {},
+          params: {},
+          routeSegments: [],
+          slotPageSegments: [],
+          slotSegments: ["outer", "inner", "@inner"],
+          slotTreePositions: [0],
+        },
+      ],
+      params: {},
+      routePath: "/outer/inner",
+      routeSegments: ["outer", "inner"],
+    });
+
+    expect(prepared.selectedParallelRouteIndex).toBe(1);
+    await expect(prepared.metadata).resolves.toMatchObject({ title: "inner layout title" });
+  });
+
+  // walkMetadataTree marks a layer as defining head data from its own folder's
+  // static metadata (hasStaticMetadataFiles), and next-app-loader gives a page
+  // in an explicit `@children` folder that folder's files.
+  it("counts the files of an explicit `@children` page's folder as `children`'s definition", () => {
+    const prepared = prepareParallelAppPageHead<Record<string, unknown>>({
+      layoutModules: [{}, {}],
+      layoutTreePositions: [0, 1],
+      metadataRoutes: [
+        {
+          type: "icon",
+          isDynamic: false,
+          filePath: "/tmp/app/foo/@children/icon.png",
+          routePrefix: "/foo",
+          routeSegments: ["foo", "@children"],
+          childrenFolderHasPage: true,
+          servedUrl: "/foo/icon.png",
+          contentType: "image/png",
+        },
+      ],
+      // app/foo/@children/page.tsx, without metadata of its own.
+      pageModule: {},
+      parallelRoutes: [
+        {
+          pageModule: { metadata: { title: "slot title" } },
+          params: {},
+          routeSegments: [],
+          slotPageSegments: [],
+          slotSegments: ["foo", "@slot"],
+          slotTreePositions: [0],
+        },
+      ],
+      params: {},
+      routePath: "/foo",
+      routeSegments: ["foo"],
+    });
+
+    expect(prepared.selectedParallelRouteIndex).toBe(-1);
+  });
+});
+
+// An unmatched slot renders its default.tsx as next-app-loader's `__DEFAULT__`
+// leaf, right below its fork, without the slot's layouts or files. Next.js's
+// getLayoutOrPageModule counts its `defaultPage` as the leaf's page, so its
+// metadata and viewport define head data there, and walkMetadataTree gives it
+// `params` without `searchParams` (its `page` is undefined). Being a page tree
+// right below the fork's layer, it takes the title templates from above that
+// layer (prepareMetadataAccumulatorForChild).
+// https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata-parallel.ts
+describe("experimental.parallelRouteMetadata default.tsx leaves", () => {
+  // app/feed/@slot, unmatched at /feed/[id].
+  const unmatchedSlot = (defaultModule: Record<string, unknown>) => ({
+    defaultModule,
+    layoutModules: [{ metadata: { title: "slot layout title" } }],
+    layoutTreePositions: [0],
+    moduleRoutePrefixSegments: ["feed"],
+    params: { id: "7" },
+    routeSegments: ["feed", "[id]"],
+    slotSegments: ["feed", "@slot"],
+  });
+
+  it("heads the route with a slot's default.tsx that defines metadata", async () => {
+    const generateMetadata = vi.fn(
+      async (props: { params: Promise<Record<string, string>>; searchParams?: unknown }) => ({
+        // Only the params down to its fork, `app/feed`: none.
+        description: `default params ${JSON.stringify(await props.params)}`,
+        title: "default title",
+      }),
+    );
+    const prepared = prepareParallelAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      layoutModules: [
+        { metadata: { title: { default: "root", template: "%s | root" } } },
+        { metadata: { title: { default: "feed", template: "%s | feed" } } },
+      ],
+      layoutTreePositions: [0, 1],
+      metadataRoutes: [
+        // The slot's own folder isn't on its `__DEFAULT__` branch, so its
+        // files neither apply nor fail it.
+        {
+          type: "opengraph-image",
+          isDynamic: true,
+          filePath: "/tmp/app/feed/@slot/opengraph-image.tsx",
+          routePrefix: "/feed",
+          routeSegments: ["feed", "@slot"],
+          servedUrl: "/feed/opengraph-image",
+          contentType: "image/png",
+          module: {
+            generateImageMetadata: () => {
+              throw new Error("slot folder image error");
+            },
+          },
+        },
+      ],
+      // The route's page defines nothing below the fork.
+      pageModule: {},
+      parallelRoutes: [unmatchedSlot({ generateMetadata })],
+      params: { id: "7" },
+      routePath: "/feed/[id]",
+      routeSegments: ["feed", "[id]"],
+      searchParams: new URLSearchParams("q=1"),
+    });
+
+    expect(prepared.selectedParallelRouteIndex).toBe(0);
+    const metadata = await prepared.metadata;
+    expect(metadata).toMatchObject({
+      description: "default params {}",
+      title: "default title | root",
+    });
+    expect(metadata?.openGraph).toBeUndefined();
+    expect(generateMetadata).toHaveBeenCalledTimes(1);
+    expect(generateMetadata.mock.calls[0][0].searchParams).toBeUndefined();
+    await expect(prepared.slotErrors?.[0]).resolves.toBeNull();
+  });
+
+  it("leaves a default.tsx without head data behind `children`", () => {
+    const prepared = prepareParallelAppPageHead<Record<string, unknown>>({
+      layoutModules: [{}, {}],
+      layoutTreePositions: [0, 1],
+      metadataRoutes: [],
+      pageModule: {},
+      parallelRoutes: [unmatchedSlot({ default: () => null })],
+      params: { id: "7" },
+      routePath: "/feed/[id]",
+      routeSegments: ["feed", "[id]"],
+    });
+
+    expect(prepared.selectedParallelRouteIndex).toBe(-1);
+  });
+
+  it("throws a default.tsx's own head errors in its slot's outlet only", async () => {
+    const prepared = prepareParallelAppPageHead<Record<string, unknown>>({
+      layoutModules: [{}, {}],
+      layoutTreePositions: [0, 1],
+      metadataRoutes: [],
+      pageModule: { metadata: { title: "page title" } },
+      parallelRoutes: [
+        unmatchedSlot({
+          generateViewport: () => {
+            throw new Error("default viewport error");
+          },
+        }),
+      ],
+      params: { id: "7" },
+      routePath: "/feed/[id]",
+      routeSegments: ["feed", "[id]"],
+    });
+
+    expect(prepared.selectedParallelRouteIndex).toBe(-1);
+    await expect(prepared.metadata).resolves.toMatchObject({ title: "page title" });
+    await expect(prepared.routeErrors).resolves.toBeNull();
+    await expect(prepared.slotErrors?.[0]).rejects.toThrow("default viewport error");
+  });
+
+  // The fork's folder, `app/feed`, has no layout: it's still a layer of the
+  // walk above `__DEFAULT__`, whose static files resolve, and merge, first.
+  it("starts and merges the files of the folders down to its fork before it", async () => {
+    const calls: string[] = [];
+    const prepared = prepareParallelAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      layoutModules: [{}],
+      layoutTreePositions: [0],
+      metadataRoutes: [
+        {
+          type: "opengraph-image",
+          isDynamic: true,
+          filePath: "/tmp/app/feed/opengraph-image.tsx",
+          routePrefix: "/feed",
+          routeSegments: ["feed"],
+          servedUrl: "/feed/opengraph-image",
+          contentType: "image/png",
+          module: {
+            generateImageMetadata: () => {
+              calls.push("feed file");
+              throw new Error("feed file error");
+            },
+          },
+        },
+      ],
+      pageModule: {},
+      parallelRoutes: [
+        unmatchedSlot({
+          generateMetadata: () => {
+            calls.push("default");
+            throw new Error("default metadata error");
+          },
+        }),
+      ],
+      params: { id: "7" },
+      routePath: "/feed/[id]",
+      routeSegments: ["feed", "[id]"],
+    });
+
+    expect(calls).toEqual(["feed file", "default"]);
+    await expect(prepared.slotErrors?.[0]).rejects.toThrow("feed file error");
+  });
+
+  // collectMetadataAndViewport passes each layer's resolveStaticMetadata()
+  // the layer's own `currentParams` (resolve-metadata-parallel.ts), so a fork
+  // folder's image gets none of the active URL's deeper params.
+  it("gives its fork folder's image generator only that folder's params", async () => {
+    // With the flag the default's generateMetadata() makes the head dynamic,
+    // so the folder's files merge into its `parent` too.
+    vi.stubEnv("__NEXT_PARALLEL_ROUTE_METADATA", "true");
+    const generateImageMetadata = vi.fn((_props: { params: Promise<Record<string, string>> }) => [
+      { id: "card" },
+    ]);
+    const prepared = prepareParallelAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      layoutModules: [{}],
+      layoutTreePositions: [0],
+      metadataRoutes: [
+        {
+          type: "opengraph-image",
+          isDynamic: true,
+          filePath: "/tmp/app/[tenant]/opengraph-image.tsx",
+          routePrefix: "/[tenant]",
+          routeSegments: ["[tenant]"],
+          servedUrl: "/[tenant]/opengraph-image",
+          contentType: "image/png",
+          module: { generateImageMetadata },
+        },
+      ],
+      pageModule: {},
+      // app/[tenant]/@slot, unmatched at /[tenant]/[id].
+      parallelRoutes: [
+        {
+          defaultModule: { generateMetadata: () => ({ title: "default title" }) },
+          moduleRoutePrefixSegments: ["[tenant]"],
+          params: { id: "7", tenant: "acme" },
+          routeSegments: ["[tenant]", "[id]"],
+          slotSegments: ["[tenant]", "@slot"],
+        },
+      ],
+      params: { id: "7", tenant: "acme" },
+      routePath: "/[tenant]/[id]",
+      routeSegments: ["[tenant]", "[id]"],
+    });
+    vi.unstubAllEnvs();
+
+    expect(prepared.selectedParallelRouteIndex).toBe(0);
+    const metadata = await prepared.metadata;
+    expect(JSON.stringify(metadata?.openGraph)).toContain("/acme/opengraph-image/card");
+    expect(generateImageMetadata).toHaveBeenCalled();
+    for (const [props] of generateImageMetadata.mock.calls) {
+      expect({ ...(await props.params) }).toEqual({ tenant: "acme" });
+    }
+  });
+
+  it("gives its generateMetadata() a parent with its fork folder's images", async () => {
+    // The head counts a default's generateMetadata() only with the flag.
+    vi.stubEnv("__NEXT_PARALLEL_ROUTE_METADATA", "true");
+    let parentImages: unknown;
+    const prepared = prepareParallelAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      layoutModules: [{}],
+      layoutTreePositions: [0],
+      metadataRoutes: [
+        {
+          type: "opengraph-image",
+          isDynamic: true,
+          filePath: "/tmp/app/feed/opengraph-image.tsx",
+          routePrefix: "/feed",
+          routeSegments: ["feed"],
+          servedUrl: "/feed/opengraph-image",
+          contentType: "image/png",
+          module: { generateImageMetadata: () => [{ id: "feed" }] },
+        },
+      ],
+      pageModule: {},
+      parallelRoutes: [
+        unmatchedSlot({
+          generateMetadata: async (
+            _props: unknown,
+            parent: Promise<{ openGraph?: { images?: unknown } }>,
+          ) => {
+            parentImages = (await parent).openGraph?.images;
+            return { title: "default title" };
+          },
+        }),
+      ],
+      params: { id: "7" },
+      routePath: "/feed/[id]",
+      routeSegments: ["feed", "[id]"],
+    });
+
+    vi.unstubAllEnvs();
+    expect(prepared.selectedParallelRouteIndex).toBe(0);
+    await prepared.metadata;
+    expect(JSON.stringify(parentImages)).toContain("/feed/opengraph-image/feed");
+  });
+});
+
+// Next.js's collectMetadataAndViewport starts each layer's resolveStaticMetadata()
+// before it calls the layer's generators, and accumulateMetadataLayer awaits
+// the parent accumulator, then the layer's files, then its generator
+// (lib/metadata/resolve-metadata-parallel.ts).
+describe("experimental.parallelRouteMetadata image files", () => {
+  const imageFile = (routeSegments: string[], generateImageMetadata: () => unknown) => ({
+    type: "opengraph-image" as const,
+    isDynamic: true,
+    filePath: `/tmp/app/${routeSegments.map((segment) => `${segment}/`).join("")}opengraph-image.tsx`,
+    routePrefix: routeSegments.length > 0 ? `/${routeSegments.join("/")}` : "",
+    routeSegments,
+    servedUrl: `${routeSegments.length > 0 ? `/${routeSegments.join("/")}` : ""}/opengraph-image`,
+    contentType: "image/png",
+    module: { generateImageMetadata },
+  });
+  // The root layout's @slot, which forks the head.
+  const rootSlot = {
+    pageModule: {},
+    params: {},
+    routeSegments: [],
+    slotPageSegments: [],
+    slotSegments: ["@slot"],
+    slotTreePositions: [0],
+  };
+
+  it("starts each segment's image files right before its generators", async () => {
+    const calls: string[] = [];
+    const generator = (name: string) => () => {
+      calls.push(name);
+      return {};
+    };
+    const prepared = prepareParallelAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      layoutModules: [
+        { generateMetadata: generator("root layout") },
+        { generateMetadata: generator("a layout") },
+      ],
+      layoutTreePositions: [0, 1],
+      metadataRoutes: [
+        imageFile([], () => {
+          calls.push("root file");
+          return [{ id: "root" }];
+        }),
+        imageFile(["a"], () => {
+          calls.push("a file");
+          return [{ id: "a" }];
+        }),
+      ],
+      pageModule: { generateMetadata: generator("page") },
+      parallelRoutes: [rootSlot],
+      params: {},
+      routePath: "/a",
+      routeSegments: ["a"],
+    });
+
+    expect(calls).toEqual(["root file", "root layout", "a file", "a layout", "page"]);
+    await prepared.routeErrors;
+  });
+
+  it("starts each folder's image files while an upper folder's are pending", async () => {
+    const calls: string[] = [];
+    // app/a has no layout, so its files and app/a/b's both start before the page's generator.
+    const prepared = prepareParallelAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      layoutModules: [{}],
+      layoutTreePositions: [0],
+      metadataRoutes: [
+        imageFile(["a"], () => {
+          calls.push("a file");
+          return new Promise(() => {});
+        }),
+        imageFile(["a", "b"], () => {
+          calls.push("a/b file");
+          return [{ id: "b" }];
+        }),
+      ],
+      pageModule: {
+        generateMetadata: () => {
+          calls.push("page");
+          return {};
+        },
+      },
+      parallelRoutes: [rootSlot],
+      params: {},
+      routePath: "/a/b",
+      routeSegments: ["a", "b"],
+    });
+
+    expect(calls).toEqual(["a file", "a/b file", "page"]);
+    expect(prepared.selectedParallelRouteIndex).toBe(-1);
+  });
+
+  it("fails an outlet with an ancestor's error while a deeper image file hangs", async () => {
+    const prepared = prepareParallelAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      layoutModules: [
+        {
+          generateMetadata: async () => {
+            throw new Error("root layout failed");
+          },
+        },
+      ],
+      layoutTreePositions: [0],
+      metadataRoutes: [imageFile(["a"], () => new Promise(() => {}))],
+      pageModule: { metadata: { title: "page" } },
+      parallelRoutes: [rootSlot],
+      params: {},
+      routePath: "/a",
+      routeSegments: ["a"],
+    });
+
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const hung = new Promise((resolve) => {
+      timeout = setTimeout(() => resolve("hung"), 1000);
+    });
+    try {
+      await expect(Promise.race([prepared.routeErrors, hung])).rejects.toThrow(
+        "root layout failed",
+      );
+    } finally {
+      clearTimeout(timeout);
+    }
+  });
+
+  it("fails an outlet with a segment's image file before its own generator's error", async () => {
+    const prepared = prepareParallelAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      layoutModules: [{ metadata: { title: "root" } }],
+      layoutTreePositions: [0],
+      metadataRoutes: [
+        imageFile(
+          ["a"],
+          () => new Promise((_, reject) => setTimeout(() => reject(new Error("file failed")), 10)),
+        ),
+      ],
+      pageModule: {
+        generateMetadata: async () => {
+          throw new Error("page failed");
+        },
+      },
+      parallelRoutes: [rootSlot],
+      params: {},
+      routePath: "/a",
+      routeSegments: ["a"],
+    });
+
+    await expect(prepared.routeErrors).rejects.toThrow("file failed");
+  });
+});
+
+// Next.js's metadata-parallel.tsx resolves a render an HTTP access convention
+// renders through resolveMetadataResolution with that convention, and
+// walkMetadataTree appends the nearest one on each branch's path at its leaf
+// before selectDefaultMetadataBranch (lib/metadata/resolve-metadata-parallel.ts).
+describe("experimental.parallelRouteMetadata convention head", () => {
+  it("heads with a selected slot's branch: the layouts down to its fork and the convention above it", async () => {
+    type Module = Record<string, unknown>;
+    const rootNotFound: Module = { metadata: { title: "root not found" } };
+    const fooNotFound: Module = { metadata: { title: "foo not found" } };
+    const slot = {
+      head: {
+        layoutModules: [{ metadata: { description: "slot layout" } }],
+        layoutTreePositions: [0],
+        pageModule: {},
+        params: {},
+        routeSegments: [],
+        slotPageSegments: [],
+        slotSegments: ["@slot"],
+        slotTreePositions: [0, 0],
+      },
+      ownerTreePosition: 0,
+    };
+    const resolveConventionAtOrAbove = vi.fn((depth: number) =>
+      depth >= 0 ? { module: rootNotFound, treePosition: 0 } : null,
+    );
+    const selected = selectHttpAccessFallbackHeadBranch<Module>(
+      {
+        // app/foo/not-found.tsx renders for a signal below app/foo/layout.tsx.
+        boundaryModule: fooNotFound,
+        boundaryParams: {},
+        boundaryRouteSegments: ["foo"],
+        errorConvention: "not-found",
+        layoutModules: [{}, { metadata: { title: "foo layout" } }],
+        layoutTreePositions: [0, 1],
+        parallelBranches: [slot],
+        params: {},
+        routeSegments: ["foo"],
+      },
+      {
+        // `children` renders the built-in default, so the root's real slot wins.
+        childrenBuiltinFallback: true,
+        metadataRoutes: [],
+        resolveConventionAtOrAbove,
+      },
+    );
+
+    expect(resolveConventionAtOrAbove).toHaveBeenCalledWith(0);
+    expect(selected).toMatchObject({
+      boundaryModule: rootNotFound,
+      boundaryRouteSegments: [],
+      childrenLeaf: false,
+      parallelBranches: [slot],
+    });
+    expect(selected.layoutModules[1]).toBeNull();
+    await expect(
+      resolveHttpAccessFallbackMetadata({
+        ...selected,
+        metadataRoutes: [],
+        routePath: "/foo",
+      }),
+    ).resolves.toMatchObject({ description: "slot layout", title: "root not found" });
+  });
+});
+
+// With an error convention, Next.js's collectMetadataAndViewport still resolves
+// every layer's static files, the page leaf's included, and a sibling
+// intercept's key path walks only the route's layers down to its fork
+// (lib/metadata/resolve-metadata-parallel.ts).
+describe("experimental.parallelRouteMetadata convention head leaves", () => {
+  type Module = Record<string, unknown>;
+  const slotAt = (slotSegments: string[], layoutModules: Module[]) => ({
+    head: {
+      layoutModules,
+      layoutTreePositions: layoutModules.map(() => 0),
+      pageModule: {},
+      params: {},
+      routeSegments: [],
+      slotPageSegments: [],
+      slotSegments,
+      slotTreePositions: [...layoutModules.map(() => 0), 0],
+    },
+    ownerTreePosition: slotSegments.length - 1,
+  });
+
+  it("counts an explicit `@children` page folder's files as `children`'s definition", () => {
+    const slot = slotAt(["foo", "@slot"], [{ metadata: { description: "slot layout" } }]);
+    const icon = {
+      type: "icon",
+      isDynamic: false,
+      filePath: "/tmp/app/foo/@children/icon.png",
+      routePrefix: "/foo",
+      routeSegments: ["foo", "@children"],
+      childrenFolderHasPage: true,
+      servedUrl: "/foo/icon.png",
+      contentType: "image/png",
+    };
+    const select = (metadataRoutes: (typeof icon)[]) =>
+      selectHttpAccessFallbackHeadBranch<Module>(
+        {
+          boundaryModule: {},
+          boundaryParams: {},
+          boundaryRouteSegments: ["foo"],
+          errorConvention: "not-found",
+          layoutModules: [{}, {}],
+          layoutTreePositions: [0, 1],
+          parallelBranches: [slot],
+          params: {},
+          routeSegments: ["foo"],
+        },
+        { metadataRoutes, resolveConventionAtOrAbove: () => null },
+      );
+
+    expect(select([]).parallelBranches).toEqual([slot]);
+    expect(select([icon]).parallelBranches).toEqual([]);
+  });
+
+  // A sibling intercept from `feed/list` at `feed/(.)photo`: its fork is `feed`.
+  const listLayout: Module = { metadata: { title: "list layout" } };
+  const primary = {
+    head: {
+      layoutModules: [],
+      pageModule: { metadata: { title: "intercepting page" } },
+      params: {},
+      routeSegments: ["feed", "(.)photo"],
+      slotSegments: ["feed", "(.)photo"],
+    },
+    ownerTreePosition: 2,
+  };
+  const feedNotFound: Module = { metadata: { title: "feed not found" } };
+  const selectSibling = (parallelBranches: ReturnType<typeof slotAt>[]) =>
+    selectHttpAccessFallbackHeadBranch<Module>(
+      {
+        // app/feed/list/not-found.tsx, below the fork.
+        boundaryModule: { metadata: { title: "list not found" } },
+        boundaryParams: {},
+        boundaryRouteSegments: ["feed", "list"],
+        errorConvention: "not-found",
+        layoutModules: [{}, {}, listLayout],
+        layoutTreePositions: [0, 1, 2],
+        parallelBranches,
+        params: {},
+        primaryParallelBranch: primary,
+        routeSegments: ["feed", "list"],
+      },
+      {
+        metadataRoutes: [],
+        resolveConventionAtOrAbove: (depth) =>
+          depth >= 1 ? { module: feedNotFound, treePosition: 1 } : null,
+      },
+    );
+
+  for (const [name, branches] of [
+    ["beside a named slot", [slotAt(["feed", "@side"], [])]],
+    ["without named slots", []],
+  ] as const) {
+    it(`keeps a selected sibling intercept to its fork's layouts and convention, ${name}`, () => {
+      const selected = selectSibling([...branches]);
+
+      expect(selected.parallelBranches).toEqual([primary]);
+      expect(selected.primaryParallelBranch).toBeNull();
+      expect(selected.childrenLeaf).toBe(false);
+      expect(selected.layoutModules[2]).toBeNull();
+      expect(selected.boundaryModule).toBe(feedNotFound);
+      expect(selected.boundaryRouteSegments).toEqual(["feed"]);
+    });
+  }
+});
+
+// Next.js's hasStaticMetadataFiles counts the root folder's favicon.ico among
+// its icons (build/webpack/loaders/metadata/discover.ts), so a convention in
+// that folder defines head data through it alone.
+describe("experimental.parallelRouteMetadata favicon", () => {
+  it("counts a root favicon as the root convention's head definition", () => {
+    type Module = Record<string, unknown>;
+    const slot = {
+      head: {
+        layoutModules: [{ metadata: { description: "slot layout" } }],
+        layoutTreePositions: [0],
+        pageModule: {},
+        params: {},
+        routeSegments: [],
+        slotPageSegments: [],
+        slotSegments: ["@slot"],
+        slotTreePositions: [0, 0],
+      },
+      ownerTreePosition: 0,
+    };
+    const favicon = {
+      type: "favicon",
+      isDynamic: false,
+      filePath: "/tmp/app/favicon.ico",
+      routePrefix: "",
+      routeSegments: [],
+      servedUrl: "/favicon.ico",
+      contentType: "image/x-icon",
+    };
+    const select = (metadataRoutes: (typeof favicon)[]) =>
+      selectHttpAccessFallbackHeadBranch<Module>(
+        {
+          // app/not-found.tsx, without metadata of its own.
+          boundaryModule: {},
+          boundaryParams: {},
+          boundaryRouteSegments: [],
+          errorConvention: "not-found",
+          layoutModules: [{}, {}],
+          layoutTreePositions: [0, 1],
+          parallelBranches: [slot],
+          params: {},
+          routeSegments: ["foo"],
+        },
+        { metadataRoutes, resolveConventionAtOrAbove: () => null },
+      );
+
+    // Without the favicon, only the slot defines head data below the fork.
+    expect(select([]).parallelBranches).toEqual([slot]);
+    expect(select([favicon]).parallelBranches).toEqual([]);
+  });
+});
+
+// Next.js renders an intercepted render's tree as any other: each of its
+// branches resolves on its own and throws its errors from its own
+// MetadataOutlet (create-component-tree.tsx, resolve-metadata-parallel.ts).
+describe("experimental.parallelRouteMetadata intercepted renders", () => {
+  type Module = Record<string, unknown>;
+  const slot = (name: string, pageModule: Module, layoutModules: Module[] = []) => ({
+    layoutModules,
+    layoutTreePositions: layoutModules.map(() => 0),
+    pageModule,
+    params: {},
+    routeSegments: [],
+    slotPageSegments: [],
+    slotSegments: ["feed", `@${name}`],
+    slotTreePositions: [...layoutModules.map(() => 0), 0],
+  });
+
+  it("heads with a sibling intercept's branch as `children`", async () => {
+    const prepared = prepareParallelAppPageHead<Module>({
+      childrenParallelRouteIndex: 0,
+      layoutModules: [{}, {}],
+      layoutTreePositions: [0, 1],
+      metadataRoutes: [],
+      // The intercepting page replaces the route's.
+      pageModule: null,
+      parallelRoutes: [
+        {
+          pageModule: { metadata: { title: "intercepting page title" } },
+          params: {},
+          routeSegments: ["feed", "(.)photo"],
+          slotSegments: ["feed", "(.)photo"],
+        },
+        slot("side", { metadata: { title: "side title" } }),
+      ],
+      params: {},
+      routePath: "/feed",
+      routeSegments: ["feed"],
+    });
+
+    expect(prepared.selectedParallelRouteIndex).toBe(-1);
+    await expect(prepared.metadata).resolves.toMatchObject({ title: "intercepting page title" });
+  });
+
+  it("throws the outlet slot's errors in its slot and every other slot's in its own", async () => {
+    const prepared = prepareParallelAppPageHead<Module>({
+      layoutModules: [{}, {}],
+      layoutTreePositions: [0, 1],
+      metadataRoutes: [],
+      outletParallelRouteIndex: 0,
+      pageModule: null,
+      parallelRoutes: [
+        slot("modal", {
+          generateMetadata: async () => {
+            throw new Error("intercept failed");
+          },
+        }),
+        slot("side", {
+          generateViewport: async () => {
+            throw new Error("side failed");
+          },
+        }),
+      ],
+      params: {},
+      routePath: "/feed",
+      routeSegments: ["feed"],
+    });
+
+    await expect(prepared.hiddenErrors).rejects.toThrow("intercept failed");
+    await expect(prepared.slotErrors?.[1]).rejects.toThrow("side failed");
+    await expect(prepared.routeErrors).resolves.toBeNull();
+  });
+
+  it("never heads with a hidden branch, which shares its slot's layouts", async () => {
+    const slotLayoutMetadata = vi.fn(() => ({ description: "modal layout" }));
+    const modalLayout: Module = { generateMetadata: slotLayoutMetadata };
+    const prepared = prepareParallelAppPageHead<Module>({
+      // The source page beside the slot intercept keeps the head.
+      hiddenParallelRoutes: [
+        {
+          parallelRouteIndex: 0,
+          route: slot(
+            "modal",
+            {
+              metadata: { title: "intercept title" },
+              generateViewport: async () => {
+                throw new Error("intercept failed");
+              },
+            },
+            [modalLayout],
+          ),
+          sharedLayoutCount: 1,
+        },
+      ],
+      layoutModules: [{}, {}],
+      layoutTreePositions: [0, 1],
+      metadataRoutes: [],
+      pageModule: { metadata: { title: "feed title" } },
+      parallelRoutes: [slot("modal", { metadata: { title: "modal page title" } }, [modalLayout])],
+      params: {},
+      routePath: "/feed",
+      routeSegments: ["feed"],
+    });
+
+    expect(prepared.selectedParallelRouteIndex).toBe(-1);
+    await expect(prepared.metadata).resolves.toMatchObject({ title: "feed title" });
+    await expect(prepared.hiddenErrors).rejects.toThrow("intercept failed");
+    await expect(prepared.routeErrors).resolves.toBeNull();
+    await expect(prepared.slotErrors?.[0]).resolves.toBeNull();
+    expect(slotLayoutMetadata).toHaveBeenCalledTimes(1);
   });
 });
