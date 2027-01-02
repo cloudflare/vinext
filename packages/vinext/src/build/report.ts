@@ -107,6 +107,11 @@ function parseRouteModule(code: string): Program | null {
   return parseRouteModuleWithLang(code, "tsx") ?? parseRouteModuleWithLang(code, "ts");
 }
 
+/** Whether vinext's static route analysis can parse this source at all. */
+export function canAnalyzeRouteSource(code: string): boolean {
+  return parseRouteModule(code) !== null;
+}
+
 function moduleExportNameValue(name: ModuleExportName): string | null {
   if (name.type === "Identifier") return name.name;
   if (name.type === "Literal" && typeof name.value === "string") return name.value;

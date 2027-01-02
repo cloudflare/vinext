@@ -1,0 +1,5 @@
+{
+  "presets": ["./babel-preset-caller-target.cjs"],
+  "ignore": ["./src/**"],
+  "only": ["./nothing/**"]
+}

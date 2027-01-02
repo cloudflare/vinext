@@ -19,6 +19,7 @@ packages:
   - benchmarks/vinext
 
 catalog:
+  "@babel/core": 7.29.0
   "@cloudflare/kumo": ^2.2.0
   "@cloudflare/vite-plugin": ^1.50.0
   "@cloudflare/workers-types": ^4.0.0

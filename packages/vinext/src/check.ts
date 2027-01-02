@@ -8,6 +8,7 @@
 import { detectPackageManager, findDir, findViteConfigPath } from "./utils/project.js";
 import { normalizePageExtensions } from "./routing/file-matcher.js";
 import { POSTCSS_CONFIG_FILES } from "./plugins/postcss.js";
+import { findBabelConfigFile } from "./plugins/babel.js";
 import { parseProgram, unwrapExpression } from "./plugins/ast-utils.js";
 import type { ESTree } from "vite";
 import fs from "node:fs";
@@ -328,6 +329,7 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
   "experimental.clientTraceMetadata": { status: "supported" },
   "experimental.useLightningcss": { status: "supported" },
   "experimental.lightningCssFeatures": { status: "supported" },
+  "experimental.turbopackUseBuiltinBabel": { status: "supported" },
   "experimental.disableOptimizedLoading": { status: "supported" },
   "experimental.gestureTransition": { status: "supported" },
   "experimental.appNavFailHandling": { status: "supported" },
@@ -1640,6 +1642,24 @@ export function checkConventions(root: string): CheckItem[] {
       }
       break; // Only check the first config file found
     }
+  }
+
+  // Reported by file name alone: the off switch in next.config isn't read here.
+  const babelConfigFile = findBabelConfigFile(root);
+  if (babelConfigFile && babelConfigFile.endsWith(".mjs")) {
+    items.push({
+      name: `Babel config (${path.basename(babelConfigFile)})`,
+      status: "unsupported",
+      detail:
+        "the Next.js Babel loader does not support .mjs config files; move it to a JSON config (.babelrc or babel.config.json), or rewrite it as CommonJS (module.exports) in .babelrc.cjs or babel.config.cjs, or set experimental.turbopackUseBuiltinBabel: false to ignore it",
+    });
+  } else if (babelConfigFile) {
+    items.push({
+      name: `Babel config (${path.basename(babelConfigFile)})`,
+      status: "supported",
+      detail:
+        "runs over your app's own files before Vite's transforms, as with Turbopack; install @babel/core 7 (@babel/core@^7.22.0), or set experimental.turbopackUseBuiltinBabel: false to ignore it",
+    });
   }
 
   if (cjsGlobalFiles.length > 0) {
