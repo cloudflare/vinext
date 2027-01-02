@@ -258,8 +258,10 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
   delete (rest as { srcSet?: string }).srcSet;
   const shouldPreload = preload === true || priority === true;
   const priorityFetchPriority = priority ? "high" : undefined;
-  // data: and blob: sources are served as-is and never lazy by default (Next.js parity).
-  const isInlineSrc = isDataOrBlobUrl(src);
+  // Missing, data: and blob: sources are served as-is and never lazy by default
+  // (Next.js parity). next/legacy/image decides for itself what a missing source
+  // renders.
+  const isInlineSrc = (!src && !legacyAttributes) || isDataOrBlobUrl(src);
   const imageLoading = priority
     ? "eager"
     : shouldPreload || isInlineSrc
@@ -297,6 +299,10 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
       if (onErrorRef.current) {
         // eslint-disable-next-line no-self-assign
         img.src = img.src;
+      }
+      // React doesn't show which image has no source, so log the element.
+      if (__isDev && !src) {
+        console.error('Image is missing required "src" property:', img);
       }
       // Replay onLoad for images that completed loading before React hydrated
       // (e.g. SSR streaming where the image arrives and renders before hydration

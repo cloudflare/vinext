@@ -169,6 +169,9 @@ export function isRemoteUrl(src: string): boolean {
  * `data:` and `blob:` sources are served as-is and never lazy, matching
  * Next.js `get-img-props.js`:
  * `if (!src || src.startsWith('data:') || src.startsWith('blob:')) { unoptimized = true; isLazy = false; }`
+ *
+ * `next/image` callers check `!src` themselves: next/legacy/image has the same
+ * condition without it.
  */
 export function isDataOrBlobUrl(src: string): boolean {
   return src.startsWith("data:") || src.startsWith("blob:");
@@ -218,15 +221,20 @@ export function getImageStyle(
 /**
  * Resolve src, width, height, blurDataURL from Image props (string or StaticImageData).
  * Shared by the Image component and getImageProps to keep behavior in sync.
+ *
+ * A missing source (undefined, null, or an object without a `src`) resolves to
+ * "", like `staticSrc` in Next.js `get-img-props.js`.
  */
 export function resolveImageSource(v: {
-  src: string | StaticImport;
+  src: string | StaticImport | null | undefined;
   width?: number | `${number}`;
   height?: number | `${number}`;
   blurDataURL?: string;
 }): { src: string; width?: number; height?: number; blurDataURL?: string } {
-  const staticData = typeof v.src === "object" && "default" in v.src ? v.src.default : v.src;
-  const src = typeof staticData === "string" ? staticData : staticData.src;
+  const source = v.src ?? "";
+  const staticData =
+    (typeof source === "object" && "default" in source ? source.default : source) ?? "";
+  const { src = "" } = typeof staticData === "string" ? { src: staticData } : staticData;
   const sourceWidth = v.width ?? (typeof staticData === "object" ? staticData.width : undefined);
   const sourceHeight = v.height ?? (typeof staticData === "object" ? staticData.height : undefined);
   const imgWidth = typeof sourceWidth === "string" ? Number(sourceWidth) : sourceWidth;
@@ -445,7 +453,7 @@ export function getImageProps(props: ImageProps): { props: ImgProps } {
     blurDataURL: imgBlurDataURL,
   } = resolveImageSource({ src: srcProp, width, height, blurDataURL: blurDataURLProp });
   const shouldPreload = _preload === true || priority === true;
-  const isInlineSrc = isDataOrBlobUrl(src);
+  const isInlineSrc = !src || isDataOrBlobUrl(src);
 
   if (_unoptimized === true || __globallyUnoptimized || isInlineSrc) {
     // As in the component path, unoptimized images never reach the server-side

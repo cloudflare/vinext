@@ -176,6 +176,11 @@ function LegacyImage(props: ImageProps): React.ReactElement {
     unoptimized = true;
     isLazy = false;
   }
+  // Next.js only does this in development, and the image stays lazy. In
+  // production the loader receives the empty source.
+  if (__isDev && !src) unoptimized = true;
+  // The modern Image would make a missing source eager.
+  const imageLoading = isLazy ? "lazy" : loading;
   const attributes = generateLegacyImgAttrs({
     src,
     unoptimized,
@@ -199,6 +204,7 @@ function LegacyImage(props: ImageProps): React.ReactElement {
         style={modernStyle}
         onLoad={handleLoad}
         {...rest}
+        loading={imageLoading}
         legacySvg
         legacyAttributes={legacyAttributes}
       />
@@ -210,6 +216,7 @@ function LegacyImage(props: ImageProps): React.ReactElement {
         style={modernStyle}
         onLoad={handleLoad}
         {...rest}
+        loading={imageLoading}
         legacySvg
         legacyAttributes={legacyAttributes}
       />
