@@ -1,7 +1,10 @@
 import { patternToNextFormat } from "../routing/route-validation.js";
+import { isPromiseLike } from "../utils/promise.js";
 import { recordFrameworkSpanError, type FrameworkSpan } from "./framework-tracer.js";
 import { isAppRenderAbortError } from "./app-render-abort-error.js";
 import { getDigestForWellKnownError } from "./app-rsc-errors.js";
+import { runWhenPrerenderAttemptKept } from "./prerender-attempt-errors.js";
+import { isReactLargeShellError } from "./react-large-shell-error.js";
 import { frameworkTracer } from "./tracer.js";
 
 export function traceAppPageRender<T>(
@@ -9,9 +12,28 @@ export function traceAppPageRender<T>(
   operation: "prerender" | "render",
   callback: (span: FrameworkSpan) => T,
 ): T {
+  // A render that throws or rejects marks its span failed as the tracer would,
+  // but only once a Cache Components prerender attempt it belongs to is kept:
+  // a discarded attempt's rejection is ignored, as its other errors are.
+  const recordFailure = (span: FrameworkSpan, error: unknown) => {
+    runWhenPrerenderAttemptKept(() => recordFrameworkSpanError(span, error));
+  };
   return frameworkTracer.trace(
-    createAppPageRenderSpanDescriptor(routePattern, operation),
-    callback,
+    { ...createAppPageRenderSpanDescriptor(routePattern, operation), recordErrors: false },
+    (span) => {
+      let result: T;
+      try {
+        result = callback(span);
+      } catch (error) {
+        recordFailure(span, error);
+        throw error;
+      }
+      if (!isPromiseLike(result)) return result;
+      return Promise.resolve(result).catch((error: unknown) => {
+        recordFailure(span, error);
+        throw error;
+      }) as T;
+    },
   );
 }
 
@@ -59,7 +81,13 @@ export function resolveAppPageModuleTraceSegment(
 
 export function recordAppPageRenderError(span: FrameworkSpan, error: unknown): void {
   if (isAppRenderAbortError(error) || getDigestForWellKnownError(error) !== undefined) return;
-  recordFrameworkSpanError(span, error);
+  // A Cache Components prerender attempt that may be discarded and rendered
+  // again records its errors on its span only once it is kept, as its logs
+  // and request error reports. Any error recorded here other than React's
+  // large-document warning, which is printed for a discarded attempt too,
+  // makes the attempt be discarded.
+  if (isReactLargeShellError(error)) recordFrameworkSpanError(span, error);
+  else runWhenPrerenderAttemptKept(() => recordFrameworkSpanError(span, error));
 }
 
 export function resolveAppPageTraceOperation(options: {

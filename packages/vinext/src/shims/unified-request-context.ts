@@ -443,6 +443,8 @@ export function runWithUnifiedStateMutation<T>(
   // the parent so the child shares it instead of latching a copy of its own.
   ensureRenderDynamicLatch(parentCtx);
   const childCtx = { ...parentCtx };
+  const detachable = _detachableScopes.get(parentCtx);
+  const beforeMutate = detachable ? pickDetachedFields(childCtx) : null;
   // NOTE: This is a shallow clone. Object/array fields (afterContext, pendingSetCookies,
   // serverInsertedHTMLCallbacks, currentRequestTags, ssrHeadChildren,
   // pendingCdnTagInvalidations), Set
@@ -464,7 +466,251 @@ export function runWithUnifiedStateMutation<T>(
   // UnifiedRequestContext: when adding a new reference-typed field, add it
   // here too and verify callers still follow the replace-not-mutate rule.
   mutate(childCtx);
-  return _als.run(childCtx, fn);
+  if (!detachable || !beforeMutate) return _als.run(childCtx, fn);
+  // In a detachable context, the nested scope follows its detachment. A
+  // field it inherited from the detachable context and still holds, it reads
+  // from the detached copy, even when the context replaced or cleared that
+  // field before it was detached. Other references the copy replaced, it
+  // reads from the copy too.
+  const inherited = new Map<string, unknown>();
+  for (const field of _detachedFields) {
+    const parentInherits =
+      detachable.inherited === null ||
+      (detachable.inherited.has(field) && detachable.inherited.get(field) === beforeMutate[field]);
+    if (parentInherits && childCtx[field] === beforeMutate[field]) {
+      inherited.set(field, childCtx[field]);
+    }
+  }
+  const { detachments } = detachable;
+  const followingCtx = new Proxy(childCtx, {
+    get: (child, key) => {
+      const value: unknown = Reflect.get(child, key);
+      const detached = detachments[0]?.detached;
+      if (
+        detached &&
+        typeof key === "string" &&
+        inherited.has(key) &&
+        inherited.get(key) === value
+      ) {
+        return Reflect.get(detached, key);
+      }
+      return followDetachedReference(value, detachments);
+    },
+  });
+  _detachableScopes.set(followingCtx, { detachments, inherited });
+  return _als.run(followingCtx, fn);
+}
+
+function pickDetachedFields(ctx: UnifiedRequestContext): Record<string, unknown> {
+  const picked: Record<string, unknown> = {};
+  for (const field of _detachedFields) picked[field] = ctx[field];
+  return picked;
+}
+
+/**
+ * A detachable context's detachment: the detached copy, and each reference of
+ * the request's context that the copy replaced, mapped to the copy's. `null`
+ * until then.
+ */
+type RequestContextDetachment = {
+  detached: UnifiedRequestContext | null;
+  replaced: Map<unknown, unknown> | null;
+};
+
+/**
+ * A context inside a detachable one: a detachable context itself, or one of
+ * its nested scopes.
+ */
+type DetachableScope = {
+  /** The detachments of the detachable contexts it runs in, innermost first. */
+  detachments: readonly RequestContextDetachment[];
+  /**
+   * For a nested scope, the detached fields it inherited from the innermost
+   * detachable context, with their values then. `null` for the detachable
+   * context, which reads them live.
+   */
+  inherited: ReadonlyMap<string, unknown> | null;
+};
+
+/**
+ * The detachable scopes, by context. On `globalThis`, like the ALS, so that
+ * every module instance (the RSC and SSR environments load their own) sees
+ * what another registered.
+ */
+const _DETACHABLE_SCOPES_KEY = Symbol.for("vinext.unifiedRequestContext.detachableScopes");
+const _detachableScopes = (_g[_DETACHABLE_SCOPES_KEY] ??= new WeakMap<
+  UnifiedRequestContext,
+  DetachableScope
+>()) as WeakMap<UnifiedRequestContext, DetachableScope>;
+
+function followDetachedReference(
+  value: unknown,
+  detachments: readonly RequestContextDetachment[],
+): unknown {
+  if (typeof value !== "object" || value === null) return value;
+  let current = value;
+  // A replacement is always newer than what it replaces, so this ends.
+  for (let i = 0; i < detachments.length; i++) {
+    const replacement = detachments[i].replaced?.get(current);
+    if (replacement !== undefined) {
+      current = replacement as object;
+      i = -1;
+    }
+  }
+  return current;
+}
+
+/**
+ * The fields a detached copy replaces with copies of its own, and the
+ * draft-mode state recorded when the headers context is cleared, which a
+ * nested scope follows with it.
+ */
+const _detachedFields = [
+  "headersContext",
+  "draftModeAtHeadersClear",
+  "currentRequestTags",
+  "dynamicFetchUrls",
+  "uncachedFetchUrls",
+  "renderRequestApiUsage",
+  "renderDynamicLatch",
+  "pendingSetCookies",
+  "serverInsertedHTMLCallbacks",
+  "ssrHeadChildren",
+  "documentInitialHead",
+] as const satisfies readonly (keyof UnifiedRequestContext)[];
+
+/** @internal */
+export type DetachableRequestContextOptions = {
+  /**
+   * Gives the context a record of its own of the fetches with no cache config
+   * it consumes, while it reads and writes the current one. Work the request
+   * runs beside it, and what the request recorded before, stay out of it.
+   * Once detached, its work records into the detached copy, which counts too.
+   */
+  ownUncachedFetchUrls?: boolean;
+};
+
+/** @internal */
+export type DetachRequestContextOptions = {
+  /** Hides the request from the detached work, which stays in this draft mode. */
+  hideRequest?: { draftModeEnabled: boolean };
+};
+
+/**
+ * Run `fn` in a request context that reads and writes the current one until
+ * `detach()` is called. From then on, the work `fn` started still runs, but
+ * reads and writes a copy taken then, with its own request tags, fetch URLs,
+ * request API usage, dynamic usage latch, cookies and head content, so
+ * nothing it does reaches the request any more. With `hideRequest`, its
+ * `headers()` and `cookies()` reject from then on, while it stays in the
+ * draft mode given, so its cache calls keep their draft-mode bypass. Nested
+ * scopes `fn` opened follow it: once detached, what they inherited is the
+ * copy's. Without a request context, `detach()` does nothing.
+ *
+ * For a page prerender's first attempt, which may be discarded and rendered
+ * again: Next.js renders its prospective and final renders with separate
+ * prerender stores (`prerenderToStream` in app-render.tsx).
+ *
+ * @internal
+ */
+export function runWithDetachableRequestContext<T>(
+  fn: () => T,
+  contextOptions?: DetachableRequestContextOptions,
+): {
+  result: T;
+  detach: (options?: DetachRequestContextOptions) => void;
+  /**
+   * With `ownUncachedFetchUrls`, the URLs it has recorded so far, including
+   * observations consumed since and what it recorded once detached.
+   */
+  uncachedFetchUrls: () => readonly string[];
+} {
+  const parentCtx = _als.getStore();
+  if (!parentCtx) return { result: fn(), detach() {}, uncachedFetchUrls: () => [] };
+  ensureRenderDynamicLatch(parentCtx);
+  let target: UnifiedRequestContext = parentCtx;
+  const outer = _detachableScopes.get(parentCtx)?.detachments ?? [];
+  const detachment: RequestContextDetachment = { detached: null, replaced: null };
+  // Until it is detached, when the detached copy has a copy of its own.
+  let ownUncachedFetchUrls =
+    contextOptions?.ownUncachedFetchUrls === true ? new Set<string>() : undefined;
+  // Every set it had, the detached copy's too: consuming the observations, as
+  // a page render does, replaces the set, and what it recorded before still
+  // counts.
+  const tracksOwnUncachedFetchUrls = ownUncachedFetchUrls !== undefined;
+  const ownUncachedFetchUrlSets = ownUncachedFetchUrls ? [ownUncachedFetchUrls] : [];
+  const isOwn = (key: string | symbol) =>
+    key === "uncachedFetchUrls" && ownUncachedFetchUrls !== undefined && target === parentCtx;
+  const ctx = new Proxy(parentCtx, {
+    get: (_parent, key) =>
+      isOwn(key) ? ownUncachedFetchUrls : followDetachedReference(Reflect.get(target, key), outer),
+    set: (_parent, key, value) => {
+      if (tracksOwnUncachedFetchUrls && key === "uncachedFetchUrls") {
+        ownUncachedFetchUrlSets.push(value as Set<string>);
+      }
+      if (!isOwn(key)) return Reflect.set(target, key, value);
+      ownUncachedFetchUrls = value as Set<string>;
+      return true;
+    },
+    has: (_parent, key) => Reflect.has(target, key),
+    deleteProperty: (_parent, key) => Reflect.deleteProperty(target, key),
+    defineProperty: (_parent, key, descriptor) => Reflect.defineProperty(target, key, descriptor),
+    ownKeys: () => Reflect.ownKeys(target),
+    getOwnPropertyDescriptor: (_parent, key) => {
+      const descriptor = Reflect.getOwnPropertyDescriptor(target, key);
+      return descriptor && isOwn(key) ? { ...descriptor, value: ownUncachedFetchUrls } : descriptor;
+    },
+  });
+  const detach = (options?: DetachRequestContextOptions) => {
+    if (target !== parentCtx) return;
+    const attemptUncachedFetchUrls = ownUncachedFetchUrls ?? parentCtx.uncachedFetchUrls;
+    const hideRequest = options?.hideRequest;
+    const detached: UnifiedRequestContext = {
+      ...parentCtx,
+      // A discarded attempt outside a prerender work unit would read the live
+      // request, whose values the next render could then use without reading
+      // them itself. Its `headers()` and `cookies()` reject instead. It keeps
+      // the request's draft mode, so its `"use cache"` and `unstable_cache`
+      // calls still bypass the shared cache.
+      ...(hideRequest && parentCtx.headersContext
+        ? {
+            headersContext: {
+              headers: new Headers(),
+              cookies: new Map(),
+              accessError: new Error("The request is not available to a discarded render."),
+              draftModeEnabled: hideRequest.draftModeEnabled,
+            },
+          }
+        : {}),
+      currentRequestTags: [...parentCtx.currentRequestTags],
+      dynamicFetchUrls: new Set(parentCtx.dynamicFetchUrls),
+      uncachedFetchUrls: new Set(attemptUncachedFetchUrls),
+      renderRequestApiUsage: new Set(parentCtx.renderRequestApiUsage),
+      renderDynamicLatch: { dynamic: parentCtx.dynamicUsageDetected, listeners: new Set() },
+      pendingSetCookies: [...parentCtx.pendingSetCookies],
+      serverInsertedHTMLCallbacks: [...parentCtx.serverInsertedHTMLCallbacks],
+      ssrHeadChildren: [...parentCtx.ssrHeadChildren],
+      documentInitialHead: [...parentCtx.documentInitialHead],
+    };
+    const replaced = new Map<unknown, unknown>();
+    for (const field of _detachedFields) {
+      const original: unknown =
+        field === "uncachedFetchUrls" ? attemptUncachedFetchUrls : parentCtx[field];
+      if (typeof original === "object" && original !== null && original !== detached[field]) {
+        replaced.set(original, detached[field]);
+      }
+    }
+    detachment.replaced = replaced;
+    detachment.detached = detached;
+    target = detached;
+    if (tracksOwnUncachedFetchUrls) ownUncachedFetchUrlSets.push(detached.uncachedFetchUrls);
+  };
+  _detachableScopes.set(ctx, { detachments: [detachment, ...outer], inherited: null });
+  return {
+    result: _als.run(ctx, fn),
+    detach,
+    uncachedFetchUrls: () => [...new Set(ownUncachedFetchUrlSets.flatMap((urls) => [...urls]))],
+  };
 }
 
 /**

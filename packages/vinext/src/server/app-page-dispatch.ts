@@ -15,6 +15,7 @@ import type { PprFallbackShellState } from "vinext/shims/ppr-fallback-shell";
 import {
   consumeDynamicUsage,
   consumeInvalidDynamicUsageError,
+  copyHeadersContext,
   getActiveDraftModeState,
   getAndClearPendingCookies,
   getDraftModeCookieHeader,
@@ -38,6 +39,8 @@ import {
 import {
   ensureFetchPatch,
   type FetchCacheMode,
+  discardCollectedFetchTags,
+  discardFetchDedupeEntries,
   getCollectedFetchTags,
   peekDynamicFetchObservations,
   discardUncachedFetchObservation,
@@ -50,7 +53,10 @@ import {
 } from "vinext/shims/fetch-cache";
 import type { AppOutgoingElements } from "./app-elements.js";
 import type { AppPagePprFallbackCacheShell } from "./app-ppr-fallback-shell.js";
-import type { WarmPprFallbackShellCachesOptions } from "./app-ppr-fallback-shell-render.js";
+import type {
+  WarmPprFallbackShellCachesOptions,
+  WarmPprFallbackShellCachesResult,
+} from "./app-ppr-fallback-shell-render.js";
 import {
   resolveAppPageLayoutHttpAccessBoundary,
   resolveAppPageRootHttpAccessBoundaryTreePosition,
@@ -377,7 +383,11 @@ export type AppPagePprRuntime<TRoute extends AppPageDispatchRoute> = {
     isForceStatic: boolean,
     isForceDynamic: boolean,
   ): Promise<Response | null>;
-  warm(options: WarmPprFallbackShellCachesOptions): Promise<void>;
+  /**
+   * Resolves to whether the warm-up render's stream failed, or to the
+   * response its element build answered with.
+   */
+  warm(options: WarmPprFallbackShellCachesOptions): Promise<WarmPprFallbackShellCachesResult>;
 };
 
 export type AppPagePprState = PprFallbackShellState;
@@ -1213,6 +1223,26 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       revalidationTarget.navigationParams = mergedNavigationParams;
       return revalidationTarget;
     };
+    // Next.js regenerates a Cache Components page through the same prerender
+    // as the build, after a prospective render whose errors it ignores
+    // (app-render.tsx, prerenderToStream). Each attempt renders the whole
+    // document in a request context of its own.
+    const withRegenerationRetry = <TArgs, TResult>(
+      render: (args: TArgs) => Promise<TResult>,
+    ): ((args: TArgs) => Promise<TResult>) =>
+      options.pprRuntime === undefined
+        ? render
+        : async (args) => {
+            const { renderWithPrerenderRetry } = await import("./app-page-prerender-retry.js");
+            return renderWithPrerenderRetry({
+              render: () => render(args),
+              resetRenderState() {
+                // The discarded attempt's reports were never made.
+                reportedRevalidationErrors.clear();
+              },
+              routePattern: route.pattern,
+            });
+          };
     const cachedPageResponse = await readAppPageCacheResponse({
       cleanPathname: options.cleanPathname,
       clearRequestContext: options.clearRequestContext,
@@ -1248,7 +1278,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
         options.isRscRequest &&
         options.request.headers.get(NEXT_ROUTER_PREFETCH_HEADER) !== "1" &&
         options.renderedConcreteUrlPaths?.has(options.cleanPathname) !== true,
-      renderFreshPageForCache: async ({ renderDocument }) => {
+      renderFreshPageForCache: withRegenerationRetry(async ({ renderDocument }) => {
         const revalidationTarget = await resolveCacheRenderTarget();
         // An interception regenerates as its own route, under its own config.
         const revalidationInterceptConfig = revalidationTarget.interceptOpts
@@ -1499,7 +1529,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
             };
           },
         );
-      },
+      }),
       scheduleBackgroundRegeneration(key, renderFn) {
         options.scheduleBackgroundRegeneration(key, renderFn, {
           routerKind: "App Router",
@@ -1977,17 +2007,33 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
 
   const fallbackShellState = options.pprRuntime?.getState() ?? null;
   if (fallbackShellState && process.env.VINEXT_PRERENDER === "1" && !options.isRscRequest) {
-    const warmupBuildResult = await buildCurrentPageElement();
-    if (warmupBuildResult.response) {
-      return warmupBuildResult.response;
-    }
-    await options.pprRuntime!.warm({
-      element: warmupBuildResult.element,
-      onError: options.createRscOnErrorHandler(options.cleanPathname, route.pattern),
+    // The warm-up builds its element and renders it with the request's
+    // state, unless its stream fails and it is discarded. What it does to the
+    // request's headers context, such as enabling draft mode, stays out of
+    // the copy a final render after a failed warm-up starts from.
+    const warmupHeadersContext = getHeadersContext();
+    const finalHeadersContext = warmupHeadersContext && copyHeadersContext(warmupHeadersContext);
+    const warmup = await options.pprRuntime!.warm({
+      buildElement: buildCurrentPageElement,
       renderToReadableStream: options.renderToReadableStream,
       state: fallbackShellState,
     });
+    if (warmup.response) {
+      return warmup.response;
+    }
+    const warmupStreamFailed = warmup.streamFailed;
     discardAppPageRenderState();
+    if (warmupStreamFailed) {
+      // The final render runs after a failed warm-up too, so it records its
+      // own fetch tags and revalidate, and fetches anew. What the failed
+      // warm-up's work still does no longer reaches the request.
+      discardCollectedFetchTags();
+      discardFetchDedupeEntries();
+      setCurrentFetchRevalidate(currentRevalidateSeconds);
+      // Setting the copy also resets the render's dynamic usage, and leaves
+      // the failed warm-up's late work with the context it changed.
+      if (finalHeadersContext) setHeadersContext(finalHeadersContext);
+    }
   }
 
   const navigationParams = resolveAppPageNavigationParams(
@@ -2152,6 +2198,35 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     if (onDemandCacheWrites) await Promise.all(onDemandCacheWrites);
     return response;
   };
+  // Next.js prerenders a Cache Components page after a prospective render
+  // whose errors it ignores, both at build and when it regenerates the page
+  // on demand. A fallback shell has had its warm-up render.
+  const renderResponseWithRetry = async () => {
+    // What the attempt does to the request's headers context, such as
+    // enabling draft mode, stays out of the next render's copy.
+    const attemptHeadersContext = getHeadersContext();
+    const headersContext = attemptHeadersContext && copyHeadersContext(attemptHeadersContext);
+    const { renderAppPagePrerenderWithRetry } = await import("./app-page-prerender-retry.js");
+    return renderAppPagePrerenderWithRetry({
+      render: renderResponse,
+      resetRenderState() {
+        discardAppPageRenderState();
+        // The page's tags and fetch revalidate are the kept render's alone,
+        // and it fetches anew rather than reusing the attempt's fetches.
+        discardCollectedFetchTags();
+        discardFetchDedupeEntries();
+        setCurrentFetchRevalidate(currentRevalidateSeconds);
+        // The discarded attempt may have changed or cleared the request's
+        // context. Setting its copy from before the attempt also resets the
+        // render's dynamic usage.
+        if (headersContext) setHeadersContext(headersContext);
+        setRootParams(renderRootParams ?? null);
+      },
+      routePattern: route.pattern,
+    });
+  };
+  const rendersCacheComponentsPrerender =
+    options.pprRuntime !== undefined && activeFallbackShellState === null;
   // Concurrent on-demand revalidations of one stored entry share a single
   // render, as Next.js batches ResponseCache work by its key and
   // isOnDemandRevalidate. A mounted-slots RSC variant is never stored.
@@ -2173,8 +2248,11 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     return coalesceOnDemandResponse(
       `${options.request.method}:${cacheKey}`,
       options.request.method,
-      renderResponse,
+      rendersCacheComponentsPrerender ? renderResponseWithRetry : renderResponse,
     );
+  }
+  if (rendersCacheComponentsPrerender && isPrerender && !options.isRscRequest) {
+    return renderResponseWithRetry();
   }
   return renderResponse();
 }

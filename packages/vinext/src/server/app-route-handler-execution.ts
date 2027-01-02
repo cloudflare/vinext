@@ -2,6 +2,7 @@ import { isFullyBufferedBody } from "./fully-buffered-response.js";
 import type { NextI18nConfig } from "../config/next-config.js";
 import { patternToNextFormat } from "../routing/route-validation.js";
 import {
+  captureRenderAttemptState,
   isDraftModeRequest,
   setHeadersContext,
   type HeadersAccessPhase,
@@ -12,8 +13,10 @@ import type { NextRequest } from "vinext/shims/server";
 import {
   _consumeRequestScopedCacheLife,
   _drainPendingRevalidations,
+  _isOnDemandRevalidate,
 } from "vinext/shims/cache-request-state";
 import { runWithRootParamsUsage } from "vinext/shims/root-params";
+import { throwIfStaticGenerationAccessError } from "vinext/shims/internal/headers-state";
 import { workUnitAsyncStorage } from "vinext/shims/internal/work-unit-async-storage";
 import {
   applyCdnResponseHeaders,
@@ -146,6 +149,12 @@ type RunAppRouteHandlerOptions = {
    * build. Its run counts as dynamic.
    */
   abandonAtTaskDeadline?: boolean;
+  /**
+   * The run regenerates an existing entry: in the background, on demand, or
+   * in the foreground after hard expiry. Like the build, it prerenders the
+   * handler.
+   */
+  isRevalidation?: boolean;
 };
 
 type RunAppRouteHandlerResult = {
@@ -309,8 +318,6 @@ type ExecuteAppRouteHandlerOptions = {
   initialDraftModeCookie?: string | null;
   isDraftMode?: boolean;
   isProduction: boolean;
-  /** An existing entry may require foreground regeneration after hard expiry. */
-  isRevalidation?: boolean;
   isrDebug?: AppRouteDebugLogger;
   isrRouteKey: (pathname: string) => string;
   isrSet: RouteHandlerCacheSetter;
@@ -343,7 +350,69 @@ function configureAppRouteStaticGenerationContext(options: RunAppRouteHandlerOpt
   }
 }
 
+/**
+ * Under Cache Components, Next.js prerenders a Route Handler after a
+ * prospective pass whose errors it ignores, so a handler that throws only on
+ * its first call neither fails the prerender nor logs. That prerender runs at
+ * build and when the route regenerates, in the background, on demand or after
+ * hard expiry (`prerenderToResponse` in route-modules/app-route/module.ts). Here the
+ * handler runs once more only when its first call throws, as a metadata route
+ * does, so a handler that doesn't throw still runs once. A live request runs
+ * it once, as before.
+ */
 export async function runAppRouteHandler(
+  options: RunAppRouteHandlerOptions,
+): Promise<RunAppRouteHandlerResult> {
+  if (
+    options.requiresTaskCompletion !== true ||
+    (options.isRevalidation !== true &&
+      process.env.VINEXT_PRERENDER !== "1" &&
+      !_isOnDemandRevalidate())
+  ) {
+    return runAppRouteHandlerOnce(options);
+  }
+  const [
+    { renderWithPrerenderRetry },
+    {
+      discardCollectedFetchTags,
+      discardFetchDedupeEntries,
+      getCurrentFetchRevalidate,
+      setCurrentFetchRevalidate,
+    },
+  ] = await Promise.all([
+    import("./app-page-prerender-retry.js"),
+    import("vinext/shims/fetch-cache"),
+  ]);
+  const restoreRenderState = captureRenderAttemptState();
+  const fetchRevalidate = getCurrentFetchRevalidate();
+  return renderWithPrerenderRetry({
+    render: () => runAppRouteHandlerOnce(options),
+    // A first call that returns no valid response (anything but a Response,
+    // or a middleware `NextResponse.next()`) is called again too: Next.js
+    // checks only the final pass's return (`instanceof Response` in
+    // `finalizeResponse`). The kept call's return is checked once its work
+    // drains, as for a single call.
+    isRejectedValue: ({ response }) =>
+      !(response instanceof Response) || !isSupportedAppRouteHandlerResponse(response),
+    // A call that read the request or made an uncached fetch is kept, even
+    // when it throws: calling the handler again could return what it got,
+    // kept in module state, without fetching or reading it, as static.
+    keepOnDynamicUsage: true,
+    resetRenderState() {
+      restoreRenderState();
+      // The route's tags, cache life and fetch revalidate are the kept call's
+      // alone, and it fetches anew rather than reusing the discarded call's
+      // fetches.
+      _consumeRequestScopedCacheLife();
+      discardCollectedFetchTags();
+      discardFetchDedupeEntries();
+      setCurrentFetchRevalidate(fetchRevalidate);
+    },
+    routePattern: options.routePattern ?? new URL(options.request.url).pathname,
+  });
+}
+
+async function runAppRouteHandlerOnce(
   options: RunAppRouteHandlerOptions,
 ): Promise<RunAppRouteHandlerResult> {
   options.consumeDynamicUsage();
@@ -355,6 +424,9 @@ export async function runAppRouteHandler(
     skipTrailingSlashRedirect: options.skipTrailingSlashRedirect,
     middlewareHeaders: options.middlewareRequestHeaders,
     onDynamicAccess() {
+      // A discarded prerender attempt's later work can't read the request,
+      // as its `headers()` and `cookies()` can't (runWithDetachableRequestContext).
+      throwIfStaticGenerationAccessError();
       options.markDynamicUsage();
     },
     requestMode:

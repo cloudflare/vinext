@@ -4,6 +4,11 @@ import React from "react";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import { AppElementsWire } from "../packages/vinext/src/server/app-elements.js";
 import { dispatchAppPage } from "../packages/vinext/src/server/app-page-dispatch.js";
+import { createRscOnErrorHandler } from "../packages/vinext/src/server/app-rsc-errors.js";
+import {
+  addCollectedRequestTags,
+  getFetchCacheState,
+} from "../packages/vinext/src/shims/fetch-cache-state.js";
 import { renderAppPageHttpAccessFallback } from "../packages/vinext/src/server/app-page-boundary-render.js";
 import { resolveAppPageInterceptSegmentConfig } from "../packages/vinext/src/server/app-page-intercept-segment-config.js";
 import {
@@ -43,8 +48,15 @@ import type { CachedAppPageValue } from "../packages/vinext/src/shims/cache.js";
 import { markAppPprDynamicFallbackShellHtml } from "../packages/vinext/src/server/app-ppr-fallback-shell.js";
 import { appPagePprRuntime } from "../packages/vinext/src/server/app-page-ppr-runtime.js";
 import {
+  getPprFallbackShellState,
+  type PprFallbackShellState,
+} from "../packages/vinext/src/shims/ppr-fallback-shell.js";
+import { makeThenableParams } from "../packages/vinext/src/shims/thenable-params.js";
+import {
+  getRequestExecutionContext,
   runWithExecutionContext,
   type ExecutionContextLike,
+  type PrerenderSpecialErrorMarker,
 } from "../packages/vinext/src/shims/request-context.js";
 import {
   CACHEABILITY_REQUEST_STATE,
@@ -60,7 +72,10 @@ import {
   runWithRequestContext,
 } from "../packages/vinext/src/shims/unified-request-context.js";
 import { cacheForRequest } from "../packages/vinext/src/shims/cache-for-request.js";
-import { _isOnDemandRevalidate } from "../packages/vinext/src/shims/cache-request-state.js";
+import {
+  _isOnDemandRevalidate,
+  _setRequestScopedCacheLife,
+} from "../packages/vinext/src/shims/cache-request-state.js";
 import {
   consumeDynamicUsage,
   consumeRenderRequestApiUsage,
@@ -80,12 +95,16 @@ import {
   VINEXT_DYNAMIC_STALE_TIME_HEADER,
   VINEXT_INTERCEPTION_ID_HEADER,
   VINEXT_MOUNTED_LAYOUTS_HEADER,
+  VINEXT_PRERENDER_CACHE_LIFE_HEADER,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_ROUTE_MISS_HEADER,
   VINEXT_RSC_REDIRECT_HEADER,
 } from "../packages/vinext/src/server/headers.js";
+import { runWithPrerenderWorkUnit } from "../packages/vinext/src/server/prerender-work-unit-setup.js";
+import { workUnitAsyncStorage } from "../packages/vinext/src/shims/internal/work-unit-async-storage.js";
 import { createMissingDefaultExportError } from "../packages/vinext/src/server/app-segment-default-export.js";
 import {
+  getFrameworkLinkHeader,
   hasFrameworkLinkHeaders,
   markFrameworkLinkHeaders,
 } from "../packages/vinext/src/server/app-response-header-provenance.js";
@@ -100,8 +119,9 @@ import {
   type NavigationContext,
 } from "../packages/vinext/src/shims/navigation.js";
 import { notFound } from "../packages/vinext/src/shims/navigation-errors.js";
+import type { PrerenderStore } from "../packages/vinext/src/shims/internal/work-unit-async-storage.js";
 import { SIBLING_PAGE_INTERCEPT_SLOT_KEY } from "../packages/vinext/src/server/app-rsc-route-matching.js";
-import { cacheLife } from "../packages/vinext/src/shims/cache.js";
+import { cacheLife, cacheTag } from "../packages/vinext/src/shims/cache.js";
 import {
   setCurrentFetchCacheMode,
   setCurrentFetchRevalidate,
@@ -3592,6 +3612,1560 @@ describe("app page dispatch", () => {
       expect.objectContaining({ routeHead: expect.objectContaining({ prepared: null }) }),
       null,
     );
+  });
+
+  // Next.js prerenders a Cache Components page after a prospective render
+  // whose errors it ignores, so an error only the first render throws never
+  // reaches the build's output or log.
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/cache-components-errors/prospective-errors.test.ts
+  describe("Cache Components prerender errors", () => {
+    async function prerender(options: {
+      failingRenders: (render: number) => boolean;
+      pprFallbackShell?: CreateDispatchOptionsOverrides["pprFallbackShell"];
+      pprRuntime?: CreateDispatchOptionsOverrides["pprRuntime"];
+      errorMessage?: (render: number) => string;
+      onRender?: (render: number) => void;
+      /** Extra values a render reports to onError, after its own error. */
+      extraErrors?: (render: number) => unknown[];
+      /** Values a render's SSR pass reports to its own onError handler. */
+      ssrErrors?: (render: number) => unknown[];
+      /** Renders whose RSC stream fails. */
+      failingStreams?: (render: number) => boolean;
+      /** The request's execution context, as the prerender server installs it. */
+      executionContext?: ExecutionContextLike;
+      /** Renders whose document stream fails, without reporting to onError. */
+      failingDocuments?: (render: number) => boolean;
+      /** Renders whose SSR pass throws, without reporting to onError. */
+      rejectingSsr?: (render: number) => boolean;
+      /** Renders whose RSC stream and SSR pass wait for this before they end. */
+      rscStreamWaits?: (render: number) => Promise<void> | undefined;
+      /** Renders whose RSC stream and document never end, as one a request API read holds. */
+      hangingStreams?: (render: number) => boolean;
+      /** Runs the dispatch in the prerender's work unit, as the prerender server does. */
+      inPrerenderWorkUnit?: boolean;
+      buildPageElement?: CreateDispatchOptionsOverrides["buildPageElement"];
+    }) {
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      const renderedErrors: Error[] = [];
+      const reportedErrors: unknown[] = [];
+      let renders = 0;
+      const { options: dispatchOptions } = createDispatchOptions({
+        createRscOnErrorHandler: (pathname, routePath, overrides) =>
+          createRscOnErrorHandler({
+            errorContext: {
+              routerKind: "App Router",
+              routePath,
+              routeType: "render",
+              revalidateReason: undefined,
+              ...overrides,
+            },
+            reportRequestError(error) {
+              reportedErrors.push(error);
+            },
+            requestInfo: { path: pathname, method: "GET", headers: {} },
+          }),
+        loadSsrHandler: async () => ({
+          async handleSsr(_rscStream, _navigationContext, _fontData, captureOptions) {
+            for (const error of options.ssrErrors?.(renders) ?? []) {
+              captureOptions?.onSsrError?.(error);
+            }
+            await options.rscStreamWaits?.(renders);
+            if (options.rejectingSsr?.(renders)) throw new Error(`SSR ${renders} rejected`);
+            if (options.failingDocuments?.(renders)) {
+              return new ReadableStream<Uint8Array>({
+                start(controller) {
+                  controller.error(new Error(`document ${renders} failed`));
+                },
+              });
+            }
+            if (options.hangingStreams?.(renders)) return new ReadableStream<Uint8Array>();
+            return createStream(["<html>page</html>"]);
+          },
+        }),
+        buildPageElement: options.buildPageElement,
+        pprFallbackShell: options.pprFallbackShell,
+        pprRuntime: "pprRuntime" in options ? options.pprRuntime : appPagePprRuntime,
+        renderToReadableStream(_element, renderOptions) {
+          renders += 1;
+          options.onRender?.(renders);
+          if (options.failingRenders(renders)) {
+            const error = new Error(options.errorMessage?.(renders) ?? `render ${renders} failed`);
+            renderedErrors.push(error);
+            renderOptions?.onError?.(error, undefined, undefined);
+          }
+          for (const extra of options.extraErrors?.(renders) ?? []) {
+            renderOptions?.onError?.(extra, undefined, undefined);
+          }
+          if (options.failingStreams?.(renders)) {
+            return new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.error(new Error(`render ${renders} stream failed`));
+              },
+            });
+          }
+          if (options.hangingStreams?.(renders)) return new ReadableStream<Uint8Array>();
+          const waits = options.rscStreamWaits?.(renders);
+          if (waits) {
+            return new ReadableStream<Uint8Array>({
+              async start(controller) {
+                await waits;
+                controller.enqueue(new TextEncoder().encode("flight"));
+                controller.close();
+              },
+            });
+          }
+          return createStream(["flight"]);
+        },
+      });
+      const dispatch = () => dispatchAppPage(dispatchOptions);
+      const dispatchInWorkUnit = options.inPrerenderWorkUnit
+        ? () =>
+            runWithRequestContext(
+              createRequestContext({
+                headersContext: headersContextFromRequest(new Request("https://example.test/")),
+              }),
+              () => runWithPrerenderWorkUnit(dispatch, { cacheComponents: true }),
+            )
+        : dispatch;
+      try {
+        const response = options.executionContext
+          ? await runWithExecutionContext(options.executionContext, dispatchInWorkUnit)
+          : await dispatchInWorkUnit();
+        const body = await response.text();
+        return {
+          body,
+          headers: response.headers,
+          loggedErrors: consoleError.mock.calls
+            .map((call) => call[0])
+            .filter((value) => value instanceof Error),
+          renderedErrors,
+          renders,
+          reportedErrors,
+          status: response.status,
+        };
+      } finally {
+        consoleError.mockRestore();
+      }
+    }
+
+    it("renders a page that renders without errors once", async () => {
+      const result = await prerender({ failingRenders: () => false });
+
+      expect(result.renders).toBe(1);
+      expect(result.body).toBe("<html>page</html>");
+      expect(result.loggedErrors).toEqual([]);
+    });
+
+    it("renders a page again when its first render errors, without logging that error", async () => {
+      const result = await prerender({ failingRenders: (render) => render === 1 });
+
+      expect(result.renders).toBe(2);
+      expect(result.status).toBe(200);
+      expect(result.body).toBe("<html>page</html>");
+      expect(result.loggedErrors).toEqual([]);
+    });
+
+    it("logs only the error of the render it keeps when every render errors", async () => {
+      const result = await prerender({ failingRenders: () => true });
+
+      expect(result.renders).toBe(2);
+      expect(result.loggedErrors).toEqual([result.renderedErrors[1]]);
+    });
+
+    it("reports only the error of the render it keeps", async () => {
+      const result = await prerender({ failingRenders: () => true });
+
+      expect(result.reportedErrors).toEqual([result.renderedErrors[1]]);
+    });
+
+    it("leaves an error object the discarded attempt threw as it was", async () => {
+      // Next.js's prospective render attaches no digest and reports nothing.
+      const reused = new Error("reused");
+      let hadDigestAtRetry: boolean | undefined;
+      const result = await prerender({
+        extraErrors: (render) => (render === 1 ? [reused] : []),
+        failingRenders: () => false,
+        onRender(render) {
+          if (render === 2) hadDigestAtRetry = "digest" in reused;
+        },
+      });
+
+      expect(result.renders).toBe(2);
+      expect(hadDigestAtRetry).toBe(false);
+      expect(result.reportedErrors).toEqual([]);
+    });
+
+    it("drops the special-error marker of an attempt it discards", async () => {
+      // The prerender server trusts any recorded marker whose status matches
+      // the response, so the discarded attempt's must not reach it.
+      const recorded: PrerenderSpecialErrorMarker[] = [];
+      const record = (marker: PrerenderSpecialErrorMarker) => {
+        recorded.push(marker);
+      };
+      const executionContext: ExecutionContextLike = {
+        waitUntil() {},
+        recordPrerenderSpecialError: record,
+      };
+      const result = await prerender({
+        executionContext,
+        failingRenders: (render) => render === 1,
+        onRender(render) {
+          if (render === 1) {
+            executionContext.recordPrerenderSpecialError?.({
+              headers: { location: "/stale" },
+              status: 200,
+            });
+          }
+        },
+      });
+
+      expect(result.renders).toBe(2);
+      expect(result.status).toBe(200);
+      expect(recorded).toEqual([]);
+      expect(executionContext.recordPrerenderSpecialError).toBe(record);
+    });
+
+    it("keeps the special-error marker of an attempt it keeps", async () => {
+      const recorded: PrerenderSpecialErrorMarker[] = [];
+      const record = (marker: PrerenderSpecialErrorMarker) => {
+        recorded.push(marker);
+      };
+      const executionContext: ExecutionContextLike = {
+        waitUntil() {},
+        recordPrerenderSpecialError: record,
+      };
+      const marker = { headers: { location: "/kept" }, status: 200 };
+      const result = await prerender({
+        executionContext,
+        failingRenders: () => false,
+        onRender() {
+          executionContext.recordPrerenderSpecialError?.(marker);
+        },
+      });
+
+      expect(result.renders).toBe(1);
+      expect(recorded).toEqual([marker]);
+      expect(executionContext.recordPrerenderSpecialError).toBe(record);
+    });
+
+    it("sends only the cache life of the render it keeps", async () => {
+      const result = await prerender({
+        failingRenders: (render) => render === 1,
+        onRender(render) {
+          _setRequestScopedCacheLife({ revalidate: render === 1 ? 5 : 60 });
+        },
+      });
+
+      expect(result.renders).toBe(2);
+      expect(JSON.parse(result.headers.get(VINEXT_PRERENDER_CACHE_LIFE_HEADER) ?? "null")).toEqual(
+        expect.objectContaining({ revalidate: 60 }),
+      );
+    });
+
+    it("doesn't end the prerender for a request API read of an attempt it discards", async () => {
+      // Next.js's prospective render tracks no dynamic usage.
+      const result = await prerender({
+        failingRenders: (render) => render === 1,
+        inPrerenderWorkUnit: true,
+        onRender(render) {
+          if (render === 1) void headers().then(() => {});
+        },
+      });
+
+      expect(result.renders).toBe(2);
+      expect(result.status).toBe(200);
+      expect(result.body).toBe("<html>page</html>");
+    });
+
+    it("renders a page again when its first attempt errored while a request API read still holds it", async () => {
+      // Next.js's prospective render ignores its errors and its dynamic usage,
+      // and the final render decides the output.
+      const result = await prerender({
+        failingRenders: (render) => render === 1,
+        hangingStreams: (render) => render === 1,
+        inPrerenderWorkUnit: true,
+        onRender(render) {
+          if (render === 1) void headers().then(() => {});
+        },
+      });
+
+      expect(result.renders).toBe(2);
+      expect(result.status).toBe(200);
+      expect(result.body).toBe("<html>page</html>");
+      expect(result.loggedErrors).toEqual([]);
+      expect(result.reportedErrors).toEqual([]);
+    });
+
+    it("ends the prerender as dynamic when the render after a held attempt reads a request API", async () => {
+      const result = await prerender({
+        failingRenders: (render) => render === 1,
+        hangingStreams: (render) => render === 1,
+        inPrerenderWorkUnit: true,
+        onRender() {
+          void headers().then(() => {});
+        },
+      });
+
+      expect(result.renders).toBe(2);
+      expect(result.headers.get("cache-control")).toBe("no-store, must-revalidate");
+      expect(result.loggedErrors).toEqual([]);
+    });
+
+    it("drops the special-error marker a held attempt records once the page renders again", async () => {
+      // The prerender server trusts any recorded marker whose status matches
+      // the response, so the discarded attempt's late one must not reach it.
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      const { renderAppPagePrerenderWithRetry } =
+        await import("../packages/vinext/src/server/app-page-prerender-retry.js");
+      const onError = createRscOnErrorHandler({
+        errorContext: {
+          routerKind: "App Router",
+          routePath: "/held",
+          routeType: "render",
+          revalidateReason: undefined,
+        },
+        reportRequestError() {},
+        requestInfo: { path: "/held", method: "GET", headers: {} },
+      });
+      const recorded: PrerenderSpecialErrorMarker[] = [];
+      const executionContext: ExecutionContextLike = {
+        waitUntil() {},
+        recordPrerenderSpecialError(marker) {
+          recorded.push(marker);
+        },
+      };
+      const store: PrerenderStore = {
+        type: "prerender",
+        renderSignal: new AbortController().signal,
+        route: "/held",
+        signalPrerenderBailout() {},
+      };
+      let startSecondRender!: () => void;
+      const secondRenderStarted = new Promise<void>((resolve) => {
+        startSecondRender = resolve;
+      });
+      let staleRecorded!: () => void;
+      const staleMarkerRecorded = new Promise<void>((resolve) => {
+        staleRecorded = resolve;
+      });
+      const kept = { headers: { location: "/kept" }, status: 307 };
+      let renders = 0;
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const response = await runWithExecutionContext(executionContext, () =>
+          workUnitAsyncStorage.run(store, () =>
+            renderAppPagePrerenderWithRetry({
+              async render() {
+                renders += 1;
+                if (renders === 2) {
+                  startSecondRender();
+                  // The discarded attempt records its marker while this
+                  // render runs.
+                  await staleMarkerRecorded;
+                  getRequestExecutionContext()?.recordPrerenderSpecialError?.(kept);
+                  return new Response(null, { status: 307 });
+                }
+                onError(new Error("first render"));
+                const workUnit = workUnitAsyncStorage.getStore();
+                if (workUnit?.type === "prerender") workUnit.signalPrerenderBailout?.("headers()");
+                return new Response(
+                  new ReadableStream<Uint8Array>({
+                    async start(controller) {
+                      await secondRenderStarted;
+                      getRequestExecutionContext()?.recordPrerenderSpecialError?.({
+                        headers: { location: "/stale" },
+                        status: 307,
+                      });
+                      staleRecorded();
+                      controller.close();
+                    },
+                  }),
+                );
+              },
+              resetRenderState() {},
+              routePattern: "/held",
+            }),
+          ),
+        );
+
+        expect(renders).toBe(2);
+        expect(response.status).toBe(307);
+        expect(recorded).toEqual([kept]);
+      } finally {
+        consoleError.mockRestore();
+      }
+    });
+
+    it("drops what a held attempt reports once it is discarded, and its request API read", async () => {
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      const { renderAppPagePrerenderWithRetry } =
+        await import("../packages/vinext/src/server/app-page-prerender-retry.js");
+      const reportedErrors: unknown[] = [];
+      const onError = createRscOnErrorHandler({
+        errorContext: {
+          routerKind: "App Router",
+          routePath: "/held",
+          routeType: "render",
+          revalidateReason: undefined,
+        },
+        reportRequestError(error) {
+          reportedErrors.push(error);
+        },
+        requestInfo: { path: "/held", method: "GET", headers: {} },
+      });
+      const ownerBailouts: string[] = [];
+      const store: PrerenderStore = {
+        type: "prerender",
+        renderSignal: new AbortController().signal,
+        route: "/held",
+        signalPrerenderBailout(expression) {
+          ownerBailouts.push(expression);
+        },
+      };
+      let startSecondRender!: () => void;
+      const secondRenderStarted = new Promise<void>((resolve) => {
+        startSecondRender = resolve;
+      });
+      const first = new Error("first render");
+      const late = new Error("late sibling of a discarded attempt");
+      let renders = 0;
+      try {
+        const response = await workUnitAsyncStorage.run(store, () =>
+          renderAppPagePrerenderWithRetry({
+            async render() {
+              renders += 1;
+              if (renders === 2) {
+                startSecondRender();
+                return new Response("<html>page</html>");
+              }
+              onError(first);
+              const workUnit = workUnitAsyncStorage.getStore();
+              if (workUnit?.type === "prerender") workUnit.signalPrerenderBailout?.("headers()");
+              return new Response(
+                new ReadableStream<Uint8Array>({
+                  async start(controller) {
+                    // The read still holds the attempt when it is discarded.
+                    await secondRenderStarted;
+                    onError(late);
+                    controller.close();
+                  },
+                }),
+              );
+            },
+            resetRenderState() {},
+            routePattern: "/held",
+          }),
+        );
+
+        expect(renders).toBe(2);
+        await expect(response.text()).resolves.toBe("<html>page</html>");
+        // Let the held attempt report its late error.
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(ownerBailouts).toEqual([]);
+        expect(
+          consoleError.mock.calls.map((call) => call[0]).filter((value) => value instanceof Error),
+        ).toEqual([]);
+        expect(reportedErrors).toEqual([]);
+        expect(first).not.toHaveProperty("digest");
+        expect(late).not.toHaveProperty("digest");
+      } finally {
+        consoleError.mockRestore();
+      }
+    });
+
+    it("renders a page again when its first document fails without reporting an error", async () => {
+      const result = await prerender({
+        failingDocuments: (render) => render === 1,
+        failingRenders: () => false,
+      });
+
+      expect(result.renders).toBe(2);
+      expect(result.status).toBe(200);
+      expect(result.body).toBe("<html>page</html>");
+      expect(result.loggedErrors).toEqual([]);
+    });
+
+    it("renders a page again when its first render rejects without reporting an error", async () => {
+      const result = await prerender({
+        failingRenders: () => false,
+        rejectingSsr: (render) => render === 1,
+      });
+
+      expect(result.renders).toBe(2);
+      expect(result.status).toBe(200);
+      expect(result.body).toBe("<html>page</html>");
+      expect(result.loggedErrors).toEqual([]);
+    });
+
+    it("prints a discarded attempt's rejection when build debugging is on", async () => {
+      vi.stubEnv("NEXT_DEBUG_BUILD", "1");
+      const result = await prerender({
+        failingRenders: () => false,
+        rejectingSsr: (render) => render === 1,
+      });
+
+      expect(result.renders).toBe(2);
+      expect(result.loggedErrors.map((error) => error.message)).toEqual([
+        expect.stringContaining("Route /posts/[slug] errored during the prospective render."),
+      ]);
+    });
+
+    it("waits for a discarded attempt's cache reads before it renders again", async () => {
+      // Next.js awaits cacheSignal.cacheReady() before its final render, so a
+      // fill only the first render started can't add its cache life to it.
+      let firstFill: Promise<void> | undefined;
+      const result = await prerender({
+        failingRenders: (render) => render === 1,
+        inPrerenderWorkUnit: true,
+        onRender(render) {
+          if (render !== 1) {
+            _setRequestScopedCacheLife({ revalidate: 60 });
+            return;
+          }
+          firstFill = new Promise<void>((resolve) => {
+            setTimeout(() => {
+              _setRequestScopedCacheLife({ revalidate: 5 });
+              resolve();
+            }, 10);
+          });
+          const workUnit = workUnitAsyncStorage.getStore();
+          if (workUnit?.type === "prerender") workUnit.trackPrerenderCacheRead?.(firstFill);
+        },
+        // Without the wait, the first fill settles while the second render runs.
+        rscStreamWaits: (render) => (render === 2 ? firstFill : undefined),
+      });
+
+      expect(result.renders).toBe(2);
+      expect(result.status).toBe(200);
+      expect(JSON.parse(result.headers.get(VINEXT_PRERENDER_CACHE_LIFE_HEADER) ?? "null")).toEqual(
+        expect.objectContaining({ revalidate: 60 }),
+      );
+    });
+
+    it("keeps a discarded attempt's cache read that work chained across immediates starts later out of the next render", async () => {
+      // Like React rendering outlined work across chained immediates, the
+      // attempt's work outlasts the cache-ready window and starts a read
+      // once the page renders again. Next.js's prospective render records
+      // that read's tags and cache life on its own prerender store.
+      const readLate = registerCachedFunction(async () => {
+        cacheLife({ stale: 300, revalidate: 5, expire: 3600 });
+        cacheTag("discarded-late-read");
+        return "late";
+      }, "test:prerender-attempt:late-read");
+      let secondRenderStarted = false;
+      let lateRead: Promise<unknown> | undefined;
+      let startedLateRead!: () => void;
+      const lateReadStarted = new Promise<void>((resolve) => {
+        startedLateRead = resolve;
+      });
+      const result = await prerender({
+        failingRenders: (render) => render === 1,
+        inPrerenderWorkUnit: true,
+        onRender(render) {
+          if (render !== 1) {
+            secondRenderStarted = true;
+            _setRequestScopedCacheLife({ revalidate: 60 });
+            addCollectedRequestTags(["kept-render"]);
+            return;
+          }
+          const step = () => {
+            if (!secondRenderStarted) {
+              setImmediate(step);
+              return;
+            }
+            lateRead = readLate();
+            startedLateRead();
+          };
+          setImmediate(step);
+        },
+        // The second render ends only once the late read settled.
+        rscStreamWaits: (render) =>
+          render === 2 ? lateReadStarted.then(() => lateRead).then(() => {}) : undefined,
+      });
+
+      expect(result.renders).toBe(2);
+      expect(result.status).toBe(200);
+      await expect(lateRead).resolves.toBe("late");
+      const tags = result.headers.get("x-next-cache-tags")?.split(",") ?? [];
+      expect(tags).toContain("kept-render");
+      expect(tags).not.toContain("discarded-late-read");
+      expect(JSON.parse(result.headers.get(VINEXT_PRERENDER_CACHE_LIFE_HEADER) ?? "null")).toEqual(
+        expect.objectContaining({ revalidate: 60 }),
+      );
+    });
+
+    /**
+     * Prerenders a page whose discarded first attempt runs `lateWork` from work
+     * chained across immediates, once the page renders again. The second
+     * render ends only once that work is done.
+     */
+    async function prerenderWithLateDiscardedWork(
+      lateWork: () => Promise<unknown>,
+      overrides: Partial<Parameters<typeof prerender>[0]> = {},
+    ) {
+      let secondRenderStarted = false;
+      let lateDone!: Promise<unknown>;
+      let startedLateWork!: () => void;
+      const lateWorkStarted = new Promise<void>((resolve) => {
+        startedLateWork = resolve;
+      });
+      const { onRender, ...rest } = overrides;
+      const result = await prerender({
+        failingRenders: (render) => render === 1,
+        inPrerenderWorkUnit: true,
+        onRender(render) {
+          onRender?.(render);
+          if (render !== 1) {
+            secondRenderStarted = true;
+            _setRequestScopedCacheLife({ revalidate: 60 });
+            addCollectedRequestTags(["kept-render"]);
+            return;
+          }
+          const step = () => {
+            if (!secondRenderStarted) {
+              setImmediate(step);
+              return;
+            }
+            lateDone = lateWork();
+            startedLateWork();
+          };
+          setImmediate(step);
+        },
+        rscStreamWaits: (render) =>
+          render === 2 ? lateWorkStarted.then(() => lateDone).then(() => {}) : undefined,
+        ...rest,
+      });
+      return { lateDone, result };
+    }
+
+    it("keeps a discarded attempt's request API read that chained work makes later out of the next render", async () => {
+      // Next.js's final render has its own prerender store, so a read in the
+      // prospective render can't make it dynamic.
+      const { result } = await prerenderWithLateDiscardedWork(async () => {
+        void headers().then(() => {});
+        // Past the read's own bookkeeping.
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+
+      expect(result.renders).toBe(2);
+      expect(result.status).toBe(200);
+      expect(result.body).toBe("<html>page</html>");
+      expect(result.headers.get("cache-control")).not.toBe("no-store, must-revalidate");
+    });
+
+    it("keeps a discarded attempt's tagged fetch that chained work makes later out of the next render", async () => {
+      const server = createServer((_request, response) => {
+        response.end("late");
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/late`;
+      try {
+        const { lateDone, result } = await prerenderWithLateDiscardedWork(async () => {
+          const response = await fetch(url, {
+            next: { tags: ["discarded-late-fetch"], revalidate: 5 },
+          });
+          return response.text();
+        });
+
+        expect(result.renders).toBe(2);
+        expect(result.status).toBe(200);
+        await expect(lateDone).resolves.toBe("late");
+        const tags = result.headers.get("x-next-cache-tags")?.split(",") ?? [];
+        expect(tags).toContain("kept-render");
+        expect(tags).not.toContain("discarded-late-fetch");
+        expect(
+          JSON.parse(result.headers.get(VINEXT_PRERENDER_CACHE_LIFE_HEADER) ?? "null"),
+        ).toEqual(expect.objectContaining({ revalidate: 60 }));
+      } finally {
+        await new Promise((resolve) => server.close(resolve));
+      }
+    });
+
+    it("doesn't keep the prerender open for a discarded attempt's cache read that chained work starts later", async () => {
+      // Next.js's prospective render tracks its cache reads on its own cache
+      // signal, which its final render doesn't wait on.
+      let release!: () => void;
+      const released = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const readHeld = registerCachedFunction(async () => {
+        await released;
+        return "held";
+      }, "test:prerender-attempt:held-late-read");
+      try {
+        const outcome = await Promise.race([
+          prerenderWithLateDiscardedWork(async () => {
+            void readHeld();
+            // The read is under way once its lookup has started.
+            await new Promise((resolve) => setTimeout(resolve, 0));
+          }).then(({ result }) => result),
+          new Promise<"held open">((resolve) => setTimeout(() => resolve("held open"), 500)),
+        ]);
+
+        expect(outcome).not.toBe("held open");
+        expect(outcome).toEqual(expect.objectContaining({ renders: 2, status: 200 }));
+      } finally {
+        release();
+      }
+    });
+
+    it("keeps a failed PPR fallback shell warm-up's tagged fetch that chained work makes later out of the final render", async () => {
+      const server = createServer((_request, response) => {
+        response.end("late");
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/late`;
+      try {
+        const { lateDone, result } = await prerenderWithLateDiscardedWork(
+          async () => {
+            const response = await fetch(url, {
+              next: { tags: ["failed-warmup-late-fetch"], revalidate: 5 },
+            });
+            return response.text();
+          },
+          {
+            failingRenders: () => false,
+            failingStreams: (render) => render === 1,
+            pprFallbackShell: { fallbackParamNames: ["slug"], routePattern: "/posts/[slug]" },
+          },
+        );
+
+        expect(result.renders).toBe(2);
+        await expect(lateDone).resolves.toBe("late");
+        const tags = result.headers.get("x-next-cache-tags")?.split(",") ?? [];
+        expect(tags).toContain("kept-render");
+        expect(tags).not.toContain("failed-warmup-late-fetch");
+      } finally {
+        await new Promise((resolve) => server.close(resolve));
+      }
+    });
+
+    it("doesn't keep the prerender open for a failed PPR fallback shell warm-up's cache call that chained work starts later", async () => {
+      // Next.js's prospective render tracks its cache reads on its own cache
+      // signal, which its final render doesn't wait on.
+      let release!: () => void;
+      const released = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const readHeld = registerCachedFunction(async () => {
+        await released;
+        return "held";
+      }, "test:ppr-warmup:held-late-read");
+      try {
+        const outcome = await Promise.race([
+          prerenderWithLateDiscardedWork(
+            async () => {
+              void readHeld();
+              // The read is under way once its lookup has started.
+              await new Promise((resolve) => setTimeout(resolve, 0));
+            },
+            {
+              failingRenders: () => false,
+              failingStreams: (render) => render === 1,
+              pprFallbackShell: { fallbackParamNames: ["slug"], routePattern: "/posts/[slug]" },
+            },
+          ).then(({ result }) => result),
+          new Promise<"held open">((resolve) => setTimeout(() => resolve("held open"), 500)),
+        ]);
+
+        expect(outcome).not.toBe("held open");
+        expect(outcome).toEqual(expect.objectContaining({ renders: 2, status: 200 }));
+      } finally {
+        release();
+      }
+    });
+
+    it("doesn't count a failed PPR fallback shell warm-up's later cache call as the final render's", async () => {
+      // The final render's fallback shell is aborted once its own cache calls
+      // settle, so a call the discarded warm-up starts must not hold it.
+      let release!: () => void;
+      const released = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const readHeld = registerCachedFunction(async () => {
+        await released;
+        return "held";
+      }, "test:ppr-warmup:counted-late-read");
+      let finalState: PprFallbackShellState | null = null;
+      let pendingFinalTasks: number | undefined;
+      try {
+        await Promise.race([
+          prerenderWithLateDiscardedWork(
+            async () => {
+              void readHeld();
+              await new Promise((resolve) => setTimeout(resolve, 0));
+              pendingFinalTasks = finalState?.pendingCacheTasks;
+            },
+            {
+              failingRenders: () => false,
+              failingStreams: (render) => render === 1,
+              onRender(render) {
+                if (render === 2) finalState = getPprFallbackShellState();
+              },
+              pprFallbackShell: { fallbackParamNames: ["slug"], routePattern: "/posts/[slug]" },
+            },
+          ),
+          new Promise((resolve) => setTimeout(resolve, 500)),
+        ]);
+
+        expect(finalState).toEqual(expect.objectContaining({ phase: "final" }));
+        expect(pendingFinalTasks).toBe(0);
+      } finally {
+        release();
+      }
+    });
+
+    it("doesn't let a failed PPR fallback shell warm-up's params, read later, mark the final render dynamic", async () => {
+      // The warm-up's params are built before it renders. A fallback param
+      // its chained work reads once the final render runs belongs to the
+      // discarded warm-up, not to the final render's fallback shell.
+      let warmupParams: { slug: string } | undefined;
+      let finalState: PprFallbackShellState | null = null;
+      let finalHasDynamicBoundary: boolean | undefined;
+      await prerenderWithLateDiscardedWork(
+        async () => {
+          try {
+            void warmupParams?.slug;
+          } catch {
+            // A fallback param suspends by throwing its hanging promise.
+          }
+          finalHasDynamicBoundary = finalState?.hasDynamicBoundary;
+        },
+        {
+          async buildPageElement() {
+            warmupParams ??= makeThenableParams({ slug: "[slug]" });
+            return React.createElement("main", null, "page");
+          },
+          failingRenders: () => false,
+          failingStreams: (render) => render === 1,
+          onRender(render) {
+            if (render === 2) finalState = getPprFallbackShellState();
+          },
+          pprFallbackShell: { fallbackParamNames: ["slug"], routePattern: "/posts/[slug]" },
+        },
+      );
+
+      expect(finalState).toEqual(expect.objectContaining({ phase: "final" }));
+      expect(finalHasDynamicBoundary).toBe(false);
+    });
+
+    it("fetches anew in a PPR fallback shell's final render after its warm-up stream fails", async () => {
+      let hits = 0;
+      const server = createServer((_request, response) => {
+        hits += 1;
+        response.end(String(hits));
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/count`;
+      const fetched: Array<Promise<string>> = [];
+      try {
+        const result = await prerender({
+          failingRenders: () => false,
+          failingStreams: (render) => render === 1,
+          inPrerenderWorkUnit: true,
+          onRender() {
+            fetched.push(fetch(url, { cache: "no-store" }).then((response) => response.text()));
+          },
+          pprFallbackShell: { fallbackParamNames: ["slug"], routePattern: "/posts/[slug]" },
+          rscStreamWaits: (render) => (render === 2 ? fetched[1]?.then(() => {}) : undefined),
+        });
+
+        expect(result.renders).toBe(2);
+        await expect(Promise.all(fetched)).resolves.toEqual(["1", "2"]);
+      } finally {
+        await new Promise((resolve) => server.close(resolve));
+      }
+    });
+
+    it("starts the render after a discarded attempt from the request's headers context as it was before the attempt", async () => {
+      // Next.js's final render has its own prerender store, so draft mode a
+      // discarded prospective render enabled doesn't reach it.
+      let enabled: Promise<void> | undefined;
+      let secondRenderDraftMode: Promise<boolean> | undefined;
+      const result = await prerender({
+        failingRenders: (render) => render === 1,
+        inPrerenderWorkUnit: true,
+        onRender(render) {
+          if (render === 1) {
+            enabled = draftMode().then((mode) => mode.enable());
+          } else {
+            secondRenderDraftMode = draftMode().then((mode) => mode.isEnabled);
+          }
+        },
+        rscStreamWaits: (render) => (render === 1 ? enabled : undefined),
+      });
+
+      expect(result.renders).toBe(2);
+      await expect(enabled).resolves.toBeUndefined();
+      await expect(secondRenderDraftMode).resolves.toBe(false);
+    });
+
+    it("starts a PPR fallback shell's final render from the request's headers context as it was before a failed warm-up", async () => {
+      let enabled: Promise<void> | undefined;
+      let finalRenderDraftMode: Promise<boolean> | undefined;
+      const result = await prerender({
+        failingRenders: () => false,
+        failingStreams: (render) => render === 1,
+        inPrerenderWorkUnit: true,
+        onRender(render) {
+          if (render === 1) {
+            enabled = draftMode().then((mode) => mode.enable());
+          } else {
+            finalRenderDraftMode = draftMode().then((mode) => mode.isEnabled);
+          }
+        },
+        pprFallbackShell: { fallbackParamNames: ["slug"], routePattern: "/posts/[slug]" },
+      });
+
+      expect(result.renders).toBe(2);
+      await expect(enabled).resolves.toBeUndefined();
+      await expect(finalRenderDraftMode).resolves.toBe(false);
+      expect(result.headers.get("set-cookie") ?? "").not.toContain("__prerender_bypass");
+    });
+
+    it("fetches anew in the render after a discarded attempt instead of reusing its memoized fetch", async () => {
+      // Next.js memoizes fetches with React.cache, scoped to one render pass,
+      // so its final render doesn't reuse the prospective render's response.
+      let hits = 0;
+      const server = createServer((_request, response) => {
+        hits += 1;
+        response.end(String(hits));
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/count`;
+      const fetched: Array<Promise<string>> = [];
+      try {
+        const result = await prerender({
+          failingRenders: (render) => render === 1,
+          inPrerenderWorkUnit: true,
+          onRender() {
+            fetched.push(fetch(url, { cache: "no-store" }).then((response) => response.text()));
+          },
+          rscStreamWaits: (render) => fetched[render - 1]?.then(() => {}),
+        });
+
+        expect(result.renders).toBe(2);
+        expect(result.status).toBe(200);
+        await expect(Promise.all(fetched)).resolves.toEqual(["1", "2"]);
+      } finally {
+        await new Promise((resolve) => server.close(resolve));
+      }
+    });
+
+    it("logs and reports an error a kept attempt reports after a request API read ended it", async () => {
+      // A single render logs a slow sibling's error whenever it arrives.
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      const { renderAppPagePrerenderWithRetry } =
+        await import("../packages/vinext/src/server/app-page-prerender-retry.js");
+      const reportedErrors: unknown[] = [];
+      const onError = createRscOnErrorHandler({
+        errorContext: {
+          routerKind: "App Router",
+          routePath: "/late",
+          routeType: "render",
+          revalidateReason: undefined,
+        },
+        reportRequestError(error) {
+          reportedErrors.push(error);
+        },
+        requestInfo: { path: "/late", method: "GET", headers: {} },
+      });
+      let signalOwner!: () => void;
+      const ownerSignaled = new Promise<void>((resolve) => {
+        signalOwner = resolve;
+      });
+      const ownerBailouts: string[] = [];
+      const store: PrerenderStore = {
+        type: "prerender",
+        renderSignal: new AbortController().signal,
+        route: "/late",
+        signalPrerenderBailout(expression) {
+          ownerBailouts.push(expression);
+          signalOwner();
+        },
+      };
+      const late = new Error("late sibling");
+      let renders = 0;
+      try {
+        const response = await workUnitAsyncStorage.run(store, () =>
+          renderAppPagePrerenderWithRetry({
+            async render() {
+              renders += 1;
+              const workUnit = workUnitAsyncStorage.getStore();
+              if (workUnit?.type === "prerender") workUnit.signalPrerenderBailout?.("headers()");
+              return new Response(
+                new ReadableStream<Uint8Array>({
+                  async start(controller) {
+                    // The read ended the attempt, which is kept, before this.
+                    await ownerSignaled;
+                    onError(late);
+                    controller.enqueue(new TextEncoder().encode("<html>page</html>"));
+                    controller.close();
+                  },
+                }),
+              );
+            },
+            resetRenderState() {},
+            routePattern: "/late",
+          }),
+        );
+
+        expect(renders).toBe(1);
+        expect(ownerBailouts).toEqual(["headers()"]);
+        await expect(response.text()).resolves.toBe("<html>page</html>");
+        expect(
+          consoleError.mock.calls.map((call) => call[0]).filter((value) => value instanceof Error),
+        ).toEqual([late]);
+        expect(reportedErrors).toEqual([late]);
+        expect(late).toHaveProperty("digest");
+      } finally {
+        consoleError.mockRestore();
+      }
+    });
+
+    it("ends the prerender for a request API read of an attempt it keeps", async () => {
+      const result = await prerender({
+        failingRenders: () => false,
+        hangingStreams: (render) => render === 1,
+        inPrerenderWorkUnit: true,
+        onRender(render) {
+          if (render === 1) void headers().then(() => {});
+        },
+      });
+
+      expect(result.renders).toBe(1);
+      expect(result.body).toBe("");
+      expect(result.headers.get("cache-control")).toBe("no-store, must-revalidate");
+    });
+
+    it("renders a prerender once without Cache Components", async () => {
+      const result = await prerender({ failingRenders: () => true, pprRuntime: undefined });
+
+      expect(result.renders).toBe(1);
+      expect(result.loggedErrors).toEqual([result.renderedErrors[0]]);
+    });
+
+    it("keeps only the fetch tags of the render it keeps", async () => {
+      const result = await prerender({
+        failingRenders: (render) => render === 1,
+        onRender(render) {
+          addCollectedRequestTags([render === 1 ? "discarded-attempt" : "kept-render"]);
+        },
+      });
+
+      expect(result.renders).toBe(2);
+      expect(result.headers.get("x-next-cache-tags")?.split(",")).toContain("kept-render");
+      expect(result.headers.get("x-next-cache-tags")?.split(",")).not.toContain(
+        "discarded-attempt",
+      );
+    });
+
+    it("keeps a page whose first render only warns of a large document, with the warning", async () => {
+      const result = await prerender({
+        errorMessage: () => "This rendered a large document (>512 kB).",
+        failingRenders: (render) => render === 1,
+      });
+
+      expect(result.renders).toBe(1);
+      expect(result.loggedErrors).toEqual([result.renderedErrors[0]]);
+      expect(result.renderedErrors[0]).toHaveProperty("digest");
+      expect(result.reportedErrors).toEqual([result.renderedErrors[0]]);
+    });
+
+    it("leaves a shared error object as it was while an attempt's body is still being read", async () => {
+      // Pages prerender concurrently, and module-scoped errors are shared
+      // between them. Next.js's prospective render attaches no digest.
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      const { renderAppPagePrerenderWithRetry } =
+        await import("../packages/vinext/src/server/app-page-prerender-retry.js");
+      const createOnError = (path: string) =>
+        createRscOnErrorHandler({
+          errorContext: {
+            routerKind: "App Router",
+            routePath: path,
+            routeType: "render",
+            revalidateReason: undefined,
+          },
+          reportRequestError() {},
+          requestInfo: { path, method: "GET", headers: {} },
+        });
+      const shared = new Error("shared");
+      let releaseFirstBody!: () => void;
+      const firstBodyReleased = new Promise<void>((resolve) => {
+        releaseFirstBody = resolve;
+      });
+      let firstErrored!: () => void;
+      const firstHasErrored = new Promise<void>((resolve) => {
+        firstErrored = resolve;
+      });
+      let firstRenders = 0;
+      const sawDigest: boolean[] = [];
+      try {
+        const first = renderAppPagePrerenderWithRetry({
+          async render() {
+            firstRenders += 1;
+            if (firstRenders > 1) return new Response("first");
+            createOnError("/first")(shared);
+            firstErrored();
+            return new Response(
+              new ReadableStream<Uint8Array>({
+                async start(controller) {
+                  await firstBodyReleased;
+                  controller.enqueue(new TextEncoder().encode("discarded"));
+                  controller.close();
+                },
+              }),
+            );
+          },
+          resetRenderState() {},
+          routePattern: "/first",
+        });
+        await firstHasErrored;
+        const second = await renderAppPagePrerenderWithRetry({
+          async render() {
+            sawDigest.push("digest" in shared);
+            return new Response("second");
+          },
+          resetRenderState() {},
+          routePattern: "/second",
+        });
+        releaseFirstBody();
+        const firstResponse = await first;
+
+        expect(sawDigest).toEqual([false]);
+        await expect(second.text()).resolves.toBe("second");
+        expect(firstRenders).toBe(2);
+        await expect(firstResponse.text()).resolves.toBe("first");
+        expect("digest" in shared).toBe(false);
+      } finally {
+        releaseFirstBody();
+        consoleError.mockRestore();
+      }
+    });
+
+    it("prints a discarded attempt's large-document warning", async () => {
+      const largeShellWarning = new Error("This rendered a large document (>512 kB).");
+      const result = await prerender({
+        extraErrors: (render) => (render === 1 ? [largeShellWarning] : []),
+        failingRenders: (render) => render === 1,
+      });
+
+      expect(result.renders).toBe(2);
+      expect(result.loggedErrors).toEqual([largeShellWarning]);
+    });
+
+    it("renders a page again when its first render throws a malformed navigation signal", async () => {
+      const result = await prerender({
+        extraErrors: (render) =>
+          render === 1
+            ? [Object.assign(new Error("broken"), { digest: "NEXT_REDIRECT;broken" })]
+            : [],
+        failingRenders: () => false,
+      });
+
+      expect(result.renders).toBe(2);
+    });
+
+    it("renders a page again when its first SSR render throws a malformed navigation signal", async () => {
+      const result = await prerender({
+        failingRenders: () => false,
+        ssrErrors: (render) =>
+          render === 1
+            ? [Object.assign(new Error("broken"), { digest: "NEXT_REDIRECT;broken" })]
+            : [],
+      });
+
+      expect(result.renders).toBe(2);
+      expect(result.loggedErrors).toEqual([]);
+    });
+
+    it("prints a malformed navigation signal that RSC and SSR both report once when build debugging is on", async () => {
+      vi.stubEnv("NEXT_DEBUG_BUILD", "1");
+      // SSR reports its own copy of the RSC error, decoded from its digest.
+      const malformedSignal = () =>
+        Object.assign(new Error("broken"), { digest: "NEXT_REDIRECT;broken" });
+      const result = await prerender({
+        extraErrors: (render) => (render === 1 ? [malformedSignal()] : []),
+        failingRenders: () => false,
+        ssrErrors: (render) => (render === 1 ? [malformedSignal()] : []),
+      });
+
+      expect(result.renders).toBe(2);
+      expect(result.loggedErrors.map((error) => error.message)).toEqual([
+        expect.stringContaining("Route /posts/[slug] errored during the prospective render."),
+      ]);
+    });
+
+    it("prints each of two RSC malformed navigation signals with the same digest when build debugging is on", async () => {
+      vi.stubEnv("NEXT_DEBUG_BUILD", "1");
+      const malformedSignal = () =>
+        Object.assign(new Error("broken"), { digest: "NEXT_REDIRECT;broken" });
+      const result = await prerender({
+        extraErrors: (render) => (render === 1 ? [malformedSignal(), malformedSignal()] : []),
+        failingRenders: () => false,
+        // Each RSC error reaches SSR as its own decoded copy.
+        ssrErrors: (render) => (render === 1 ? [malformedSignal(), malformedSignal()] : []),
+      });
+
+      expect(result.renders).toBe(2);
+      expect(result.loggedErrors.map((error) => error.message)).toEqual([
+        expect.stringContaining("Route /posts/[slug] errored during the prospective render."),
+        expect.stringContaining("Route /posts/[slug] errored during the prospective render."),
+      ]);
+    });
+
+    it("renders a page again with the fetch revalidate seeded for it", async () => {
+      const revalidateAtRenderStart: Array<number | null> = [];
+      const result = await prerender({
+        failingRenders: (render) => render === 1,
+        onRender(render) {
+          revalidateAtRenderStart.push(getFetchCacheState().currentFetchRevalidate);
+          // An uncached fetch in the discarded attempt lowers it to zero.
+          if (render === 1) getFetchCacheState().currentFetchRevalidate = 0;
+        },
+      });
+
+      expect(result.renders).toBe(2);
+      expect(revalidateAtRenderStart[1]).toBe(revalidateAtRenderStart[0]);
+    });
+
+    it("prints a discarded attempt's malformed navigation signal when build debugging is on", async () => {
+      vi.stubEnv("NEXT_DEBUG_BUILD", "1");
+      const result = await prerender({
+        extraErrors: (render) =>
+          render === 1
+            ? [Object.assign(new Error("broken"), { digest: "NEXT_REDIRECT;broken" })]
+            : [],
+        failingRenders: () => false,
+      });
+
+      expect(result.renders).toBe(2);
+      expect(result.loggedErrors.map((error) => error.message)).toEqual([
+        expect.stringContaining("Route /posts/[slug] errored during the prospective render."),
+      ]);
+      expect(result.loggedErrors[0].message).toContain("Original Error: broken");
+    });
+
+    it("renders a PPR fallback shell with its own fetch state after its warm-up stream fails", async () => {
+      const revalidateAtRenderStart: Array<number | null> = [];
+      const result = await prerender({
+        failingRenders: () => false,
+        failingStreams: (render) => render === 1,
+        onRender(render) {
+          revalidateAtRenderStart.push(getFetchCacheState().currentFetchRevalidate);
+          addCollectedRequestTags([render === 1 ? "failed-warmup" : "final-render"]);
+          if (render === 1) getFetchCacheState().currentFetchRevalidate = 0;
+        },
+        pprFallbackShell: { fallbackParamNames: ["slug"], routePattern: "/posts/[slug]" },
+      });
+
+      expect(result.renders).toBe(2);
+      expect(result.loggedErrors).toEqual([]);
+      expect(revalidateAtRenderStart[1]).toBe(revalidateAtRenderStart[0]);
+      const tags = result.headers.get("x-next-cache-tags")?.split(",") ?? [];
+      expect(tags).toContain("final-render");
+      expect(tags).not.toContain("failed-warmup");
+    });
+
+    it("prints a PPR fallback shell warm-up's malformed navigation signal when build debugging is on", async () => {
+      vi.stubEnv("NEXT_DEBUG_BUILD", "1");
+      const result = await prerender({
+        extraErrors: (render) =>
+          render === 1
+            ? [Object.assign(new Error("broken"), { digest: "NEXT_REDIRECT;broken" })]
+            : [],
+        failingRenders: () => false,
+        pprFallbackShell: { fallbackParamNames: ["slug"], routePattern: "/posts/[slug]" },
+      });
+
+      expect(result.renders).toBe(2);
+      expect(result.loggedErrors.map((error) => error.message)).toEqual([
+        expect.stringContaining("Route /posts/[slug] errored during the prospective render."),
+      ]);
+    });
+
+    it("prints a PPR fallback shell warm-up's large-document warning", async () => {
+      const result = await prerender({
+        errorMessage: () => "This rendered a large document (>512 kB).",
+        failingRenders: (render) => render === 1,
+        pprFallbackShell: { fallbackParamNames: ["slug"], routePattern: "/posts/[slug]" },
+      });
+
+      expect(result.renders).toBe(2);
+      expect(result.loggedErrors).toEqual([result.renderedErrors[0]]);
+    });
+
+    it("keeps the renderer's Link header provenance on the response it keeps", async () => {
+      const { renderAppPagePrerenderWithRetry } =
+        await import("../packages/vinext/src/server/app-page-prerender-retry.js");
+      const rendered = new Response("<html>page</html>", {
+        headers: { Link: "</style.css>; rel=preload; as=style" },
+      });
+      markFrameworkLinkHeaders(rendered.headers, rendered.headers.get("Link"));
+
+      const response = await renderAppPagePrerenderWithRetry({
+        render: async () => rendered,
+        resetRenderState() {},
+        routePattern: "/posts/[slug]",
+      });
+
+      expect(getFrameworkLinkHeader(response.headers)).toBe("</style.css>; rel=preload; as=style");
+      await expect(response.text()).resolves.toBe("<html>page</html>");
+    });
+
+    it("ignores the errors of a PPR fallback shell's warm-up render", async () => {
+      const result = await prerender({
+        failingRenders: (render) => render === 1,
+        pprFallbackShell: { fallbackParamNames: ["slug"], routePattern: "/posts/[slug]" },
+      });
+
+      expect(result.renders).toBe(2);
+      expect(result.loggedErrors).toEqual([]);
+    });
+  });
+
+  // Next.js regenerates a Cache Components page at runtime through the same
+  // prerender, with a prospective render whose errors it ignores.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/app-render.tsx
+  describe("Cache Components regeneration errors", () => {
+    function createRegenerationOptions(options: {
+      failingRenders: (render: number) => boolean;
+      onRender?: (render: number) => void;
+      pprRuntime?: CreateDispatchOptionsOverrides["pprRuntime"];
+      isrGet?: CreateDispatchOptionsOverrides["isrGet"];
+    }) {
+      const state = {
+        renderedErrors: [] as Error[],
+        renders: 0,
+        reportedErrors: [] as unknown[],
+        scheduled: null as (() => Promise<void>) | null,
+      };
+      const isrSet = vi.fn<DispatchOptions["isrSet"]>(async () => {});
+      const { options: dispatchOptions } = createDispatchOptions({
+        createRscOnErrorHandler: (pathname, routePath, overrides) =>
+          createRscOnErrorHandler({
+            errorContext: {
+              routerKind: "App Router",
+              routePath,
+              routeType: "render",
+              renderSource: overrides?.renderSource,
+              revalidateReason: overrides?.revalidateReason,
+            },
+            reportRequestError(error) {
+              state.reportedErrors.push(error);
+            },
+            requestInfo: { path: pathname, method: "GET", headers: {} },
+          }),
+        isProduction: true,
+        isrGet: options.isrGet,
+        isrSet,
+        loadSsrHandler: async () => ({
+          async handleSsr(_rscStream, _navigationContext, _fontData, captureOptions) {
+            if (captureOptions?.capturedRscDataRef) {
+              captureOptions.capturedRscDataRef.value = Promise.resolve(
+                new TextEncoder().encode("fresh-flight").buffer,
+              );
+            }
+            void captureOptions?.sideStream?.cancel().catch(() => {});
+            return createStream(["<html>fresh</html>"]);
+          },
+        }),
+        pprRuntime: "pprRuntime" in options ? options.pprRuntime : appPagePprRuntime,
+        renderToReadableStream(_element, renderOptions) {
+          state.renders += 1;
+          options.onRender?.(state.renders);
+          if (options.failingRenders(state.renders)) {
+            const error = new Error(`render ${state.renders} failed`);
+            state.renderedErrors.push(error);
+            renderOptions?.onError?.(error, undefined, undefined);
+          }
+          return createStream(["fresh-flight"]);
+        },
+        revalidateSeconds: 60,
+        scheduleBackgroundRegeneration(_key, renderFn) {
+          state.scheduled = renderFn;
+        },
+      });
+      return { isrSet, options: dispatchOptions, state };
+    }
+
+    const staleEntry = () =>
+      vi.fn(async () => buildISRCacheEntry(buildCachedAppPageValue("<html>stale</html>"), true));
+
+    async function regenerateStale(options: Parameters<typeof createRegenerationOptions>[0]) {
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      const regeneration = createRegenerationOptions({ isrGet: staleEntry(), ...options });
+      try {
+        const response = await dispatchAppPage(regeneration.options);
+        await response.text();
+        expect(response.headers.get("x-vinext-cache")).toBe("STALE");
+        const scheduled = regeneration.state.scheduled;
+        if (!scheduled) throw new Error("expected the stale entry to schedule regeneration");
+        const outcome = await scheduled().then(
+          () => ({ error: null }),
+          (error: unknown) => ({ error }),
+        );
+        return {
+          ...regeneration,
+          outcome,
+          loggedErrors: consoleError.mock.calls
+            .map((call) => call[0])
+            .filter((value) => value instanceof Error),
+        };
+      } finally {
+        consoleError.mockRestore();
+      }
+    }
+
+    async function revalidateOnDemand(
+      options: Parameters<typeof createRegenerationOptions>[0] & { request?: Request },
+    ) {
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const { request, ...regenerationOptions } = options;
+        const regeneration = createRegenerationOptions({
+          isrGet: vi.fn(async () => null),
+          ...regenerationOptions,
+        });
+        const response = await runWithRequestContext(
+          createRequestContext({
+            isOnDemandRevalidate: true,
+            ...(request ? { headersContext: headersContextFromRequest(request) } : {}),
+          }),
+          () => dispatchAppPage(regeneration.options),
+        );
+        await response.text();
+        return {
+          ...regeneration,
+          response,
+          loggedErrors: consoleError.mock.calls
+            .map((call) => call[0])
+            .filter((value) => value instanceof Error),
+        };
+      } finally {
+        consoleError.mockRestore();
+      }
+    }
+
+    it("regenerates a stale page again when its first render errors, without logging that error", async () => {
+      const result = await regenerateStale({ failingRenders: (render) => render === 1 });
+
+      expect(result.state.renders).toBe(2);
+      expect(result.outcome.error).toBeNull();
+      expect(result.isrSet.mock.calls.map(([key]) => key)).toContain("html:/posts/hello");
+      expect(result.loggedErrors).toEqual([]);
+      expect(result.state.reportedErrors).toEqual([]);
+    });
+
+    it("regenerates a stale page once when its first render succeeds", async () => {
+      const result = await regenerateStale({ failingRenders: () => false });
+
+      expect(result.state.renders).toBe(1);
+      expect(result.outcome.error).toBeNull();
+    });
+
+    it("fails a stale regeneration with only the kept render's error when every render errors", async () => {
+      const result = await regenerateStale({ failingRenders: () => true });
+
+      expect(result.state.renders).toBe(2);
+      expect(result.outcome.error).toBe(result.state.renderedErrors[1]);
+      expect(result.isrSet).not.toHaveBeenCalled();
+      expect(result.state.reportedErrors).toEqual([result.state.renderedErrors[1]]);
+    });
+
+    it("regenerates a stale page once without Cache Components", async () => {
+      const result = await regenerateStale({
+        failingRenders: (render) => render === 1,
+        pprRuntime: undefined,
+      });
+
+      expect(result.state.renders).toBe(1);
+      expect(result.outcome.error).toBe(result.state.renderedErrors[0]);
+    });
+
+    it("renders an on-demand revalidation again when its first render errors", async () => {
+      const result = await revalidateOnDemand({ failingRenders: (render) => render === 1 });
+
+      expect(result.state.renders).toBe(2);
+      expect(result.response.status).toBe(200);
+      expect(result.isrSet.mock.calls.map(([key]) => key)).toContain("html:/posts/hello");
+      expect(result.loggedErrors).toEqual([]);
+      expect(result.state.reportedErrors).toEqual([]);
+    });
+
+    it("keeps an on-demand revalidation's first render that read the live request", async () => {
+      // At runtime a request API resolves with the request's own values. A
+      // second render could return what the first read without reading it
+      // again, and be stored as static, so the first render is kept, as a
+      // single render was: dynamic, and not stored.
+      const result = await revalidateOnDemand({
+        failingRenders: (render) => render === 1,
+        onRender(render) {
+          if (render === 1) markDynamicUsage();
+        },
+      });
+
+      expect(result.state.renders).toBe(1);
+      expect(result.isrSet.mock.calls.map(([key]) => key)).not.toContain("html:/posts/hello");
+      expect(result.state.reportedErrors).toEqual([result.state.renderedErrors[0]]);
+    });
+
+    it("keeps the live request from a discarded on-demand render's queued work", async () => {
+      // Work the first render queued runs once it is discarded. Reading the
+      // request there could leave request data in module state for the
+      // second render to store as static.
+      let secondRenderStarted = false;
+      let lateRead: Promise<string | null> | undefined;
+      const result = await revalidateOnDemand({
+        failingRenders: (render) => render === 1,
+        onRender(render) {
+          if (render !== 1) {
+            secondRenderStarted = true;
+            return;
+          }
+          const step = () => {
+            if (!secondRenderStarted) {
+              setImmediate(step);
+              return;
+            }
+            lateRead = headers().then(
+              (requestHeaders) => requestHeaders.get("x-secret"),
+              () => "rejected",
+            );
+          };
+          setImmediate(step);
+        },
+        request: new Request("https://example.test/posts/hello", {
+          headers: { "x-secret": "s" },
+        }),
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(result.state.renders).toBe(2);
+      expect(result.isrSet.mock.calls.map(([key]) => key)).toContain("html:/posts/hello");
+      expect(await lateRead).toBe("rejected");
+    });
+
+    it("renders an on-demand revalidation once when its first render succeeds", async () => {
+      const result = await revalidateOnDemand({ failingRenders: () => false });
+
+      expect(result.state.renders).toBe(1);
+      expect(result.response.status).toBe(200);
+    });
+
+    it("renders an on-demand revalidation once without Cache Components", async () => {
+      const result = await revalidateOnDemand({
+        failingRenders: (render) => render === 1,
+        pprRuntime: undefined,
+      });
+
+      expect(result.state.renders).toBe(1);
+      expect(result.state.reportedErrors).toEqual([result.state.renderedErrors[0]]);
+    });
   });
 
   it("renders not-found HTML when a progressive action calls notFound()", async () => {

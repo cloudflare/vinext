@@ -86,6 +86,98 @@ describe("renderAppPageCacheArtifacts", () => {
     });
   });
 
+  it("records only the kept attempt's error on its span when a Cache Components regeneration renders again", async () => {
+    // A discarded attempt's error is neither logged nor reported, so its span
+    // isn't marked failed either.
+    recordedSpans.length = 0;
+    const { renderWithPrerenderRetry } =
+      await import("../packages/vinext/src/server/app-page-prerender-retry.js");
+    const { notePrerenderAttemptRenderError } =
+      await import("../packages/vinext/src/server/prerender-attempt-errors.js");
+    const failures = [new TypeError("first attempt"), new TypeError("kept attempt")];
+    let renders = 0;
+    const render = () => {
+      const failure = failures[renders++];
+      return renderAppPageCacheArtifacts({
+        captureRscData: false,
+        cleanPathname: "/posts/post",
+        element: React.createElement("div", null, "page"),
+        getFontLinks: () => [],
+        getFontPreloads: () => [],
+        getFontStyles: () => [],
+        getNavigationContext: () => null,
+        loadSsrHandler: async () => ({
+          async handleSsr() {
+            return createStream(["<html>error boundary</html>"]);
+          },
+        }),
+        navigationParams: {},
+        onError: () => {
+          notePrerenderAttemptRenderError();
+          return undefined;
+        },
+        renderToReadableStream(_element, { onError }) {
+          onError(failure, undefined, undefined);
+          return createStream(["error flight"]);
+        },
+        route: { pattern: "/posts/[slug]", routeSegments: [] },
+      });
+    };
+
+    await renderWithPrerenderRetry({
+      render,
+      resetRenderState() {},
+      routePattern: "/posts/[slug]",
+    });
+
+    expect(renders).toBe(2);
+    expect(recordedSpans.flatMap((span) => span.errors)).toEqual([failures[1]]);
+  });
+
+  it("leaves a rejected discarded regeneration attempt's span unmarked", async () => {
+    recordedSpans.length = 0;
+    const { renderWithPrerenderRetry } =
+      await import("../packages/vinext/src/server/app-page-prerender-retry.js");
+    const rejection = new TypeError("first attempt's SSR handler failed to load");
+    let renders = 0;
+    const render = () => {
+      const attempt = ++renders;
+      return renderAppPageCacheArtifacts({
+        captureRscData: false,
+        cleanPathname: "/posts/post",
+        element: React.createElement("div", null, "page"),
+        getFontLinks: () => [],
+        getFontPreloads: () => [],
+        getFontStyles: () => [],
+        getNavigationContext: () => null,
+        loadSsrHandler: async () => {
+          if (attempt === 1) throw rejection;
+          return {
+            async handleSsr() {
+              return createStream(["<html>page</html>"]);
+            },
+          };
+        },
+        navigationParams: {},
+        onError: () => undefined,
+        renderToReadableStream() {
+          return createStream(["flight"]);
+        },
+        route: { pattern: "/posts/[slug]", routeSegments: [] },
+      });
+    };
+
+    await renderWithPrerenderRetry({
+      render,
+      resetRenderState() {},
+      routePattern: "/posts/[slug]",
+    });
+
+    expect(renders).toBe(2);
+    expect(recordedSpans.flatMap((span) => span.errors)).toEqual([]);
+    expect(recordedSpans.every((span) => span.status === undefined)).toBe(true);
+  });
+
   it("does not mark well-known SSR control flow as a regeneration failure", async () => {
     recordedSpans.length = 0;
 

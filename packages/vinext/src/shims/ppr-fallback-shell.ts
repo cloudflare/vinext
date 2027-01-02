@@ -163,6 +163,46 @@ export function runWithPprFallbackShellState<T>(state: PprFallbackShellState, fn
   return pprFallbackShellAls.run(state, fn);
 }
 
+/**
+ * Run `fn` with a fallback shell state that is `state` until `detach()` is
+ * called. From then on, the work `fn` started still runs, but sees a
+ * discarded copy of the warm-up's state, whose cache calls and dynamic
+ * boundaries neither hold nor abort the final render.
+ *
+ * For a warm-up render whose stream failed: Next.js renders its prospective
+ * and final renders with separate prerender stores (`prerenderToStream` in
+ * app-render.tsx).
+ *
+ * @internal
+ */
+export function runWithDetachablePprFallbackShellState<T>(
+  state: PprFallbackShellState,
+  fn: () => T,
+): { result: T; detach: () => void } {
+  let target = state;
+  const proxy = new Proxy(state, {
+    get: (_state, key) => Reflect.get(target, key),
+    set: (_state, key, value) => Reflect.set(target, key, value),
+  });
+  const detach = () => {
+    if (target !== state) return;
+    target = {
+      ...state,
+      // An epoch the shared state never has, so neither the warm-up's tasks
+      // nor the copy's own reach the other state's counter.
+      cacheEpoch: -1,
+      cacheReadyResolvers: [],
+      fallbackParamNames: new Set(state.fallbackParamNames),
+      isAbortScheduled: false,
+      pendingAbortCleanup: null,
+      pendingCacheReadyCleanup: null,
+      pendingCacheTasks: 0,
+      phase: "warmup",
+    };
+  };
+  return { result: pprFallbackShellAls.run(proxy, fn), detach };
+}
+
 export function getPprFallbackShellState(): PprFallbackShellState | null {
   return pprFallbackShellAls.getStore() ?? null;
 }

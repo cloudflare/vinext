@@ -3525,6 +3525,159 @@ describe("fetch cache shim", () => {
       expect(peekUncachedFetchObservation()).toBe(false);
     });
 
+    it("keeps an App Route attempt that fetched with no cache config a URL the request already fetched", async () => {
+      // An earlier phase of the request, such as middleware, fetched the same
+      // URL. Next.js leaves the attempt's own fetch hanging in the prospective
+      // pass, so the attempt is kept, and a second call never returns what the
+      // first one saved as static (`prerenderToResponse` in
+      // route-modules/app-route/module.ts).
+      const { renderWithPrerenderRetry } =
+        await import("../packages/vinext/src/server/app-page-prerender-retry.js");
+      const url = "https://api.example.com/no-cache-config-seen";
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        await runWithRequestContext(createRequestContext(), async () => {
+          await (await fetch(url)).text();
+          expect(peekUncachedFetchObservation()).toBe(true);
+
+          let calls = 0;
+          const attempt = renderWithPrerenderRetry({
+            keepOnDynamicUsage: true,
+            async render() {
+              calls += 1;
+              if (calls === 1) {
+                await (await fetch(url)).text();
+                throw new Error("BOOM (first call)");
+              }
+              return "second call";
+            },
+            resetRenderState() {},
+            routePattern: "/api/seen",
+          });
+
+          await expect(attempt).rejects.toThrow("BOOM (first call)");
+          expect(calls).toBe(1);
+          // The request still records what its earlier phase fetched.
+          expect(consumeDynamicFetchObservations()).toEqual([url]);
+        });
+      } finally {
+        consoleError.mockRestore();
+      }
+    });
+
+    it("doesn't count a fetch the request makes beside an App Route attempt as the attempt's", async () => {
+      // Work the request runs beside the attempt, such as middleware's
+      // `waitUntil` work, records into the request, so the attempt that
+      // throws is still discarded and rendered again.
+      const { renderWithPrerenderRetry } =
+        await import("../packages/vinext/src/server/app-page-prerender-retry.js");
+      const url = "https://api.example.com/no-cache-config-beside";
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        await runWithRequestContext(createRequestContext(), async () => {
+          let startBeside!: () => void;
+          // Registered outside the attempt, so it runs in the request's context.
+          const beside = new Promise<void>((resolve) => {
+            startBeside = resolve;
+          }).then(async () => {
+            await (await fetch(url)).text();
+          });
+
+          let calls = 0;
+          const value = await renderWithPrerenderRetry({
+            keepOnDynamicUsage: true,
+            async render() {
+              calls += 1;
+              if (calls === 1) {
+                startBeside();
+                await beside;
+                throw new Error("BOOM (first call)");
+              }
+              return "second call";
+            },
+            resetRenderState() {},
+            routePattern: "/api/beside",
+          });
+
+          expect(value).toBe("second call");
+          expect(calls).toBe(2);
+          expect(consumeDynamicFetchObservations()).toEqual([url]);
+        });
+      } finally {
+        consoleError.mockRestore();
+      }
+    });
+
+    it("counts a discarded page attempt's fetch with no cache config in the render after it", async () => {
+      // Next.js leaves the fetch hanging in the prospective render, so the
+      // page can't return a value the attempt saved as static.
+      const { renderAppPagePrerenderWithRetry } =
+        await import("../packages/vinext/src/server/app-page-prerender-retry.js");
+      const url = "https://api.example.com/no-cache-config-page-attempt";
+      await runWithRequestContext(createRequestContext(), async () => {
+        let renders = 0;
+        let uncachedInFinalRender: boolean | undefined;
+        const response = await renderAppPagePrerenderWithRetry({
+          async render() {
+            renders += 1;
+            if (renders === 1) {
+              await (await fetch(url)).text();
+              throw new Error("BOOM (first render)");
+            }
+            uncachedInFinalRender = peekUncachedFetchObservation();
+            return new Response("second render");
+          },
+          resetRenderState() {
+            // As `discardAppPageRenderState` does.
+            consumeDynamicFetchObservations();
+          },
+          routePattern: "/page-attempt",
+        });
+
+        expect(await response.text()).toBe("second render");
+        expect(renders).toBe(2);
+        expect(uncachedInFinalRender).toBe(true);
+        expect(peekUncachedFetchObservation()).toBe(true);
+      });
+    });
+
+    it("counts a fetch a discarded page attempt's queued work consumes before the render after it", async () => {
+      // The attempt's work queued across an immediate runs once it is
+      // detached, while the retry waits on it, and could save what it fetched
+      // for the next render to return.
+      const { renderAppPagePrerenderWithRetry } =
+        await import("../packages/vinext/src/server/app-page-prerender-retry.js");
+      const url = "https://api.example.com/no-cache-config-page-queued";
+      await runWithRequestContext(createRequestContext(), async () => {
+        let renders = 0;
+        let queued: Promise<string> | undefined;
+        let uncachedInFinalRender: boolean | undefined;
+        const response = await renderAppPagePrerenderWithRetry({
+          async render() {
+            renders += 1;
+            if (renders === 1) {
+              queued = new Promise((resolve) => {
+                setImmediate(() => resolve(fetch(url).then((fetched) => fetched.text())));
+              });
+              throw new Error("BOOM (first render)");
+            }
+            uncachedInFinalRender = peekUncachedFetchObservation();
+            return new Response("second render");
+          },
+          resetRenderState() {
+            // As `discardAppPageRenderState` does.
+            consumeDynamicFetchObservations();
+          },
+          routePattern: "/page-queued",
+        });
+
+        expect(await response.text()).toBe("second render");
+        expect(renders).toBe(2);
+        await expect(queued).resolves.toEqual(expect.any(String));
+        expect(uncachedInFinalRender).toBe(true);
+      });
+    });
+
     it("records a fetch with no cache config as uncached only once its promise is consumed", async () => {
       // With cacheComponents, Next.js returns a hanging promise for this fetch
       // in a prerender (`makeDynamicHangingPromise` in patch-fetch.ts), so a

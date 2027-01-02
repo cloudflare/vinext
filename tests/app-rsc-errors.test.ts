@@ -168,6 +168,43 @@ describe("app RSC error primitives", () => {
     expect(isRscErrorReported(error, nodeEnv)).toBe(reported);
   });
 
+  it("logs a thrown function again in the attempt kept after a discarded one", async () => {
+    // A discarded attempt's log is dropped and the error forgotten, so the
+    // attempt kept after it logs the same thrown value again.
+    const { renderWithPrerenderRetry } =
+      await import("../packages/vinext/src/server/app-page-prerender-retry.js");
+    const { notePrerenderAttemptRenderError } =
+      await import("../packages/vinext/src/server/prerender-attempt-errors.js");
+    const loggedErrors = new WeakSet<object>();
+    const thrown = function thrownFunction() {};
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      let renders = 0;
+      await renderWithPrerenderRetry({
+        async render() {
+          renders += 1;
+          const onError = createRscOnErrorHandler({
+            errorContext: null,
+            loggedErrors,
+            nodeEnv: "production",
+            reportRequestError() {},
+            requestInfo: null,
+          });
+          onError(thrown);
+          notePrerenderAttemptRenderError();
+          return renders;
+        },
+        resetRenderState() {},
+        routePattern: "/page",
+      });
+
+      expect(renders).toBe(2);
+      expect(consoleError).toHaveBeenCalledTimes(1);
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+
   it("returns existing digest strings from the RSC onError path", () => {
     const onError = createRscOnErrorHandler({
       errorContext: null,

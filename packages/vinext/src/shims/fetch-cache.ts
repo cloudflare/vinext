@@ -1088,6 +1088,25 @@ export function consumeDynamicFetchObservations(): string[] {
 }
 
 /**
+ * Forget the tags collected so far in the current render pass, as for a
+ * render that is discarded and rendered again.
+ */
+export function discardCollectedFetchTags(): void {
+  _getState().currentRequestTags = [];
+}
+
+/**
+ * Start the current render pass's fetch memoization afresh, as for a render
+ * that is discarded and rendered again: like Next.js's `React.cache`, it is
+ * scoped to one render pass. The discarded pass's entries are still released
+ * with the request's.
+ */
+export function discardFetchDedupeEntries(): void {
+  const state = _getState();
+  if (state.isFetchDedupeActive) state.currentFetchDedupeEntries = new Map();
+}
+
+/**
  * Get tags collected during the current render pass.
  * Useful for associating page-level cache entries with all the
  * fetch tags used during rendering.
@@ -1109,6 +1128,10 @@ export function setCurrentFetchSoftTags(tags: string[]): void {
 
 export function setCurrentFetchCacheMode(mode: FetchCacheMode | null): void {
   _getState().currentFetchCacheMode = mode;
+}
+
+export function getCurrentFetchRevalidate(): number | null {
+  return _getState().currentFetchRevalidate;
 }
 
 export function setCurrentFetchRevalidate(revalidate: number | null): void {

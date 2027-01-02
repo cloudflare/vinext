@@ -2312,6 +2312,7 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
     const { handleMetadataRouteRequest: __handleMetadataRouteRequest } =
       await __loadMetadataRouteResponse();
     return __handleMetadataRouteRequest({
+      cacheComponents: ${cacheComponents},
       metadataRoutes,
       cleanPathname,
       isrGet: __isrGet,

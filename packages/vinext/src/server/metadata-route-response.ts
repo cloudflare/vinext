@@ -42,8 +42,12 @@ import {
   applyPrerenderCacheTagsHeader,
 } from "./prerender-cache-life-header.js";
 import {
+  discardCollectedFetchTags,
+  discardFetchDedupeEntries,
   ensureFetchPatch,
+  getCurrentFetchRevalidate,
   getCollectedFetchTags,
+  setCurrentFetchRevalidate,
   setCurrentFetchSoftTags,
 } from "vinext/shims/fetch-cache";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
@@ -67,6 +71,7 @@ import { isStaticGenerationAccessError } from "vinext/shims/internal/headers-sta
 import { resolveClientStaleTimeSeconds } from "../utils/cache-control-metadata.js";
 import { VINEXT_METADATA_ROUTE_CACHE_HEADER } from "./headers.js";
 import {
+  captureRenderAttemptState,
   isRenderDynamicLatched,
   getActiveDraftModeState,
   hasDraftModeCookieHeader,
@@ -104,6 +109,12 @@ export type MetadataRuntimeRoute = MetadataFileRoute & {
 };
 
 type MetadataRouteRequestOptions = {
+  /**
+   * Whether the app enables Cache Components, under which Next.js prerenders
+   * a metadata route, as any App Route, after a prospective pass whose errors
+   * it ignores.
+   */
+  cacheComponents?: boolean;
   metadataRoutes: readonly MetadataRuntimeRoute[];
   cleanPathname: string;
   isrGet?: MetadataRouteCacheGetter;
@@ -729,10 +740,65 @@ async function writeRenderedMetadataRoute(
   });
 }
 
+/**
+ * Renders a matched metadata route. A regeneration of a stored entry, in the
+ * background or after it expired, passes `regeneration`.
+ */
+type MetadataRouteRender = (options?: {
+  regeneration?: boolean;
+}) => Promise<RenderedMetadataRoute | null>;
+
+/**
+ * Under Cache Components, Next.js prerenders a metadata route, as any App
+ * Route, after a prospective pass whose errors it ignores, so a handler that
+ * throws only on its first call neither fails nor logs. That prerender runs
+ * at build and when the route regenerates (`prerenderToResponse` in
+ * route-modules/app-route/module.ts). Here the route renders once more only
+ * when its first call fails, so a route that doesn't throw still runs once.
+ * A request that renders the route without storing it as a prerender, such
+ * as a plain cache miss, renders it once, as before.
+ */
+function withMetadataRoutePrerenderRetry<T>(
+  options: MetadataRouteRequestOptions,
+  route: MetadataRuntimeRoute,
+  render: () => Promise<T>,
+): (renderOptions?: { regeneration?: boolean }) => Promise<T> {
+  if (options.cacheComponents !== true) return render;
+  return async (renderOptions) => {
+    if (
+      renderOptions?.regeneration !== true &&
+      process.env.VINEXT_PRERENDER !== "1" &&
+      !_isOnDemandRevalidate()
+    ) {
+      return render();
+    }
+    const { renderWithPrerenderRetry } = await import("./app-page-prerender-retry.js");
+    const restoreRenderState = captureRenderAttemptState();
+    const fetchRevalidate = getCurrentFetchRevalidate();
+    return renderWithPrerenderRetry({
+      render,
+      // A call that read the request or made an uncached fetch is kept, even
+      // when it throws, as for any App Route.
+      keepOnDynamicUsage: true,
+      resetRenderState() {
+        restoreRenderState();
+        // The route's tags, cache life and fetch revalidate are the kept
+        // call's alone, and it fetches anew rather than reusing the discarded
+        // call's fetches.
+        _consumeRequestScopedCacheLife();
+        discardCollectedFetchTags();
+        discardFetchDedupeEntries();
+        setCurrentFetchRevalidate(fetchRevalidate);
+      },
+      routePattern: route.servedUrl,
+    });
+  };
+}
+
 async function runMetadataRouteRegeneration(
   options: MetadataRouteRequestOptions,
   route: MetadataRuntimeRoute,
-  render: () => Promise<RenderedMetadataRoute | null>,
+  render: MetadataRouteRender,
   routeKey: string,
   previousEntry: ISRCacheEntry,
   executionContext: ReturnType<typeof getRequestExecutionContext>,
@@ -749,7 +815,7 @@ async function runMetadataRouteRegeneration(
         ensureFetchPatch();
         beginMetadataRouteCacheability(route);
         setCurrentFetchSoftTags(buildMetadataRouteTags(route, options.cleanPathname, []));
-        const rendered = await render();
+        const rendered = await render({ regeneration: true });
         if (rendered) {
           try {
             await writeRenderedMetadataRoute(options, route, routeKey, rendered, previousEntry);
@@ -792,11 +858,12 @@ function getOuterMetadataCacheKey(
 async function renderMetadataRouteMiss(
   options: MetadataRouteRequestOptions,
   route: MetadataRuntimeRoute,
-  render: () => Promise<RenderedMetadataRoute | null>,
+  render: MetadataRouteRender,
   cachedEntry: ISRCacheEntry | null,
 ): Promise<Response | null> {
   const renderAndStore = async () => {
-    const rendered = await render();
+    // An expired entry is regenerated here, in the foreground.
+    const rendered = await render(cachedEntry ? { regeneration: true } : undefined);
     if (!rendered) return null;
     await writeMetadataRouteMiss(options, route, rendered, cachedEntry);
     return stripRouteHandlerFramingHeaders(rendered.response);
@@ -810,7 +877,7 @@ async function renderMetadataRouteMiss(
 async function readMatchedPrerenderedMetadataRouteResponse(
   options: MetadataRouteRequestOptions,
   route: MetadataRuntimeRoute,
-  render: () => Promise<RenderedMetadataRoute | null>,
+  render: MetadataRouteRender,
 ): Promise<{ cachedEntry: ISRCacheEntry | null; response: Response | null }> {
   const routeKey = getOuterMetadataCacheKey(options, route);
   if (
@@ -1319,13 +1386,21 @@ async function renderMetadataRouteRequest(
           skipDecodedOwner();
         } else {
           beginMetadataRouteCacheability(route);
-          const render = async (): Promise<RenderedMetadataRoute | null> => {
-            setCurrentFetchSoftTags(buildMetadataRouteTags(route, options.cleanPathname, []));
-            const response = await handleGeneratedSitemap(route, options.cleanPathname, functions);
-            return response
-              ? captureRenderedMetadataRoute(response, route, options.cleanPathname)
-              : null;
-          };
+          const render = withMetadataRoutePrerenderRetry(
+            options,
+            route,
+            async (): Promise<RenderedMetadataRoute | null> => {
+              setCurrentFetchSoftTags(buildMetadataRouteTags(route, options.cleanPathname, []));
+              const response = await handleGeneratedSitemap(
+                route,
+                options.cleanPathname,
+                functions,
+              );
+              return response
+                ? captureRenderedMetadataRoute(response, route, options.cleanPathname)
+                : null;
+            },
+          );
           const cached = await readMatchedPrerenderedMetadataRouteResponse(
             cacheOptions,
             route,
@@ -1364,13 +1439,17 @@ async function renderMetadataRouteRequest(
       match.params = runtimeParams;
     }
 
-    const render = async (): Promise<RenderedMetadataRoute> => {
-      setCurrentFetchSoftTags(buildMetadataRouteTags(route, options.cleanPathname, []));
-      const response = route.isDynamic
-        ? await callDynamicMetadataRoute(route, match, options.makeThenableParams, functions)
-        : serveStaticMetadataRoute(route);
-      return captureRenderedMetadataRoute(response, route, options.cleanPathname);
-    };
+    const render = withMetadataRoutePrerenderRetry(
+      options,
+      route,
+      async (): Promise<RenderedMetadataRoute> => {
+        setCurrentFetchSoftTags(buildMetadataRouteTags(route, options.cleanPathname, []));
+        const response = route.isDynamic
+          ? await callDynamicMetadataRoute(route, match, options.makeThenableParams, functions)
+          : serveStaticMetadataRoute(route);
+        return captureRenderedMetadataRoute(response, route, options.cleanPathname);
+      },
+    );
     const cached = await readMatchedPrerenderedMetadataRouteResponse(cacheOptions, route, render);
     if (cached.response) return cached.response;
 

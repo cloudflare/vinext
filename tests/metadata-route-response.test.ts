@@ -4,6 +4,8 @@ import {
   headers,
   draftMode,
   getDraftModeCookieHeader,
+  headersContextFromRequest,
+  markDynamicUsage,
 } from "../packages/vinext/src/shims/headers.js";
 import { describe, expect, it, vi } from "vite-plus/test";
 import {
@@ -30,7 +32,9 @@ import {
   runWithRequestContext,
 } from "../packages/vinext/src/shims/unified-request-context.js";
 import { registerCachedFunction } from "../packages/vinext/src/shims/cache-runtime.js";
+import { unstable_cache } from "../packages/vinext/src/shims/cache.js";
 import { getRootParam } from "../packages/vinext/src/shims/root-params.js";
+import { runWithNavigationContext } from "../packages/vinext/src/shims/navigation-state.js";
 import { connection } from "../packages/vinext/src/shims/server.js";
 import { createWorkerCacheabilityAdmissionContext } from "../packages/vinext/src/server/cacheability-request.js";
 import {
@@ -2428,6 +2432,321 @@ describe("handleMetadataRouteRequest", () => {
     ).rejects.toThrow(
       "Dynamic metadata opengraph-image route /opengraph-image must return a Response.",
     );
+  });
+});
+
+// Under Cache Components, Next.js prerenders a metadata route as an App Route
+// after a prospective pass whose errors it ignores, at build and when it
+// regenerates the route (route-modules/app-route/module.ts,
+// prerenderToResponse).
+describe("metadata route prospective errors under Cache Components", () => {
+  function robotsThrowingFirstCall(onCall?: (call: number) => void) {
+    const state = { calls: 0 };
+    const route: MetadataRuntimeRoute = {
+      type: "robots",
+      isDynamic: true,
+      filePath: "/tmp/app/robots.ts",
+      routePrefix: "",
+      routeSegments: [],
+      servedUrl: "/robots.txt",
+      contentType: "text/plain",
+      module: {
+        default: async () => {
+          state.calls += 1;
+          onCall?.(state.calls);
+          if (state.calls === 1) throw new Error("BOOM (first call)");
+          return { rules: { userAgent: "*", allow: `/call-${state.calls}` } };
+        },
+      },
+    };
+    return { route, state };
+  }
+
+  async function revalidateOnDemand(
+    route: MetadataRuntimeRoute,
+    options: { cacheComponents?: boolean; draftModeSecret?: string; request?: Request } = {},
+  ) {
+    const isrSet = vi.fn(async (_key: string, _value: unknown, _policy: unknown) => {});
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const response = await runWithRequestContext(
+        createRequestContext({
+          isOnDemandRevalidate: true,
+          ...(options.request
+            ? {
+                headersContext: {
+                  ...headersContextFromRequest(options.request),
+                  draftModeSecret: options.draftModeSecret,
+                },
+              }
+            : {}),
+        }),
+        () =>
+          handleMetadataRouteRequest({
+            cacheComponents: options.cacheComponents,
+            cleanPathname: "/robots.txt",
+            isrRouteKey: (pathname) => pathname,
+            isrGet: async () => null,
+            isrSet,
+            makeThenableParams,
+            metadataRoutes: [route],
+          }),
+      );
+      return { consoleError: [...consoleError.mock.calls], isrSet, response };
+    } finally {
+      consoleError.mockRestore();
+    }
+  }
+
+  it("calls an on-demand revalidation's route again when its first call throws", async () => {
+    const { route, state } = robotsThrowingFirstCall();
+    const result = await revalidateOnDemand(route, { cacheComponents: true });
+
+    expect(state.calls).toBe(2);
+    expect(await result.response?.text()).toContain("/call-2");
+    expect(result.isrSet).toHaveBeenCalledTimes(1);
+    expect(result.consoleError).toEqual([]);
+  });
+
+  it("keeps a discarded call's tags and cache life out of the stored entry", async () => {
+    const { route } = robotsThrowingFirstCall((call) => {
+      addCollectedRequestTags([call === 1 ? "discarded-call" : "kept-call"]);
+      _setRequestScopedCacheLife({ revalidate: call === 1 ? 5 : 60 });
+    });
+    const result = await revalidateOnDemand(route, { cacheComponents: true });
+
+    const policy = result.isrSet.mock.calls[0]?.[2] as {
+      cacheControl: { revalidate: number };
+      tags: string[];
+    };
+    expect(policy.tags).toContain("kept-call");
+    expect(policy.tags).not.toContain("discarded-call");
+    expect(policy.cacheControl.revalidate).toBe(60);
+  });
+
+  it("calls an on-demand revalidation's route once when its first call succeeds", async () => {
+    const state = { calls: 0 };
+    const route: MetadataRuntimeRoute = {
+      ...robotsThrowingFirstCall().route,
+      module: {
+        default: async () => {
+          state.calls += 1;
+          return { rules: { userAgent: "*", allow: "/once" } };
+        },
+      },
+    };
+    const result = await revalidateOnDemand(route, { cacheComponents: true });
+
+    expect(state.calls).toBe(1);
+    expect(await result.response?.text()).toContain("/once");
+  });
+
+  it("keeps an on-demand revalidation's first call that read the live request", async () => {
+    // At runtime a request API resolves with the request's own values. A
+    // second call could return what the first read without reading it
+    // again, and be stored as static, so the first call is kept, as before.
+    const { route, state } = robotsThrowingFirstCall((call) => {
+      if (call === 1) markDynamicUsage();
+    });
+    await expect(revalidateOnDemand(route, { cacheComponents: true })).rejects.toThrow(
+      "BOOM (first call)",
+    );
+    expect(state.calls).toBe(1);
+  });
+
+  it("keeps the live request from a discarded call's queued work", async () => {
+    // Work the first call queued runs after it is discarded, while the
+    // retry waits for its cache reads. Reading the request there could leave
+    // request data in module state for the second call to store as static.
+    let lateRead: Promise<string | null> | undefined;
+    const { route, state } = robotsThrowingFirstCall((call) => {
+      if (call !== 1) return;
+      setTimeout(() => {
+        lateRead = headers().then(
+          (requestHeaders) => requestHeaders.get("x-secret"),
+          () => "rejected",
+        );
+      }, 0);
+    });
+    const result = await revalidateOnDemand(route, {
+      cacheComponents: true,
+      request: new Request("https://example.test/robots.txt", { headers: { "x-secret": "s" } }),
+    });
+
+    expect(state.calls).toBe(2);
+    expect(await result.response?.text()).toContain("/call-2");
+    expect(await lateRead).toBe("rejected");
+  });
+
+  it("keeps the live request from queued work of a nested scope the discarded call opened", async () => {
+    // A nested unified scope copies the context it starts in. Work it queued
+    // before the call was discarded must not read the request either.
+    let lateRead: Promise<string | null> | undefined;
+    const { route, state } = robotsThrowingFirstCall((call) => {
+      if (call !== 1) return;
+      void runWithNavigationContext(() => {
+        setTimeout(() => {
+          lateRead = headers().then(
+            (requestHeaders) => requestHeaders.get("x-secret"),
+            () => "rejected",
+          );
+        }, 0);
+      });
+    });
+    const result = await revalidateOnDemand(route, {
+      cacheComponents: true,
+      request: new Request("https://example.test/robots.txt", { headers: { "x-secret": "s" } }),
+    });
+
+    expect(state.calls).toBe(2);
+    expect(await result.response?.text()).toContain("/call-2");
+    expect(await lateRead).toBe("rejected");
+  });
+
+  it("keeps a discarded draft-mode call's queued cache work out of the data cache", async () => {
+    // The discarded call's queued work can no longer read the request, but it
+    // is still draft mode, so an unstable_cache call there must not store
+    // preview data in the shared cache.
+    const dataCacheSet = vi.spyOn(getDataCacheHandler(), "set");
+    let lateCall: Promise<string> | undefined;
+    const { route, state } = robotsThrowingFirstCall((call) => {
+      if (call !== 1) return;
+      setTimeout(() => {
+        lateCall = unstable_cache(async () => "preview", ["discarded-draft-mode-call"])();
+      }, 0);
+    });
+    try {
+      const result = await revalidateOnDemand(route, {
+        cacheComponents: true,
+        draftModeSecret: "secret",
+        request: new Request("https://example.test/robots.txt", {
+          headers: { cookie: "__prerender_bypass=secret" },
+        }),
+      });
+
+      expect(state.calls).toBe(2);
+      expect(await result.response?.text()).toContain("/call-2");
+      expect(await lateCall).toBe("preview");
+      expect(dataCacheSet).not.toHaveBeenCalled();
+    } finally {
+      dataCacheSet.mockRestore();
+    }
+  });
+
+  it("calls the route again when its first call throws while regenerating an expired entry", async () => {
+    // An expired entry is regenerated in the foreground, which Next.js
+    // prerenders as it does a background regeneration.
+    const { route, state } = robotsThrowingFirstCall();
+    const isrSet = vi.fn(async (_key: string, _value: unknown, _policy: unknown) => {});
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const response = await runWithRequestContext(createRequestContext(), () =>
+        handleMetadataRouteRequest({
+          cacheComponents: true,
+          cleanPathname: "/robots.txt",
+          isrRouteKey: (pathname) => pathname,
+          async isrGet() {
+            return {
+              isExpired: true,
+              isStale: true,
+              value: {
+                lastModified: 1,
+                cacheControl: { revalidate: 60, expire: 300 },
+                value: {
+                  kind: "APP_ROUTE",
+                  body: new TextEncoder().encode("User-Agent: *\nAllow: /expired\n").buffer,
+                  headers: { "content-type": "text/plain", "x-vinext-metadata-route-cache": "1" },
+                  status: 200,
+                },
+              },
+            };
+          },
+          isrSet,
+          makeThenableParams,
+          metadataRoutes: [route],
+        }),
+      );
+
+      expect(state.calls).toBe(2);
+      expect(await response?.text()).toContain("/call-2");
+      expect(isrSet).toHaveBeenCalledTimes(1);
+      expect(consoleError.mock.calls.flat().map(String).join("\n")).not.toContain(
+        "BOOM (first call)",
+      );
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+
+  it("calls an on-demand revalidation's route once without Cache Components", async () => {
+    const { route, state } = robotsThrowingFirstCall();
+    await expect(revalidateOnDemand(route)).rejects.toThrow("BOOM (first call)");
+    expect(state.calls).toBe(1);
+  });
+
+  it("calls a background regeneration's route again when its first call throws", async () => {
+    const { route, state } = robotsThrowingFirstCall();
+    let regenerate: (() => Promise<void>) | undefined;
+    const writes: Array<{ key: string; body: string }> = [];
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const response = await handleMetadataRouteRequest({
+        cacheComponents: true,
+        cleanPathname: "/robots.txt",
+        isrRouteKey: (pathname) => `metadata:${pathname}`,
+        async isrGet() {
+          return {
+            isStale: true,
+            value: {
+              lastModified: 1,
+              cacheControl: { revalidate: 60 },
+              value: {
+                kind: "APP_ROUTE",
+                body: new TextEncoder().encode("User-Agent: *\nAllow: /stale\n").buffer,
+                headers: {
+                  "content-type": "text/plain",
+                  "x-vinext-metadata-route-cache": "1",
+                },
+                status: 200,
+              },
+            },
+          };
+        },
+        async isrSet(key, value) {
+          writes.push({ key, body: new TextDecoder().decode(value.body) });
+        },
+        makeThenableParams,
+        metadataRoutes: [route],
+        scheduleBackgroundRegeneration(_key, renderFn) {
+          regenerate = renderFn;
+        },
+      });
+      expect(await response?.text()).toContain("/stale");
+
+      await regenerate?.();
+      expect(state.calls).toBe(2);
+      expect(writes).toEqual([
+        { key: "metadata:/robots.txt", body: expect.stringContaining("/call-2") },
+      ]);
+      expect(consoleError).not.toHaveBeenCalled();
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+
+  it("calls the route once for a request it doesn't prerender", async () => {
+    // A plain cache miss renders as before: no client-facing request pays
+    // for a second call.
+    const { route, state } = robotsThrowingFirstCall();
+    await expect(
+      handleMetadataRouteRequest({
+        cacheComponents: true,
+        cleanPathname: "/robots.txt",
+        makeThenableParams,
+        metadataRoutes: [route],
+      }),
+    ).rejects.toThrow("BOOM (first call)");
+    expect(state.calls).toBe(1);
   });
 });
 

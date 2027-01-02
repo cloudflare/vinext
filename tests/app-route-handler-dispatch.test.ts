@@ -21,6 +21,7 @@ import {
   draftMode,
   getDraftModeCookieHeader,
   headers,
+  headersContextFromRequest,
   markDynamicUsage,
   setHeadersContext,
 } from "../packages/vinext/src/shims/headers.js";
@@ -2677,5 +2678,184 @@ describe("app route handler dispatch", () => {
     } finally {
       setCdnCacheAdapter(previousAdapter);
     }
+  });
+});
+
+// Under Cache Components, Next.js prerenders a Route Handler it stores after a
+// prospective pass whose errors it ignores (route-modules/app-route/module.ts).
+describe("Cache Components Route Handler regeneration retry", () => {
+  function dispatchThrowingFirstCall(options: {
+    isrGet: Parameters<typeof dispatchAppRouteHandler>[0]["isrGet"];
+    onCall?: (call: number, request: Request) => void;
+    request: Request;
+  }) {
+    const state = { calls: 0 };
+    const isrSet = vi.fn(async (_key: string, _value: CachedRouteValue, _policy: unknown) => {});
+    const response = dispatchAppRouteHandler({
+      cleanPathname: "/api/flaky",
+      clearRequestContext() {},
+      draftModeSecret: "test-secret",
+      isDevelopment: false,
+      isProduction: true,
+      isrGet: options.isrGet,
+      isrRouteKey: (path) => path,
+      isrSet,
+      middlewareContext: { headers: null, status: null },
+      params: null,
+      request: options.request,
+      route: {
+        pattern: "/api/flaky",
+        routeSegments: ["api", "flaky"],
+        routeHandler: {
+          revalidate: 60,
+          GET(request: Request) {
+            state.calls += 1;
+            options.onCall?.(state.calls, request);
+            if (state.calls === 1) throw new Error("BOOM (first call)");
+            return new Response(`call-${state.calls}`);
+          },
+        },
+      },
+      scheduleBackgroundRegeneration() {
+        throw new Error("these entries regenerate in the foreground");
+      },
+      searchParams: new URLSearchParams(),
+    });
+    return { isrSet, response, state };
+  }
+
+  async function withCacheComponents<T>(run: () => Promise<T>): Promise<T> {
+    vi.stubEnv("__NEXT_CACHE_COMPONENTS", "true");
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      return await run();
+    } finally {
+      consoleError.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  }
+
+  it("calls the handler again when its first call throws while regenerating an expired entry", async () => {
+    await withCacheComponents(async () => {
+      const { isrSet, answered, state } = await runWithRequestContext(
+        createRequestContext(),
+        async () => {
+          const dispatched = dispatchThrowingFirstCall({
+            isrGet: async () => ({
+              ...buildISRCacheEntry(buildCachedRouteValue("old")),
+              isExpired: true,
+            }),
+            request: new Request("https://example.com/api/flaky"),
+          });
+          return { ...dispatched, answered: await dispatched.response };
+        },
+      );
+
+      expect(state.calls).toBe(2);
+      expect(answered.status).toBe(200);
+      expect(await answered.text()).toBe("call-2");
+      await vi.waitFor(() => expect(isrSet).toHaveBeenCalledTimes(1));
+      expect(new TextDecoder().decode(isrSet.mock.calls[0][1].body)).toBe("call-2");
+    });
+  });
+
+  it("doesn't store a background regeneration whose body finishes only after its task", async () => {
+    // Under Cache Components, the body gets one task to finish, as in
+    // Next.js's final pass (`prerenderToResponse` in
+    // route-modules/app-route/module.ts). The regeneration reuses the
+    // attempt's read of it rather than reading it again.
+    await withCacheComponents(async () => {
+      const isrSet = vi.fn(async (_key: string, _value: CachedRouteValue, _policy: unknown) => {});
+      let scheduledRender: (() => Promise<void>) | undefined;
+      await runWithRequestContext(createRequestContext(), async () => {
+        const response = await dispatchAppRouteHandler({
+          cleanPathname: "/api/late-body",
+          clearRequestContext() {},
+          draftModeSecret: "test-secret",
+          isDevelopment: false,
+          isProduction: true,
+          isrGet: async () => buildISRCacheEntry(buildCachedRouteValue("old"), true),
+          isrRouteKey: (path) => path,
+          isrSet,
+          middlewareContext: { headers: null, status: null },
+          params: null,
+          request: new Request("https://example.com/api/late-body"),
+          route: {
+            pattern: "/api/late-body",
+            routeSegments: ["api", "late-body"],
+            routeHandler: {
+              revalidate: 60,
+              GET() {
+                return new Response(
+                  new ReadableStream<Uint8Array>({
+                    start(controller) {
+                      controller.enqueue(new TextEncoder().encode("late"));
+                      // Closes after the read's one-task deadline, unless the
+                      // regeneration cancelled it by then.
+                      setImmediate(() =>
+                        setImmediate(() => {
+                          try {
+                            controller.close();
+                          } catch {}
+                        }),
+                      );
+                    },
+                  }),
+                );
+              },
+            },
+          },
+          scheduleBackgroundRegeneration(_key, renderFn) {
+            scheduledRender = renderFn;
+          },
+          searchParams: new URLSearchParams(),
+        });
+        expect(await response.text()).toBe("old");
+      });
+
+      if (!scheduledRender) throw new Error("expected a background regeneration");
+      await scheduledRender();
+      expect(isrSet).not.toHaveBeenCalled();
+    });
+  });
+
+  it("keeps the request from a discarded on-demand call's queued work", async () => {
+    // Work the first call queued runs once it is discarded. Reading the
+    // request there could leave request data in module state for the second
+    // call to return as static.
+    await withCacheComponents(async () => {
+      const request = new Request("https://example.com/api/flaky", {
+        headers: { [PRERENDER_REVALIDATE_HEADER]: getRevalidateSecret(), "x-secret": "s" },
+      });
+      let lateRead: Promise<string | null> | undefined;
+      await runWithRequestContext(
+        createRequestContext({
+          headersContext: headersContextFromRequest(request),
+          isOnDemandRevalidate: true,
+        }),
+        async () => {
+          const { response, state } = dispatchThrowingFirstCall({
+            isrGet: async () => buildISRCacheEntry(buildCachedRouteValue("old")),
+            onCall(call, handlerRequest) {
+              if (call !== 1) return;
+              lateRead = new Promise((resolve) => {
+                setImmediate(() => {
+                  try {
+                    resolve(handlerRequest.headers.get("x-secret"));
+                  } catch {
+                    resolve("rejected");
+                  }
+                });
+              });
+            },
+            request,
+          });
+          expect(await (await response).text()).toBe("call-2");
+          expect(state.calls).toBe(2);
+        },
+      );
+
+      expect(await lateRead).toBe("rejected");
+    });
   });
 });
