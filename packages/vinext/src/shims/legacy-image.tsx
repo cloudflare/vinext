@@ -165,8 +165,13 @@ function LegacyImage(props: ImageProps): React.ReactElement {
   }
 
   // For "fixed" and "intrinsic", pass width/height directly
-  const w = typeof width === "string" ? parseInt(width, 10) : width;
-  const h = typeof height === "string" ? parseInt(height, 10) : height;
+  // Like Next.js's legacy component, each side falls back to a static import's
+  // own size. Only the modern Image scales the missing side.
+  const staticImport =
+    typeof srcProp === "object" && "default" in srcProp ? srcProp.default : srcProp;
+  const staticSize = typeof staticImport === "object" ? staticImport : undefined;
+  const w = (typeof width === "string" ? parseInt(width, 10) : width) ?? staticSize?.width;
+  const h = (typeof height === "string" ? parseInt(height, 10) : height) ?? staticSize?.height;
 
   const source = resolveImageSource({ src: srcProp, width: w, height: h });
   const src = source.src;

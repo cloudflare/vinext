@@ -227,10 +227,21 @@ export function resolveImageSource(v: {
 }): { src: string; width?: number; height?: number; blurDataURL?: string } {
   const staticData = typeof v.src === "object" && "default" in v.src ? v.src.default : v.src;
   const src = typeof staticData === "string" ? staticData : staticData.src;
-  const sourceWidth = v.width ?? (typeof staticData === "object" ? staticData.width : undefined);
-  const sourceHeight = v.height ?? (typeof staticData === "object" ? staticData.height : undefined);
-  const imgWidth = typeof sourceWidth === "string" ? Number(sourceWidth) : sourceWidth;
-  const imgHeight = typeof sourceHeight === "string" ? Number(sourceHeight) : sourceHeight;
+  let imgWidth = typeof v.width === "string" ? Number(v.width) : v.width;
+  let imgHeight = typeof v.height === "string" ? Number(v.height) : v.height;
+  if (typeof staticData === "object") {
+    // Like Next.js, one given side scales the other to keep the aspect ratio.
+    // An import whose size could not be read is 0x0 and has no ratio to keep.
+    const hasRatio = staticData.width > 0 && staticData.height > 0;
+    if (hasRatio && imgWidth && !imgHeight) {
+      imgHeight = Math.round(staticData.height * (imgWidth / staticData.width));
+    } else if (hasRatio && imgHeight && !imgWidth) {
+      imgWidth = Math.round(staticData.width * (imgHeight / staticData.height));
+    } else {
+      imgWidth ??= staticData.width;
+      imgHeight ??= staticData.height;
+    }
+  }
   const imgBlurDataURL =
     v.blurDataURL ?? (typeof staticData === "object" ? staticData.blurDataURL : undefined);
   return { src, width: imgWidth, height: imgHeight, blurDataURL: imgBlurDataURL };
