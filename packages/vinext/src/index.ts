@@ -9236,7 +9236,11 @@ export const loadServerActionClient = ${
                 // external rewrite targets. The pipeline's webRequest is
                 // body-less; this override builds a proper request using the
                 // pipeline's current headers (post-middleware) + Node req body.
-                proxyExternal: async (currentRequest: Request, externalUrl: string) => {
+                proxyExternal: async (
+                  currentRequest: Request,
+                  externalUrl: string,
+                  search: string,
+                ) => {
                   // fetch() can't send TRACE; proxyExternalRequest answers
                   // its stand-in with 405.
                   const externalMethod = toFetchRequestMethod(req.method) ?? "GET";
@@ -9253,7 +9257,7 @@ export const loadServerActionClient = ${
                     externalInit.duplex = "half";
                   }
                   const reqWithBody = new Request(new URL(url, requestOrigin), externalInit);
-                  return proxyExternalRequest(reqWithBody, externalUrl);
+                  return proxyExternalRequest(reqWithBody, externalUrl, search);
                 },
                 serveFilesystemRoute: async (
                   requestPathname,
