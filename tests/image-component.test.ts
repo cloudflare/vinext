@@ -246,6 +246,24 @@ describe("Image SSR rendering", () => {
     expect(html).toContain("background-size:cover");
   });
 
+  // Ported from Next.js:
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/next-image-new/app-dir/app-dir-static.test.ts
+  it.each([
+    { kind: "a local", source: { src: "/photo.jpg" } },
+    { kind: "a remote", source: { src: "https://example.com/photo.jpg" } },
+    { kind: "an unoptimized", source: { src: "/photo.jpg", unoptimized: true } },
+  ])("paints a data URL placeholder behind $kind image", ({ source }) => {
+    const placeholder = "data:image/svg+xml;base64,abc123" as const;
+    const imageProps = { alt: "", width: 400, height: 300, placeholder, ...source };
+
+    const html = ReactDOMServer.renderToString(React.createElement(Image, imageProps));
+    expect(html).toContain(`url(${placeholder})`);
+    expect(getImageProps(imageProps).props.style).toMatchObject({
+      backgroundImage: `url(${placeholder})`,
+      backgroundSize: "cover",
+    });
+  });
+
   it("renders with custom loader", () => {
     const loader = ({ src, width, quality }: { src: string; width: number; quality?: number }) =>
       `https://cdn.example.com${src}?w=${width}&q=${quality || 75}`;

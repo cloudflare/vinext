@@ -38,6 +38,7 @@ import {
   isSvgUrl,
   parseImageQuality,
   resolveImageSource,
+  resolvePlaceholder,
   sanitizeBlurDataURL,
   validateRemoteUrl,
   withDeploymentId,
@@ -179,8 +180,8 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
     preload,
     priority,
     quality,
-    placeholder,
-    blurDataURL,
+    placeholder: placeholderProp,
+    blurDataURL: blurDataURLProp,
     loader,
     sizes,
     className,
@@ -246,6 +247,7 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
     onLoadingCompleteRef.current = onLoadingComplete;
   }, [onLoadingComplete]);
 
+  const { placeholder, blurDataURL } = resolvePlaceholder(placeholderProp, blurDataURLProp);
   const {
     src,
     width: imgWidth,
