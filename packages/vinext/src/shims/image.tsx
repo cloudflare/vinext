@@ -17,7 +17,7 @@
  * `getImageProps` from there and this module's Image as a client reference.
  */
 import React, { forwardRef, useEffect, useLayoutEffect, useRef, useState } from "react";
-import * as ReactDOM from "react-dom";
+import ReactDOM, { type PreloadOptions } from "react-dom";
 import { Image as UnpicImage } from "@unpic/react";
 import type {
   ImageLoader,
@@ -126,20 +126,40 @@ function warnFillImageSizes(img: HTMLImageElement, sizesInput: string | undefine
   }
 }
 
+/**
+ * Feature-detect React 19+ via `React.use` on the default export (never as a
+ * named ESM import) so bundlers validating ESM exports can compile `next/image`
+ * against React 18, which does not export `use`.
+ * Ported from Next.js: packages/next/src/client/image-component.tsx
+ * (https://github.com/vercel/next.js/pull/103800)
+ */
+function getDynamicProps(fetchPriority?: string): Record<string, string | undefined> {
+  if (fetchPriority === undefined) return {};
+  if (typeof (React as { use?: unknown }).use === "function") {
+    // In React 19.0.0 or newer, use camelCase to avoid React's
+    // "Invalid DOM property" warning (https://github.com/facebook/react/pull/25927).
+    return { fetchPriority };
+  }
+  // In React 18, use lowercase `fetchpriority` to avoid React's
+  // unrecognized DOM prop warning.
+  return { fetchpriority: fetchPriority };
+}
+
 function preloadImageResource(input: {
   shouldPreload: boolean;
   src: string;
   srcSet?: string;
   sizes?: string;
-  fetchPriority?: ReactDOM.PreloadOptions["fetchPriority"];
+  fetchPriority?: PreloadOptions["fetchPriority"];
 }): void {
   if (!input.shouldPreload) return;
-  if (typeof ReactDOM.preload !== "function") return;
-  ReactDOM.preload(input.src, {
+  const preload = (ReactDOM as { preload?: typeof ReactDOM.preload } | undefined)?.preload;
+  if (typeof preload !== "function") return;
+  preload(input.src, {
     as: "image",
     imageSrcSet: input.srcSet,
     imageSizes: input.sizes,
-    fetchPriority: input.fetchPriority,
+    ...getDynamicProps(input.fetchPriority),
   });
 }
 
@@ -191,6 +211,7 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
     unoptimized: _unoptimized,
     overrideSrc,
     loading,
+    fetchPriority,
     // Deprecated props: Next.js consumes them and applies them to fill images only.
     objectFit,
     objectPosition,
@@ -258,6 +279,7 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
   delete (rest as { srcSet?: string }).srcSet;
   const shouldPreload = preload === true || priority === true;
   const priorityFetchPriority = priority ? "high" : undefined;
+  const resolvedFetchPriority = fetchPriority ?? priorityFetchPriority;
   // data: and blob: sources are served as-is and never lazy by default (Next.js parity).
   const isInlineSrc = isDataOrBlobUrl(src);
   const imageLoading = priority
@@ -386,7 +408,7 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
     preloadImageResource({
       shouldPreload,
       src: renderedSrc,
-      fetchPriority: priorityFetchPriority,
+      fetchPriority: resolvedFetchPriority,
     });
     return (
       <img
@@ -396,7 +418,7 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
         width={fill ? undefined : imgWidth}
         height={fill ? undefined : imgHeight}
         loading={imageLoading}
-        fetchPriority={priorityFetchPriority}
+        {...getDynamicProps(resolvedFetchPriority)}
         decoding="async"
         className={className}
         onLoad={handleLoad}
@@ -417,7 +439,7 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
       shouldPreload,
       src: resolvedSrc,
       sizes,
-      fetchPriority: priorityFetchPriority,
+      fetchPriority: resolvedFetchPriority,
     });
     return (
       <img
@@ -427,6 +449,7 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
         width={fill ? undefined : imgWidth}
         height={fill ? undefined : imgHeight}
         loading={imageLoading}
+        {...getDynamicProps(resolvedFetchPriority)}
         decoding="async"
         sizes={sizes}
         className={className}
@@ -473,7 +496,7 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
         shouldPreload,
         src,
         sizes: imageSizes,
-        fetchPriority: priorityFetchPriority,
+        fetchPriority: resolvedFetchPriority,
       });
       return (
         <img
@@ -485,7 +508,7 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
           // would trigger React's "Received `true` for a non-boolean attribute"
           // warning.
           loading={imageLoading}
-          fetchPriority={priorityFetchPriority}
+          {...getDynamicProps(resolvedFetchPriority)}
           decoding="async"
           sizes={imageSizes}
           className={className}
@@ -509,7 +532,7 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
         shouldPreload,
         src,
         sizes,
-        fetchPriority: priorityFetchPriority,
+        fetchPriority: resolvedFetchPriority,
       });
       return (
         <UnpicImage
@@ -525,8 +548,8 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
           // Same translation as above — never pass `priority` to the DOM.
           loading={imageLoading}
           // A caller's `fetchPriority` wins, as it does in the other branches
-          // (where `rest` is spread after it) and in Next.js.
-          fetchPriority={rest.fetchPriority ?? priorityFetchPriority}
+          // and in Next.js.
+          {...getDynamicProps(resolvedFetchPriority)}
           sizes={sizes}
           className={className}
           data-nimg="1"
@@ -606,7 +629,7 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
     src: optimizedSrc,
     srcSet,
     sizes: imageSizes,
-    fetchPriority: priorityFetchPriority,
+    fetchPriority: resolvedFetchPriority,
   });
 
   // For local images, render a standard <img> tag with srcSet and blur support.
@@ -618,7 +641,7 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
       width={fill ? undefined : imgWidth}
       height={fill ? undefined : imgHeight}
       loading={imageLoading}
-      fetchPriority={priorityFetchPriority}
+      {...getDynamicProps(resolvedFetchPriority)}
       decoding="async"
       className={className}
       onLoad={handleLoad}
