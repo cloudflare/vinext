@@ -55,7 +55,10 @@ import {
 import { createValidFileMatcher } from "../packages/vinext/src/routing/file-matcher.js";
 import { hashRoutePatternParts } from "../packages/vinext/src/routing/hashed-route-patterns.js";
 import { matchOptimisticRouteManifestRoute } from "../packages/vinext/src/server/app-optimistic-routing.js";
-import type { AppRoute } from "../packages/vinext/src/routing/app-router.js";
+import {
+  appRouteHasMainTreeLoadingBoundary,
+  type AppRoute,
+} from "../packages/vinext/src/routing/app-router.js";
 import type { MetadataFileRoute } from "../packages/vinext/src/server/metadata-routes.js";
 import { createPagesDevHydrationScript } from "../packages/vinext/src/server/pages-dev-hydration.js";
 import {
@@ -536,6 +539,34 @@ describe("App Router generated manifest construction", () => {
     } satisfies AppRoute;
 
     expect(toLinkPrefetchRoute(route).canPrefetchLoadingShell).toBe(false);
+  });
+
+  it("does not advertise the shared root loading boundary for the root page", () => {
+    // For `/`, app/loading is also the route's own loadingPath, but it sits at
+    // tree position 0 like it does for every other route.
+    const route = {
+      ...minimalAppRoutes[0],
+      pattern: "/",
+      patternParts: [],
+      routeSegments: [],
+      loadingPath: "/tmp/test/app/loading.tsx",
+      loadingPaths: ["/tmp/test/app/loading.tsx"],
+      loadingTreePositions: [0],
+    } satisfies AppRoute;
+
+    expect(toLinkPrefetchRoute(route).canPrefetchLoadingShell).toBe(false);
+    expect(appRouteHasMainTreeLoadingBoundary(route)).toBe(false);
+    expect(
+      appRouteHasMainTreeLoadingBoundary({
+        ...route,
+        pattern: "/nested",
+        patternParts: ["nested"],
+        routeSegments: ["nested"],
+        loadingPath: "/tmp/test/app/nested/loading.tsx",
+        loadingPaths: ["/tmp/test/app/loading.tsx", "/tmp/test/app/nested/loading.tsx"],
+        loadingTreePositions: [0, 1],
+      }),
+    ).toBe(true);
   });
 
   it("advertises a parallel slot root loading boundary because it is not shared", () => {
