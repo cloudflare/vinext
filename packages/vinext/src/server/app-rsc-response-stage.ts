@@ -183,6 +183,7 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
     ? new Headers(rawRequest.headers)
     : filterInternalHeaders(rawRequest.headers);
   filteredHeaders.delete(VINEXT_REVALIDATE_HOST_HEADER);
+  if (props.nextDataHeader === true) filteredHeaders.set("x-nextjs-data", "1");
   const request = cloneRequestWithHeaders(rawRequest, filteredHeaders);
   if (props.kind === "hybrid-pages") {
     try {
@@ -427,14 +428,18 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
             buildPageCacheTags(props.cleanPathname, [], [...route.routeSegments], "route"),
           );
           const userlandRequest = requestWithoutRscCacheBustingSearchParam(request);
-          const routeHandlerRequest = isEdgeRouteHandler(route.routeHandler)
-            ? userlandRequest
-            : request;
+          const routeHandlerRuntime = isEdgeRouteHandler(route.routeHandler) ? "edge" : "node";
+          const routeHandlerRequest = routeHandlerRuntime === "edge" ? userlandRequest : request;
           const routeHandlerUrl = new URL(routeHandlerRequest.url);
-          const internalRscValues = isEdgeRouteHandler(route.routeHandler)
-            ? []
-            : routeHandlerUrl.searchParams.getAll(VINEXT_RSC_CACHE_BUSTING_SEARCH_PARAM);
+          const internalRscValues =
+            routeHandlerRuntime === "edge"
+              ? []
+              : routeHandlerUrl.searchParams.getAll(VINEXT_RSC_CACHE_BUSTING_SEARCH_PARAM);
           routeHandlerUrl.search = searchParams.toString();
+          // A Node handler that answers a Pages data request sees its data URL.
+          if (props.pagesDataPathname !== undefined && routeHandlerRuntime === "node") {
+            routeHandlerUrl.pathname = props.pagesDataPathname;
+          }
           for (const internalRscValue of internalRscValues) {
             routeHandlerUrl.searchParams.append(
               VINEXT_RSC_CACHE_BUSTING_SEARCH_PARAM,

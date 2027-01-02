@@ -60,6 +60,7 @@ import { mergeMiddlewareResponseHeaders } from "../packages/vinext/src/server/mi
 import { CloudflareCdnCacheAdapter } from "../packages/cloudflare/src/cache/cdn-adapter.runtime.js";
 import { sealForwardedMiddlewareContext } from "../packages/vinext/src/server/forwarded-middleware-context.js";
 import { NextResponse, type NextRequest } from "../packages/vinext/src/shims/server.js";
+import { buildRequestHeadersFromMiddlewareResponse } from "../packages/vinext/src/utils/middleware-request-headers.js";
 import { hashMountedLayoutIdentity } from "../packages/vinext/src/server/app-mounted-layouts.js";
 import {
   handleMetadataRouteRequest,
@@ -16880,6 +16881,423 @@ describe("createAppRscHandler", () => {
     expect(response.headers.get("content-type")).toContain("application/json");
     expect(response.headers.get("x-nextjs-matched-path")).toBe("/missing");
     expect(await response.text()).toBe("{}");
+  });
+
+  // Probed on Next.js 16.2.7 (`next build --webpack` and Turbopack, `next
+  // start`): with a passthrough middleware, `GET /_next/data/<id>/foo.json`
+  // whose path only `app/[slug]/page.js` matches answers 200 with the App
+  // page rendered (text/html) and `x-nextjs-matched-path: /[slug]`, as
+  // resolve-routes.ts matches the normalized data path against the App route.
+  // Without middleware the data path is never normalized, so it answers 404.
+  it.each([
+    { dynamic: true, withMiddleware: true, status: 200, rendersAppPage: true },
+    { dynamic: true, withMiddleware: false, status: 404, rendersAppPage: false },
+    // The same with a static `app/posts/hello/page.js`: 200, the page, and
+    // `x-nextjs-matched-path: /posts/hello`.
+    { dynamic: false, withMiddleware: true, status: 200, rendersAppPage: true },
+  ])(
+    "answers a Pages data request for a path only an App route matches like Next.js (dynamic: $dynamic, middleware: $withMiddleware)",
+    async ({ dynamic, withMiddleware, status, rendersAppPage }) => {
+      const route = dynamic
+        ? createPageRoute({
+            isDynamic: true,
+            params: ["slug"],
+            pattern: "/posts/:slug",
+            routeSegments: ["posts", "[slug]"],
+          })
+        : createPageRoute({ pattern: "/posts/hello", routeSegments: ["posts", "hello"] });
+      const dispatchMatchedPage = vi.fn(
+        async () => new Response("<p>app page</p>", { headers: { "content-type": "text/html" } }),
+      );
+      const handler = createHandler({
+        configHeaders: [],
+        dispatchMatchedPage,
+        matchRoute: (pathname) =>
+          pathname.startsWith("/posts/") ? { params: { slug: pathname.slice(7) }, route } : null,
+        ...(withMiddleware
+          ? {
+              middlewareModule: {
+                default: () => new Response(null, { headers: { "x-middleware-next": "1" } }),
+              },
+            }
+          : {}),
+        renderPagesFallback: async () => null,
+      });
+
+      const response = await handler(
+        new Request("https://example.test/docs/_next/data/build-id/posts/hello.json", {
+          headers: { "x-nextjs-data": "1" },
+        }),
+        null,
+      );
+
+      const body = await response.text();
+      expect({
+        status: response.status,
+        rendersAppPage: dispatchMatchedPage.mock.calls.length > 0,
+        matchedPath: withMiddleware ? response.headers.get("x-nextjs-matched-path") : null,
+        body: rendersAppPage ? body : undefined,
+      }).toEqual({
+        status,
+        rendersAppPage,
+        matchedPath: withMiddleware ? (dynamic ? "/posts/[slug]" : "/posts/hello") : null,
+        body: rendersAppPage ? "<p>app page</p>" : undefined,
+      });
+    },
+  );
+
+  // With i18n, resolve-routes.ts `middleware_next_data` adds the default
+  // locale to a data path that has none, and App routes match the literal
+  // path, so `/posts/[slug]` owns `/_next/data/<id>/posts/hello.json` no more
+  // than it owns `/en/posts/hello` (test/e2e/app-dir/i18n-hybrid): the data
+  // request is a miss, named by its normalized path.
+  it("answers an unprefixed Pages data request an App route owns only without the locale with 404 under i18n", async () => {
+    const route = createPageRoute({
+      isDynamic: true,
+      params: ["slug"],
+      pattern: "/posts/:slug",
+      routeSegments: ["posts", "[slug]"],
+    });
+    const dispatchMatchedPage = vi.fn(async () => new Response("<p>app page</p>"));
+    const handler = createHandler({
+      configHeaders: [],
+      dispatchMatchedPage,
+      i18nConfig: { defaultLocale: "en", locales: ["en", "fr"] },
+      matchRoute: (pathname) => {
+        const slug = /^\/posts\/([^/]+)$/.exec(pathname)?.[1];
+        return slug ? { params: { slug }, route } : null;
+      },
+      middlewareModule: {
+        default: () => new Response(null, { headers: { "x-middleware-next": "1" } }),
+      },
+      renderPagesFallback: async () => null,
+    });
+
+    const response = await handler(
+      new Request("https://example.test/docs/_next/data/build-id/posts/hello.json", {
+        headers: { "x-nextjs-data": "1" },
+      }),
+      null,
+    );
+
+    expect(response.status).toBe(404);
+    expect(dispatchMatchedPage).not.toHaveBeenCalled();
+    expect(response.headers.get("x-nextjs-matched-path")).toBe("/en/posts/hello");
+    expect(await response.text()).toBe("{}");
+  });
+
+  // resolve-routes.ts adds the default locale in `middleware_next_data`,
+  // before its filesystem check, so a static `app/posts/hello` does not own
+  // the unprefixed data path (`/en/posts/hello`), and a dynamic Pages route
+  // such as `pages/[...slug]`, which matches the locale-normalized pathname,
+  // answers it.
+  it("lets a dynamic Pages route answer an unprefixed i18n data path a static App route owns only without the locale", async () => {
+    const route = createPageRoute({ pattern: "/posts/hello", routeSegments: ["posts", "hello"] });
+    const dispatchMatchedPage = vi.fn(async () => new Response("<p>app page</p>"));
+    const renderPagesFallback = vi.fn(async ({ matchKind }) =>
+      matchKind === "dynamic" ? new Response('{"pageProps":{}}') : null,
+    );
+    const handler = createHandler({
+      configHeaders: [],
+      dispatchMatchedPage,
+      i18nConfig: { defaultLocale: "en", locales: ["en", "fr"] },
+      matchRoute: (pathname) => (pathname === "/posts/hello" ? { params: {}, route } : null),
+      middlewareModule: {
+        default: () => new Response(null, { headers: { "x-middleware-next": "1" } }),
+      },
+      renderPagesFallback,
+    });
+
+    const response = await handler(
+      new Request("https://example.test/docs/_next/data/build-id/posts/hello.json", {
+        headers: { "x-nextjs-data": "1" },
+      }),
+      null,
+    );
+
+    expect(dispatchMatchedPage).not.toHaveBeenCalled();
+    expect(renderPagesFallback).toHaveBeenCalledWith(
+      expect.objectContaining({ appRouteMatch: null, matchKind: "dynamic" }),
+    );
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe('{"pageProps":{}}');
+  });
+
+  // An App route with its own locale segment owns a locale-prefixed data
+  // path, and route-module.ts `prepare()` puts the request's locale before its
+  // page name. An unprefixed data path gets the default locale from
+  // resolve-routes.ts `middleware_next_data`, and the dynamic-route scan then
+  // matches App routes against that literal pathname (canary 16.6.0: 200, the
+  // App page, `x-nextjs-matched-path: /en/[lang]/posts/[slug]`).
+  it.each([
+    { dataPath: "fr/posts/hello", lang: "fr" },
+    { dataPath: "posts/hello", lang: "en" },
+  ])(
+    "names the locale of a Pages data request an App route answers under i18n ($dataPath)",
+    async ({ dataPath, lang }) => {
+      const route = createPageRoute({
+        isDynamic: true,
+        params: ["lang", "slug"],
+        pattern: "/:lang/posts/:slug",
+        routeSegments: ["[lang]", "posts", "[slug]"],
+      });
+      const dispatchMatchedPage = vi.fn(async () => new Response("<p>app page</p>"));
+      const handler = createHandler({
+        configHeaders: [],
+        dispatchMatchedPage,
+        i18nConfig: { defaultLocale: "en", locales: ["en", "fr"] },
+        matchRoute: (pathname) => {
+          const found = /^\/([^/]+)\/posts\/([^/]+)$/.exec(pathname);
+          return found ? { params: { lang: found[1], slug: found[2] }, route } : null;
+        },
+        middlewareModule: {
+          default: () => new Response(null, { headers: { "x-middleware-next": "1" } }),
+        },
+        renderPagesFallback: async () => null,
+      });
+
+      const response = await handler(
+        new Request(`https://example.test/docs/_next/data/build-id/${dataPath}.json`, {
+          headers: { "x-nextjs-data": "1" },
+        }),
+        null,
+      );
+
+      expect(response.status).toBe(200);
+      expect(dispatchMatchedPage).toHaveBeenCalledOnce();
+      expect(dispatchMatchedPage).toHaveBeenCalledWith(
+        expect.objectContaining({
+          cleanPathname: `/${lang}/posts/hello`,
+          params: expect.objectContaining({ lang, slug: "hello" }),
+          route,
+        }),
+      );
+      expect(response.headers.get("x-nextjs-matched-path")).toBe(`/${lang}/[lang]/posts/[slug]`);
+      expect(await response.text()).toBe("<p>app page</p>");
+    },
+  );
+
+  // resolve-routes.ts normalizes the data path when the app has middleware,
+  // even for a request that skips it, such as an on-demand revalidation.
+  it("renders the App route for a Pages data revalidation that skips middleware", async () => {
+    const middleware = vi.fn(() => new Response(null, { headers: { "x-middleware-next": "1" } }));
+    const route = createPageRoute({ pattern: "/posts/hello", routeSegments: ["posts", "hello"] });
+    const dispatchMatchedPage = vi.fn(async () => new Response("<p>app page</p>"));
+    const handler = createHandler({
+      configHeaders: [],
+      dispatchMatchedPage,
+      matchRoute: (pathname) => (pathname === "/posts/hello" ? { params: {}, route } : null),
+      middlewareModule: { default: middleware },
+      renderPagesFallback: async () => null,
+    });
+
+    const response = await handler(
+      new Request("https://example.test/docs/_next/data/build-id/posts/hello.json", {
+        headers: { [PRERENDER_REVALIDATE_HEADER]: getRevalidateSecret(), "x-nextjs-data": "1" },
+      }),
+      null,
+    );
+
+    expect(middleware).not.toHaveBeenCalled();
+    expect(dispatchMatchedPage).toHaveBeenCalledOnce();
+    expect(response.headers.get("x-nextjs-matched-path")).toBe("/posts/hello");
+    expect(await response.text()).toBe("<p>app page</p>");
+  });
+
+  // app-route.ts prepares its route module too, so a Route Handler that owns
+  // the page path answers. Its Workers upgrade keeps immutable headers past
+  // finalization, so the header goes on a copy that keeps its webSocket.
+  it("names a Route Handler that answers a Pages data request with a Workers upgrade", async () => {
+    const OriginalResponse = Response;
+    const webSocket = {} as WebSocket;
+    class WorkersResponse extends OriginalResponse {
+      readonly webSocket: WebSocket | null;
+      readonly #workersStatus: number;
+
+      constructor(body?: BodyInit | null, init?: ResponseInit & { webSocket?: WebSocket | null }) {
+        const status = init?.status ?? 200;
+        super(body, { ...init, status: status === 101 ? 200 : status });
+        this.#workersStatus = status;
+        this.webSocket = init?.webSocket ?? null;
+      }
+
+      override get status(): number {
+        return this.#workersStatus;
+      }
+    }
+    vi.stubGlobal("Response", WorkersResponse);
+    try {
+      const upgrade = new WorkersResponse(null, { status: 101, webSocket });
+      vi.spyOn(upgrade.headers, "set").mockImplementation(() => {
+        throw new TypeError("Cannot modify immutable headers");
+      });
+      const route = createPageRoute({
+        page: null,
+        pattern: "/posts/:slug",
+        isDynamic: true,
+        params: ["slug"],
+        routeHandler: { GET: () => upgrade },
+        routeSegments: ["posts", "[slug]"],
+      });
+      const dispatchMatchedRouteHandler = vi.fn(async () => upgrade);
+      const handler = createHandler({
+        configHeaders: [],
+        dispatchMatchedRouteHandler,
+        matchRoute: (pathname) =>
+          pathname.startsWith("/posts/") ? { params: { slug: pathname.slice(7) }, route } : null,
+        middlewareModule: {
+          default: () => new Response(null, { headers: { "x-middleware-next": "1" } }),
+        },
+        renderPagesFallback: async () => null,
+      });
+
+      const response = (await handler(
+        new Request("https://example.test/docs/_next/data/build-id/posts/hello.json", {
+          headers: { "x-nextjs-data": "1" },
+        }),
+        null,
+      )) as WorkersResponse;
+
+      expect(dispatchMatchedRouteHandler).toHaveBeenCalledOnce();
+      expect(response.status).toBe(101);
+      expect(response.webSocket).toBe(webSocket);
+      expect(response.headers.get("x-nextjs-matched-path")).toBe("/posts/[slug]");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  // Probed on Next.js 16.2.7 (`next build --webpack` and Turbopack, `next
+  // start`) with a passthrough middleware: `GET /_next/data/<id>/posts/hello.json?q=1`
+  // that only `app/posts/[slug]/route.js` matches hands the Node handler the
+  // raw data URL as request.url, and `x-nextjs-data: 1` even when the client
+  // sent none. An edge handler (webpack) sees the normalized page URL, with the
+  // same header. resolve-routes.ts sets the header before middleware runs, so
+  // middleware sees it and its request-header override keeps or removes it.
+  it.each(
+    (["single-stage", "response-stage"] as const).flatMap((mode) =>
+      (["nodejs", "edge"] as const).flatMap((runtime) =>
+        (["none", "copy", "delete"] as const).map((override) => ({ mode, runtime, override })),
+      ),
+    ),
+  )(
+    "hands a Route Handler a Pages data request as Next.js does ($mode, $runtime, override: $override)",
+    async ({ mode, runtime, override }) => {
+      const route = createPageRoute({
+        __loadPage: undefined,
+        page: null,
+        pattern: "/posts/:slug",
+        isDynamic: true,
+        params: ["slug"],
+        routeHandler: { GET: () => new Response("route"), runtime },
+        routeSegments: ["posts", "[slug]"],
+      });
+      const seen: Array<{ url: string; data: string | null; middlewareData: string | null }> = [];
+      let middlewareData: string | null = null;
+      const options = {
+        configHeaders: [],
+        // Applies middleware's request-header override as the generated entry's
+        // dispatchAppRouteHandler does.
+        dispatchMatchedRouteHandler: async ({
+          middlewareContext,
+          request,
+        }: {
+          middlewareContext: { requestHeaders?: Headers | null };
+          request: Request;
+        }) => {
+          const headers =
+            (middlewareContext.requestHeaders &&
+              buildRequestHeadersFromMiddlewareResponse(
+                request.headers,
+                middlewareContext.requestHeaders,
+              )) ||
+            request.headers;
+          seen.push({ url: request.url, data: headers.get("x-nextjs-data"), middlewareData });
+          return new Response("route");
+        },
+        matchRoute: (pathname: string) =>
+          pathname.startsWith("/posts/") ? { params: { slug: pathname.slice(7) }, route } : null,
+        middlewareModule: {
+          default: (request: Request) => {
+            middlewareData = request.headers.get("x-nextjs-data");
+            if (override === "none") return NextResponse.next();
+            const headers = new Headers(request.headers);
+            if (override === "delete") headers.delete("x-nextjs-data");
+            return NextResponse.next({ request: { headers } });
+          },
+        },
+        renderPagesFallback: async () => null,
+      } satisfies Partial<TestHandlerOptions>;
+      const handler = createHandler(options);
+      const responseStageHandler = createHandler(options);
+      const dispatchResponseStage: DispatchAppWorkerResponseStage = (
+        request,
+        props,
+        stageOptions,
+      ) => responseStageHandler.handleResponseStage(request, null, props, stageOptions);
+
+      const response = await handler(
+        // An override that lists no header at all is ignored, in Next.js too.
+        new Request("https://example.test/docs/_next/data/build-id/posts/hello.json?q=1", {
+          headers: { "x-client": "1" },
+        }),
+        null,
+        false,
+        mode === "response-stage" ? dispatchResponseStage : undefined,
+      );
+
+      expect(response.status).toBe(200);
+      expect(await response.text()).toBe("route");
+      expect(response.headers.get("x-nextjs-matched-path")).toBe("/posts/[slug]");
+      expect(seen).toEqual([
+        {
+          url:
+            runtime === "edge"
+              ? "https://example.test/docs/posts/hello?q=1"
+              : "https://example.test/docs/_next/data/build-id/posts/hello.json?q=1",
+          data: override === "delete" ? null : "1",
+          middlewareData: "1",
+        },
+      ]);
+    },
+  );
+
+  // route-module.ts names the route it prepared: in draft mode, the raw-matched
+  // dynamic route that renders an encoded path instead of its static page.
+  it("names the route draft mode renders for a Pages data request", async () => {
+    const staticRoute = createPageRoute();
+    const dynamicRoute = createPageRoute({
+      isDynamic: true,
+      params: ["slug"],
+      pattern: "/:slug",
+    });
+    const dispatchMatchedPage = vi.fn(async () => new Response("<p>app page</p>"));
+    const handler = createHandler({
+      configHeaders: [],
+      dispatchMatchedPage,
+      matchRoute: (pathname: string) =>
+        pathname === "/café" ? { params: {}, route: staticRoute } : null,
+      matchRequestRoute: (pathname: string) =>
+        pathname === "/caf%c3%a9" ? { params: {}, route: staticRoute } : null,
+      matchRawRequestRoute: (pathname: string) =>
+        pathname === "/caf%c3%a9" ? { params: { slug: "caf%c3%a9" }, route: dynamicRoute } : null,
+      middlewareModule: {
+        default: () => new Response(null, { headers: { "x-middleware-next": "1" } }),
+      },
+      renderPagesFallback: async () => null,
+    });
+
+    const response = await handler(
+      new Request("https://example.test/docs/_next/data/build-id/caf%c3%a9.json", {
+        headers: { Cookie: "__prerender_bypass=test-draft-secret", "x-nextjs-data": "1" },
+      }),
+      null,
+    );
+
+    expect(dispatchMatchedPage).toHaveBeenCalledWith(
+      expect.objectContaining({ route: dynamicRoute }),
+    );
+    expect(response.headers.get("x-nextjs-matched-path")).toBe("/[slug]");
   });
 
   it("does not normalize hybrid Pages data requests outside basePath", async () => {
