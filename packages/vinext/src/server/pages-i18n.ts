@@ -65,6 +65,38 @@ export function isLocaleRedirect(response: Response): boolean {
   return LOCALE_REDIRECT in response;
 }
 
+/** The marked 307 a locale-detection redirect answers with. */
+export function createLocaleRedirectResponse(location: string): Response {
+  return markLocaleRedirect(new Response(null, { status: 307, headers: { Location: location } }));
+}
+
+/**
+ * The locale-detection redirect the Pages page handler would answer a render
+ * of `url` for `request` with, or `null`. Next.js runs this check on every
+ * request before any page or response cache (router-server.ts,
+ * `getLocaleRedirect`), so a request stage calls this before it dispatches a
+ * page render to a response stage whose shared cache could answer without
+ * running the page handler. The inputs match the page handler's own call.
+ */
+export function resolvePagesLocaleRedirect(
+  url: string,
+  request: Request,
+  i18nConfig: NextI18nConfig | null | undefined,
+  basePath = "",
+  trailingSlash = false,
+): Response | null {
+  if (!i18nConfig || i18nConfig.localeDetection === false) return null;
+  const { redirectUrl } = resolvePagesI18nRequest(
+    url,
+    i18nConfig,
+    request.headers,
+    new URL(request.url).hostname,
+    basePath,
+    trailingSlash,
+  );
+  return redirectUrl ? createLocaleRedirectResponse(redirectUrl) : null;
+}
+
 /**
  * Return the configured locale that the first pathname segment names, compared
  * case-insensitively (`/EN/about` -> `"en"`), or `undefined` when there is none.

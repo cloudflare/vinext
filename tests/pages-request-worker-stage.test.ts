@@ -981,6 +981,47 @@ describe("Pages Worker request stage", () => {
     expect(local.headers.get("X-Vinext-Cache")).toBeNull();
   });
 
+  // Next.js answers the locale-detection redirect on every request, before any
+  // page or response cache (router-server.ts, `getLocaleRedirect`). A shared
+  // response stage that stored `/` answers without running the page handler,
+  // so the request stage must not leave the redirect to it.
+  it("answers the locale-detection redirect for / before the shared response stage", async () => {
+    const dispatch = vi.fn<DispatchWorkerResponseStage>(
+      async () => new Response("stored default-locale page"),
+    );
+
+    const localeHints: Record<string, string>[] = [
+      { "accept-language": "fr" },
+      { cookie: "NEXT_LOCALE=fr" },
+    ];
+    for (const headers of localeHints) {
+      const response = await handleRequestStage(
+        new Request("https://example.com/", { headers }),
+        undefined,
+        undefined,
+        dispatch,
+      );
+      expect(response.status).toBe(307);
+      expect(response.headers.get("Location")).toBe("/fr");
+      expect(response.headers.get("X-Vinext-Cache")).toBe("BYPASS");
+    }
+    expect(dispatch).not.toHaveBeenCalled();
+
+    // A request with no locale hint still reaches the shared response stage.
+    const plain = await handleRequestStage(
+      new Request("https://example.com/"),
+      undefined,
+      undefined,
+      dispatch,
+    );
+    await expect(plain.text()).resolves.toBe("stored default-locale page");
+    expect(dispatch).toHaveBeenCalledExactlyOnceWith(
+      expect.any(Request),
+      expect.objectContaining({ kind: "pages-page", resolvedUrl: "/" }),
+      { cache: "shared" },
+    );
+  });
+
   // Issue #4705: each phase's external rewrite proxies in the request stage.
   it.each(["beforeFiles", "afterFiles", "fallback"] as const)(
     "labels a next.config %s external rewrite BYPASS",

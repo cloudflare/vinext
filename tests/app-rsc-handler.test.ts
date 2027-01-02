@@ -4593,6 +4593,77 @@ describe("createAppRscHandler", () => {
     },
   );
 
+  // Next.js runs `getLocaleRedirect` on every request, before any page or
+  // response cache (router-server.ts). A shared hybrid Pages response stage
+  // could answer `/` from its cache without running the page handler, so the
+  // request stage answers the redirect without dispatching.
+  it("answers the hybrid Pages locale redirect for / in the request stage without dispatching", async () => {
+    const index = { route: { isDynamic: false, pattern: "/", dataKind: "static" as const } };
+    const pagesEntry: PagesEntry = {
+      matchPageRoute: () => index,
+      renderPage: () => new Response("pages-handler"),
+      vinextConfig: { i18n: { locales: ["en", "fr", "es"], defaultLocale: "en" } },
+    };
+    const handler = createHandler({
+      basePath: "",
+      configHeaders: [],
+      matchRequestRoute: () => null,
+      matchRoute: () => null,
+      renderPagesFallback: (fallbackOptions) =>
+        renderPagesBridge(fallbackOptions, {
+          buildRequestHeaders: () => null,
+          applyRouteHandlerMiddlewareContext: (response: Response) => response,
+          getDraftModeCookieHeader: () => null,
+          loadPagesEntry: () => {
+            const dispatch = fallbackOptions.dispatchPagesResponseStage;
+            if (!dispatch) return pagesEntry;
+            // The generated request-stage entry dispatches page renders.
+            return {
+              ...pagesEntry,
+              renderPage: (stageRequest) => dispatch(stageRequest, "page", "static"),
+            };
+          },
+        }),
+    });
+    const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>(async () =>
+      Promise.resolve(new Response("en index", { headers: { "x-vinext-cache": "HIT" } })),
+    );
+
+    const hinted: Array<[Record<string, string>, string]> = [
+      [{ "Accept-Language": "fr" }, "/fr"],
+      [{ Cookie: "NEXT_LOCALE=es" }, "/es"],
+      [{ "Accept-Language": "es-ES,es;q=0.9" }, "/es"],
+    ];
+    for (const [headers, location] of hinted) {
+      const response = await handler(
+        new Request("https://example.test/", { headers }),
+        null,
+        false,
+        dispatchResponseStage,
+      );
+      expect({
+        headers,
+        status: response.status,
+        location: response.headers.get("location"),
+        cache: response.headers.get("x-vinext-cache"),
+      }).toEqual({ headers, status: 307, location, cache: "BYPASS" });
+    }
+    expect(dispatchResponseStage).not.toHaveBeenCalled();
+
+    // Without a hint, `/` is still rendered and stored by the shared stage.
+    const response = await handler(
+      new Request("https://example.test/"),
+      null,
+      false,
+      dispatchResponseStage,
+    );
+    expect(response.status).toBe(200);
+    await expect(response.text()).resolves.toBe("en index");
+    expect(dispatchResponseStage).toHaveBeenCalledOnce();
+    expect(dispatchResponseStage.mock.calls[0]?.[1]).toMatchObject({ kind: "hybrid-pages" });
+    expect(dispatchResponseStage.mock.calls[0]?.[2]).toEqual({ cache: "shared" });
+  });
+
   it("retains shared Pages storage policy when outer config makes the browser response private", async () => {
     const adapter: CdnCacheAdapter = {
       ownsBackgroundRevalidation: false,

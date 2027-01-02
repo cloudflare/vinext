@@ -18,7 +18,11 @@ import { mergeRouteParamsIntoQuery, parseQueryString as parseQuery } from "../ut
 import { patternToNextFormat } from "../routing/route-validation.js";
 import { normalizePathnameForRouteMatch } from "../routing/utils.js";
 import { matchRouteWithTrieRawPathnameExcluding } from "../routing/route-matching.js";
-import { extractLocaleFromUrl, markLocaleRedirect, resolvePagesI18nRequest } from "./pages-i18n.js";
+import {
+  createLocaleRedirectResponse,
+  extractLocaleFromUrl,
+  resolvePagesI18nRequest,
+} from "./pages-i18n.js";
 import { createPagesReqRes } from "./pages-node-compat.js";
 import {
   appendPagesPreviewClearCookies,
@@ -745,9 +749,7 @@ export function createPagesPageHandler(
     const pageIsrCacheKey = isrCacheKeyForRequest(i18nCacheVariant);
 
     if (localeInfo.redirectUrl) {
-      return markLocaleRedirect(
-        new Response(null, { status: 307, headers: { Location: localeInfo.redirectUrl } }),
-      );
+      return createLocaleRedirectResponse(localeInfo.redirectUrl);
     }
 
     const noFallbackRoutes = options?.noFallbackRoutes?.length

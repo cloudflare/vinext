@@ -3163,8 +3163,14 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         notFoundRender === "plain-text"
           ? withUnmatchedRouteCacheControl(renderedResponse)
           : renderedResponse;
+      // With a response stage, a locale redirect was answered by the bridge
+      // before dispatch, so the shared cache never saw this request.
       return dispatchPagesResponseStage
-        ? markAppRscResponseConfigHeadersApplied(pagesResponse)
+        ? markAppRscResponseConfigHeadersApplied(
+            isLocaleRedirect(response)
+              ? withRequestStageBypassCacheState(pagesResponse)
+              : pagesResponse,
+          )
         : isLocaleRedirect(response)
           ? pagesResponse
           : markAppRscApplicationResponse(pagesResponse);

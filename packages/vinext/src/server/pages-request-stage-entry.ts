@@ -59,6 +59,7 @@ import { runWithExecutionContext, type ExecutionContextLike } from "vinext/shims
 import { normalizePathnameForRouteMatchStrict } from "../routing/utils.js";
 import {
   normalizeDefaultLocalePathname,
+  resolvePagesLocaleRedirect,
   shouldRestoreLocaleRootTrailingSlash,
 } from "./pages-i18n.js";
 import { requestContextFromRequest } from "../config/request-context.js";
@@ -607,6 +608,9 @@ async function handleRequestImpl(
     // Whether middleware answered the request itself, by a redirect, its own
     // response or an external rewrite.
     let middlewareAnswered = false;
+    // Whether this stage answered a page render with the locale-detection
+    // redirect, before a shared response stage could answer from its cache.
+    let localeRedirectAnswered = false;
 
     const deps: PagesPipelineDeps = {
       assetPrefix: vinextConfig?.assetPrefix,
@@ -657,6 +661,22 @@ async function handleRequestImpl(
             }
           : null,
       renderPage: (req, resolvedUrl, options, stagedHeaders) => {
+        // Next.js answers the locale-detection redirect before any page or
+        // response cache (router-server.ts, `getLocaleRedirect`). The page
+        // handler checks it too, but a shared response stage can answer `/`
+        // from its cache without running the handler, so check it here with
+        // the same inputs the handler would see.
+        const localeRedirect = resolvePagesLocaleRedirect(
+          resolvedUrl,
+          req,
+          i18nConfig,
+          basePath,
+          trailingSlash,
+        );
+        if (localeRedirect) {
+          localeRedirectAnswered = true;
+          return Promise.resolve(localeRedirect);
+        }
         // A page that may reject the path is speculative too: the route that
         // answers once routing resumes still needs the request body.
         if (
@@ -1086,13 +1106,16 @@ async function handleRequestImpl(
       if (sharedResponseHeaders && sharedOuterPolicyHeaders && !result.cacheControlFinal) {
         reconcileCdnResponseHeadersAfterOuterPolicy(response.headers, sharedOuterPolicyHeaders);
       }
-      // Middleware or a next.config redirect or external rewrite answered in
-      // this uncached request stage, so a staged response stage and its
-      // shared cache never see this request. A fallback external rewrite
-      // answers after the response stage rendered a miss, and replaces it.
+      // Middleware, a next.config redirect or external rewrite, or the
+      // locale-detection redirect answered in this uncached request stage, so
+      // a staged response stage and its shared cache never see this request.
+      // A fallback external rewrite answers after the response stage rendered
+      // a miss, and replaces it.
       if (
         !forceCacheBypass &&
-        ((middlewareAnswered && !responseStageDispatched) || result.configAnswered)
+        ((middlewareAnswered && !responseStageDispatched) ||
+          result.configAnswered ||
+          localeRedirectAnswered)
       ) {
         response = withRequestStageBypassCacheState(response);
       }
