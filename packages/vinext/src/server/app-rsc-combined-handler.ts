@@ -8,6 +8,15 @@ import {
 } from "./app-rsc-handler.js";
 import type { AppWorkerResponseStageProps } from "./app-worker-stages.js";
 import type { VinextResponseStageDispatchOptions } from "./multi-stage.js";
+import {
+  DEFAULT_DEVICE_SIZES,
+  DEFAULT_IMAGE_SIZES,
+  readImageOptimizationSignal,
+} from "./image-optimization.js";
+import {
+  serveImageSignalOnNodeHost,
+  type NodeImageSignalOptions,
+} from "./node-image-signal-host.js";
 import { resolveSrvxMiddlewareOrigin } from "./srvx-middleware-origin.js";
 import { serveStaticFileSignalOnNodeHost } from "./static-file-signal.js";
 import { createWorkerRevalidationContext } from "./worker-revalidation-context.js";
@@ -31,8 +40,9 @@ export function createAppRscHandler<TRoute extends AppRscHandlerRoute>(
   // from the client Host header. Give Pages `res.revalidate()` an in-process
   // dispatcher there so the revalidation credential never leaves the process,
   // and run middleware against the server's own origin. Those handlers write
-  // the response as is, so a public file a rewrite reaches is served through
-  // the host Vite attached to the Node request.
+  // the response as is, so a public file a rewrite reaches, and the image
+  // endpoint's image, are served through the hosts Vite attached to the Node
+  // request.
   const appRscHandler: AppRscRequestHandler = (request, ctx, ...rest) => {
     if (ctx != null || getRequestExecutionContext()) {
       return appRscRequestHandler(request, ctx, ...rest);
@@ -47,8 +57,24 @@ export function createAppRscHandler<TRoute extends AppRscHandlerRoute>(
     );
     return runWithExecutionContext(executionContext, () =>
       appRscRequestHandler(request, ctx, ...rest),
-    ).then((response) => serveStaticFileSignalOnNodeHost(request, response));
+    )
+      .then((response) =>
+        readImageOptimizationSignal(response) === null
+          ? response
+          : serveImageSignalOnNodeHost(request, response, imageSignalOptions),
+      )
+      .then((response) => serveStaticFileSignalOnNodeHost(request, response));
   };
+  const imageSignalOptions = (): NodeImageSignalOptions => ({
+    allowedWidths: [
+      ...(options.imageConfig?.deviceSizes ?? DEFAULT_DEVICE_SIZES),
+      ...(options.imageConfig?.imageSizes ?? DEFAULT_IMAGE_SIZES),
+    ],
+    imageConfig: options.imageConfig,
+    isDev: options.isDev,
+    basePath: options.basePath,
+    assetPrefix: options.assetPrefix,
+  });
   return Object.assign(appRscHandler, {
     handleResponseStage(
       request: Request,

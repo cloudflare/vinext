@@ -40,6 +40,19 @@ export const IMAGE_OPTIMIZATION_PATH = "/_next/image";
 export const VINEXT_IMAGE_OPTIMIZATION_PATH = "/_vinext/image";
 
 /**
+ * Representation headers belong to the image, not to the config or middleware
+ * headers staged for the image endpoint's response. Next.js drops middleware's
+ * Content-Encoding, Transfer-Encoding (ipcForbiddenHeaders) and Content-Length
+ * (resolve-routes.ts). A configured Content-Range is kept, as the image
+ * optimizer's sendResponse never replaces it.
+ */
+export const IMAGE_REPRESENTATION_HEADER_NAMES: ReadonlySet<string> = new Set([
+  "content-encoding",
+  "content-length",
+  "transfer-encoding",
+]);
+
+/**
  * Returns true when `pathname` is either supported image optimization
  * endpoint.
  *
@@ -784,7 +797,7 @@ const DEFAULT_MINIMUM_CACHE_TTL = 14400;
  * Next.js's default `images.maximumResponseBody`: the most it reads of a
  * source before answering 413.
  */
-const DEFAULT_MAXIMUM_RESPONSE_BODY = 50_000_000;
+export const DEFAULT_MAXIMUM_RESPONSE_BODY = 50_000_000;
 
 /**
  * Content-Security-Policy for image optimization responses.
@@ -1329,6 +1342,21 @@ export type ImageHandlers = {
   ) => Promise<Response>;
 };
 
+export type HandleImageOptimizationOptions = {
+  /**
+   * The dev server's endpoint: like Next.js in dev, it accepts the blur
+   * placeholder's size and quality, skips `images.localPatterns`, and serves
+   * a source that is not static with `max-age=0`.
+   */
+  isDev?: boolean;
+};
+
+/**
+ * Next.js's dev Cache-Control for an image whose source is not static
+ * (setResponseHeaders in packages/next/src/server/image-optimizer.ts).
+ */
+const DEV_SOURCE_IMAGE_CACHE_CONTROL = "public, max-age=0, must-revalidate";
+
 /**
  * Fetch a local source, following the redirects it answers with up to
  * `images.maximumRedirects` (fetchInternalImage in
@@ -1380,8 +1408,9 @@ export async function handleImageOptimization(
   handlers: ImageHandlers,
   allowedWidths?: number[],
   imageConfig?: ImageConfig,
+  options: HandleImageOptimizationOptions = {},
 ): Promise<Response> {
-  const state = { routeSource: false };
+  const state = { routeSource: false, isDev: options.isDev === true };
   const response = await optimizeImageRequest(request, handlers, allowedWidths, imageConfig, state);
   return notModifiedImageResponse(request, response);
 }
@@ -1423,10 +1452,11 @@ async function optimizeImageRequest(
   handlers: ImageHandlers,
   allowedWidths: number[] | undefined,
   imageConfig: ImageConfig | undefined,
-  state: { routeSource: boolean },
+  state: { routeSource: boolean; isDev: boolean },
 ): Promise<Response> {
   const url = new URL(request.url);
   const params = parseImageParams(url, allowedWidths, imageConfig?.qualities, {
+    isDev: state.isDev,
     localPatterns: imageConfig?.localPatterns,
   });
 
@@ -1476,16 +1506,19 @@ async function optimizeImageRequest(
   // Like Next.js, serve a format it does not optimize as-is, SVG included
   // once dangerouslyAllowSVG admitted it above.
   const sourceMediaType = imageMediaType(sourceContentType);
-  // The Cache-Control of the image made from a response of the source.
+  // The Cache-Control of the image made from a response of the source. In
+  // dev, Next.js revalidates every image that isn't a static source.
   const servedSourceCacheControl = (served: Response) =>
-    sourceImageCacheControl(
-      isStatic,
-      // A build asset a redirect reaches is revalidated after the max-age of
-      // the immutable Cache-Control Next.js' static server sends it with,
-      // whatever the host's asset layer sends (Workers Static Assets: max-age=0).
-      reachedBuildAsset ? STATIC_FILE_CACHE_CONTROL : served.headers.get("Cache-Control"),
-      imageConfig,
-    );
+    state.isDev && !isStatic
+      ? DEV_SOURCE_IMAGE_CACHE_CONTROL
+      : sourceImageCacheControl(
+          isStatic,
+          // A build asset a redirect reaches is revalidated after the max-age of
+          // the immutable Cache-Control Next.js' static server sends it with,
+          // whatever the host's asset layer sends (Workers Static Assets: max-age=0).
+          reachedBuildAsset ? STATIC_FILE_CACHE_CONTROL : served.headers.get("Cache-Control"),
+          imageConfig,
+        );
   const sourceCacheControl = servedSourceCacheControl(source);
   // Serve a source as-is, with the ETag and headers of the response whose
   // body is served.
@@ -1605,7 +1638,9 @@ async function optimizeImageRequest(
   // the source is served as-is; after a failed transform Next.js keeps it
   // for the minimum TTL only.
   const fallbackCacheControl = handlers.transformImage
-    ? sourceImageCacheControl(isStatic, null, imageConfig)
+    ? state.isDev && !isStatic
+      ? DEV_SOURCE_IMAGE_CACHE_CONTROL
+      : sourceImageCacheControl(isStatic, null, imageConfig)
     : sourceCacheControl;
   // A source read whole replays; any other has been read, so a locked body
   // throws and the source is fetched again.

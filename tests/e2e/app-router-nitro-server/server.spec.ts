@@ -1,6 +1,10 @@
+import fs from "node:fs";
 import http from "node:http";
+import path from "node:path";
 import { test, expect } from "@playwright/test";
 import { getWithHost, startRewriteUpstream } from "../helpers";
+
+const FIXTURE_PUBLIC = path.resolve(process.cwd(), "tests/fixtures/app-router-nitro-server/public");
 
 // tests/fixtures/app-router-nitro-server built with `vite build` and served by
 // Nitro's Node server, which serves the static output itself.
@@ -145,5 +149,55 @@ test.describe("App Router on Nitro (node server)", () => {
       status: 200,
       body: "Hello from public/\n",
     });
+  });
+  // Like the App Router Worker and `vinext start`, and Next.js'
+  // fetchInternalImage, the image endpoint serves the source it fetches
+  // in-process instead of redirecting to it.
+  test("serves a /_next/image source with the image headers instead of redirecting", async ({
+    request,
+  }) => {
+    const response = await request.get("/_next/image?url=%2Fpixel.png&w=64&q=75", {
+      maxRedirects: 0,
+    });
+    expect(response.status()).toBe(200);
+    expect(response.headers()["location"]).toBeUndefined();
+    expect(response.headers()["content-type"]).toBe("image/png");
+    expect(response.headers()["x-content-type-options"]).toBe("nosniff");
+    // Middleware ran for the image endpoint, and its headers go with the image.
+    expect(response.headers()["x-vinext-middleware"]).toBe("active");
+    const file = fs.readFileSync(path.join(FIXTURE_PUBLIC, "pixel.png"));
+    expect(Buffer.from(await response.body()).equals(file)).toBe(true);
+  });
+
+  // As the App Router Worker registers it, the optimizer vite.config.ts
+  // configures (image-optimizer.ts) transforms the source.
+  test("runs the configured image optimizer for /_next/image", async ({ request }) => {
+    const response = await request.get("/_next/image?url=%2Fpixel.png&w=64&q=75");
+    expect(response.status()).toBe(200);
+    expect(response.headers()["x-test-image-optimizer"]).toBe("w=64;q=75");
+    expect(response.headers()["content-type"]).toBe("image/png");
+  });
+
+  // The image endpoint fetches its source in-process. That source request,
+  // like a direct one, decides whether a middleware rewrite is external
+  // against the server's own origin, never the one the Host header names, so
+  // a rewrite to the host it names stays external.
+  test("a Host header cannot turn an image source's external rewrite into an internal one", async ({
+    baseURL,
+  }) => {
+    const upstream = await startRewriteUpstream();
+    try {
+      const attack = await getWithHost(
+        baseURL!,
+        `/_next/image?url=${encodeURIComponent(`/proxy/${upstream.host}/pixel.png`)}&w=64&q=75`,
+        upstream.host,
+      );
+      // The upstream's text is not an image.
+      expect(attack.status).toBe(400);
+      expect(attack.headers["content-type"]).not.toBe("image/png");
+      expect(upstream.hits).toEqual(["/pixel.png"]);
+    } finally {
+      await upstream.close();
+    }
   });
 });

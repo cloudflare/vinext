@@ -163,11 +163,107 @@ describe("App Router integration", () => {
       expect(res.headers.get("location"), source).toBeNull();
     }
     // A dot segment that stays on a single-slash path is still served.
-    const res = await fetch(`${baseUrl}/_next/image?url=%2Fa%2F..%2Fheart.png&w=640&q=75`, {
+    const res = await fetch(
+      `${baseUrl}/_next/image?url=%2Fa%2F..%2Fget-image-props-light.png&w=640&q=75`,
+      { redirect: "manual" },
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get("location")).toBeNull();
+    expect(res.headers.get("content-type")).toBe("image/png");
+  });
+
+  // Next.js runs the image endpoint in dev too, fetching a local source
+  // in-process (fetchInternalImage): test/e2e/image-optimizer/util.ts, which
+  // also runs under `next dev`, expects the image with its headers there, and
+  // setResponseHeaders sends `max-age=0` in dev.
+  it("serves a local /_next/image source with the image headers instead of redirecting", async () => {
+    const res = await fetch(`${baseUrl}/_next/image?url=%2Fget-image-props-light.png&w=64&q=75`, {
       redirect: "manual",
     });
-    expect(res.status).toBe(302);
-    expect(res.headers.get("location")).toBe("/heart.png");
+    expect(res.status).toBe(200);
+    expect(res.headers.get("location")).toBeNull();
+    expect(res.headers.get("content-type")).toBe("image/png");
+    expect(res.headers.get("cache-control")).toBe("public, max-age=0, must-revalidate");
+    expect(res.headers.get("content-security-policy")).toBe(
+      "script-src 'none'; frame-src 'none'; sandbox;",
+    );
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(res.headers.get("content-disposition")).toBe("inline");
+    expect(res.headers.get("etag")).toMatch(/^[\w-]+$/);
+    const file = await fsp.readFile(path.join(APP_FIXTURE_DIR, "public/get-image-props-light.png"));
+    expect(Buffer.from(await res.arrayBuffer()).equals(file)).toBe(true);
+  });
+
+  it("answers a dev /_next/image request whose If-None-Match holds the image's ETag with a 304", async () => {
+    const imageUrl = `${baseUrl}/_next/image?url=%2Fget-image-props-light.png&w=64&q=75`;
+    const first = await fetch(imageUrl);
+    const etag = first.headers.get("etag");
+    expect(etag).toBeTruthy();
+    await first.arrayBuffer();
+    // fetch() adds `Cache-Control: no-cache` to a conditional request, which
+    // forces a full response, so revalidate over raw HTTP like a browser does.
+    const notModified = await new Promise<http.IncomingMessage>((resolve, reject) => {
+      http
+        .get(imageUrl, { headers: { "If-None-Match": etag! } }, (res) => {
+          res.resume();
+          res.on("end", () => resolve(res));
+        })
+        .on("error", reject);
+    });
+    expect(notModified.statusCode).toBe(304);
+    expect(notModified.headers.etag).toBe(etag);
+  });
+
+  it("serves a dev /_next/image source Vite serves from its source path", async () => {
+    // A statically imported image's dev URL is its path under the root.
+    const res = await fetch(
+      `${baseUrl}/_next/image?url=${encodeURIComponent("/app/metadata-icons-object/object-icon.png")}&w=64&q=75`,
+      { redirect: "manual" },
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("image/png");
+  });
+
+  // Like Next.js' router-server.ts, a static file answers GET and HEAD only,
+  // where Vite's static middleware serves it to any method, and
+  // fetchInternalImage keeps that 405.
+  it("refuses a dev /_next/image static file source for a POST", async () => {
+    const res = await fetch(
+      `${baseUrl}/_next/image?url=${encodeURIComponent("/app/metadata-icons-object/object-icon.png")}&w=64&q=75`,
+      { method: "POST", body: "ignored", redirect: "manual" },
+    );
+    expect(res.status).toBe(405);
+    expect(res.headers.get("content-type")).not.toBe("image/png");
+    expect(await res.text()).toBe('"url" parameter is valid but internal response is invalid');
+  });
+
+  it("refuses an SVG or a non-image dev /_next/image source without dangerouslyAllowSVG", async () => {
+    const svg = await fetch(`${baseUrl}/_next/image?url=%2Fheart-mask.svg&w=64&q=75`, {
+      redirect: "manual",
+    });
+    expect(svg.status).toBe(400);
+    expect(svg.headers.get("location")).toBeNull();
+    expect(await svg.text()).toBe('"url" parameter is valid but image type is not allowed');
+    // This fixture's heart.png holds text, which Next.js types by its bytes.
+    const text = await fetch(`${baseUrl}/_next/image?url=%2Fheart.png&w=64&q=75`, {
+      redirect: "manual",
+    });
+    expect(text.status).toBe(400);
+    expect(await text.text()).toBe("The requested resource isn't a valid image.");
+  });
+
+  it("runs a dev /_next/image source with the image request's method", async () => {
+    const imageUrl = `${baseUrl}/_next/image?url=%2Fimage-route-source%2Fmethod&w=64&q=75`;
+    const post = await fetch(imageUrl, { method: "POST", body: "ignored", redirect: "manual" });
+    expect(post.status).toBe(200);
+    expect(post.headers.get("content-type")).toBe("image/png");
+    await post.arrayBuffer();
+
+    for (const method of ["GET", "HEAD"]) {
+      const res = await fetch(imageUrl, { method, redirect: "manual" });
+      expect(res.status, method).toBe(400);
+      await res.arrayBuffer();
+    }
   });
 
   it("renders the home page with root layout", async () => {

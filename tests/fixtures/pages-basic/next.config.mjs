@@ -276,6 +276,19 @@ const nextConfig = {
         has: [{ type: "query", key: "etag", value: "staged" }],
         headers: [{ key: "ETag", value: '"staged-source-etag"' }],
       },
+      // Used by Vitest: pages-router.test.ts. Only an image replaces the
+      // staged representation headers; an error keeps Content-Type and
+      // Content-Encoding. Content-Range is kept on both.
+      {
+        source: "/_next/image",
+        has: [{ type: "header", key: "x-representation-headers" }],
+        headers: [
+          { key: "Content-Encoding", value: "gzip" },
+          { key: "Content-Range", value: "bytes 0-1/2" },
+          { key: "Content-Type", value: "text/x-config" },
+          { key: "X-Config-Image", value: "1" },
+        ],
+      },
       // Used by Vitest: pages-router.test.ts
       {
         source: "/external-headers/:path*",
