@@ -3518,38 +3518,54 @@ describe("prerender path manifest", () => {
     );
   });
 
-  it("explains how to move cloudflare:workers path discovery out of Node", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () =>
+  // The endpoint's JSON envelope, or an unshaped 500 whose text names the
+  // `cloudflare:` failure, which retries as transient before it surfaces.
+  it.each([
+    [
+      "an error envelope",
+      () =>
         Response.json(
           {
             error: "Error [ERR_UNSUPPORTED_ESM_URL_SCHEME]: Received protocol 'cloudflare:'",
           },
           { status: 500 },
         ),
-      ),
-    );
-    writeFile("package.json", JSON.stringify({ type: "module" }));
-    writeFile("dist/server/BUILD_ID", "build-a\n");
-    writeFile("dist/server/index.js", "export default {};\n");
-    writeFile(
-      "app/cached/[slug]/page.tsx",
-      [
-        'import { env } from "cloudflare:workers";',
-        "export const revalidate = 60;",
-        "export async function generateStaticParams() { await env.KV.get('paths'); return []; }",
-        "export default function Page() { return null; }",
-      ].join("\n"),
-    );
+    ],
+    [
+      "an unshaped 500",
+      () =>
+        new Response("Error [ERR_UNSUPPORTED_ESM_URL_SCHEME]: Received protocol 'cloudflare:'", {
+          status: 500,
+        }),
+    ],
+  ])(
+    "explains how to move cloudflare:workers path discovery out of Node (%s)",
+    async (_, respond) => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => respond()),
+      );
+      writeFile("package.json", JSON.stringify({ type: "module" }));
+      writeFile("dist/server/BUILD_ID", "build-a\n");
+      writeFile("dist/server/index.js", "export default {};\n");
+      writeFile(
+        "app/cached/[slug]/page.tsx",
+        [
+          'import { env } from "cloudflare:workers";',
+          "export const revalidate = 60;",
+          "export async function generateStaticParams() { await env.KV.get('paths'); return []; }",
+          "export default function Page() { return null; }",
+        ].join("\n"),
+      );
 
-    const { emitPrerenderPathManifest } =
-      await import("../packages/vinext/src/build/prerender-paths.js");
+      const { emitPrerenderPathManifest } =
+        await import("../packages/vinext/src/build/prerender-paths.js");
 
-    await expect(emitPrerenderPathManifest({ root: tmpDir })).rejects.toThrow(
-      "Cloudflare runtime bindings cannot execute in the local Node prerender server. Use `vinext-cloudflare deploy --warm-cache`",
-    );
-  });
+      await expect(emitPrerenderPathManifest({ root: tmpDir })).rejects.toThrow(
+        "Cloudflare runtime bindings cannot execute in the local Node prerender server. Use `vinext-cloudflare deploy --warm-cache`",
+      );
+    },
+  );
 
   it("passes a custom RSC bundle path to the path discovery server", async () => {
     writeFile("package.json", JSON.stringify({ type: "module" }));

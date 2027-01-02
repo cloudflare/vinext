@@ -20,6 +20,7 @@ import {
   DEFAULT_REMOTE_PATH_DISCOVERY_RETRY_DELAY_MS,
   discoverPrerenderPathManifest,
   emitPrerenderPathManifest,
+  validateAppRootParams,
 } from "vinext/internal/build/prerender-paths";
 import {
   VINEXT_BUILD_LIFECYCLE_CONFIG,
@@ -1130,6 +1131,27 @@ export function projectRequiresRouteCacheabilityProbeManifest(
     (project.isAppRouter || project.isPagesRouter) &&
     requiresRouteCacheabilityProbeManifest(cacheConfig)
   );
+}
+
+/**
+ * Whether warm-up discovery against the staged Worker stands in for the local
+ * Cache Components root param check: it runs every route's
+ * generateStaticParams (not TPR's candidate paths alone), and its failures
+ * stop the deploy before promotion. Automatic TPR warming logs a discovery
+ * failure and deploys anyway, so it doesn't. Nor does the dangerous promote
+ * override, which can promote before discovery runs; certification disables
+ * that override.
+ */
+export function warmupDiscoveryChecksRootParams(options: {
+  shouldWarmCdnCache: boolean;
+  candidatePathsOnly: boolean;
+  warmCdnCache?: boolean;
+  warmCdnCertify?: boolean;
+  dangerouslyPromoteOnCdnWarmError?: boolean;
+}): boolean {
+  if (!options.shouldWarmCdnCache || options.candidatePathsOnly) return false;
+  if (options.warmCdnCertify === true) return true;
+  return options.warmCdnCache === true && options.dangerouslyPromoteOnCdnWarmError !== true;
 }
 
 type CdnWarmDeployOptions = Pick<
@@ -2698,6 +2720,27 @@ export async function deploy(options: DeployOptions): Promise<void> {
         isConfiguredCdnResponsePolicyHeader(viteConfigMetadata.cacheConfig, name),
       routeRootConfig: prerenderOutputDirs,
     });
+  } else if (
+    !options.skipBuild &&
+    !warmupDiscoveryChecksRootParams({
+      shouldWarmCdnCache,
+      candidatePathsOnly,
+      warmCdnCache: options.warmCdnCache,
+      warmCdnCertify: options.warmCdnCertify,
+      dangerouslyPromoteOnCdnWarmError: options.dangerouslyPromoteOnCdnWarmError,
+    })
+  ) {
+    // Local path discovery above, or warm-up discovery against the staged
+    // Worker below when it stands in, checks Cache Components root params.
+    // Otherwise check them on their own, as `next build` always does, in the
+    // build's environment: generateStaticParams may read CLOUDFLARE_ENV.
+    await withBuildContext(() =>
+      validateAppRootParams({
+        root: info.root,
+        nextConfig,
+        routeRootConfig: prerenderOutputDirs,
+      }),
+    );
   }
 
   // Step 6a: static exports and adapters that package prerender output still

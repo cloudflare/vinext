@@ -14,7 +14,10 @@
  * running the user object's `toJSON` or carrying it through JSON. A function
  * or symbol, which `JSON.stringify` would drop, and a bigint, which it would
  * throw on, are sent as markers too, so Next.js's check reports "received
- * function", "received symbol" or "received bigint". Every property is read
+ * function", "received symbol" or "received bigint". An array value's
+ * entries are sent the same way, a nested array as the object marker, so an
+ * entry JSON can't carry (a bigint) still reaches Next.js's check on the
+ * array ("received object" for a non-repeat param). Every property is read
  * once, as `JSON.stringify` does.
  */
 
@@ -28,7 +31,14 @@ function isObjectValue(value: unknown): value is object {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function encodeArrayEntry(entry: unknown): unknown {
+  if (typeof entry === "string") return entry;
+  if (Array.isArray(entry)) return { [MARKER_KEY]: "object" } satisfies ParamMarker;
+  return encodeValue(entry);
+}
+
 function encodeValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(encodeArrayEntry);
   if (value === undefined) return { [MARKER_KEY]: "undefined" } satisfies ParamMarker;
   if (isObjectValue(value)) return { [MARKER_KEY]: "object" } satisfies ParamMarker;
   if (typeof value === "function") return { [MARKER_KEY]: "function" } satisfies ParamMarker;
@@ -40,6 +50,7 @@ function encodeValue(value: unknown): unknown {
 }
 
 function decodeValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(decodeValue);
   if (!isObjectValue(value)) return value;
   switch (Reflect.get(value, MARKER_KEY)) {
     case "undefined":

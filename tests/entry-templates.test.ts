@@ -1442,6 +1442,128 @@ describe("App Router generated manifest construction", () => {
     ]);
   });
 
+  // Next.js chains a parallel slot's generateStaticParams with the main tree's,
+  // breadth-first (build/segment-config/app/app-segments.ts
+  // collectAppPageSegments), so the Cache Components root param check reads
+  // the whole tree. Other builds don't check it, and get no such entry.
+  it("chains a root-param route's whole loader tree for the Cache Components check", () => {
+    const route = {
+      ...minimalAppRoutes[1],
+      pattern: "/:lang/:id",
+      patternParts: [":lang", ":id"],
+      pagePath: "/tmp/test/app/[lang]/[id]/page.tsx",
+      layouts: ["/tmp/test/app/[lang]/layout.tsx"],
+      layoutErrorPaths: [null],
+      layoutTreePositions: [1],
+      routeSegments: ["[lang]", "[id]"],
+      isDynamic: true,
+      params: ["lang", "id"],
+      rootParamNames: ["lang"],
+      parallelSlots: [
+        {
+          key: "panel:/tmp/test/app/[lang]/@panel",
+          name: "panel",
+          ownerDir: "/tmp/test/app/[lang]/@panel",
+          ownerTreePath: "/[lang]",
+          ownerTreePosition: 1,
+          hasPage: false,
+          pagePath: "/tmp/test/app/[lang]/@panel/[id]/page.tsx",
+          defaultPath: null,
+          layoutPath: null,
+          loadingPath: null,
+          errorPath: null,
+          interceptingRoutes: [],
+          layoutIndex: 0,
+          routeSegments: ["[id]"],
+        },
+      ],
+    } satisfies AppRoute;
+
+    expect(
+      buildAppRscManifestCode({ routes: [route] }).generateStaticParamsEntries.some((entry) =>
+        entry.includes('"tree:'),
+      ),
+    ).toBe(false);
+
+    const manifest = buildAppRscManifestCode({ cacheComponents: true, routes: [route] });
+    const loaderPaths = new Map(
+      manifest.imports.flatMap((line) => {
+        const match = /^const (load_\d+) = \(\) => import\("(.+)"\);$/.exec(line);
+        return match ? [[match[1], match[2]] as const] : [];
+      }),
+    );
+    const treeEntry = manifest.generateStaticParamsEntries.find((entry) =>
+      entry.startsWith('  "tree:/:lang/:id": '),
+    );
+    expect(treeEntry).toBeDefined();
+    expect(treeEntry).toContain('], ["lang"]),');
+    expect(
+      [...treeEntry!.matchAll(/load: (load_\d+)/g)].map(([, name]) => loaderPaths.get(name)),
+    ).toEqual([
+      "/tmp/test/app/[lang]/layout.tsx",
+      "/tmp/test/app/[lang]/[id]/page.tsx",
+      "/tmp/test/app/[lang]/@panel/[id]/page.tsx",
+    ]);
+  });
+
+  // A route group in a slot is a level of the loader tree, though the slot's
+  // route segments drop it, so `@b/page` comes before the deeper
+  // `@a/(group)/page` in Next.js's breadth-first order.
+  it("orders a slot page inside a route group by its loader-tree depth", () => {
+    const slot = (name: string, pagePath: string) => ({
+      key: `${name}:/tmp/test/app/[lang]/@${name}`,
+      name,
+      ownerDir: `/tmp/test/app/[lang]/@${name}`,
+      ownerTreePath: "/[lang]",
+      ownerTreePosition: 1,
+      hasPage: true,
+      pagePath,
+      defaultPath: null,
+      layoutPath: null,
+      loadingPath: null,
+      errorPath: null,
+      interceptingRoutes: [],
+      layoutIndex: 0,
+      routeSegments: [],
+    });
+    const route = {
+      ...minimalAppRoutes[1],
+      pattern: "/:lang",
+      patternParts: [":lang"],
+      pagePath: "/tmp/test/app/[lang]/page.tsx",
+      layouts: ["/tmp/test/app/[lang]/layout.tsx"],
+      layoutErrorPaths: [null],
+      layoutTreePositions: [1],
+      routeSegments: ["[lang]"],
+      isDynamic: true,
+      params: ["lang"],
+      rootParamNames: ["lang"],
+      parallelSlots: [
+        slot("a", "/tmp/test/app/[lang]/@a/(group)/page.tsx"),
+        slot("b", "/tmp/test/app/[lang]/@b/page.tsx"),
+      ],
+    } satisfies AppRoute;
+
+    const manifest = buildAppRscManifestCode({ cacheComponents: true, routes: [route] });
+    const loaderPaths = new Map(
+      manifest.imports.flatMap((line) => {
+        const match = /^const (load_\d+) = \(\) => import\("(.+)"\);$/.exec(line);
+        return match ? [[match[1], match[2]] as const] : [];
+      }),
+    );
+    const treeEntry = manifest.generateStaticParamsEntries.find((entry) =>
+      entry.startsWith('  "tree:/:lang": '),
+    );
+    expect(
+      [...treeEntry!.matchAll(/load: (load_\d+)/g)].map(([, name]) => loaderPaths.get(name)),
+    ).toEqual([
+      "/tmp/test/app/[lang]/layout.tsx",
+      "/tmp/test/app/[lang]/page.tsx",
+      "/tmp/test/app/[lang]/@b/page.tsx",
+      "/tmp/test/app/[lang]/@a/(group)/page.tsx",
+    ]);
+  });
+
   it("emits positional loading modules for named slots and intercepted branches", () => {
     const route = {
       ...minimalAppRoutes[0],

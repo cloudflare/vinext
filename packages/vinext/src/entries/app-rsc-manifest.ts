@@ -2,6 +2,7 @@ import { toSlash } from "pathslash";
 import {
   appRouteHasMainTreeLoadingBoundary,
   appRouteLayoutStaticParamsGroups,
+  appRouteTreeStaticParamsKey,
   computeAppRouteStaticSiblings,
   convertSegmentsToRouteParts,
   type AppRoute,
@@ -10,6 +11,10 @@ import {
   findSlotPageDirectorySegments,
   findSlotPageTreePosition,
 } from "../routing/app-route-graph.js";
+import {
+  appPageStaticParamsTreeModules,
+  collectAppPageStaticParamsWalkSegments,
+} from "../server/app-segment-config.js";
 import { createMetadataRouteEntriesSource } from "../server/metadata-route-build-data.js";
 import type { MetadataFileRoute } from "../server/metadata-routes.js";
 
@@ -76,6 +81,11 @@ type AppRscManifestCode = {
 };
 
 type BuildAppRscManifestCodeOptions = {
+  /**
+   * Whether `cacheComponents` is on, so the build checks root params on each
+   * route's whole loader tree (appRouteTreeStaticParamsKey).
+   */
+  cacheComponents?: boolean;
   deferEagerImports?: boolean;
   routes: AppRoute[];
   metadataRoutes?: MetadataFileRoute[];
@@ -659,6 +669,7 @@ function buildGenerateStaticParamsEntries(
   routes: AppRoute[],
   imports: ImportAllocator,
   namesByPattern: Map<string, string[]>,
+  cacheComponents: boolean,
 ): string[] {
   const sourcesByPattern = new Map<string, string[]>();
   // A route's params come only from its own tree: never from the page at a
@@ -703,6 +714,22 @@ function buildGenerateStaticParamsEntries(
     }
   }
 
+  // Under Cache Components, a route's root param values may come from a
+  // parallel slot's generator, which Next.js chains with the main tree's.
+  const treeSourcesByPattern = new Map<string, string[]>();
+  for (const route of cacheComponents ? routes : []) {
+    if (!route.isDynamic || !route.rootParamNames?.length || route.parallelSlots.length === 0) {
+      continue;
+    }
+    if (route.routePath && !route.pagePath) continue;
+    treeSourcesByPattern.set(
+      route.pattern,
+      appRouteTreeStaticParamsFiles(route).map(
+        (filePath) => `{ load: ${imports.getLazyLoaderVar(filePath)} }`,
+      ),
+    );
+  }
+
   const entry = (key: string, pattern: string, sources: string[]): string => {
     const rootParamNames = namesByPattern.get(pattern) ?? [];
     return `  ${JSON.stringify(key)}: __createAppPrerenderStaticParamsResolver([${sources.join(
@@ -712,7 +739,50 @@ function buildGenerateStaticParamsEntries(
   return [
     ...Array.from(sourcesByPattern, ([pattern, sources]) => entry(pattern, pattern, sources)),
     ...Array.from(layoutGroupsByKey, ([key, group]) => entry(key, group.pattern, group.sources)),
+    ...Array.from(treeSourcesByPattern, ([pattern, sources]) =>
+      entry(appRouteTreeStaticParamsKey(pattern), pattern, sources),
+    ),
   ];
+}
+
+/**
+ * The files of an App page's loader tree, main tree and parallel slots, that
+ * may export generateStaticParams, in the order Next.js's build calls them
+ * (appPageStaticParamsTreeModules). The walk reads the same route shape the
+ * RSC entry hands it at runtime, with each file standing in for its module.
+ */
+function appRouteTreeStaticParamsFiles(route: AppRoute): string[] {
+  const modules = new Map<string, { filePath: string; generateStaticParams: () => void }>();
+  const moduleFor = (filePath: string | null | undefined) => {
+    if (!filePath) return null;
+    let module = modules.get(filePath);
+    if (!module) {
+      module = { filePath, generateStaticParams() {} };
+      modules.set(filePath, module);
+    }
+    return module;
+  };
+  const segments = collectAppPageStaticParamsWalkSegments({
+    childrenSlot: route.childrenSlot ?? null,
+    layouts: route.layouts.map(moduleFor),
+    layoutTreePositions: route.layoutTreePositions,
+    page: moduleFor(route.pagePath),
+    parallelBranches: route.parallelSlots.map((slot) => ({
+      configLayouts: (slot.configLayoutPaths ?? []).map(moduleFor),
+      configLayoutTreePositions: slot.configLayoutTreePositions ?? [],
+      isDefault: !slot.pagePath,
+      layout: moduleFor(slot.layoutPath),
+      name: slot.name,
+      ownerTreePosition: slot.ownerTreePosition ?? null,
+      page: moduleFor(slot.pagePath ?? slot.defaultPath),
+      routeSegments: slot.routeSegments,
+      directorySegments: findSlotPageDirectorySegments(slot),
+    })),
+    routeSegments: route.routeSegments,
+  });
+  return appPageStaticParamsTreeModules<{ filePath: string }>(segments).map(
+    (module) => module.filePath,
+  );
 }
 
 function buildRootParamNameEntries(namesByPattern: Map<string, string[]>): string[] {
@@ -799,6 +869,7 @@ export function buildAppRscManifestCode(
       options.routes,
       imports,
       namesByPattern,
+      options.cacheComponents === true,
     ),
     rootParamNameEntries: buildRootParamNameEntries(namesByPattern),
     rootNotFoundVar,

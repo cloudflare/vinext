@@ -901,6 +901,7 @@ export function generateRscEntry(
     maximumRedirects: config?.imageConfig?.maximumRedirects,
   };
   const manifestCode = buildAppRscManifestCode({
+    cacheComponents,
     deferEagerImports: Boolean(instrumentationPath),
     routes,
     metadataRoutes,
@@ -1136,6 +1137,7 @@ import {
 } from ${JSON.stringify(appPageRequestPath)};
 import {
   collectAppPageStaticGenerationRuntimes as __collectAppPageStaticGenerationRuntimes,
+  appPageStaticParamsTreeModules as __appPageStaticParamsTreeModules,
   collectAppPageStaticParamsWalkSegments as __collectAppPageStaticParamsWalkSegments,
   isAppPageStaticEligible as __isAppPageStaticEligible,
   isEdgeRuntime as __isEdgeRuntime,
@@ -1861,6 +1863,27 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       resumeRoutingAfterMiss,
       skipStaticParamsValidation,
       staticParamsValidationParams,
+      ${
+        cacheComponents
+          ? `devRootParamsModules: process.env.NODE_ENV === "production"
+        ? undefined
+        : () =>
+            __appPageStaticParamsTreeModules(
+              __collectAppPageStaticParamsWalkSegments({
+                childrenSlot: route.childrenSlot,
+                layouts: route.layouts,
+                layoutTreePositions: route.layoutTreePositions,
+                page: route.page,
+                // Route groups inside a slot are loader-tree levels too.
+                parallelBranches: Object.values(route.slots ?? {}).map((slot, index) => ({
+                  ...__segmentConfigBranches[index],
+                  directorySegments: slot.pageDirectorySegments,
+                })),
+                routeSegments: route.routeSegments,
+              }),
+            ),`
+          : ""
+      }
       rootParams,
       probeLayoutAt(li) {
         return __probeAppPageLayout({

@@ -27,6 +27,9 @@ export function runStaticParamsGeneration<T>(
   // The route its root param and cache-scope errors name, when not `pattern`:
   // a generated metadata route's, as Next.js names its work store.
   workStoreRoutePattern: string = pattern,
+  // The route's leaf in its implicit tags: an App page's `/page`, or a route
+  // handler's (or metadata route's) `/route`.
+  leafKind: "page" | "route" = "route",
 ): Promise<T> {
   // Like Next.js' AfterRunner, the generator's after() work finishes before
   // its params are used, and a failed task fails the generation.
@@ -83,8 +86,8 @@ export function runStaticParamsGeneration<T>(
     };
     ctx.rootParams = {};
     ctx.currentRequestTags = [];
-    // Next.js' implicit tags name the route handler, not the request's pathname.
-    ctx.currentFetchSoftTags = buildAppStaticParamsTags(routeSegments, "route");
+    // Next.js' implicit tags name the route, not the request's pathname.
+    ctx.currentFetchSoftTags = buildAppStaticParamsTags(routeSegments, leafKind);
     ctx.dynamicFetchUrls = new Set<string>();
     ctx.uncachedFetchUrls = new Set<string>();
     // Like a page's check, the generator memoizes its own fetches, whichever
@@ -92,6 +95,9 @@ export function runStaticParamsGeneration<T>(
     // on-demand revalidation.
     ctx.isFetchDedupeActive = true;
     ctx.currentFetchDedupeEntries = new Map();
+    // A stale entry the generator refreshes is its own, with its tags: it
+    // never joins a refresh of the request's.
+    ctx.pendingForegroundFetchRefreshes = new Map();
     ctx.nextFetchId = 1;
     ctx.isOnDemandRevalidate = false;
     // `cacheForRequest()` and "use cache: private" values belong to the

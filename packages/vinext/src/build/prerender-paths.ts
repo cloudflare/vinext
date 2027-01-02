@@ -8,8 +8,10 @@ import {
 } from "../config/next-config.js";
 import {
   appRouteHasMainTreeLoadingBoundary,
+  appRouteTreeStaticParamsKey,
   appRouter,
   matchAppRoute,
+  type AppRoute,
 } from "../routing/app-router.js";
 import { apiRouter, matchRoute, pagesRouter, type Route } from "../routing/pages-router.js";
 import { matchRouteWithTrieRawPathnameExcluding } from "../routing/route-matching.js";
@@ -17,6 +19,7 @@ import { normalizePathnameForRouteMatch } from "../routing/utils.js";
 import {
   normalizeStaticPathname,
   normalizeStaticPathsEntry,
+  patternToNextRoute,
   type StaticPathsEntry,
 } from "../routing/route-pattern.js";
 import {
@@ -26,9 +29,12 @@ import {
   classifyPagesRoute,
   extractExportConstString,
   extractMiddlewareMatcherConfig,
+  mayHaveRuntimeExportedName,
 } from "./report.js";
 import { classifyAppPageRouteStaticEligibility } from "./app-page-static-eligibility.js";
+import { EMPTY_CACHE_COMPONENTS_STATIC_PARAMS_MESSAGE } from "../server/app-page-root-params.js";
 import {
+  assertRootParamsProvided,
   buildUrlFromParams,
   localizePagesPath,
   layoutOnlyParamSets,
@@ -155,7 +161,17 @@ type PathDiscoveryRetryOptions = {
   retryDelayMs?: number;
 };
 
-function readDiscoveryUserFailure(response: Response, text: string): string | null {
+/**
+ * A failure the discovery endpoint reports from the app's own
+ * generateStaticParams or getStaticPaths (its JSON `{ error }` envelope),
+ * not one vinext raised validating it (`validation`).
+ */
+class PathDiscoveryUserError extends Error {}
+
+function readDiscoveryUserFailure(
+  response: Response,
+  text: string,
+): { message: string; validation: boolean } | null {
   if (
     response.status !== 500 ||
     !response.headers.get("content-type")?.includes("application/json")
@@ -165,8 +181,10 @@ function readDiscoveryUserFailure(response: Response, text: string): string | nu
   try {
     const value = JSON.parse(text) as unknown;
     if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-    const error = (value as { error?: unknown }).error;
-    return typeof error === "string" && error.length > 0 ? error : null;
+    const { error, validation } = value as { error?: unknown; validation?: unknown };
+    return typeof error === "string" && error.length > 0
+      ? { message: error, validation: validation === true }
+      : null;
   } catch {
     return null;
   }
@@ -240,9 +258,29 @@ function addPath(paths: string[], seen: Set<string>, pathname: string): void {
   paths.push(pathname);
 }
 
+function isCloudflareRuntimeError(message: string): boolean {
+  return /cloudflare:|ERR_UNSUPPORTED_ESM_URL_SCHEME/i.test(message);
+}
+
+/**
+ * A failure of the app's own generateStaticParams, as the discovery endpoint
+ * reports it (PathDiscoveryUserError), which may need the Workers runtime the
+ * local Node server lacks: an unresolvable `cloudflare:` import, a binding
+ * from the build-time stub (prerender-cloudflare-loader.ts), or a Workers
+ * global such as `caches`. vinext's own checks, on the server (a marked
+ * envelope) or here (root params, empty results), never count, whatever their
+ * message names.
+ */
+function isGeneratorFailure(error: unknown): boolean {
+  return error instanceof PathDiscoveryUserError;
+}
+
 function throwDiscoveryFailure(route: string, error: unknown): never {
   const message = error instanceof Error ? error.message : String(error);
-  if (/cloudflare:|ERR_UNSUPPORTED_ESM_URL_SCHEME/i.test(message)) {
+  // Only a failure of the app's own code, as the endpoint reports it, may need
+  // the Workers runtime. vinext's own checks keep their diagnostic, whatever
+  // their message names (a root param called `ERR_UNSUPPORTED_ESM_URL_SCHEME`).
+  if (error instanceof PathDiscoveryUserError && isCloudflareRuntimeError(message)) {
     throw new Error(
       `Failed to discover warmup path(s) for ${route}: Cloudflare runtime bindings cannot execute in the local Node prerender server. ` +
         "Use `vinext-cloudflare deploy --warm-cache` so path discovery runs against the staged Worker version.",
@@ -414,13 +452,20 @@ async function fetchDiscoveryEndpoint(
       const redirected = res.status >= 300 && res.status < 400;
       const userFailure = redirected ? null : readDiscoveryUserFailure(res, text);
       const detail =
-        userFailure ??
+        userFailure?.message ??
         (/cloudflare:|ERR_UNSUPPORTED_ESM_URL_SCHEME/i.test(text) ? text.trim() : "");
+      const message = `path discovery returned HTTP ${res.status}${detail ? `: ${detail}` : ""}`;
+      // The app's own code failed: its unmarked `{ error }` envelope, or a
+      // `cloudflare:` module failure outside one. A marked one is vinext's
+      // own validation, whatever its text.
+      const appFailure = userFailure !== null ? !userFailure.validation : detail !== "";
       lastError = redirected
         ? new Error(
             `path discovery returned a redirect (HTTP ${res.status}); refusing to follow it with the prerender secret`,
           )
-        : new Error(`path discovery returned HTTP ${res.status}${detail ? `: ${detail}` : ""}`);
+        : appFailure
+          ? new PathDiscoveryUserError(message)
+          : new Error(message);
       // A newly applied route can briefly reach the previous Worker (404, or a
       // Pages redirect when its capability doesn't match this build), and
       // version-metadata validation rejects that mismatch with 503. Cloudflare
@@ -455,7 +500,10 @@ async function fetchDiscoveryEndpoint(
   }
 
   const message = lastError instanceof Error ? lastError.message : String(lastError);
-  throw new Error(`${message}${attemptSummary()}`, { cause: lastError });
+  // An unshaped `cloudflare:` failure retries as transient, and stays a
+  // failure of the app's code once the retries run out.
+  const ErrorType = lastError instanceof PathDiscoveryUserError ? PathDiscoveryUserError : Error;
+  throw new ErrorType(`${message}${attemptSummary()}`, { cause: lastError });
 }
 
 function resolveConfiguredRouteDirs(
@@ -859,6 +907,45 @@ function appPageListingKey(routePattern: string, pathname: string): string {
   return `${routePattern}\0${pathname}`;
 }
 
+/**
+ * An App page under a dynamic root layout, which Cache Components requires to
+ * give its root params a value. Next.js checks only App pages, not route
+ * handlers (isRoutePPREnabled).
+ */
+function hasRootParamsToValidate(route: AppRoute): boolean {
+  // Every App page, including a layout-only one rendered from a slot's page or
+  // default, but not a route handler or a route with nothing to render.
+  return (
+    getAppRouteRenderEntryPath(route) !== null &&
+    route.isDynamic &&
+    (route.rootParamNames?.length ?? 0) > 0
+  );
+}
+
+/**
+ * Whether a parallel slot of the route may export generateStaticParams: by
+ * name, through a value `export *` (whose names can't be read without
+ * resolving the re-exported module), or from an `.mdx` file, whose exports
+ * can't be read without its parser. Next.js chains slot generators with the
+ * main tree's (collectAppPageSegments), which path discovery's own
+ * composition leaves out, so such a route's root params are checked on its
+ * whole loader tree (appRouteTreeStaticParamsKey) instead.
+ */
+function slotsMayGenerateStaticParams(route: AppRoute): boolean {
+  return route.parallelSlots
+    .flatMap((slot) => [
+      slot.layoutPath,
+      ...(slot.configLayoutPaths ?? []),
+      slot.pagePath ?? slot.defaultPath,
+    ])
+    .some(
+      (filePath) =>
+        typeof filePath === "string" &&
+        (filePath.toLowerCase().endsWith(".mdx") ||
+          mayHaveRuntimeExportedName(fs.readFileSync(filePath, "utf8"), "generateStaticParams")),
+    );
+}
+
 async function collectAppPaths(options: {
   appDir: string;
   baseUrl: string | null;
@@ -867,6 +954,13 @@ async function collectAppPaths(options: {
   pageExtensions: readonly string[];
   retryOptions?: PathDiscoveryRetryOptions;
   root: string;
+  /** Visit only the App pages validateAppRootParams checks. */
+  rootParamRoutesOnly?: boolean;
+  /**
+   * Called, instead of failing, for a route whose own generateStaticParams
+   * throws (isGeneratorFailure), so the other routes are still visited.
+   */
+  onGeneratorFailure?: (route: string, message: string) => void;
   secretHeaders: Record<string, string>;
 }): Promise<{
   fallbackRoutePatterns: PrerenderRoutePattern[];
@@ -946,11 +1040,7 @@ async function collectAppPaths(options: {
         }
         const value = await request;
         if (rejectEmptyResults && value?.length === 0) {
-          throw new Error(
-            "When using Cache Components, all `generateStaticParams` functions must return at least one result. " +
-              "This is to ensure that we can perform build-time validation that there is no other dynamic accesses that would cause a runtime error.\n\n" +
-              "Learn more: https://nextjs.org/docs/messages/empty-generate-static-params",
-          );
+          throw new Error(EMPTY_CACHE_COMPONENTS_STATIC_PARAMS_MESSAGE);
         }
         return value;
       };
@@ -965,6 +1055,7 @@ async function collectAppPaths(options: {
       ? await loadMdxEsmReader(options.root)
       : null;
   for (const route of routes) {
+    if (options.rootParamRoutesOnly && !hasRootParamsToValidate(route)) continue;
     const isRouteHandler = route.routePath !== null && route.pagePath === null;
     const renderEntryPath = isRouteHandler ? route.routePath : getAppRouteRenderEntryPath(route);
     if (!renderEntryPath) continue;
@@ -1009,6 +1100,28 @@ async function collectAppPaths(options: {
       const generateStaticParams = staticParamsMap[route.pattern];
       if (typeof generateStaticParams !== "function") continue;
 
+      const partialPrerender = options.cacheComponents && !isRouteHandler;
+      // Under partial prerendering, the route's composed sets (none when no
+      // segment has generateStaticParams) must give its root params a value
+      // before anything else checks them, as in Next.js's validateParams.
+      const validateRootParams =
+        partialPrerender && options.baseUrl !== null && hasRootParamsToValidate(route);
+      // Where a slot's generator may give the values, the whole tree's sets
+      // decide, and the main tree's below don't.
+      const validateTreeRootParams = validateRootParams && slotsMayGenerateStaticParams(route);
+      if (validateTreeRootParams) {
+        const treeSets = await staticParamsMap[appRouteTreeStaticParamsKey(route.pattern)]!({
+          params: {},
+          route: route.pattern,
+        });
+        assertRootParamsProvided(
+          route,
+          Array.isArray(treeSets) ? (treeSets as Record<string, unknown>[]) : [],
+        );
+      }
+      const checkRootParams = (sets: readonly Record<string, string | string[]>[]): void => {
+        if (validateRootParams && !validateTreeRootParams) assertRootParamsProvided(route, sets);
+      };
       const parentParamSets = await resolveParentParams(route, staticParamsMap);
       let paramSets: Record<string, string | string[]>[] | null;
 
@@ -1019,6 +1132,7 @@ async function collectAppPaths(options: {
           if (childResults === null) {
             // The route's own segments have no generateStaticParams, so its
             // layouts' params stand alone.
+            checkRootParams(parentParamSets);
             paramSets = layoutOnlyParamSets(route, parentParamSets);
             break;
           }
@@ -1033,18 +1147,15 @@ async function collectAppPaths(options: {
           }
         }
         if (paramSets !== null) {
-          paramSets = routeStaticParamSets(route, paramSets, {
-            partialPrerender: options.cacheComponents && !isRouteHandler,
-          });
+          checkRootParams(paramSets);
+          paramSets = routeStaticParamSets(route, paramSets, { partialPrerender });
         }
       } else {
         const results = await generateStaticParams({ params: {} });
+        const resultSets = Array.isArray(results) ? results : [];
+        checkRootParams(resultSets);
         paramSets =
-          results === null
-            ? null
-            : routeStaticParamSets(route, Array.isArray(results) ? results : [], {
-                partialPrerender: options.cacheComponents && !isRouteHandler,
-              });
+          results === null ? null : routeStaticParamSets(route, resultSets, { partialPrerender });
       }
 
       if (!paramSets?.length) {
@@ -1101,6 +1212,11 @@ async function collectAppPaths(options: {
         addDiscoveredPath(buildUrlFromParams(route.pattern, params));
       }
     } catch (error) {
+      if (options.onGeneratorFailure && isGeneratorFailure(error)) {
+        const message = error instanceof Error ? error.message : String(error);
+        options.onGeneratorFailure(patternToNextRoute(route.pattern), message);
+        continue;
+      }
       throwDiscoveryFailure(route.pattern, error);
     }
   }
@@ -1705,22 +1821,24 @@ async function startPathDiscoveryServer(options: {
   );
 }
 
-export async function discoverPrerenderPathManifest(
-  options: PrerenderPathDiscoveryOptions,
-): Promise<PrerenderPathManifest | null> {
+/** The built server bundle path discovery loads, and where its manifests live. */
+function resolvePathDiscoveryBundle(
+  options: Pick<
+    PrerenderPathDiscoveryOptions,
+    "root" | "routeRootConfig" | "rscBundlePath" | "pagesBundlePath"
+  >,
+): {
+  manifestDir: string;
+  rscBundlePath: string;
+  pagesBundlePath: string;
+  bundleServerDir: string;
+} {
   const { root } = options;
-  const configuredRouteDirs = resolveConfiguredRouteDirs(root, options.routeRootConfig);
-  const appDir = options.appDir !== undefined ? options.appDir : configuredRouteDirs.appDir;
-  const pagesDir = options.pagesDir !== undefined ? options.pagesDir : configuredRouteDirs.pagesDir;
-
-  if (!appDir && !pagesDir) return null;
-
   const manifestDir = resolveManifestDir(root, options.routeRootConfig);
   const configuredRscServerDir = options.routeRootConfig?.rscOutDir
     ? path.resolve(root, options.routeRootConfig.rscOutDir)
     : manifestDir;
-  const defaultRscBundlePath = resolveBuiltRscEntryPath(configuredRscServerDir);
-  const rscBundlePath = options.rscBundlePath ?? defaultRscBundlePath;
+  const rscBundlePath = options.rscBundlePath ?? resolveBuiltRscEntryPath(configuredRscServerDir);
   const relativeRscEntryPath = path.relative(configuredRscServerDir, rscBundlePath);
   const rscServerDir =
     !relativeRscEntryPath.startsWith("../") && !path.isAbsolute(relativeRscEntryPath)
@@ -1734,6 +1852,89 @@ export async function discoverPrerenderPathManifest(
   const bundleServerDir = fs.existsSync(rscBundlePath)
     ? rscServerDir
     : path.dirname(pagesBundlePath);
+  return { manifestDir, rscBundlePath, pagesBundlePath, bundleServerDir };
+}
+
+/**
+ * Next.js's Cache Components root-param check (build/static-paths/app.ts
+ * validateParams) for a build without path discovery. `next build` always
+ * collects static paths, so it raises the error with or without prerendering.
+ * A build with a prerender phase runs the same check during path discovery.
+ *
+ * Only an app with `cacheComponents` and an App page with root params pays for
+ * it: one discovery server, and generateStaticParams for those pages only.
+ */
+export async function validateAppRootParams(options: {
+  root: string;
+  nextConfig: ResolvedNextConfig;
+  routeRootConfig?: VinextRouteRootConfig | null;
+}): Promise<void> {
+  const { root, nextConfig } = options;
+  if (!nextConfig.cacheComponents) return;
+  const { appDir } = resolveConfiguredRouteDirs(root, options.routeRootConfig);
+  if (!appDir) return;
+  const routes = await appRouter(appDir, nextConfig.pageExtensions);
+  if (!routes.some(hasRootParamsToValidate)) return;
+
+  const { manifestDir, rscBundlePath, bundleServerDir } = resolvePathDiscoveryBundle(options);
+  const prerenderSecret = readPrerenderSecret(bundleServerDir) ?? readPrerenderSecret(manifestDir);
+  const secretHeaders: Record<string, string> = prerenderSecret
+    ? { [VINEXT_PRERENDER_SECRET_HEADER]: prerenderSecret }
+    : {};
+  await withPrerenderEndpoints(async () => {
+    let prodServer: PrerenderProdServer | null = null;
+    try {
+      prodServer = await startPathDiscoveryServer({ serverDir: bundleServerDir, rscBundlePath });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(`Failed to start root param validation server: ${message}`, {
+        cause: error,
+      });
+    }
+    try {
+      await collectAppPaths({
+        appDir,
+        baseUrl: `http://127.0.0.1:${prodServer.port}`,
+        cacheComponents: true,
+        enumerateDynamicPaths: true,
+        pageExtensions: nextConfig.pageExtensions,
+        root,
+        rootParamRoutesOnly: true,
+        secretHeaders,
+        // A plain build ran no generateStaticParams before, and a generator
+        // may need the Workers runtime (bindings, `caches`), which the Node
+        // server lacks. When one throws, keep building the route, say it
+        // wasn't checked, and go on checking the others. A prerender build
+        // still fails, and `vinext-cloudflare deploy --warm-cache` checks it
+        // in the Worker.
+        onGeneratorFailure(route, message) {
+          console.warn(
+            `  Warning: skipped the Cache Components root param check for ${route}: ${message}`,
+          );
+        },
+      });
+      const server = prodServer;
+      prodServer = null;
+      await server.close();
+      server.assertHealthy();
+    } finally {
+      if (prodServer) await prodServer.close();
+    }
+  });
+}
+
+export async function discoverPrerenderPathManifest(
+  options: PrerenderPathDiscoveryOptions,
+): Promise<PrerenderPathManifest | null> {
+  const { root } = options;
+  const configuredRouteDirs = resolveConfiguredRouteDirs(root, options.routeRootConfig);
+  const appDir = options.appDir !== undefined ? options.appDir : configuredRouteDirs.appDir;
+  const pagesDir = options.pagesDir !== undefined ? options.pagesDir : configuredRouteDirs.pagesDir;
+
+  if (!appDir && !pagesDir) return null;
+
+  const { manifestDir, rscBundlePath, pagesBundlePath, bundleServerDir } =
+    resolvePathDiscoveryBundle(options);
   const config = options.nextConfig
     ? { ...options.nextConfig }
     : { ...(await resolveNextConfig(await loadNextConfig(root, PHASE_PRODUCTION_BUILD), root)) };

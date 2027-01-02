@@ -1607,6 +1607,24 @@ importers:
 
   tests/fixtures/app-ppr-fallback-shell: {}
 
+  tests/fixtures/app-ppr-missing-root-params-multiple: {}
+
+  tests/fixtures/app-ppr-missing-root-params-nested: {}
+
+  tests/fixtures/app-ppr-missing-root-params-single: {}
+
+  tests/fixtures/app-ppr-missing-root-params-slot-generator: {}
+
+  tests/fixtures/app-ppr-missing-root-params-slot-only: {}
+
+  tests/fixtures/app-ppr-root-params-cloudflare-bindings: {}
+
+  tests/fixtures/app-ppr-root-params-invalid-result: {}
+
+  tests/fixtures/app-ppr-root-params-parallel-slot: {}
+
+  tests/fixtures/app-ppr-root-params-request-api: {}
+
   tests/fixtures/app-prefetch-no-default-export: {}
 
   tests/fixtures/app-prerender-404-forged-cache-life: {}

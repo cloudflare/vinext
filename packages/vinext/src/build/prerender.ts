@@ -49,6 +49,7 @@ import {
   normalizeStaticPathsEntry,
   type StaticPathsEntry,
 } from "../routing/route-pattern.js";
+import { missingRootParamsMessage } from "../server/app-page-root-params.js";
 import { extractLocaleFromUrl } from "../server/pages-i18n.js";
 import { logCollectPageDataError } from "../server/prerender-error-log.js";
 import { isUnknownRecord } from "../utils/record.js";
@@ -904,6 +905,19 @@ export function routeStaticParamSets(
     materializable.push(params);
   }
   return materializable;
+}
+
+/**
+ * Fails the build as Next.js does under partial prerendering (Cache
+ * Components) when no composed generateStaticParams set gives every root param
+ * of the route a value (missingRootParamsMessage).
+ */
+export function assertRootParamsProvided(
+  route: Pick<AppRoute, "pattern" | "rootParamNames">,
+  paramSets: readonly Record<string, unknown>[],
+): void {
+  const message = missingRootParamsMessage(route, paramSets);
+  if (message) throw new InvalidStaticParamsError(message);
 }
 
 /**
