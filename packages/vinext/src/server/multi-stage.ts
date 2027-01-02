@@ -1,4 +1,5 @@
 import type { CacheabilityRepresentation } from "./cacheability-manifest.js";
+import type { FetchCacheMode } from "vinext/shims/fetch-cache";
 
 /**
  * The origin a shared cache identity names in place of the request's. Next.js
@@ -136,7 +137,16 @@ export type VinextCacheabilityProbeMode = "probe" | "identity";
 export type VinextCacheFunctionInvocation = {
   encryptedArgs: string;
   referenceId: string;
+  /**
+   * The route's `fetchCache` and `force-dynamic` fetch default when it was
+   * stored, which decide how a replayed fetch caches and which
+   * `next.revalidate` it validates.
+   */
+  fetchCacheMode: FetchCacheMode | null;
+  forceDynamicFetchDefault: boolean;
   rootParams: Record<string, string | string[]>;
+  /** The route of the work that stored it, which a replayed fetch's errors name. */
+  route: string | null;
   softTags: string[];
 };
 

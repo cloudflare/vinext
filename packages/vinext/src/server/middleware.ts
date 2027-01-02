@@ -143,6 +143,7 @@ export async function runMiddleware(
   isStaleDataRequest?: boolean,
   skipTrailingSlashRedirect?: boolean,
   restoreLocaleRootTrailingSlash?: boolean,
+  hasAppRouter?: boolean,
 ): Promise<MiddlewareResult> {
   // Load the middleware module via the direct-call ModuleRunner.
   // This bypasses the hot channel entirely and is safe with all Vite plugin
@@ -159,6 +160,7 @@ export async function runMiddleware(
     // and treats every request as inside the basePath (it hardcodes
     // `hadBasePath: true` in its PagesPipelineDeps too).
     hadBasePath: true,
+    hasAppRouter,
     i18nConfig,
     includeErrorDetails: process.env.NODE_ENV !== "production",
     isDataRequest,

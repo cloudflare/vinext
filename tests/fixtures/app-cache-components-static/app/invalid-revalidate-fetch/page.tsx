@@ -1,8 +1,8 @@
 import { Suspense } from "react";
 
-// A fetch whose `next.revalidate` Next.js rejects ("Invalid revalidate value"
-// from `validateRevalidate`). It isn't a cache config, so the page must not be
-// stored whole.
+// A fetch whose `next.revalidate` Next.js rejects: it throws "Invalid
+// revalidate value" (`validateRevalidate`) inside the boundary, so the page is
+// never stored.
 async function Data() {
   const response = await fetch("data:text/plain,invalid-revalidate-value", {
     next: { revalidate: -1 },

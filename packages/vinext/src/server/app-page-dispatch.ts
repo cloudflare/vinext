@@ -46,6 +46,7 @@ import {
   setCurrentFetchCacheMode,
   setCurrentFetchRevalidate,
   setCurrentForceDynamicFetchDefault,
+  setCurrentFetchRoute,
   setCurrentFetchSoftTags,
 } from "vinext/shims/fetch-cache";
 import type { AppOutgoingElements } from "./app-elements.js";
@@ -687,6 +688,7 @@ async function runAppPageRevalidationContext<
       runInWorkStoreScope(async () => {
         ensureFetchPatch();
         setCurrentFetchSoftTags(buildAppPageTags(options.cleanPathname, [], options.routeSegments));
+        setCurrentFetchRoute(options.renderRoute);
         options.setNavigationContext({
           pathname: options.displayPathname ?? options.cleanPathname,
           searchParams: new URLSearchParams(),
@@ -814,6 +816,8 @@ type AppPageInterceptStaticParams = {
   dynamicConfig: string | undefined;
   dynamicParamsConfig: boolean | undefined;
   fetchCache: FetchCacheMode | null;
+  /** The interception's work store route, which its fetches' errors name. */
+  fetchRoute: string | undefined;
   generateStaticParams: ValidateAppPageDynamicParamsOptions["generateStaticParams"];
   hasGenerateStaticParams: boolean;
   isDynamicRoute: boolean;
@@ -874,6 +878,7 @@ async function withResolvedIntercept<TRoute extends AppPageDispatchRoute>(
     // Next.js starts the generators without a fetchCache; each source of the
     // interception's breadth-first chain sets its own segment's.
     fetchCache: null,
+    fetchRoute: appPageInterceptRouteName(interceptOpts.interceptSourcePageSegments) ?? undefined,
     generateStaticParams: config.generateStaticParams,
     // Next.js prerenders the interception's paths from that tree, on its
     // runtime, whatever the target's.
@@ -1019,6 +1024,10 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     : options.searchParams;
 
   setCurrentFetchSoftTags(buildAppPageTags(options.cleanPathname, [], route.routeSegments));
+  // An intercepted render is the interception's own page in Next.js.
+  setCurrentFetchRoute(
+    options.interceptStaticParams?.fetchRoute ?? patternToNextRoute(route.pattern),
+  );
   setCurrentFetchCacheMode(options.fetchCache ?? null);
   setCurrentFetchRevalidate(currentRevalidateSeconds);
   setCurrentForceDynamicFetchDefault(isForceDynamic);
@@ -1573,6 +1582,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       setRequestRoutePattern(UNDERSCORE_NOT_FOUND_ROUTE);
       setHeadersContext(requestHeadersContext);
       setCurrentFetchSoftTags([]);
+      setCurrentFetchRoute(null);
       setCurrentFetchCacheMode(null);
       setCurrentFetchRevalidate(null);
       setCurrentForceDynamicFetchDefault(false);

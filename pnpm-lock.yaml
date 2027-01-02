@@ -1572,6 +1572,10 @@ importers:
 
   tests/fixtures/app-global-error-with-style-import: {}
 
+  tests/fixtures/app-invalid-revalidate: {}
+
+  tests/fixtures/app-invalid-revalidate-not-found: {}
+
   tests/fixtures/app-isr-post-shell-error: {}
 
   tests/fixtures/app-layout-error: {}

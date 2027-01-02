@@ -5,8 +5,13 @@ import {
   restoreDraftModeTransition,
   setRequestRoutePattern,
 } from "vinext/shims/headers";
+import { patternToNextRoute } from "../routing/route-pattern.js";
 import { UNDERSCORE_NOT_FOUND_ROUTE } from "vinext/shims/constants";
-import { ensureFetchPatch, setCurrentFetchSoftTags } from "vinext/shims/fetch-cache";
+import {
+  ensureFetchPatch,
+  setCurrentFetchRoute,
+  setCurrentFetchSoftTags,
+} from "vinext/shims/fetch-cache";
 import {
   getRequestExecutionContext,
   type ExecutionContextLike,
@@ -426,6 +431,7 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
           setCurrentFetchSoftTags(
             buildPageCacheTags(props.cleanPathname, [], [...route.routeSegments], "route"),
           );
+          setCurrentFetchRoute(patternToNextRoute(route.pattern));
           const userlandRequest = requestWithoutRscCacheBustingSearchParam(request);
           const routeHandlerRequest = isEdgeRouteHandler(route.routeHandler)
             ? userlandRequest

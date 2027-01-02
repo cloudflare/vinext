@@ -3,6 +3,7 @@ import {
   runWithFetchDedupe,
   setCurrentFetchCacheMode,
   setCurrentFetchRevalidate,
+  setCurrentFetchRoute,
   setCurrentFetchSoftTags,
   setCurrentForceDynamicFetchDefault,
   type FetchCacheMode,
@@ -967,6 +968,8 @@ type ValidateAppPageRouteDynamicParamsOptions = {
   dynamicParamsConfig?: boolean;
   /** The fetchCache the generators start from. */
   fetchCache?: FetchCacheMode | null;
+  /** The work store route the generators' fetch errors name: an interception's own. */
+  fetchRoute?: string;
   generateStaticParams?: ValidateAppPageDynamicParamsOptions["generateStaticParams"];
   /**
    * Whether `generateStaticParams` sits at or below the route's last dynamic
@@ -1076,6 +1079,10 @@ export function checkAppPageRouteDynamicParams(
   // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/build/static-paths/app.ts
   setCurrentFetchCacheMode(options.fetchCache ?? null);
   setCurrentFetchSoftTags(buildAppStaticParamsTags(options.routeSegments ?? []));
+  setCurrentFetchRoute(
+    options.fetchRoute ??
+      patternToNextRoute(options.staticParamsRoutePattern ?? options.routePattern),
+  );
   setCurrentFetchRevalidate(null);
   setCurrentForceDynamicFetchDefault(false);
   return checkAppPageDynamicParams({

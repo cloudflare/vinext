@@ -414,6 +414,7 @@ export async function applyAppMiddleware(
       result = await executeMiddleware({
         basePath: options.basePath,
         hadBasePath: options.hadBasePath ?? true,
+        hasAppRouter: true,
         filePath: options.filePath,
         i18nConfig: options.i18nConfig,
         isDataRequest: options.isDataRequest,

@@ -372,6 +372,218 @@ describe("App prerender endpoint helpers", () => {
     await expect(response?.json()).resolves.toEqual([{ category: "docs", slug: "hello" }]);
   });
 
+  it("names the route in fetch errors while calling generateStaticParams", async () => {
+    // Next.js runs generateStaticParams with a work store whose route its
+    // fetch errors name ("Invalid revalidate value ... on /blog/[slug]").
+    const { getCurrentFetchRoute } =
+      await import("../packages/vinext/src/shims/fetch-cache-state.js");
+    const { createRequestContext, runWithRequestContext } =
+      await import("../packages/vinext/src/shims/unified-request-context.js");
+    let route: string | null | undefined;
+    const generateStaticParams = vi.fn(() => {
+      route = getCurrentFetchRoute();
+      return [{ slug: "hello" }];
+    });
+
+    const response = await runWithRequestContext(createRequestContext(), () =>
+      handleAppPrerenderEndpoint(
+        new Request("http://localhost/__vinext/prerender/static-params?pattern=/blog/:slug"),
+        {
+          isPrerenderEnabled: () => true,
+          pathname: "/__vinext/prerender/static-params",
+          staticParamsMap: { "/blog/:slug": generateStaticParams },
+        },
+      ),
+    );
+
+    expect(response?.status).toBe(200);
+    expect(route).toBe("/blog/[slug]");
+  });
+
+  it("runs each generator under its segment's fetchCache, as Next.js's work store does", async () => {
+    // Next.js starts generateStaticParams with no fetchCache and applies each
+    // segment's own before its generator, for it and the ones after it, so a
+    // no-store generator's invalid revalidate validates as 0.
+    // https://github.com/vercel/next.js/blob/canary/packages/next/src/build/static-paths/app.ts
+    const { getFetchCacheState } =
+      await import("../packages/vinext/src/shims/fetch-cache-state.js");
+    const { setCurrentFetchCacheMode } =
+      await import("../packages/vinext/src/shims/fetch-cache.js");
+    const { createRequestContext, runWithRequestContext } =
+      await import("../packages/vinext/src/shims/unified-request-context.js");
+    const modes: Record<string, unknown> = {};
+    const resolver = createAppPrerenderStaticParamsResolver([
+      {
+        load: async () => ({
+          fetchCache: "force-no-store",
+          generateStaticParams: () => {
+            modes.layout = getFetchCacheState().currentFetchCacheMode;
+            return [{ category: "docs" }];
+          },
+        }),
+      },
+      {
+        load: async () => ({
+          generateStaticParams: () => {
+            modes.page = getFetchCacheState().currentFetchCacheMode;
+            return [{ slug: "hello" }];
+          },
+        }),
+      },
+    ]);
+
+    const response = await runWithRequestContext(createRequestContext(), () => {
+      // A mode left from elsewhere in the request doesn't apply.
+      setCurrentFetchCacheMode("force-cache");
+      return handleAppPrerenderEndpoint(
+        new Request("http://localhost/__vinext/prerender/static-params?pattern=/:category/:slug"),
+        {
+          isPrerenderEnabled: () => true,
+          pathname: "/__vinext/prerender/static-params",
+          staticParamsMap: { "/:category/:slug": resolver },
+        },
+      );
+    });
+
+    expect(response?.status).toBe(200);
+    expect(modes).toEqual({ layout: "force-no-store", page: "force-no-store" });
+  });
+
+  it("starts generateStaticParams without a fetchCache", async () => {
+    const { getFetchCacheState } =
+      await import("../packages/vinext/src/shims/fetch-cache-state.js");
+    const { setCurrentFetchCacheMode } =
+      await import("../packages/vinext/src/shims/fetch-cache.js");
+    const { createRequestContext, runWithRequestContext } =
+      await import("../packages/vinext/src/shims/unified-request-context.js");
+    let mode: unknown;
+    const resolver = createAppPrerenderStaticParamsResolver([
+      {
+        load: async () => ({
+          generateStaticParams: () => {
+            mode = getFetchCacheState().currentFetchCacheMode;
+            return [{ slug: "hello" }];
+          },
+        }),
+      },
+    ]);
+
+    await runWithRequestContext(createRequestContext(), () => {
+      setCurrentFetchCacheMode("force-no-store");
+      return handleAppPrerenderEndpoint(
+        new Request("http://localhost/__vinext/prerender/static-params?pattern=/blog/:slug"),
+        {
+          isPrerenderEnabled: () => true,
+          pathname: "/__vinext/prerender/static-params",
+          staticParamsMap: { "/blog/:slug": resolver },
+        },
+      );
+    });
+
+    expect(mode).toBeNull();
+  });
+
+  it("keeps a parent layout generator's fetchCache for a child resolved in its own request", async () => {
+    // The build resolves a parent layout's generator in a request of its own.
+    // Next.js walks every segment in one work store, so the child generator
+    // still runs under the parent's fetchCache. A parent without a generator
+    // doesn't set it (generateRouteStaticParams skips that segment).
+    // https://github.com/vercel/next.js/blob/canary/packages/next/src/build/static-paths/app.ts
+    const { getFetchCacheState } =
+      await import("../packages/vinext/src/shims/fetch-cache-state.js");
+    const { createRequestContext, runWithRequestContext } =
+      await import("../packages/vinext/src/shims/unified-request-context.js");
+    const parentGenerator = vi.fn(() => [{ category: "docs" }]);
+    let mode: unknown;
+    const resolver = createAppPrerenderStaticParamsResolver(
+      [
+        {
+          load: async () => ({
+            generateStaticParams: () => {
+              mode = getFetchCacheState().currentFetchCacheMode;
+              return [{ slug: "hello" }];
+            },
+          }),
+        },
+      ],
+      [],
+      [
+        {
+          load: async () => ({
+            fetchCache: "force-no-store",
+            generateStaticParams: parentGenerator,
+          }),
+        },
+        { load: async () => ({ fetchCache: "force-cache" }) },
+      ],
+    );
+
+    const response = await runWithRequestContext(createRequestContext(), () =>
+      handleAppPrerenderEndpoint(
+        new Request(
+          `http://localhost/__vinext/prerender/static-params?pattern=/:category/:slug&parentParams=${encodeURIComponent(
+            JSON.stringify({ category: "docs" }),
+          )}`,
+        ),
+        {
+          isPrerenderEnabled: () => true,
+          pathname: "/__vinext/prerender/static-params",
+          staticParamsMap: { "/:category/:slug": resolver },
+        },
+      ),
+    );
+
+    expect(response?.status).toBe(200);
+    expect(mode).toBe("force-no-store");
+    expect(parentGenerator).not.toHaveBeenCalled();
+  });
+
+  it("imports lazy generateStaticParams modules outside the generators' work store", async () => {
+    // Next.js loads a route's segment modules (collectSegments) before
+    // buildAppStaticPaths enters the work store, so a module's top-level
+    // fetch isn't validated.
+    // https://github.com/vercel/next.js/blob/canary/packages/next/src/build/utils.ts
+    const { isInsideWorkStoreScope } =
+      await import("../packages/vinext/src/shims/internal/work-store-scope.js");
+    const scopes: Record<string, boolean> = {};
+    const resolver = createAppPrerenderStaticParamsResolver(
+      [
+        {
+          load: async () => {
+            scopes.load = isInsideWorkStoreScope();
+            return {
+              generateStaticParams: () => {
+                scopes.generator = isInsideWorkStoreScope();
+                return [{ slug: "hello" }];
+              },
+            };
+          },
+        },
+      ],
+      [],
+      [
+        {
+          load: async () => {
+            scopes.parentLoad = isInsideWorkStoreScope();
+            return {};
+          },
+        },
+      ],
+    );
+
+    const response = await handleAppPrerenderEndpoint(
+      new Request("http://localhost/__vinext/prerender/static-params?pattern=/blog/:slug"),
+      {
+        isPrerenderEnabled: () => true,
+        pathname: "/__vinext/prerender/static-params",
+        staticParamsMap: { "/blog/:slug": resolver },
+      },
+    );
+
+    expect(response?.status).toBe(200);
+    expect(scopes).toEqual({ generator: true, load: false, parentLoad: false });
+  });
+
   it("seeds root params while calling generateStaticParams", async () => {
     const generateStaticParams = vi.fn(async ({ params }) => [
       { locale: await getRootParam("locale"), slug: params.slug },
