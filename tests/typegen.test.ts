@@ -947,6 +947,48 @@ describe("generateRouteTypes with typedRoutes", () => {
     });
   });
 
+  it("omits Pages Router test and mock files from typed links", async () => {
+    await withTempProject(async (root) => {
+      const fixtureFiles = [
+        "pages/index.tsx",
+        "pages/test.tsx",
+        "pages/spec.ts",
+        "pages/about.test.tsx",
+        "pages/about.spec.ts",
+        "pages/__tests__/helper.tsx",
+        "pages/__mocks__/fixture.ts",
+        "pages/api/hello.ts",
+        "pages/api/test.ts",
+        "pages/api/spec.ts",
+        "pages/api/hello.test.ts",
+        "pages/api/hello.spec.ts",
+        "pages/api/__tests__/helper.ts",
+        "pages/api/__mocks__/db.ts",
+      ];
+      for (const relativeFile of fixtureFiles) {
+        await writeProjectFile(root, relativeFile, EMPTY_PAGE);
+      }
+
+      await generateRouteTypes({ root, typedRoutes: true });
+      const dts = await readFile(path.join(root, ".next", "types", "link.d.ts"), "utf-8");
+
+      expect(dts).toContain("| `/test` // ../../pages/test.tsx");
+      expect(dts).toContain("| `/spec` // ../../pages/spec.ts");
+      expect(dts).toContain("../../pages/api/test.ts");
+      expect(dts).toContain("../../pages/api/spec.ts");
+      for (const ignoredPath of [
+        "about.test.tsx",
+        "about.spec.ts",
+        "__tests__/",
+        "__mocks__/",
+        "hello.test.ts",
+        "hello.spec.ts",
+      ]) {
+        expect(dts).not.toContain(ignoredPath);
+      }
+    });
+  });
+
   it("does not write link.d.ts when typedRoutes is off, and removes a stale one", async () => {
     await withTypedRoutesProject(async (root) => {
       await generateTypesFromNextConfig(root);

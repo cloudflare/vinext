@@ -751,6 +751,59 @@ function findBuildManifestEntries(
   );
 }
 
+describe("Pages Router route discovery", () => {
+  it("ignores test and mock files for pages and API routes", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-pages-ignore-tests-"));
+    const pagesDir = path.join(tmpDir, "pages");
+    const fixtureFiles = [
+      "index.tsx",
+      "test.tsx",
+      "spec.ts",
+      "docs/test/index.tsx",
+      "about.test.tsx",
+      "about.spec.ts",
+      "__tests__/helper.tsx",
+      "__mocks__/fixture.ts",
+      "nested/__tests__/helper.tsx",
+      "api/hello.ts",
+      "api/test.ts",
+      "api/spec.ts",
+      "api/hello.test.ts",
+      "api/hello.spec.ts",
+      "api/__tests__/helper.ts",
+      "api/__mocks__/db.ts",
+      "api/v1/__mocks__/client.ts",
+    ];
+
+    try {
+      for (const relativeFile of fixtureFiles) {
+        const filePath = path.join(pagesDir, relativeFile);
+        fs.mkdirSync(path.dirname(filePath), { recursive: true });
+        fs.writeFileSync(filePath, "");
+      }
+
+      const { pagesRouter, apiRouter } =
+        await import("../packages/vinext/src/routing/pages-router.js");
+      const pages = await pagesRouter(pagesDir);
+      const apiRoutes = await apiRouter(pagesDir);
+
+      expect(pages.map((route) => route.pattern).sort()).toEqual([
+        "/",
+        "/docs/test",
+        "/spec",
+        "/test",
+      ]);
+      expect(apiRoutes.map((route) => route.pattern).sort()).toEqual([
+        "/api/hello",
+        "/api/spec",
+        "/api/test",
+      ]);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("Pages Router integration", () => {
   let server: ViteDevServer;
   let baseUrl: string;
