@@ -492,6 +492,67 @@ describe("pages api route", () => {
     expect(response.headers.getSetCookie()).toEqual(["replacement=2", "replacement-extra=3"]);
   });
 
+  it("res.writeHead() accepts a status message before the headers", async () => {
+    const response = await handlePagesApiRoute({
+      match: createMatch((_req, res) => {
+        res.writeHead(201, "Created", { "X-Custom": "yes" });
+        res.end("done");
+      }),
+      request: new Request("https://example.com/api/test"),
+      url: "https://example.com/api/test",
+    });
+
+    expect(response.status).toBe(201);
+    expect([...response.headers]).toEqual([["x-custom", "yes"]]);
+  });
+
+  it("res.hasHeader(), res.getHeaderNames() and res.removeHeader() match Node", async () => {
+    const response = await handlePagesApiRoute({
+      match: createMatch((_req, res) => {
+        res.setHeader("X-Keep", "1");
+        res.setHeader("X-Powered-By", "Next.js");
+        expect(res.getHeaderNames()).toEqual(["x-keep", "x-powered-by"]);
+        res.removeHeader("X-Powered-By");
+        expect(res.hasHeader("X-Powered-By")).toBe(false);
+        expect(res.hasHeader("X-Keep")).toBe(true);
+        res.writeHead(200);
+        expect(() => res.removeHeader("X-Keep")).toThrow(
+          expect.objectContaining({ code: "ERR_HTTP_HEADERS_SENT" }),
+        );
+        res.end("done");
+      }),
+      request: new Request("https://example.com/api/test"),
+      url: "https://example.com/api/test",
+    });
+
+    expect(response.status).toBe(200);
+    expect([...response.headers]).toEqual([["x-keep", "1"]]);
+  });
+
+  it("res.flushHeaders() opens an event stream before its first event", async () => {
+    let sendFirstEvent = () => {};
+    const firstEvent = new Promise<void>((resolve) => {
+      sendFirstEvent = resolve;
+    });
+    const response = await handlePagesApiRoute({
+      match: createMatch(async (_req, res) => {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.flushHeaders();
+        await firstEvent;
+        res.write("data: 1\n\n");
+        res.end();
+      }),
+      request: new Request("https://example.com/api/test"),
+      url: "https://example.com/api/test",
+    });
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("text/event-stream");
+    expect(isVinextStreamedApiResponse(response)).toBe(true);
+    sendFirstEvent();
+    await expect(response.text()).resolves.toBe("data: 1\n\n");
+  });
+
   it("res.setHeader and res.getHeader round-trip correctly", async () => {
     const response = await handlePagesApiRoute({
       match: createMatch((_req, res) => {
