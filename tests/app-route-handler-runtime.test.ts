@@ -907,6 +907,21 @@ describe("app route handler runtime helpers", () => {
     expect(tracked.didAccessDynamicRequest()).toBe(false);
   });
 
+  it("keeps request.url independent of request.nextUrl mutations in default and force-static modes", () => {
+    const autoNextUrlFirst = createTrackedAppRouteRequest(
+      new Request("https://example.com/demo?a=1"),
+    );
+    autoNextUrlFirst.request.nextUrl.pathname = "/mutated";
+    expect(autoNextUrlFirst.request.url).toBe("https://example.com/demo?a=1");
+
+    const forceStaticNextUrlFirst = createTrackedAppRouteRequest(
+      new Request("https://tenant-a.example.com:8443/demo?a=1"),
+      { requestMode: "force-static" },
+    );
+    forceStaticNextUrlFirst.request.nextUrl.pathname = "/mutated";
+    expect(forceStaticNextUrlFirst.request.url).toBe("http://localhost:3000/demo");
+  });
+
   it("tracks body-reading request methods without breaking Request internals", async () => {
     const accesses: string[] = [];
     const tracked = createTrackedAppRouteRequest(

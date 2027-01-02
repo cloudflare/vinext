@@ -622,7 +622,7 @@ export function createTrackedAppRouteRequest(
               forceStaticCookies ??= sealRequestCookies(new RequestCookies(new Headers()));
               return forceStaticCookies;
             case "url":
-              return cleanStaticUrl(target.nextUrl.href);
+              return cleanStaticUrl(target.url);
             case "ip":
             case "geo":
               return undefined;
